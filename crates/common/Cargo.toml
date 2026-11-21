@@ -1,0 +1,20 @@
+[package]
+name = "excubitor-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["tls"]
+# TLS pulls in ring (needs a C compiler for the target). Disable for quick
+# cross-target type checks: `cargo check --no-default-features --target ...`.
+tls = ["dep:rustls", "dep:webpki-roots"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hmac = "0.12"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }

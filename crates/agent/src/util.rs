@@ -1,0 +1,269 @@
+//! Small platform helpers: logging, running commands, host facts.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+static LOG_FILE: Mutex<Option<(PathBuf, File)>> = Mutex::new(None);
+const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Also append log lines to `<dir>/agent.log` (rotated once at 10 MiB).
+pub fn log_to_dir(dir: &Path) {
+    let path = dir.join("agent.log");
+    if let Ok(f) = OpenOptions::new().create(true).append(true).open(&path) {
+        restrict_permissions(&path);
+        if let Ok(mut g) = LOG_FILE.lock() {
+            *g = Some((path, f));
+        }
+    }
+}
+
+pub fn log(level: &str, msg: &str) {
+    let line = format!(
+        "{} [{}] {}\n",
+        timestamp(excubitor_common::now()),
+        level,
+        msg
+    );
+    eprint!("{}", line);
+    if let Ok(mut g) = LOG_FILE.lock() {
+        let mut rotate = false;
+        if let Some((_, f)) = g.as_mut() {
+            let _ = f.write_all(line.as_bytes());
+            rotate = f
+                .metadata()
+                .map(|m| m.len() > LOG_MAX_BYTES)
+                .unwrap_or(false);
+        }
+        if rotate {
+            if let Some((path, _)) = g.take() {
+                let _ = std::fs::rename(&path, path.with_extension("log.1"));
+                if let Ok(f) = OpenOptions::new().create(true).append(true).open(&path) {
+                    restrict_permissions(&path);
+                    *g = Some((path, f));
+                }
+            }
+        }
+    }
+}
+
+#[macro_export]
+macro_rules! info { ($($a:tt)*) => { $crate::util::log("info", &format!($($a)*)) } }
+#[macro_export]
+macro_rules! warn { ($($a:tt)*) => { $crate::util::log("warn", &format!($($a)*)) } }
+#[macro_export]
+macro_rules! error { ($($a:tt)*) => { $crate::util::log("error", &format!($($a)*)) } }
+
+/// RFC 3339 UTC timestamp from Unix seconds.
+pub fn timestamp(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    // Civil-from-days (Howard Hinnant).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+pub struct CmdOutput {
+    pub ok: bool,
+    pub stdout: String,
+}
+
+/// Run a command with a hard timeout. Never inherits stdin; stderr is dropped.
+pub fn run_cmd(prog: &str, args: &[&str], timeout: Duration) -> Option<CmdOutput> {
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let buf = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+    Some(CmdOutput {
+        ok: status.map(|s| s.success()).unwrap_or(false),
+        stdout: String::from_utf8_lossy(&buf).to_string(),
+    })
+}
+
+/// Convenience: stdout of a successful command.
+pub fn cmd_stdout(prog: &str, args: &[&str]) -> Option<String> {
+    run_cmd(prog, args, Duration::from_secs(10))
+        .filter(|o| o.ok)
+        .map(|o| o.stdout)
+}
+
+/// True when the command ran and exited successfully.
+pub fn cmd_ok(prog: &str, args: &[&str]) -> bool {
+    run_cmd(prog, args, Duration::from_secs(15))
+        .map(|o| o.ok)
+        .unwrap_or(false)
+}
+
+pub fn hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: buf is valid for buf.len() bytes; gethostname NUL-terminates on success.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len() - 1) };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let h = String::from_utf8_lossy(&buf[..end]).to_string();
+            if !h.is_empty() {
+                return h;
+            }
+        }
+    }
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "unknown-host".to_string())
+}
+
+pub fn os_version() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/etc/os-release") {
+            for l in s.lines() {
+                if let Some(v) = l.strip_prefix("PRETTY_NAME=") {
+                    return v.trim_matches('"').to_string();
+                }
+            }
+        }
+        for f in ["/etc/redhat-release", "/etc/issue"] {
+            if let Ok(s) = std::fs::read_to_string(f) {
+                if let Some(l) = s.lines().next() {
+                    return l.trim().to_string();
+                }
+            }
+        }
+        String::new()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        cmd_stdout("/usr/bin/sw_vers", &["-productVersion"])
+            .map(|s| format!("macOS {}", s.trim()))
+            .unwrap_or_default()
+    }
+    #[cfg(windows)]
+    {
+        cmd_stdout("cmd", &["/c", "ver"])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        String::new()
+    }
+}
+
+/// True when running with full administrative rights.
+pub fn is_admin() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(windows)]
+    {
+        cmd_ok("net", &["session"])
+    }
+}
+
+/// Make a file readable by its owner only (no-op on Windows, where the
+/// ProgramData ACLs applied at install time do the job).
+pub fn restrict_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if path.is_dir() { 0o700 } else { 0o600 };
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Write a file atomically (temp file + rename) with owner-only permissions.
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        restrict_permissions(&tmp);
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// File name component of a path, for both `/` and `\` separators.
+pub fn basename(p: &str) -> &str {
+    p.rsplit(['/', '\\']).next().unwrap_or(p)
+}
+
+/// Truncate a string to at most `max` characters.
+pub fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max).collect();
+        t.push_str("...");
+        t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps() {
+        assert_eq!(timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(timestamp(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(timestamp(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(basename("/usr/bin/ssh"), "ssh");
+        assert_eq!(basename("C:\\Windows\\cmd.exe"), "cmd.exe");
+        assert_eq!(clip("abcdef", 3), "abc...");
+    }
+}

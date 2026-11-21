@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Excubitor</title>
+<style>
+:root { --bg:#f6f7f9; --panel:#fff; --text:#1c2330; --muted:#667085; --line:#dfe3ea; --accent:#2f5fd0;
+  --critical:#b42318; --high:#c4520a; --medium:#a87900; --low:#3b7a57; --info:#667085; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#12151b; --panel:#1b2029; --text:#e6e9ef; --muted:#98a2b3; --line:#2c3340; --accent:#7da2ff;
+    --critical:#ff7a6b; --high:#ffa25e; --medium:#f2c94c; --low:#7fd3a3; --info:#98a2b3; }
+}
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; }
+header { display:flex; align-items:center; gap:12px; padding:12px 16px; border-bottom:1px solid var(--line); background:var(--panel); }
+header h1 { font-size:16px; margin:0; flex:1; }
+main { max-width:1100px; margin:0 auto; padding:16px; }
+h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:20px 0 8px; }
+.panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; overflow-x:auto; }
+table { width:100%; border-collapse:collapse; }
+th, td { text-align:left; padding:8px 12px; border-bottom:1px solid var(--line); white-space:nowrap; }
+td.wrap { white-space:normal; min-width:240px; }
+th { font-size:12px; color:var(--muted); font-weight:600; }
+tr:last-child td { border-bottom:0; }
+tbody tr.click { cursor:pointer; }
+tbody tr.click:hover { background:var(--bg); }
+.sev { font-weight:600; }
+.sev-critical { color:var(--critical); } .sev-high { color:var(--high); } .sev-medium { color:var(--medium); }
+.sev-low { color:var(--low); } .sev-info { color:var(--info); }
+.muted { color:var(--muted); }
+button, input { font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:6px 10px; }
+button { cursor:pointer; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+#login { max-width:420px; margin:80px auto; padding:20px; }
+#login input { width:100%; margin:10px 0; }
+#error { color:var(--critical); min-height:1.4em; }
+pre { margin:0; padding:12px; white-space:pre-wrap; word-break:break-word; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; }
+.detail { padding:12px 16px; }
+.detail dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; margin:0 0 12px; }
+.detail dt { color:var(--muted); }
+.detail dd { margin:0; word-break:break-word; }
+.finding { border-left:3px solid var(--line); padding:4px 0 4px 12px; margin:8px 0; }
+[hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Excubitor</h1>
+  <span id="status" class="muted"></span>
+  <button id="refresh" hidden>Refresh</button>
+  <button id="logout" hidden>Sign out</button>
+</header>
+<main>
+  <div id="login" class="panel" hidden>
+    <strong>Admin token</strong>
+    <input id="token" type="password" autocomplete="off" placeholder="server.admin_token">
+    <div id="error"></div>
+    <button id="signin" class="primary">Sign in</button>
+  </div>
+  <div id="app" hidden>
+    <h2>Agents</h2>
+    <div class="panel"><table>
+      <thead><tr><th>Host</th><th>Status</th><th>Armed response</th><th>OS</th><th>Agent</th><th>Last seen</th></tr></thead>
+      <tbody id="agents"></tbody>
+    </table></div>
+    <h2>Incidents</h2>
+    <div class="panel"><table>
+      <thead><tr><th>Time</th><th>Severity</th><th>Host</th><th>Summary</th><th>Response</th></tr></thead>
+      <tbody id="incidents"></tbody>
+    </table></div>
+    <div id="detailwrap" hidden>
+      <h2>Incident detail</h2>
+      <div class="panel detail" id="detail"></div>
+    </div>
+  </div>
+</main>
+<script>
+"use strict";
+// Every value shown here comes from agents and must be treated as hostile:
+// all rendering goes through textContent, never innerHTML.
+const $ = (id) => document.getElementById(id);
+const store = { get() { try { return sessionStorage.getItem("excubitor_token") || ""; } catch (e) { return ""; } },
+                set(v) { try { v ? sessionStorage.setItem("excubitor_token", v) : sessionStorage.removeItem("excubitor_token"); } catch (e) {} } };
+let token = store.get();
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined && text !== null) e.textContent = String(text);
+  if (cls) e.className = cls;
+  return e;
+}
+function when(ts) { return ts ? new Date(ts * 1000).toLocaleString() : ""; }
+function sevClass(s) { return ["critical", "high", "medium", "low", "info"].includes(s) ? "sev sev-" + s : "sev"; }
+function responseText(i) {
+  if (!i.response) return "pending";
+  const names = { alert: "alert only", isolate: "network isolated", shutdown: "shut down" };
+  return (names[i.response] || i.response) + (i.dry_run ? " (dry run)" : "");
+}
+async function api(path) {
+  const r = await fetch(path, { headers: { Authorization: "Bearer " + token }, cache: "no-store" });
+  if (r.status === 401) { throw new Error("unauthorized"); }
+  if (!r.ok) throw new Error("request failed (" + r.status + ")");
+  return r.json();
+}
+function show(loggedIn) {
+  $("login").hidden = loggedIn; $("app").hidden = !loggedIn;
+  $("refresh").hidden = !loggedIn; $("logout").hidden = !loggedIn;
+}
+async function load() {
+  try {
+    const [a, i] = await Promise.all([api("/api/v1/agents"), api("/api/v1/incidents?limit=200")]);
+    show(true);
+    const at = $("agents"); at.replaceChildren();
+    for (const g of a.agents) {
+      const tr = el("tr");
+      tr.append(el("td", g.hostname || g.id), el("td", g.status, g.status === "offline" ? "sev sev-critical" : ""),
+        el("td", g.response || "unknown"), el("td", [g.os, g.os_version, g.arch].filter(Boolean).join(" ")),
+        el("td", g.version), el("td", when(g.last_seen)));
+      at.append(tr);
+    }
+    if (!a.agents.length) { const tr = el("tr"); const td = el("td", "No agents have reported yet.", "muted"); td.colSpan = 6; tr.append(td); at.append(tr); }
+    const it = $("incidents"); it.replaceChildren();
+    for (const n of i.incidents) {
+      const tr = el("tr", undefined, "click");
+      tr.append(el("td", when(n.first_ts)), el("td", n.severity, sevClass(n.severity)), el("td", n.hostname || n.agent_id),
+        el("td", (n.test ? "[TEST] " : "") + n.summary, "wrap"), el("td", responseText(n)));
+      tr.addEventListener("click", () => detail(n.incident_id));
+      it.append(tr);
+    }
+    if (!i.incidents.length) { const tr = el("tr"); const td = el("td", "No incidents.", "muted"); td.colSpan = 5; tr.append(td); it.append(tr); }
+    $("status").textContent = "Updated " + new Date().toLocaleTimeString();
+  } catch (e) {
+    if (e.message === "unauthorized") { token = ""; store.set(""); show(false); $("error").textContent = "That token was not accepted."; }
+    else { $("status").textContent = e.message; }
+  }
+}
+async function detail(id) {
+  try {
+    const d = await api("/api/v1/incidents/" + encodeURIComponent(id));
+    const box = $("detail"); box.replaceChildren();
+    const dl = el("dl");
+    const row = (k, v) => { dl.append(el("dt", k), el("dd", v)); };
+    row("Incident", d.incident.incident_id); row("Host", d.incident.hostname || d.incident.agent_id);
+    row("Severity", d.incident.severity); row("Summary", d.incident.summary);
+    row("Response", responseText(d.incident)); row("First seen", when(d.incident.first_ts));
+    box.append(dl);
+    const first = d.events.find((e) => e.envelope && e.envelope.findings && e.envelope.findings.length);
+    if (first) {
+      box.append(el("strong", "Why it was flagged"));
+      for (const f of first.envelope.findings) {
+        const div = el("div", undefined, "finding");
+        div.append(el("div", "[" + f.severity + "] " + f.rule + ": " + f.title, sevClass(f.severity)));
+        if (f.detail) div.append(el("div", f.detail));
+        for (const [k, v] of Object.entries(f.evidence || {})) div.append(el("div", k + " = " + v, "muted"));
+        box.append(div);
+      }
+    }
+    const act = d.events.find((e) => e.envelope && e.envelope.action);
+    if (act && act.envelope.action.reason) { box.append(el("strong", "Agent decision")); box.append(el("div", act.envelope.action.reason)); }
+    box.append(el("strong", "Notifications"));
+    if (!d.deliveries.length) box.append(el("div", "None sent.", "muted"));
+    for (const n of d.deliveries) {
+      box.append(el("div", n.notifier + " / " + n.phase + ": " + n.status + " after " + n.attempts + " attempt(s)" + (n.last_error ? " - " + n.last_error : ""), n.status === "ok" ? "" : "sev sev-critical"));
+    }
+    box.append(el("strong", "Raw events"));
+    box.append(el("pre", JSON.stringify(d.events, null, 2)));
+    $("detailwrap").hidden = false;
+    $("detailwrap").scrollIntoView({ behavior: "smooth" });
+  } catch (e) { $("status").textContent = e.message; }
+}
+$("signin").addEventListener("click", () => { token = $("token").value.trim(); store.set(token); $("token").value = ""; $("error").textContent = ""; load(); });
+$("token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("signin").click(); });
+$("logout").addEventListener("click", () => { token = ""; store.set(""); $("detailwrap").hidden = true; show(false); });
+$("refresh").addEventListener("click", load);
+if (token) load(); else show(false);
+setInterval(() => { if (token && !document.hidden) load(); }, 30000);
+const m = /incident=([^&]+)/.exec(location.hash);
+if (m && token) detail(decodeURIComponent(m[1]));
+</script>
+</body>
+</html>

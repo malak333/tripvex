@@ -1,0 +1,110 @@
+# Excubitor agent configuration.
+# Default location: /etc/excubitor/agent.toml (Linux, macOS)
+#                   C:\ProgramData\Excubitor\agent.toml (Windows)
+# Keep this file readable by root/Administrators only: it holds the token.
+
+[agent]
+# Stable identifier shown on the server. Defaults to the hostname.
+# id = "web-01"
+# Baseline, spool and log directory.
+# state_dir = "/var/lib/excubitor"
+# Seconds between detection passes.
+interval_secs = 5
+
+[server]
+# Excubitor server base URLs, tried in order until one accepts the call.
+urls = ["https://excubitor.example.com:8443"]
+# Shared secret; generate with `excubitor-server gen-token`.
+token = "CHANGE-ME"
+# Trust an extra CA bundle (PEM), e.g. for a self-signed server certificate.
+# ca_file = "/etc/excubitor/server-ca.pem"
+heartbeat_secs = 60
+timeout_secs = 5
+
+[alert]
+# Findings at or above this severity open an incident: three API calls
+# (detected, evidence, action) to the server. Lower ones are only logged.
+min_severity = "medium"
+# Do not re-alert an identical finding for this many seconds.
+dedup_secs = 600
+
+[response]
+# What to do when a finding reaches `min_severity` below:
+#   "isolate"  - cut the host off the network (default). Only the Excubitor
+#                server and `isolate_allow` stay reachable.
+#                Undo with `excubitor-agent release`.
+#   "shutdown" - power the host off
+#   "alert"    - only send the alerts
+action = "isolate"
+min_severity = "critical"
+# Alert-only period: for this many days after the agent first runs it only
+# alerts, whatever `action` says, so you can review what it reports before
+# containment is armed. Set to 0 to arm immediately.
+alert_only_days = 14
+# Also cut off the account named in the triggering finding: lock it and end
+# its sessions. Never applied to root / Administrator.
+lock_account = true
+# Log what would happen instead of doing it. Use this to rehearse.
+dry_run = false
+# "poweroff" = immediate (sync disks, cut power); "graceful" = normal OS shutdown.
+shutdown_mode = "poweroff"
+# After a response fires, never fire again within this window. Together with
+# the rule that findings from the start-up scan never trigger a response, this
+# keeps a persistent finding from boot-looping the host.
+cooldown_secs = 900
+# Extra IPs / IPv4 CIDRs that stay reachable while isolated.
+isolate_allow = []
+
+[allow]
+# If non-empty, an interactive login by any other user is flagged (high).
+users = []
+# If non-empty, a remote login from any other source is flagged (high).
+# IPs, IPv4 CIDRs ("10.0.0.0/8") or prefixes ("192.168.1.").
+login_sources = []
+# Process names / executable path prefixes that process rules ignore.
+process_names = []
+process_paths = []
+# TCP ports that may start listening without an alert.
+listen_ports = []
+
+[watch]
+# Extra files or directories to integrity-check (rule fim.watched, high).
+# A single `*` path component is expanded, e.g. "/srv/*/config.yml".
+files = []
+# Canary files nobody should ever touch (rule canary.tripped, critical).
+canaries = []
+# Skip the built-in per-OS watch list (passwd, sudoers, sshd_config, cron,
+# launchd, startup folders, ...).
+disable_defaults = false
+
+[honeytokens]
+# Plant decoy credentials (fake AWS keys, an SSH private key, database
+# passwords) in the superuser's home directory. Nothing legitimate ever
+# touches them, so any read, change or deletion is a breach (critical).
+enabled = true
+# Plant them somewhere else instead.
+# dir = "/srv/backup"
+
+[detect]
+# "high_certainty" (default): only detections that are almost never benign:
+#   honeytokens and canaries, new admin accounts, security logs cleared,
+#   a web server launching a shell, changes to sudoers or authorized_keys.
+# "extended": every rule in docs/RULES.md, including noisier heuristics.
+profile = "high_certainty"
+fim_interval_secs = 30
+# Failed logins from one source within 10 minutes after which a successful
+# login from that source is treated as a brute-force success (critical).
+bruteforce_threshold = 5
+# Extra service process names whose shell children are flagged as critical.
+service_names = []
+# Extra process names treated as known attack tools.
+bad_process_names = []
+# Also report listeners bound only to loopback.
+include_loopback = false
+
+# Per-rule overrides. See docs/RULES.md for every rule id. `enabled = true`
+# switches on a single extended rule while staying on the high-certainty set.
+# [rules."net.new_listener"]
+# severity = "low"
+# [rules."proc.suspicious_path"]
+# enabled = false

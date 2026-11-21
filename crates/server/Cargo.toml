@@ -1,0 +1,19 @@
+[package]
+name = "excubitor-server"
+description = "Excubitor server: receives agent alerts, logs them, and notifies downstream services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+excubitor-common = { path = "../common" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+getrandom = "0.2"

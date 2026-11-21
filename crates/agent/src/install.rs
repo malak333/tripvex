@@ -1,0 +1,376 @@
+//! `excubitor-agent install` / `uninstall`: copy the binary into place, write a
+//! starter config, and register a boot-time service with the native service
+//! manager (systemd, SysV init, launchd, or the Windows Task Scheduler).
+
+use crate::config::{default_config_path, default_state_dir, EXAMPLE};
+use crate::util::{cmd_ok, restrict_permissions};
+use std::path::{Path, PathBuf};
+
+fn bin_dest() -> PathBuf {
+    if cfg!(windows) {
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+        PathBuf::from(pf)
+            .join("Excubitor")
+            .join("excubitor-agent.exe")
+    } else {
+        PathBuf::from("/usr/local/sbin/excubitor-agent")
+    }
+}
+
+fn io<T>(what: &str, r: std::io::Result<T>) -> Result<T, String> {
+    r.map_err(|e| format!("{}: {}", what, e))
+}
+
+pub fn install(
+    config_src: Option<&Path>,
+    server: Option<&str>,
+    token: Option<&str>,
+) -> Result<(), String> {
+    if !crate::util::is_admin() {
+        return Err("install must be run as root / an elevated Administrator".into());
+    }
+    let dest = bin_dest();
+    let me = io("locating the running binary", std::env::current_exe())?;
+    if let Some(dir) = dest.parent() {
+        io(
+            "creating the install directory",
+            std::fs::create_dir_all(dir),
+        )?;
+    }
+    if me != dest {
+        // Copy to a temp name and rename so a running agent is replaced atomically.
+        let tmp = dest.with_extension("new");
+        io("copying the binary", std::fs::copy(&me, &tmp))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            io(
+                "setting binary permissions",
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)),
+            )?;
+        }
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::remove_file(&dest);
+            io("installing the binary", std::fs::rename(&tmp, &dest))?;
+        }
+    }
+    println!("installed binary: {}", dest.display());
+
+    let cfg_path = default_config_path();
+    let cfg_dir = cfg_path.parent().map(Path::to_path_buf).unwrap_or_default();
+    io(
+        "creating the config directory",
+        std::fs::create_dir_all(&cfg_dir),
+    )?;
+    io(
+        "creating the state directory",
+        std::fs::create_dir_all(default_state_dir()),
+    )?;
+    restrict_permissions(&default_state_dir());
+    if let Some(src) = config_src {
+        let text = io("reading the supplied config", std::fs::read_to_string(src))?;
+        crate::config::Config::parse(&text).map_err(|e| format!("{}: {}", src.display(), e))?;
+        io(
+            "writing the config",
+            crate::util::write_private(&cfg_path, text.as_bytes()),
+        )?;
+        println!("installed config: {}", cfg_path.display());
+    } else if let (Some(url), Some(tok)) = (server, token) {
+        // One-command install: everything else keeps its default.
+        excubitor_common::http::parse_url(url).map_err(|e| format!("--server: {}", e))?;
+        if tok.len() < 24 || tok.contains(['"', '\\', '\n']) {
+            return Err("--token must be the token printed by `excubitor-server gen-token`".into());
+        }
+        let text = EXAMPLE
+            .replace(
+                "urls = [\"https://excubitor.example.com:8443\"]",
+                &format!("urls = [\"{}\"]", url.replace('"', "")),
+            )
+            .replace("token = \"CHANGE-ME\"", &format!("token = \"{}\"", tok));
+        crate::config::Config::parse(&text)?;
+        io(
+            "writing the config",
+            crate::util::write_private(&cfg_path, text.as_bytes()),
+        )?;
+        println!("wrote config: {}", cfg_path.display());
+    } else if server.is_some() || token.is_some() {
+        return Err("install needs both --server and --token (or neither)".into());
+    } else if !cfg_path.exists() {
+        io(
+            "writing the starter config",
+            crate::util::write_private(&cfg_path, EXAMPLE.as_bytes()),
+        )?;
+        println!(
+            "wrote starter config: {} (edit server.urls and server.token)",
+            cfg_path.display()
+        );
+    } else {
+        println!("kept existing config: {}", cfg_path.display());
+    }
+    #[cfg(windows)]
+    {
+        // SYSTEM and Administrators only: the directory holds the token.
+        let _ = cmd_ok(
+            "icacls",
+            &[
+                &cfg_dir.to_string_lossy(),
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+            ],
+        );
+    }
+
+    let ready = crate::config::Config::load(&cfg_path)
+        .and_then(|c| c.validate_for_run())
+        .is_ok();
+    register_service(&dest, &cfg_path, ready)?;
+    if ready {
+        println!("service registered and started.");
+    } else {
+        println!(
+            "service registered but NOT started: finish {} first, then start it:",
+            cfg_path.display()
+        );
+        println!("  {}", start_hint());
+    }
+    Ok(())
+}
+
+fn start_hint() -> &'static str {
+    if cfg!(windows) {
+        "schtasks /run /tn ExcubitorAgent"
+    } else if cfg!(target_os = "macos") {
+        "sudo launchctl kickstart -k system/com.excubitor.agent"
+    } else if Path::new("/run/systemd/system").exists() {
+        "systemctl start excubitor-agent"
+    } else {
+        "/etc/init.d/excubitor-agent start"
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
+    if Path::new("/run/systemd/system").exists() {
+        let unit = format!(
+            "[Unit]\nDescription=Excubitor host intrusion detection agent\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={} run --config {}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n",
+            bin.display(),
+            cfg.display()
+        );
+        io(
+            "writing the systemd unit",
+            std::fs::write("/etc/systemd/system/excubitor-agent.service", unit),
+        )?;
+        let _ = cmd_ok("systemctl", &["daemon-reload"]);
+        if !cmd_ok("systemctl", &["enable", "excubitor-agent"]) {
+            return Err("systemctl enable excubitor-agent failed".into());
+        }
+        if start {
+            let _ = cmd_ok("systemctl", &["restart", "excubitor-agent"]);
+        }
+        return Ok(());
+    }
+    // SysV init (CentOS 5/6 and other pre-systemd systems).
+    let script = format!(
+        r#"#!/bin/sh
+# chkconfig: 2345 20 80
+# description: Excubitor host intrusion detection agent
+### BEGIN INIT INFO
+# Provides:          excubitor-agent
+# Required-Start:    $network $syslog
+# Required-Stop:     $network $syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Excubitor host intrusion detection agent
+### END INIT INFO
+BIN="{bin}"
+CFG="{cfg}"
+PIDFILE=/var/run/excubitor-agent.pid
+running() {{ [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }}
+case "$1" in
+  start)
+    if running; then echo "excubitor-agent already running"; exit 0; fi
+    nohup "$BIN" run --config "$CFG" >/dev/null 2>&1 &
+    echo $! > "$PIDFILE"
+    echo "excubitor-agent started"
+    ;;
+  stop)
+    if running; then kill "$(cat "$PIDFILE")"; fi
+    rm -f "$PIDFILE"
+    echo "excubitor-agent stopped"
+    ;;
+  restart) "$0" stop; sleep 1; "$0" start ;;
+  status)
+    if running; then echo "excubitor-agent is running"; else echo "excubitor-agent is stopped"; exit 3; fi
+    ;;
+  *) echo "Usage: $0 {{start|stop|restart|status}}"; exit 2 ;;
+esac
+"#,
+        bin = bin.display(),
+        cfg = cfg.display()
+    );
+    let path = Path::new("/etc/init.d/excubitor-agent");
+    io("writing the init script", std::fs::write(path, script))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        io(
+            "setting init script permissions",
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)),
+        )?;
+    }
+    let registered = (cmd_ok("chkconfig", &["--add", "excubitor-agent"])
+        || cmd_ok("/sbin/chkconfig", &["--add", "excubitor-agent"]))
+        || cmd_ok("update-rc.d", &["excubitor-agent", "defaults"]);
+    if !registered {
+        println!("note: could not register the init script automatically; enable /etc/init.d/excubitor-agent for your runlevels");
+    }
+    if start {
+        let _ = cmd_ok("/etc/init.d/excubitor-agent", &["restart"]);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+const PLIST: &str = "/Library/LaunchDaemons/com.excubitor.agent.plist";
+
+#[cfg(target_os = "macos")]
+fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.excubitor.agent</string>
+  <key>ProgramArguments</key>
+  <array><string>{}</string><string>run</string><string>--config</string><string>{}</string></array>
+  <key>RunAtLoad</key><{}/>
+  <key>KeepAlive</key><{}/>
+  <key>StandardErrorPath</key><string>/var/log/excubitor-agent.log</string>
+</dict>
+</plist>
+"#,
+        bin.display(),
+        cfg.display(),
+        if start { "true" } else { "false" },
+        if start { "true" } else { "false" },
+    );
+    let _ = cmd_ok("/bin/launchctl", &["bootout", "system/com.excubitor.agent"]);
+    io("writing the launchd plist", std::fs::write(PLIST, plist))?;
+    if !(cmd_ok("/bin/launchctl", &["bootstrap", "system", PLIST])
+        || cmd_ok("/bin/launchctl", &["load", "-w", PLIST]))
+    {
+        return Err("launchctl could not load the Excubitor launch daemon".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
+    // A boot-time task running as SYSTEM, with the default 72-hour execution
+    // limit removed and automatic restart on failure.
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Excubitor host intrusion detection agent</Description></RegistrationInfo>
+  <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <Enabled>true</Enabled>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{}</Command><Arguments>run --config "{}"</Arguments></Exec></Actions>
+</Task>
+"#,
+        xml_escape(&bin.to_string_lossy()),
+        xml_escape(&cfg.to_string_lossy())
+    );
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in xml.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let file = std::env::temp_dir().join("excubitor-agent-task.xml");
+    io("writing the task definition", std::fs::write(&file, bytes))?;
+    let ok = cmd_ok(
+        "schtasks",
+        &[
+            "/create",
+            "/tn",
+            "ExcubitorAgent",
+            "/xml",
+            &file.to_string_lossy(),
+            "/f",
+        ],
+    );
+    let _ = std::fs::remove_file(&file);
+    if !ok {
+        return Err("schtasks could not register the ExcubitorAgent task".into());
+    }
+    if start {
+        let _ = cmd_ok("schtasks", &["/end", "/tn", "ExcubitorAgent"]);
+        let _ = cmd_ok("schtasks", &["/run", "/tn", "ExcubitorAgent"]);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn register_service(_bin: &Path, _cfg: &Path, _start: bool) -> Result<(), String> {
+    Err("no service manager integration for this platform; run `excubitor-agent run` under your own supervisor".into())
+}
+
+pub fn uninstall() -> Result<(), String> {
+    if !crate::util::is_admin() {
+        return Err("uninstall must be run as root / an elevated Administrator".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = cmd_ok("systemctl", &["disable", "--now", "excubitor-agent"]);
+        let _ = std::fs::remove_file("/etc/systemd/system/excubitor-agent.service");
+        let _ = cmd_ok("systemctl", &["daemon-reload"]);
+        if Path::new("/etc/init.d/excubitor-agent").exists() {
+            let _ = cmd_ok("/etc/init.d/excubitor-agent", &["stop"]);
+            let _ = cmd_ok("chkconfig", &["--del", "excubitor-agent"]);
+            let _ = cmd_ok("update-rc.d", &["-f", "excubitor-agent", "remove"]);
+            let _ = std::fs::remove_file("/etc/init.d/excubitor-agent");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cmd_ok("/bin/launchctl", &["bootout", "system/com.excubitor.agent"]);
+        let _ = std::fs::remove_file(PLIST);
+    }
+    #[cfg(windows)]
+    {
+        let _ = cmd_ok("schtasks", &["/end", "/tn", "ExcubitorAgent"]);
+        let _ = cmd_ok("schtasks", &["/delete", "/tn", "ExcubitorAgent", "/f"]);
+    }
+    // Take the decoy credentials back out.
+    if let Ok(cfg) = crate::config::Config::load(&default_config_path()) {
+        let mut state = crate::state::State::load(&cfg.agent.state_dir);
+        crate::detect::honeytokens::remove_all(&mut state);
+        state.save();
+    }
+    let dest = bin_dest();
+    if std::env::current_exe().ok().as_deref() != Some(dest.as_path()) {
+        let _ = std::fs::remove_file(&dest);
+    }
+    println!(
+        "service removed. Config ({}) and state ({}) were left in place.",
+        default_config_path().display(),
+        default_state_dir().display()
+    );
+    Ok(())
+}

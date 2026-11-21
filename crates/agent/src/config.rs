@@ -1,0 +1,392 @@
+//! Agent configuration (TOML).
+
+use excubitor_common::{ResponseKind, Severity};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const EXAMPLE: &str = include_str!("../agent.example.toml");
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    pub agent: AgentCfg,
+    pub server: ServerCfg,
+    pub alert: AlertCfg,
+    pub response: ResponseCfg,
+    pub allow: AllowCfg,
+    pub watch: WatchCfg,
+    pub honeytokens: HoneyCfg,
+    pub detect: DetectCfg,
+    /// Per-rule overrides keyed by rule id, e.g. `[rules."proc.suspicious_path"]`.
+    pub rules: BTreeMap<String, RuleCfg>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentCfg {
+    /// Stable agent id. Defaults to the hostname.
+    pub id: String,
+    pub state_dir: PathBuf,
+    /// Seconds between detection passes.
+    pub interval_secs: u64,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerCfg {
+    /// Excubitor server base URLs, tried in order.
+    pub urls: Vec<String>,
+    pub token: String,
+    /// Extra PEM CA bundle to trust (self-signed server certificates).
+    pub ca_file: Option<PathBuf>,
+    pub heartbeat_secs: u64,
+    /// Per-request timeout.
+    pub timeout_secs: u64,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct AlertCfg {
+    /// Findings at or above this severity open an incident (3 API calls).
+    pub min_severity: Severity,
+    /// Seconds during which an identical finding is not re-alerted.
+    pub dedup_secs: u64,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct ResponseCfg {
+    /// `isolate` (network cut-off, default), `shutdown` or `alert`.
+    pub action: ResponseKind,
+    /// For this many days after the agent first runs it only alerts, so the
+    /// alerts can be reviewed before containment is armed. 0 = armed at once.
+    pub alert_only_days: u64,
+    /// Also lock the account named in the triggering finding and end its
+    /// sessions (never root / Administrator).
+    pub lock_account: bool,
+    /// Findings at or above this severity trigger `action`.
+    pub min_severity: Severity,
+    /// Log what would happen instead of doing it.
+    pub dry_run: bool,
+    /// `poweroff` (immediate, default) or `graceful`.
+    pub shutdown_mode: String,
+    /// After a response fires, do not fire again for this long (boot-loop guard).
+    pub cooldown_secs: u64,
+    /// Extra IPs / CIDRs that stay reachable while isolated (e.g. a jump host).
+    pub isolate_allow: Vec<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct AllowCfg {
+    /// If non-empty, interactive logins by any other user are flagged.
+    pub users: Vec<String>,
+    /// If non-empty, remote logins from any other source are flagged.
+    /// Entries are IPs, IPv4 CIDRs, or string prefixes such as `10.1.`.
+    pub login_sources: Vec<String>,
+    /// Process names never flagged by process rules.
+    pub process_names: Vec<String>,
+    /// Executable path prefixes never flagged by process rules.
+    pub process_paths: Vec<String>,
+    /// TCP ports that may start listening without an alert.
+    pub listen_ports: Vec<u16>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct WatchCfg {
+    /// Extra files or directories to integrity-check.
+    pub files: Vec<String>,
+    /// Canary (honeypot) paths: any change is critical.
+    pub canaries: Vec<String>,
+    /// Skip the built-in per-OS watch list.
+    pub disable_defaults: bool,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct HoneyCfg {
+    /// Plant decoy credentials (fake AWS keys, SSH key, database passwords)
+    /// and treat any access to them as a breach.
+    pub enabled: bool,
+    /// Directory to plant them in. Default: the superuser's home directory
+    /// (`C:\Backup` on Windows).
+    pub dir: Option<PathBuf>,
+}
+
+impl Default for HoneyCfg {
+    fn default() -> Self {
+        HoneyCfg {
+            enabled: true,
+            dir: None,
+        }
+    }
+}
+
+/// Which rules are active.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Profile {
+    /// Only detections that are almost never benign (default).
+    #[default]
+    HighCertainty,
+    /// Every rule, including the noisier heuristics.
+    Extended,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct DetectCfg {
+    pub profile: Profile,
+    pub fim_interval_secs: u64,
+    /// Failed logins from one source (within 10 minutes) that make a
+    /// following successful login count as a brute-force success.
+    pub bruteforce_threshold: usize,
+    /// Extra service process names whose shell children are flagged.
+    pub service_names: Vec<String>,
+    /// Extra process names treated as known attack tools.
+    pub bad_process_names: Vec<String>,
+    /// Also report listeners bound only to loopback.
+    pub include_loopback: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct RuleCfg {
+    pub enabled: Option<bool>,
+    pub severity: Option<Severity>,
+}
+
+impl Default for AgentCfg {
+    fn default() -> Self {
+        AgentCfg {
+            id: String::new(),
+            state_dir: default_state_dir(),
+            interval_secs: 5,
+        }
+    }
+}
+impl Default for ServerCfg {
+    fn default() -> Self {
+        ServerCfg {
+            urls: Vec::new(),
+            token: String::new(),
+            ca_file: None,
+            heartbeat_secs: 60,
+            timeout_secs: 5,
+        }
+    }
+}
+impl Default for AlertCfg {
+    fn default() -> Self {
+        AlertCfg {
+            min_severity: Severity::Medium,
+            dedup_secs: 600,
+        }
+    }
+}
+impl Default for ResponseCfg {
+    fn default() -> Self {
+        ResponseCfg {
+            action: ResponseKind::Isolate,
+            alert_only_days: 14,
+            lock_account: true,
+            min_severity: Severity::Critical,
+            dry_run: false,
+            shutdown_mode: "poweroff".to_string(),
+            cooldown_secs: 900,
+            isolate_allow: Vec::new(),
+        }
+    }
+}
+impl Default for DetectCfg {
+    fn default() -> Self {
+        DetectCfg {
+            profile: Profile::HighCertainty,
+            fim_interval_secs: 30,
+            bruteforce_threshold: 5,
+            service_names: Vec::new(),
+            bad_process_names: Vec::new(),
+            include_loopback: false,
+        }
+    }
+}
+
+pub fn default_config_path() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(r"C:\ProgramData\Excubitor\agent.toml")
+    } else {
+        PathBuf::from("/etc/excubitor/agent.toml")
+    }
+}
+
+pub fn default_state_dir() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(r"C:\ProgramData\Excubitor\state")
+    } else {
+        PathBuf::from("/var/lib/excubitor")
+    }
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Config, String> {
+        let mut cfg: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        cfg.agent.interval_secs = cfg.agent.interval_secs.clamp(1, 3600);
+        cfg.server.heartbeat_secs = cfg.server.heartbeat_secs.clamp(5, 86400);
+        cfg.server.timeout_secs = cfg.server.timeout_secs.clamp(1, 60);
+        cfg.detect.fim_interval_secs = cfg.detect.fim_interval_secs.max(1);
+        cfg.detect.bruteforce_threshold = cfg.detect.bruteforce_threshold.max(1);
+        match cfg.response.shutdown_mode.as_str() {
+            "poweroff" | "graceful" => {}
+            other => {
+                return Err(format!(
+                    "response.shutdown_mode must be 'poweroff' or 'graceful', got '{}'",
+                    other
+                ))
+            }
+        }
+        for a in &cfg.response.isolate_allow {
+            // These end up in firewall rules; accept only address characters.
+            let ok = !a.is_empty()
+                && a.chars()
+                    .all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/'));
+            if !ok {
+                return Err(format!(
+                    "response.isolate_allow: '{}' is not an IP address or CIDR",
+                    a
+                ));
+            }
+        }
+        for u in &cfg.server.urls {
+            excubitor_common::http::parse_url(u).map_err(|e| format!("server.urls: {}", e))?;
+        }
+        Ok(cfg)
+    }
+
+    pub fn load(path: &Path) -> Result<Config, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        Config::parse(&text).map_err(|e| format!("{}: {}", path.display(), e))
+    }
+
+    /// Problems that should stop `run`, as opposed to parse errors.
+    pub fn validate_for_run(&self) -> Result<(), String> {
+        if self.server.urls.is_empty() {
+            return Err("server.urls is empty: the agent has nowhere to send alerts".into());
+        }
+        if self.server.token.len() < 24 {
+            return Err(
+                "server.token must be at least 24 characters (see `excubitor-server gen-token`)"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Non-fatal configuration smells worth logging.
+    pub fn warnings(&self, path: &Path) -> Vec<String> {
+        let mut w = Vec::new();
+        for u in &self.server.urls {
+            if let Ok(p) = excubitor_common::http::parse_url(u) {
+                let local = p.host == "localhost" || p.host == "127.0.0.1" || p.host == "::1";
+                if !p.https && !local {
+                    w.push(format!(
+                        "server url {} is plain http: alerts and the token travel unencrypted",
+                        u
+                    ));
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(m) = std::fs::metadata(path) {
+                if m.mode() & 0o077 != 0 {
+                    w.push(format!(
+                        "{} is readable by other users; it holds the server token (chmod 600)",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
+        if self.response.action != ResponseKind::Alert
+            && self.response.min_severity < Severity::High
+        {
+            w.push(format!(
+                "response.min_severity = {} is low for response.action = {}; expect false-positive containment",
+                self.response.min_severity, self.response.action
+            ));
+        }
+        w
+    }
+
+    pub fn agent_id(&self) -> String {
+        if self.agent.id.is_empty() {
+            crate::util::hostname()
+        } else {
+            self.agent.id.clone()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_parses() {
+        let c = Config::parse(EXAMPLE).expect("example config must parse");
+        assert_eq!(c.response.action, ResponseKind::Isolate);
+        assert_eq!(c.response.alert_only_days, 14);
+        assert_eq!(c.detect.profile, Profile::HighCertainty);
+        assert!(c.honeytokens.enabled);
+        assert_eq!(c.alert.min_severity, Severity::Medium);
+        assert!(
+            c.validate_for_run().is_err(),
+            "example token is a placeholder"
+        );
+    }
+
+    #[test]
+    fn defaults_and_overrides() {
+        let c = Config::parse(
+            r#"
+            [server]
+            urls = ["https://tw.example.com:8443"]
+            token = "0123456789abcdef0123456789abcdef"
+            [response]
+            action = "shutdown"
+            min_severity = "high"
+            [detect]
+            profile = "extended"
+            [rules."proc.suspicious_path"]
+            enabled = false
+            [rules."net.new_listener"]
+            severity = "low"
+            "#,
+        )
+        .unwrap();
+        assert!(c.validate_for_run().is_ok());
+        assert_eq!(c.response.action, ResponseKind::Shutdown);
+        assert_eq!(c.detect.profile, Profile::Extended);
+        assert_eq!(c.rules["proc.suspicious_path"].enabled, Some(false));
+        assert_eq!(c.rules["net.new_listener"].severity, Some(Severity::Low));
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(Config::parse("[response]\naction = \"explode\"").is_err());
+        assert!(Config::parse("[response]\nshutdown_mode = \"nuke\"").is_err());
+        assert!(Config::parse("[server]\nurls = [\"ftp://x\"]").is_err());
+        assert!(Config::parse("[agent]\nbogus = 1").is_err());
+        assert!(Config::parse("[response]\nisolate_allow = [\"10.0.0.1; rm -rf /\"]").is_err());
+        assert!(
+            Config::parse("[response]\nisolate_allow = [\"10.0.0.0/24\", \"fd00::1\"]").is_ok()
+        );
+    }
+}

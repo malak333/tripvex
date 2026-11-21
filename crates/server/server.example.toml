@@ -1,0 +1,134 @@
+## Excubitor server configuration.
+##
+## Lines starting with "## " are documentation. Lines starting with "# " are
+## commented-out settings you can enable by removing the "# ".
+##
+## Keep this file readable only by the service account (chmod 600): it holds
+## the agent tokens and every notifier credential.
+
+[server]
+## Address and port to listen on.
+listen = "0.0.0.0:8443"
+
+## SQLite database file (created on first start, WAL mode).
+db_path = "/var/lib/excubitor-server/excubitor.db"
+
+## Tokens agents may authenticate with (same value as `token` in the agent
+## config). At least one, each at least 24 characters. List two while rotating.
+## Generate with: excubitor-server gen-token
+agent_tokens = ["REPLACE-WITH-OUTPUT-OF-gen-token-0000000000"]
+
+## Token for the admin API and the dashboard. At least 24 characters and
+## different from every agent token.
+admin_token = "REPLACE-WITH-ANOTHER-gen-token-000000000000"
+
+## Optional bearer token required to scrape /metrics. Unset = no auth.
+# metrics_token = "REPLACE-WITH-A-THIRD-gen-token-00000000000"
+
+## Built-in TLS (PEM files). Set both or neither. Without them the server
+## speaks plain HTTP and must sit behind a TLS-terminating reverse proxy.
+# tls_cert = "/etc/excubitor/tls/fullchain.pem"
+# tls_key = "/etc/excubitor/tls/privkey.pem"
+
+## Dead-man switch: an agent that sends no heartbeat for this many seconds,
+## without having announced a shutdown / isolation or a clean stop, raises a
+## high-severity `agent.offline` incident. Keep it at 2-3x the agent's
+## heartbeat interval.
+offline_after_secs = 180
+
+## Incidents older than this are deleted. 0 keeps everything.
+retention_days = 90
+
+## External URL of this server, used for "Details" links in notifications.
+# public_url = "https://excubitor.example.com"
+
+## ---------------------------------------------------------------------------
+## Notifiers
+##
+## Add one [[notifier]] block per destination. Fields common to every type:
+##
+##   type          required, one of: pagerduty, alertmanager, slack, discord,
+##                 teams, opsgenie, datadog, splunk_hec, telegram, ntfy, webhook
+##   name          label used in logs, metrics and the dashboard (default: type)
+##   min_severity  info | low | medium | high | critical   (default: "medium")
+##   enabled       true | false                             (default: true)
+##   phases        which of the agent's three calls to forward:
+##                 "detected" (what tripped), "evidence" (host snapshot),
+##                 "action" (what the agent did). Default ["detected", "action"];
+##                 the generic webhook defaults to all three.
+##
+## Check your setup with: excubitor-server test-notify --config <this file>
+## ---------------------------------------------------------------------------
+
+## PagerDuty (Events API v2). `routing_key` is the integration key of an
+## "Events API v2" integration. All calls of an incident share one dedup key.
+# [[notifier]]
+# type = "pagerduty"
+# name = "pagerduty-oncall"
+# min_severity = "high"
+# routing_key = "0123456789abcdef0123456789abcdef"
+
+## Prometheus Alertmanager (v2 API). `url` is the Alertmanager base URL; the
+## optional `token` is sent as a bearer token.
+## Prometheus itself can also scrape this server's /metrics endpoint.
+# [[notifier]]
+# type = "alertmanager"
+# url = "http://alertmanager.internal:9093"
+# token = "optional-bearer-token"
+
+## Slack incoming webhook.
+# [[notifier]]
+# type = "slack"
+# url = "https://hooks.slack.com/services/T000/B000/XXXXXXXX"
+
+## Discord webhook.
+# [[notifier]]
+# type = "discord"
+# url = "https://discord.com/api/webhooks/000000/XXXXXXXX"
+
+## Microsoft Teams incoming webhook / workflow URL.
+# [[notifier]]
+# type = "teams"
+# url = "https://example.webhook.office.com/webhookb2/XXXXXXXX"
+
+## Opsgenie. `region = "eu"` selects the EU API endpoint.
+# [[notifier]]
+# type = "opsgenie"
+# api_key = "00000000-0000-0000-0000-000000000000"
+# region = "us"
+
+## Datadog events. `site` defaults to "datadoghq.com" (e.g. "datadoghq.eu").
+# [[notifier]]
+# type = "datadog"
+# api_key = "0123456789abcdef0123456789abcdef"
+# site = "datadoghq.com"
+
+## Splunk HTTP Event Collector. `url` is the full collector endpoint.
+# [[notifier]]
+# type = "splunk_hec"
+# url = "https://splunk.internal:8088/services/collector/event"
+# token = "00000000-0000-0000-0000-000000000000"
+# phases = ["detected", "evidence", "action"]
+
+## Telegram bot message.
+# [[notifier]]
+# type = "telegram"
+# bot_token = "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+# chat_id = "-1001234567890"
+
+## ntfy. `url` includes the topic; `token` is an optional access token.
+# [[notifier]]
+# type = "ntfy"
+# url = "https://ntfy.sh/my-private-excubitor-topic"
+# token = "tk_optional"
+
+## Generic webhook. POSTs {"event": "excubitor.<phase>", "title", "text",
+## "envelope": {...}}. With `secret` set, requests carry X-Excubitor-Timestamp
+## and X-Excubitor-Signature = hex(HMAC-SHA256(secret, "<timestamp>.<body>")).
+# [[notifier]]
+# type = "webhook"
+# name = "siem"
+# url = "https://siem.internal/hooks/excubitor"
+# secret = "shared-signing-secret"
+# min_severity = "low"
+# headers = { "X-Environment" = "production" }
