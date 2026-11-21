@@ -194,7 +194,7 @@ pub enum ResponseKind {
     /// Send the alerts and keep running.
     #[default]
     Alert,
-    /// Cut the host off the network (the Excubitor server stays reachable).
+    /// Cut the host off the network (the Tripvex server stays reachable).
     Isolate,
     /// Power the host off.
     Shutdown,
@@ -253,7 +253,7 @@ pub struct Envelope {
     pub context: Option<Context>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<Action>,
-    /// Set by `excubitor-agent test-alert`.
+    /// Set by `tripvex-agent test-alert`.
     #[serde(default)]
     pub test: bool,
 }

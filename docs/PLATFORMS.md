@@ -37,14 +37,14 @@ Be clear-eyed about this table before relying on a platform.
 | Windows 7 (`*-win7-windows-msvc`) | Built in CI; both binaries ran `version` and `check` on a modern Windows runner | Anything on an actual Windows 7 machine |
 
 Before production use on Windows or on a real CentOS 5 kernel, run
-`excubitor-agent check`, `test-alert`, and a `dry_run = true` rehearsal there.
+`tripvex-agent check`, `test-alert`, and a `dry_run = true` rehearsal there.
 
 ## Platform notes
 
-- **CentOS 5 / 6**: no systemd; `install` writes `/etc/init.d/excubitor-agent`
+- **CentOS 5 / 6**: no systemd; `install` writes `/etc/init.d/tripvex-agent`
   and registers it with `chkconfig`.
 - **Linux isolation** uses `iptables` + `ip6tables` in a dedicated
-  `EXCUBITOR_ISOLATE` chain; falls back to an `nftables` table, then to
+  `TRIPVEX_ISOLATE` chain; falls back to an `nftables` table, then to
   taking interfaces down.
 - **macOS isolation** loads a `pf` ruleset; `release` reloads `/etc/pf.conf`.
 - **Windows isolation** exports the firewall policy, disables existing rules,

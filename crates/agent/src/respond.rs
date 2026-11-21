@@ -10,8 +10,8 @@
 use crate::config::Config;
 use crate::state::State;
 use crate::util::cmd_ok;
-use excubitor_common::{Action, ResponseKind, Severity};
 use std::net::IpAddr;
+use tripvex_common::{Action, ResponseKind, Severity};
 
 /// Facts `decide` needs besides the configuration.
 #[derive(Clone, Copy, Debug, Default)]
@@ -23,7 +23,7 @@ pub struct Situation {
     pub alert_only_until: u64,
     /// The findings came from the scan run at agent start-up.
     pub startup: bool,
-    /// `excubitor-agent test-alert`.
+    /// `tripvex-agent test-alert`.
     pub test: bool,
 }
 
@@ -95,7 +95,7 @@ pub fn decide(cfg: &Config, s: Situation, max: Severity) -> Action {
 
 /// Accounts worth cutting off: named in a triggering finding, not a
 /// superuser, and safe to pass to system tools.
-pub fn lock_candidates(cfg: &Config, findings: &[excubitor_common::Finding]) -> Vec<String> {
+pub fn lock_candidates(cfg: &Config, findings: &[tripvex_common::Finding]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if !cfg.response.lock_account {
         return out;
@@ -141,7 +141,7 @@ pub fn describe_blocked(action: &Action, keep: &[IpAddr], lock: &[String]) -> Ve
     match action.response {
         ResponseKind::Alert => return out,
         ResponseKind::Isolate => out.push(format!(
-            "{}All network traffic to and from this host, in both directions. Only the Excubitor server{} stays reachable, so the host keeps reporting.",
+            "{}All network traffic to and from this host, in both directions. Only the Tripvex server{} stays reachable, so the host keeps reporting.",
             pre,
             if keep.is_empty() {
                 String::new()
@@ -209,7 +209,7 @@ fn unlock_account(user: &str) -> bool {
 }
 
 /// Carry out a decided action. `keep` lists addresses that must stay
-/// reachable during isolation (the Excubitor servers).
+/// reachable during isolation (the Tripvex servers).
 pub fn execute(cfg: &Config, state: &mut State, action: &Action, keep: &[IpAddr], lock: &[String]) {
     if action.response == ResponseKind::Alert {
         return;
@@ -222,7 +222,7 @@ pub fn execute(cfg: &Config, state: &mut State, action: &Action, keep: &[IpAddr]
         );
         return;
     }
-    state.last_response_ts = excubitor_common::now();
+    state.last_response_ts = tripvex_common::now();
     state.touch();
     state.save();
     for user in lock {
@@ -250,7 +250,7 @@ pub fn execute(cfg: &Config, state: &mut State, action: &Action, keep: &[IpAddr]
                 crate::error!("network isolation FAILED: no supported firewall and interfaces could not be disabled");
             } else {
                 crate::warn!(
-                    "host isolated via {}. Undo with `excubitor-agent release`.",
+                    "host isolated via {}. Undo with `tripvex-agent release`.",
                     methods.join(", ")
                 );
                 state.isolation = methods;
@@ -373,7 +373,7 @@ fn isolate(allow: &[String], state_dir: &std::path::Path) -> Vec<String> {
         rules_out.push_str(&format!("ip6 daddr {{ {} }} accept; ", v6));
     }
     let script = format!(
-        "table inet excubitor_isolate {{\n chain in {{ type filter hook input priority -300; policy drop; {} }}\n chain out {{ type filter hook output priority -300; policy drop; {} }}\n chain fwd {{ type filter hook forward priority -300; policy drop; }}\n}}\n",
+        "table inet tripvex_isolate {{\n chain in {{ type filter hook input priority -300; policy drop; {} }}\n chain out {{ type filter hook output priority -300; policy drop; {} }}\n chain fwd {{ type filter hook forward priority -300; policy drop; }}\n}}\n",
         rules_in, rules_out
     );
     let file = state_dir.join("isolate.nft");
@@ -384,7 +384,7 @@ fn isolate(allow: &[String], state_dir: &std::path::Path) -> Vec<String> {
         return methods;
     }
     // Last resort: take every non-loopback interface down. This also cuts
-    // the path to the Excubitor server; spooled alerts go out after release.
+    // the path to the Tripvex server; spooled alerts go out after release.
     let mut any = false;
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
         for e in rd.flatten() {
@@ -409,7 +409,7 @@ fn isolate(allow: &[String], state_dir: &std::path::Path) -> Vec<String> {
 
 #[cfg(target_os = "linux")]
 fn iptables_isolate<'a>(bin: &str, allow: impl Iterator<Item = &'a String>) -> bool {
-    const CHAIN: &str = "EXCUBITOR_ISOLATE";
+    const CHAIN: &str = "TRIPVEX_ISOLATE";
     let run = |args: &[&str]| {
         cmd_ok(bin, args)
             || cmd_ok(&format!("/sbin/{}", bin), args)
@@ -501,7 +501,7 @@ fn isolate(allow: &[String], state_dir: &std::path::Path) -> Vec<String> {
                 "firewall",
                 "add",
                 "rule",
-                "name=ExcubitorIsolateOut",
+                "name=TripvexIsolateOut",
                 "dir=out",
                 "action=allow",
                 &ips,
@@ -514,7 +514,7 @@ fn isolate(allow: &[String], state_dir: &std::path::Path) -> Vec<String> {
                 "firewall",
                 "add",
                 "rule",
-                "name=ExcubitorIsolateIn",
+                "name=TripvexIsolateIn",
                 "dir=in",
                 "action=allow",
                 &ips,
@@ -550,7 +550,7 @@ fn isolate(_allow: &[String], _state_dir: &std::path::Path) -> Vec<String> {
     Vec::new()
 }
 
-/// Undo isolation (`excubitor-agent release`). Returns human-readable notes.
+/// Undo isolation (`tripvex-agent release`). Returns human-readable notes.
 pub fn release(state: &mut State, state_dir: &std::path::Path) -> Vec<String> {
     let mut notes = Vec::new();
     let methods = std::mem::take(&mut state.isolation);
@@ -574,15 +574,13 @@ pub fn release(state: &mut State, state_dir: &std::path::Path) -> Vec<String> {
     {
         for bin in ["iptables", "ip6tables"] {
             for hook in ["INPUT", "OUTPUT", "FORWARD"] {
-                while cmd_ok(bin, &["-D", hook, "-j", "EXCUBITOR_ISOLATE"]) {}
+                while cmd_ok(bin, &["-D", hook, "-j", "TRIPVEX_ISOLATE"]) {}
             }
-            if cmd_ok(bin, &["-F", "EXCUBITOR_ISOLATE"])
-                && cmd_ok(bin, &["-X", "EXCUBITOR_ISOLATE"])
-            {
+            if cmd_ok(bin, &["-F", "TRIPVEX_ISOLATE"]) && cmd_ok(bin, &["-X", "TRIPVEX_ISOLATE"]) {
                 notes.push(format!("removed {} isolation chain", bin));
             }
         }
-        if cmd_ok("nft", &["delete", "table", "inet", "excubitor_isolate"]) {
+        if cmd_ok("nft", &["delete", "table", "inet", "tripvex_isolate"]) {
             notes.push("removed nftables isolation table".to_string());
         }
         for m in &methods {
@@ -769,7 +767,7 @@ mod tests {
     fn account_cut_off_candidates_and_wording() {
         let c = Config::default();
         let f = |user: &str, sev| {
-            excubitor_common::Finding::new("account.admin_added", sev, "x").ev("user", user)
+            tripvex_common::Finding::new("account.admin_added", sev, "x").ev("user", user)
         };
         let got = lock_candidates(
             &c,

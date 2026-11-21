@@ -3,11 +3,11 @@
 
 use crate::config::Config;
 use crate::state::State;
-use excubitor_common::{Finding, Severity};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use tripvex_common::{Finding, Severity};
 
 const MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DIR_ENTRIES: usize = 2000;
@@ -357,7 +357,7 @@ pub fn fingerprint(path: &Path) -> String {
             Err(e) => return format!("unreadable:{:?}", e.kind()),
         }
     }
-    excubitor_common::hex(&h.finalize())
+    tripvex_common::hex(&h.finalize())
 }
 
 fn change(old: &str, new: &str) -> &'static str {
@@ -439,7 +439,7 @@ impl Fim {
                 continue;
             };
             let new = if o.ok {
-                excubitor_common::sha256_hex(o.stdout.as_bytes())
+                tripvex_common::sha256_hex(o.stdout.as_bytes())
             } else {
                 ABSENT.to_string()
             };

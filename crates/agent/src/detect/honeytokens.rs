@@ -9,10 +9,10 @@
 
 use crate::config::Config;
 use crate::state::State;
-use excubitor_common::{Finding, Severity};
 use std::fs::FileTimes;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tripvex_common::{Finding, Severity};
 
 const DAY: u64 = 86_400;
 
@@ -40,7 +40,7 @@ fn base_dir(cfg: &Config) -> PathBuf {
 /// Deterministic-looking random text from a seed, drawn from `alphabet`.
 fn pseudo(seed: &str, len: usize, alphabet: &[u8]) -> String {
     let mut out = String::with_capacity(len);
-    let mut block = excubitor_common::sha256_hex(seed.as_bytes());
+    let mut block = tripvex_common::sha256_hex(seed.as_bytes());
     let mut n = 0;
     while out.len() < len {
         for pair in block.as_bytes().chunks(2) {
@@ -51,7 +51,7 @@ fn pseudo(seed: &str, len: usize, alphabet: &[u8]) -> String {
             out.push(alphabet[v as usize % alphabet.len()] as char);
         }
         n += 1;
-        block = excubitor_common::sha256_hex(format!("{}{}", block, n).as_bytes());
+        block = tripvex_common::sha256_hex(format!("{}{}", block, n).as_bytes());
     }
     out
 }
@@ -121,7 +121,7 @@ fn write_decoy(path: &Path, content: &str) -> Option<(u64, u64, u64)> {
     }
     std::fs::write(path, content).ok()?;
     crate::util::restrict_permissions(path);
-    let mtime = excubitor_common::now().saturating_sub(97 * DAY);
+    let mtime = tripvex_common::now().saturating_sub(97 * DAY);
     let (m, a) = pin_times(path, mtime)?;
     Some((m, a, content.len() as u64))
 }
@@ -168,10 +168,10 @@ pub fn plant(cfg: &Config, state: &mut State) {
 
 /// Does this filesystem move the access time when a file is read?
 fn reads_are_visible(dir: &Path) -> bool {
-    let probe = dir.join(".excubitor-atime-probe");
+    let probe = dir.join(".tripvex-atime-probe");
     let ok = (|| {
         std::fs::write(&probe, b"probe").ok()?;
-        let (_, before) = pin_times(&probe, excubitor_common::now().saturating_sub(97 * DAY))?;
+        let (_, before) = pin_times(&probe, tripvex_common::now().saturating_sub(97 * DAY))?;
         std::fs::read(&probe).ok()?;
         let after = secs(std::fs::metadata(&probe).ok()?.accessed());
         Some(after != before)
@@ -191,9 +191,9 @@ pub fn remove_all(state: &mut State) {
 
 fn tripped(path: &str, how: &str, detail: &str) -> Finding {
     Finding::new("honeytoken.tripped", Severity::Critical, format!("Decoy credential file {}: {}", how, path))
-        .key(format!("{}|{}|{}", path, how, excubitor_common::now() / 60))
+        .key(format!("{}|{}|{}", path, how, tripvex_common::now() / 60))
         .detail(format!(
-            "{} This file is a decoy planted by Excubitor; no legitimate program or person has a reason to touch it. Someone is searching this host for credentials.",
+            "{} This file is a decoy planted by Tripvex; no legitimate program or person has a reason to touch it. Someone is searching this host for credentials.",
             detail
         ))
         .ev("path", path)
@@ -244,8 +244,7 @@ mod tests {
     use super::*;
 
     fn setup(name: &str) -> (Config, State, PathBuf) {
-        let d =
-            std::env::temp_dir().join(format!("excubitor-honey-{}-{}", name, std::process::id()));
+        let d = std::env::temp_dir().join(format!("tripvex-honey-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let mut cfg = Config::default();

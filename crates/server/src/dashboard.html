@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Excubitor</title>
+<title>Tripvex</title>
 <style>
 :root { --bg:#f6f7f9; --panel:#fff; --text:#1c2330; --muted:#667085; --line:#dfe3ea; --accent:#2f5fd0;
   --critical:#b42318; --high:#c4520a; --medium:#a87900; --low:#3b7a57; --info:#667085; }
@@ -46,7 +46,7 @@ pre { margin:0; padding:12px; white-space:pre-wrap; word-break:break-word; font:
 </head>
 <body>
 <header>
-  <h1>Excubitor</h1>
+  <h1>Tripvex</h1>
   <span id="status" class="muted"></span>
   <button id="refresh" hidden>Refresh</button>
   <button id="logout" hidden>Sign out</button>
@@ -80,8 +80,8 @@ pre { margin:0; padding:12px; white-space:pre-wrap; word-break:break-word; font:
 // Every value shown here comes from agents and must be treated as hostile:
 // all rendering goes through textContent, never innerHTML.
 const $ = (id) => document.getElementById(id);
-const store = { get() { try { return sessionStorage.getItem("excubitor_token") || ""; } catch (e) { return ""; } },
-                set(v) { try { v ? sessionStorage.setItem("excubitor_token", v) : sessionStorage.removeItem("excubitor_token"); } catch (e) {} } };
+const store = { get() { try { return sessionStorage.getItem("tripvex_token") || ""; } catch (e) { return ""; } },
+                set(v) { try { v ? sessionStorage.setItem("tripvex_token", v) : sessionStorage.removeItem("tripvex_token"); } catch (e) {} } };
 let token = store.get();
 
 function el(tag, text, cls) {

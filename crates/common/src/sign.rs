@@ -3,8 +3,8 @@
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-pub const HDR_TIMESTAMP: &str = "X-Excubitor-Timestamp";
-pub const HDR_SIGNATURE: &str = "X-Excubitor-Signature";
+pub const HDR_TIMESTAMP: &str = "X-Tripvex-Timestamp";
+pub const HDR_SIGNATURE: &str = "X-Tripvex-Signature";
 /// Maximum clock skew (seconds) the server accepts on signed requests.
 pub const MAX_SKEW_SECS: u64 = 600;
 

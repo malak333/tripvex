@@ -1,13 +1,13 @@
 [package]
-name = "excubitor-server"
-description = "Excubitor server: receives agent alerts, logs them, and notifies downstream services"
+name = "tripvex-server"
+description = "Tripvex server: receives agent alerts, logs them, and notifies downstream services"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
-excubitor-common = { path = "../common" }
+tripvex-common = { path = "../common" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

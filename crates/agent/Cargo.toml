@@ -1,6 +1,6 @@
 [package]
-name = "excubitor-agent"
-description = "Excubitor host agent: detects breaches, alerts, and contains the host"
+name = "tripvex-agent"
+description = "Tripvex host agent: detects breaches, alerts, and contains the host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,10 +8,10 @@ publish.workspace = true
 
 [features]
 default = ["tls"]
-tls = ["excubitor-common/tls"]
+tls = ["tripvex-common/tls"]
 
 [dependencies]
-excubitor-common = { path = "../common", default-features = false }
+tripvex-common = { path = "../common", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

@@ -10,9 +10,9 @@ pub mod procs;
 
 use crate::config::{Config, Profile};
 use crate::state::State;
-use excubitor_common::{Context, Finding, Severity};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
+use tripvex_common::{Context, Finding, Severity};
 
 const CONTEXT_MAX_PROCS: usize = 500;
 
@@ -30,7 +30,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(cfg: Config, mut state: State) -> Engine {
         if state.first_seen_ts == 0 {
-            state.first_seen_ts = excubitor_common::now();
+            state.first_seen_ts = tripvex_common::now();
             state.touch();
         }
         Engine {
@@ -83,7 +83,7 @@ impl Engine {
         }
 
         if self.state.baseline_ts == 0 {
-            self.state.baseline_ts = excubitor_common::now();
+            self.state.baseline_ts = tripvex_common::now();
             self.state.touch();
         }
         self.state.save();

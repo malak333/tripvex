@@ -1,4 +1,4 @@
-## Excubitor server configuration.
+## Tripvex server configuration.
 ##
 ## Lines starting with "## " are documentation. Lines starting with "# " are
 ## commented-out settings you can enable by removing the "# ".
@@ -11,11 +11,11 @@
 listen = "0.0.0.0:8443"
 
 ## SQLite database file (created on first start, WAL mode).
-db_path = "/var/lib/excubitor-server/excubitor.db"
+db_path = "/var/lib/tripvex-server/tripvex.db"
 
 ## Tokens agents may authenticate with (same value as `token` in the agent
 ## config). At least one, each at least 24 characters. List two while rotating.
-## Generate with: excubitor-server gen-token
+## Generate with: tripvex-server gen-token
 agent_tokens = ["REPLACE-WITH-OUTPUT-OF-gen-token-0000000000"]
 
 ## Token for the admin API and the dashboard. At least 24 characters and
@@ -27,8 +27,8 @@ admin_token = "REPLACE-WITH-ANOTHER-gen-token-000000000000"
 
 ## Built-in TLS (PEM files). Set both or neither. Without them the server
 ## speaks plain HTTP and must sit behind a TLS-terminating reverse proxy.
-# tls_cert = "/etc/excubitor/tls/fullchain.pem"
-# tls_key = "/etc/excubitor/tls/privkey.pem"
+# tls_cert = "/etc/tripvex/tls/fullchain.pem"
+# tls_key = "/etc/tripvex/tls/privkey.pem"
 
 ## Dead-man switch: an agent that sends no heartbeat for this many seconds,
 ## without having announced a shutdown / isolation or a clean stop, raises a
@@ -40,7 +40,7 @@ offline_after_secs = 180
 retention_days = 90
 
 ## External URL of this server, used for "Details" links in notifications.
-# public_url = "https://excubitor.example.com"
+# public_url = "https://tripvex.example.com"
 
 ## ---------------------------------------------------------------------------
 ## Notifiers
@@ -57,7 +57,7 @@ retention_days = 90
 ##                 "action" (what the agent did). Default ["detected", "action"];
 ##                 the generic webhook defaults to all three.
 ##
-## Check your setup with: excubitor-server test-notify --config <this file>
+## Check your setup with: tripvex-server test-notify --config <this file>
 ## ---------------------------------------------------------------------------
 
 ## PagerDuty (Events API v2). `routing_key` is the integration key of an
@@ -119,16 +119,16 @@ retention_days = 90
 ## ntfy. `url` includes the topic; `token` is an optional access token.
 # [[notifier]]
 # type = "ntfy"
-# url = "https://ntfy.sh/my-private-excubitor-topic"
+# url = "https://ntfy.sh/my-private-tripvex-topic"
 # token = "tk_optional"
 
-## Generic webhook. POSTs {"event": "excubitor.<phase>", "title", "text",
-## "envelope": {...}}. With `secret` set, requests carry X-Excubitor-Timestamp
-## and X-Excubitor-Signature = hex(HMAC-SHA256(secret, "<timestamp>.<body>")).
+## Generic webhook. POSTs {"event": "tripvex.<phase>", "title", "text",
+## "envelope": {...}}. With `secret` set, requests carry X-Tripvex-Timestamp
+## and X-Tripvex-Signature = hex(HMAC-SHA256(secret, "<timestamp>.<body>")).
 # [[notifier]]
 # type = "webhook"
 # name = "siem"
-# url = "https://siem.internal/hooks/excubitor"
+# url = "https://siem.internal/hooks/tripvex"
 # secret = "shared-signing-secret"
 # min_severity = "low"
 # headers = { "X-Environment" = "production" }

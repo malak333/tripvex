@@ -1,4 +1,4 @@
-//! `excubitor-agent install` / `uninstall`: copy the binary into place, write a
+//! `tripvex-agent install` / `uninstall`: copy the binary into place, write a
 //! starter config, and register a boot-time service with the native service
 //! manager (systemd, SysV init, launchd, or the Windows Task Scheduler).
 
@@ -9,11 +9,9 @@ use std::path::{Path, PathBuf};
 fn bin_dest() -> PathBuf {
     if cfg!(windows) {
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-        PathBuf::from(pf)
-            .join("Excubitor")
-            .join("excubitor-agent.exe")
+        PathBuf::from(pf).join("Tripvex").join("tripvex-agent.exe")
     } else {
-        PathBuf::from("/usr/local/sbin/excubitor-agent")
+        PathBuf::from("/usr/local/sbin/tripvex-agent")
     }
 }
 
@@ -77,13 +75,13 @@ pub fn install(
         println!("installed config: {}", cfg_path.display());
     } else if let (Some(url), Some(tok)) = (server, token) {
         // One-command install: everything else keeps its default.
-        excubitor_common::http::parse_url(url).map_err(|e| format!("--server: {}", e))?;
+        tripvex_common::http::parse_url(url).map_err(|e| format!("--server: {}", e))?;
         if tok.len() < 24 || tok.contains(['"', '\\', '\n']) {
-            return Err("--token must be the token printed by `excubitor-server gen-token`".into());
+            return Err("--token must be the token printed by `tripvex-server gen-token`".into());
         }
         let text = EXAMPLE
             .replace(
-                "urls = [\"https://excubitor.example.com:8443\"]",
+                "urls = [\"https://tripvex.example.com:8443\"]",
                 &format!("urls = [\"{}\"]", url.replace('"', "")),
             )
             .replace("token = \"CHANGE-ME\"", &format!("token = \"{}\"", tok));
@@ -140,13 +138,13 @@ pub fn install(
 
 fn start_hint() -> &'static str {
     if cfg!(windows) {
-        "schtasks /run /tn ExcubitorAgent"
+        "schtasks /run /tn TripvexAgent"
     } else if cfg!(target_os = "macos") {
-        "sudo launchctl kickstart -k system/com.excubitor.agent"
+        "sudo launchctl kickstart -k system/com.tripvex.agent"
     } else if Path::new("/run/systemd/system").exists() {
-        "systemctl start excubitor-agent"
+        "systemctl start tripvex-agent"
     } else {
-        "/etc/init.d/excubitor-agent start"
+        "/etc/init.d/tripvex-agent start"
     }
 }
 
@@ -154,20 +152,20 @@ fn start_hint() -> &'static str {
 fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
     if Path::new("/run/systemd/system").exists() {
         let unit = format!(
-            "[Unit]\nDescription=Excubitor host intrusion detection agent\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={} run --config {}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n",
+            "[Unit]\nDescription=Tripvex host intrusion detection agent\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={} run --config {}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n",
             bin.display(),
             cfg.display()
         );
         io(
             "writing the systemd unit",
-            std::fs::write("/etc/systemd/system/excubitor-agent.service", unit),
+            std::fs::write("/etc/systemd/system/tripvex-agent.service", unit),
         )?;
         let _ = cmd_ok("systemctl", &["daemon-reload"]);
-        if !cmd_ok("systemctl", &["enable", "excubitor-agent"]) {
-            return Err("systemctl enable excubitor-agent failed".into());
+        if !cmd_ok("systemctl", &["enable", "tripvex-agent"]) {
+            return Err("systemctl enable tripvex-agent failed".into());
         }
         if start {
-            let _ = cmd_ok("systemctl", &["restart", "excubitor-agent"]);
+            let _ = cmd_ok("systemctl", &["restart", "tripvex-agent"]);
         }
         return Ok(());
     }
@@ -175,34 +173,34 @@ fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
     let script = format!(
         r#"#!/bin/sh
 # chkconfig: 2345 20 80
-# description: Excubitor host intrusion detection agent
+# description: Tripvex host intrusion detection agent
 ### BEGIN INIT INFO
-# Provides:          excubitor-agent
+# Provides:          tripvex-agent
 # Required-Start:    $network $syslog
 # Required-Stop:     $network $syslog
 # Default-Start:     2 3 4 5
 # Default-Stop:      0 1 6
-# Short-Description: Excubitor host intrusion detection agent
+# Short-Description: Tripvex host intrusion detection agent
 ### END INIT INFO
 BIN="{bin}"
 CFG="{cfg}"
-PIDFILE=/var/run/excubitor-agent.pid
+PIDFILE=/var/run/tripvex-agent.pid
 running() {{ [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }}
 case "$1" in
   start)
-    if running; then echo "excubitor-agent already running"; exit 0; fi
+    if running; then echo "tripvex-agent already running"; exit 0; fi
     nohup "$BIN" run --config "$CFG" >/dev/null 2>&1 &
     echo $! > "$PIDFILE"
-    echo "excubitor-agent started"
+    echo "tripvex-agent started"
     ;;
   stop)
     if running; then kill "$(cat "$PIDFILE")"; fi
     rm -f "$PIDFILE"
-    echo "excubitor-agent stopped"
+    echo "tripvex-agent stopped"
     ;;
   restart) "$0" stop; sleep 1; "$0" start ;;
   status)
-    if running; then echo "excubitor-agent is running"; else echo "excubitor-agent is stopped"; exit 3; fi
+    if running; then echo "tripvex-agent is running"; else echo "tripvex-agent is stopped"; exit 3; fi
     ;;
   *) echo "Usage: $0 {{start|stop|restart|status}}"; exit 2 ;;
 esac
@@ -210,7 +208,7 @@ esac
         bin = bin.display(),
         cfg = cfg.display()
     );
-    let path = Path::new("/etc/init.d/excubitor-agent");
+    let path = Path::new("/etc/init.d/tripvex-agent");
     io("writing the init script", std::fs::write(path, script))?;
     {
         use std::os::unix::fs::PermissionsExt;
@@ -219,20 +217,20 @@ esac
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)),
         )?;
     }
-    let registered = (cmd_ok("chkconfig", &["--add", "excubitor-agent"])
-        || cmd_ok("/sbin/chkconfig", &["--add", "excubitor-agent"]))
-        || cmd_ok("update-rc.d", &["excubitor-agent", "defaults"]);
+    let registered = (cmd_ok("chkconfig", &["--add", "tripvex-agent"])
+        || cmd_ok("/sbin/chkconfig", &["--add", "tripvex-agent"]))
+        || cmd_ok("update-rc.d", &["tripvex-agent", "defaults"]);
     if !registered {
-        println!("note: could not register the init script automatically; enable /etc/init.d/excubitor-agent for your runlevels");
+        println!("note: could not register the init script automatically; enable /etc/init.d/tripvex-agent for your runlevels");
     }
     if start {
-        let _ = cmd_ok("/etc/init.d/excubitor-agent", &["restart"]);
+        let _ = cmd_ok("/etc/init.d/tripvex-agent", &["restart"]);
     }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-const PLIST: &str = "/Library/LaunchDaemons/com.excubitor.agent.plist";
+const PLIST: &str = "/Library/LaunchDaemons/com.tripvex.agent.plist";
 
 #[cfg(target_os = "macos")]
 fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
@@ -241,12 +239,12 @@ fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>com.excubitor.agent</string>
+  <key>Label</key><string>com.tripvex.agent</string>
   <key>ProgramArguments</key>
   <array><string>{}</string><string>run</string><string>--config</string><string>{}</string></array>
   <key>RunAtLoad</key><{}/>
   <key>KeepAlive</key><{}/>
-  <key>StandardErrorPath</key><string>/var/log/excubitor-agent.log</string>
+  <key>StandardErrorPath</key><string>/var/log/tripvex-agent.log</string>
 </dict>
 </plist>
 "#,
@@ -255,12 +253,12 @@ fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
         if start { "true" } else { "false" },
         if start { "true" } else { "false" },
     );
-    let _ = cmd_ok("/bin/launchctl", &["bootout", "system/com.excubitor.agent"]);
+    let _ = cmd_ok("/bin/launchctl", &["bootout", "system/com.tripvex.agent"]);
     io("writing the launchd plist", std::fs::write(PLIST, plist))?;
     if !(cmd_ok("/bin/launchctl", &["bootstrap", "system", PLIST])
         || cmd_ok("/bin/launchctl", &["load", "-w", PLIST]))
     {
-        return Err("launchctl could not load the Excubitor launch daemon".into());
+        return Err("launchctl could not load the Tripvex launch daemon".into());
     }
     Ok(())
 }
@@ -272,7 +270,7 @@ fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>Excubitor host intrusion detection agent</Description></RegistrationInfo>
+  <RegistrationInfo><Description>Tripvex host intrusion detection agent</Description></RegistrationInfo>
   <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
@@ -294,14 +292,14 @@ fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
     for u in xml.encode_utf16() {
         bytes.extend_from_slice(&u.to_le_bytes());
     }
-    let file = std::env::temp_dir().join("excubitor-agent-task.xml");
+    let file = std::env::temp_dir().join("tripvex-agent-task.xml");
     io("writing the task definition", std::fs::write(&file, bytes))?;
     let ok = cmd_ok(
         "schtasks",
         &[
             "/create",
             "/tn",
-            "ExcubitorAgent",
+            "TripvexAgent",
             "/xml",
             &file.to_string_lossy(),
             "/f",
@@ -309,11 +307,11 @@ fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
     );
     let _ = std::fs::remove_file(&file);
     if !ok {
-        return Err("schtasks could not register the ExcubitorAgent task".into());
+        return Err("schtasks could not register the TripvexAgent task".into());
     }
     if start {
-        let _ = cmd_ok("schtasks", &["/end", "/tn", "ExcubitorAgent"]);
-        let _ = cmd_ok("schtasks", &["/run", "/tn", "ExcubitorAgent"]);
+        let _ = cmd_ok("schtasks", &["/end", "/tn", "TripvexAgent"]);
+        let _ = cmd_ok("schtasks", &["/run", "/tn", "TripvexAgent"]);
     }
     Ok(())
 }
@@ -328,7 +326,7 @@ fn xml_escape(s: &str) -> String {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn register_service(_bin: &Path, _cfg: &Path, _start: bool) -> Result<(), String> {
-    Err("no service manager integration for this platform; run `excubitor-agent run` under your own supervisor".into())
+    Err("no service manager integration for this platform; run `tripvex-agent run` under your own supervisor".into())
 }
 
 pub fn uninstall() -> Result<(), String> {
@@ -337,25 +335,25 @@ pub fn uninstall() -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = cmd_ok("systemctl", &["disable", "--now", "excubitor-agent"]);
-        let _ = std::fs::remove_file("/etc/systemd/system/excubitor-agent.service");
+        let _ = cmd_ok("systemctl", &["disable", "--now", "tripvex-agent"]);
+        let _ = std::fs::remove_file("/etc/systemd/system/tripvex-agent.service");
         let _ = cmd_ok("systemctl", &["daemon-reload"]);
-        if Path::new("/etc/init.d/excubitor-agent").exists() {
-            let _ = cmd_ok("/etc/init.d/excubitor-agent", &["stop"]);
-            let _ = cmd_ok("chkconfig", &["--del", "excubitor-agent"]);
-            let _ = cmd_ok("update-rc.d", &["-f", "excubitor-agent", "remove"]);
-            let _ = std::fs::remove_file("/etc/init.d/excubitor-agent");
+        if Path::new("/etc/init.d/tripvex-agent").exists() {
+            let _ = cmd_ok("/etc/init.d/tripvex-agent", &["stop"]);
+            let _ = cmd_ok("chkconfig", &["--del", "tripvex-agent"]);
+            let _ = cmd_ok("update-rc.d", &["-f", "tripvex-agent", "remove"]);
+            let _ = std::fs::remove_file("/etc/init.d/tripvex-agent");
         }
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = cmd_ok("/bin/launchctl", &["bootout", "system/com.excubitor.agent"]);
+        let _ = cmd_ok("/bin/launchctl", &["bootout", "system/com.tripvex.agent"]);
         let _ = std::fs::remove_file(PLIST);
     }
     #[cfg(windows)]
     {
-        let _ = cmd_ok("schtasks", &["/end", "/tn", "ExcubitorAgent"]);
-        let _ = cmd_ok("schtasks", &["/delete", "/tn", "ExcubitorAgent", "/f"]);
+        let _ = cmd_ok("schtasks", &["/end", "/tn", "TripvexAgent"]);
+        let _ = cmd_ok("schtasks", &["/delete", "/tn", "TripvexAgent", "/f"]);
     }
     // Take the decoy credentials back out.
     if let Ok(cfg) = crate::config::Config::load(&default_config_path()) {

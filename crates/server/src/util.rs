@@ -1,6 +1,6 @@
 //! Small helpers: logging, time formatting, constant-time comparison.
 
-use excubitor_common::sha256_hex;
+use tripvex_common::sha256_hex;
 
 /// RFC 3339 UTC timestamp for a Unix time in seconds.
 pub fn rfc3339(ts: u64) -> String {
@@ -33,7 +33,7 @@ pub fn log_line(level: &str, msg: &str) {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    println!("{} {:5} {}", rfc3339(excubitor_common::now()), level, clean);
+    println!("{} {:5} {}", rfc3339(tripvex_common::now()), level, clean);
 }
 
 #[macro_export]
@@ -72,7 +72,7 @@ pub fn trunc(s: &str, max: usize) -> String {
 pub fn random_token() -> Result<String, String> {
     let mut b = [0u8; 32];
     getrandom::getrandom(&mut b).map_err(|e| format!("os random source: {}", e))?;
-    Ok(excubitor_common::hex(&b))
+    Ok(tripvex_common::hex(&b))
 }
 
 #[cfg(test)]

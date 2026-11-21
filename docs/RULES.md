@@ -134,7 +134,7 @@ overwritten. `uninstall` removes them.
 
 ## How detection works, and its limits
 
-Excubitor polls (default every 5 seconds) instead of hooking the kernel. That is
+Tripvex polls (default every 5 seconds) instead of hooking the kernel. That is
 what lets one static binary run from a 2.6.18 kernel to current systems with
 no drivers, but it has consequences you should know:
 
@@ -145,5 +145,5 @@ no drivers, but it has consequences you should know:
   The server-side `agent.offline` dead-man switch and the `agent.stopped`
   alert exist for that case; keep `offline_after_secs` tight.
 - Everything present when the agent first runs becomes the baseline. Install
-  on a host you believe is clean, and run `excubitor-agent baseline` after
+  on a host you believe is clean, and run `tripvex-agent baseline` after
   planned changes.

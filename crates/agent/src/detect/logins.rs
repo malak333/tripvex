@@ -2,8 +2,8 @@
 //! successful login followed a burst of failures.
 
 use crate::config::Config;
-use excubitor_common::{Finding, ProcInfo, Session, Severity};
 use std::collections::{HashMap, HashSet, VecDeque};
+use tripvex_common::{Finding, ProcInfo, Session, Severity};
 
 const FAIL_WINDOW_SECS: u64 = 600;
 
@@ -165,7 +165,7 @@ impl LoginMon {
     }
 
     fn recent_failures(&mut self, source: &str) -> usize {
-        let now = excubitor_common::now();
+        let now = tripvex_common::now();
         match self.fails.get_mut(source) {
             Some(q) => {
                 while q
@@ -184,7 +184,7 @@ impl LoginMon {
         if is_local(source) {
             return;
         }
-        let now = excubitor_common::now();
+        let now = tripvex_common::now();
         if self.fails.len() > 20_000 {
             self.fails.clear();
         }

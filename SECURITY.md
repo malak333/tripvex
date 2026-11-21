@@ -1,6 +1,6 @@
 # Security policy
 
-Excubitor is security software that runs with full privileges on the machines it
+Tripvex is security software that runs with full privileges on the machines it
 protects. Please treat suspected vulnerabilities accordingly.
 
 ## Reporting
@@ -23,6 +23,6 @@ to reproduce.
 
 - Rotate tokens by listing both old and new in `agent_tokens`, rolling the
   agents, then removing the old one.
-- Keep `/etc/excubitor` (or `C:\ProgramData\Excubitor`) readable by administrators
+- Keep `/etc/tripvex` (or `C:\ProgramData\Tripvex`) readable by administrators
   only.
 - Put the server behind TLS and restrict who can reach the admin API.

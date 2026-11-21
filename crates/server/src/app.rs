@@ -10,13 +10,13 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use excubitor_common::http::HttpClient;
-use excubitor_common::sign;
-use excubitor_common::{Envelope, Finding, Heartbeat, Phase, Severity, API_EVENTS, API_HEARTBEAT};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
+use tripvex_common::http::HttpClient;
+use tripvex_common::sign;
+use tripvex_common::{Envelope, Finding, Heartbeat, Phase, Severity, API_EVENTS, API_HEARTBEAT};
 
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 const DASHBOARD: &str = include_str!("dashboard.html");
@@ -111,7 +111,7 @@ fn agent_auth(state: &AppState, headers: &HeaderMap, body: &[u8]) -> Result<(), 
         &state.cfg.server.agent_tokens,
         headers,
         body,
-        excubitor_common::now(),
+        tripvex_common::now(),
     )
     .map_err(|why| {
         crate::warn!("rejected agent request: {}", why);
@@ -144,7 +144,7 @@ async fn ingest_event(
     let raw = String::from_utf8_lossy(&body).to_string();
     let stored = env.clone();
     let fresh = state
-        .db(move |db| db.ingest_event(&stored, &raw, excubitor_common::now(), true))
+        .db(move |db| db.ingest_event(&stored, &raw, tripvex_common::now(), true))
         .await
         .map_err(internal)?;
     if fresh {
@@ -178,7 +178,7 @@ async fn ingest_heartbeat(
         crate::info!("agent {} announced a clean stop", hb.agent.id);
     }
     state
-        .db(move |db| db.heartbeat(&hb, excubitor_common::now()))
+        .db(move |db| db.heartbeat(&hb, tripvex_common::now()))
         .await
         .map_err(internal)?;
     Ok(Json(json!({ "ok": true })).into_response())
@@ -272,18 +272,18 @@ pub fn render_metrics(snap: &crate::db::MetricsSnapshot) -> String {
         match k.as_slice() {
             ["events"] => events = *value,
             ["incidents", sev] => incidents.push_str(&format!(
-                "excubitor_incidents_total{{severity=\"{}\"}} {}\n",
+                "tripvex_incidents_total{{severity=\"{}\"}} {}\n",
                 label(sev),
                 value
             )),
             ["findings", rule, sev] => findings.push_str(&format!(
-                "excubitor_findings_total{{rule=\"{}\",severity=\"{}\"}} {}\n",
+                "tripvex_findings_total{{rule=\"{}\",severity=\"{}\"}} {}\n",
                 label(rule),
                 label(sev),
                 value
             )),
             ["notifications", name, status] => notifications.push_str(&format!(
-                "excubitor_notifications_total{{notifier=\"{}\",status=\"{}\"}} {}\n",
+                "tripvex_notifications_total{{notifier=\"{}\",status=\"{}\"}} {}\n",
                 label(name),
                 label(status),
                 value
@@ -292,28 +292,25 @@ pub fn render_metrics(snap: &crate::db::MetricsSnapshot) -> String {
         }
     }
     let mut out = String::new();
-    out.push_str("# HELP excubitor_incidents_total Incidents received, by highest severity at first report.\n# TYPE excubitor_incidents_total counter\n");
+    out.push_str("# HELP tripvex_incidents_total Incidents received, by highest severity at first report.\n# TYPE tripvex_incidents_total counter\n");
     out.push_str(&incidents);
-    out.push_str("# HELP excubitor_findings_total Findings reported by agents, by rule and severity.\n# TYPE excubitor_findings_total counter\n");
+    out.push_str("# HELP tripvex_findings_total Findings reported by agents, by rule and severity.\n# TYPE tripvex_findings_total counter\n");
     out.push_str(&findings);
-    out.push_str("# HELP excubitor_notifications_total Notifier deliveries, by notifier and final status.\n# TYPE excubitor_notifications_total counter\n");
+    out.push_str("# HELP tripvex_notifications_total Notifier deliveries, by notifier and final status.\n# TYPE tripvex_notifications_total counter\n");
     out.push_str(&notifications);
-    out.push_str("# HELP excubitor_events_received_total Agent API calls stored (three per incident).\n# TYPE excubitor_events_received_total counter\n");
-    out.push_str(&format!("excubitor_events_received_total {}\n", events));
+    out.push_str("# HELP tripvex_events_received_total Agent API calls stored (three per incident).\n# TYPE tripvex_events_received_total counter\n");
+    out.push_str(&format!("tripvex_events_received_total {}\n", events));
     out.push_str(
-        "# HELP excubitor_agents Number of known agents, by status.\n# TYPE excubitor_agents gauge\n",
+        "# HELP tripvex_agents Number of known agents, by status.\n# TYPE tripvex_agents gauge\n",
     );
     for status in ["online", "offline", "contained", "stopped"] {
         let n = snap.agents.iter().filter(|(_, s, _)| s == status).count();
-        out.push_str(&format!(
-            "excubitor_agents{{status=\"{}\"}} {}\n",
-            status, n
-        ));
+        out.push_str(&format!("tripvex_agents{{status=\"{}\"}} {}\n", status, n));
     }
-    out.push_str("# HELP excubitor_agent_last_seen_timestamp_seconds Unix time each agent last reported.\n# TYPE excubitor_agent_last_seen_timestamp_seconds gauge\n");
+    out.push_str("# HELP tripvex_agent_last_seen_timestamp_seconds Unix time each agent last reported.\n# TYPE tripvex_agent_last_seen_timestamp_seconds gauge\n");
     for (id, _, seen) in &snap.agents {
         out.push_str(&format!(
-            "excubitor_agent_last_seen_timestamp_seconds{{agent=\"{}\"}} {}\n",
+            "tripvex_agent_last_seen_timestamp_seconds{{agent=\"{}\"}} {}\n",
             label(id),
             seen
         ));
@@ -377,8 +374,7 @@ pub async fn deadman_pass(state: &Arc<AppState>, now: u64) -> Result<usize, Stri
         let env = Envelope {
             incident_id: format!(
                 "offline-{}",
-                &excubitor_common::sha256_hex(format!("{}|{}", agent.info.id, now).as_bytes())
-                    [..20]
+                &tripvex_common::sha256_hex(format!("{}|{}", agent.info.id, now).as_bytes())[..20]
             ),
             phase: Phase::Detected,
             seq: 1,
@@ -409,7 +405,7 @@ pub fn spawn_background(state: Arc<AppState>) {
         let every = Duration::from_secs((s.cfg.server.offline_after_secs / 4).clamp(1, 30));
         loop {
             tokio::time::sleep(every).await;
-            if let Err(e) = deadman_pass(&s, excubitor_common::now()).await {
+            if let Err(e) = deadman_pass(&s, tripvex_common::now()).await {
                 crate::error!("dead-man check failed: {}", e);
             }
         }
@@ -417,8 +413,8 @@ pub fn spawn_background(state: Arc<AppState>) {
     if state.cfg.server.retention_days > 0 {
         tokio::spawn(async move {
             loop {
-                let cutoff = excubitor_common::now()
-                    .saturating_sub(state.cfg.server.retention_days * 86_400);
+                let cutoff =
+                    tripvex_common::now().saturating_sub(state.cfg.server.retention_days * 86_400);
                 match state.db(move |db| db.prune(cutoff)).await {
                     Ok(0) => {}
                     Ok(n) => crate::info!("retention: pruned {} incident(s)", n),
@@ -436,8 +432,8 @@ mod tests {
     use crate::config::tests::{base, ADMIN_TOKEN, AGENT_TOKEN};
     use crate::notify::tests::sample;
     use axum::http::HeaderValue;
-    use excubitor_common::{Action, ResponseKind};
     use std::sync::Mutex;
+    use tripvex_common::{Action, ResponseKind};
 
     fn signed_headers(token: &str, ts: u64, body: &[u8]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -529,13 +525,14 @@ mod tests {
             agents: vec![("a\"1".into(), "online".into(), 42)],
         };
         let text = render_metrics(&snap);
-        assert!(text.contains("excubitor_events_received_total 3\n"));
-        assert!(text.contains("excubitor_incidents_total{severity=\"critical\"} 1\n"));
-        assert!(text
-            .contains("excubitor_findings_total{rule=\"evil\\\"rule\\n\",severity=\"high\"} 2\n"));
-        assert!(text.contains("excubitor_notifications_total{notifier=\"pd\",status=\"ok\"} 4\n"));
-        assert!(text.contains("excubitor_agents{status=\"online\"} 1\n"));
-        assert!(text.contains("excubitor_agent_last_seen_timestamp_seconds{agent=\"a\\\"1\"} 42\n"));
+        assert!(text.contains("tripvex_events_received_total 3\n"));
+        assert!(text.contains("tripvex_incidents_total{severity=\"critical\"} 1\n"));
+        assert!(
+            text.contains("tripvex_findings_total{rule=\"evil\\\"rule\\n\",severity=\"high\"} 2\n")
+        );
+        assert!(text.contains("tripvex_notifications_total{notifier=\"pd\",status=\"ok\"} 4\n"));
+        assert!(text.contains("tripvex_agents{status=\"online\"} 1\n"));
+        assert!(text.contains("tripvex_agent_last_seen_timestamp_seconds{agent=\"a\\\"1\"} 42\n"));
     }
 
     type Received = Arc<Mutex<Vec<Value>>>;
@@ -598,7 +595,7 @@ mod tests {
         url: String,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
-    ) -> excubitor_common::http::Response {
+    ) -> tripvex_common::http::Response {
         tokio::task::spawn_blocking(move || {
             HttpClient::new(None, Duration::from_secs(5))
                 .unwrap()
@@ -614,8 +611,8 @@ mod tests {
         path: &str,
         token: &str,
         body: Vec<u8>,
-    ) -> excubitor_common::http::Response {
-        let ts = excubitor_common::now();
+    ) -> tripvex_common::http::Response {
+        let ts = tripvex_common::now();
         let headers = vec![
             ("Authorization".to_string(), format!("Bearer {}", token)),
             (sign::HDR_TIMESTAMP.to_string(), ts.to_string()),
@@ -628,7 +625,7 @@ mod tests {
         call("POST", format!("{}{}", base, path), headers, body).await
     }
 
-    async fn admin_get(base: &str, path: &str, token: &str) -> excubitor_common::http::Response {
+    async fn admin_get(base: &str, path: &str, token: &str) -> tripvex_common::http::Response {
         call(
             "GET",
             format!("{}{}", base, path),
@@ -716,11 +713,7 @@ mod tests {
             events.sort();
             assert_eq!(
                 events,
-                [
-                    "excubitor.action",
-                    "excubitor.detected",
-                    "excubitor.evidence"
-                ]
+                ["tripvex.action", "tripvex.detected", "tripvex.evidence"]
             );
             assert!(got
                 .iter()
@@ -785,11 +778,11 @@ mod tests {
 
         // Metrics, health and dashboard are served.
         let m = call("GET", format!("{}/metrics", base), vec![], vec![]).await;
-        assert!(m.body.contains("excubitor_events_received_total 3"));
+        assert!(m.body.contains("tripvex_events_received_total 3"));
         assert!(m
             .body
-            .contains("excubitor_notifications_total{notifier=\"hook\",status=\"ok\"} 3"));
-        assert!(m.body.contains("excubitor_agents{status=\"contained\"} 1"));
+            .contains("tripvex_notifications_total{notifier=\"hook\",status=\"ok\"} 3"));
+        assert!(m.body.contains("tripvex_agents{status=\"contained\"} 1"));
         assert_eq!(
             call("GET", format!("{}/healthz", base), vec![], vec![])
                 .await
@@ -799,11 +792,11 @@ mod tests {
         assert!(call("GET", format!("{}/", base), vec![], vec![])
             .await
             .body
-            .contains("Excubitor"));
+            .contains("Tripvex"));
 
         // A contained agent going quiet is expected: no offline alert.
         assert_eq!(
-            deadman_pass(&state, excubitor_common::now() + 10_000)
+            deadman_pass(&state, tripvex_common::now() + 10_000)
                 .await
                 .unwrap(),
             0
@@ -820,7 +813,7 @@ mod tests {
         .await;
         let hb = Heartbeat {
             agent: sample(Phase::Detected).agent,
-            ts: excubitor_common::now(),
+            ts: tripvex_common::now(),
             uptime_secs: 5,
             response: ResponseKind::Alert,
             findings_total: 0,
@@ -835,7 +828,7 @@ mod tests {
         )
         .await;
         assert_eq!(r.status, 200);
-        let now = excubitor_common::now();
+        let now = tripvex_common::now();
         assert_eq!(deadman_pass(&state, now).await.unwrap(), 0);
         assert_eq!(deadman_pass(&state, now + 61).await.unwrap(), 1);
         assert_eq!(deadman_pass(&state, now + 120).await.unwrap(), 0);
@@ -876,7 +869,7 @@ mod tests {
         let big = vec![b'a'; BODY_LIMIT + 1024];
         let url = format!("{}{}", base, API_EVENTS);
         let res = tokio::task::spawn_blocking(move || {
-            let ts = excubitor_common::now();
+            let ts = tripvex_common::now();
             let headers = vec![
                 (
                     "Authorization".to_string(),

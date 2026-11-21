@@ -1,11 +1,11 @@
 //! Server configuration (TOML).
 
-use excubitor_common::http::parse_url;
-use excubitor_common::{Phase, Severity};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
+use tripvex_common::http::parse_url;
+use tripvex_common::{Phase, Severity};
 
 pub const MIN_TOKEN_LEN: usize = 24;
 
@@ -60,7 +60,7 @@ fn d_listen() -> String {
     "0.0.0.0:8443".into()
 }
 fn d_db() -> String {
-    "/var/lib/excubitor-server/excubitor.db".into()
+    "/var/lib/tripvex-server/tripvex.db".into()
 }
 fn d_offline() -> u64 {
     180
@@ -177,7 +177,7 @@ impl Config {
             .parse::<SocketAddr>()
             .map_err(|_| format!("server.listen '{}' is not ip:port", s.listen))?;
         if s.agent_tokens.is_empty() {
-            return Err("server.agent_tokens must contain at least one token (generate one with `excubitor-server gen-token`)".into());
+            return Err("server.agent_tokens must contain at least one token (generate one with `tripvex-server gen-token`)".into());
         }
         if s.agent_tokens.iter().any(|t| t.len() < MIN_TOKEN_LEN) {
             return Err(format!(

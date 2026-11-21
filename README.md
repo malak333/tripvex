@@ -1,19 +1,19 @@
-# Excubitor
+# Tripvex
 
-*Excubitor* (Latin, ex-KOO-bih-tor): a watchman, one who keeps guard through
-the night. The Excubitores were the imperial guard of the Byzantine emperors.
+*Tripvex* (TRIP-vex): *trip* + *vex*, "to trouble or harass" (from Latin
+*vexare*). The trip that stops attackers.
 
-Excubitor watches a computer for signs of a breach. When something trips it, the
-agent on that machine makes **three API calls** to the Excubitor server saying
+Tripvex watches a computer for signs of a breach. When something trips it, the
+agent on that machine makes **three API calls** to the Tripvex server saying
 what happened and why, and then **responds**: alert only, cut the machine off
 the network, or shut it down. The server logs every incident and forwards it
 to the services your team already watches (PagerDuty, Prometheus /
 Alertmanager, Slack, and more).
 
 ```
- monitored hosts                         Excubitor server                 your tools
+ monitored hosts                          Tripvex server                  your tools
 ┌──────────────────┐  1 detected   ┌──────────────────────┐   ┌────────────────────────┐
-│  excubitor-agent    │ ────────────▶ │  verify + store      │ ─▶│ PagerDuty  Alertmanager│
+│  tripvex-agent   │ ────────────▶ │  verify + store      │ ─▶│ PagerDuty  Alertmanager│
 │  (one static     │  2 evidence   │  (SQLite)            │   │ Slack  Teams  Discord  │
 │   binary)        │ ────────────▶ │  fan out to notifiers│   │ Opsgenie  Datadog      │
 │                  │  3 action     │  dead-man switch     │   │ Splunk  Telegram  ntfy │
@@ -27,7 +27,7 @@ runtime dependencies.
 
 ## What it detects
 
-Out of the box Excubitor runs the **high-certainty** rule set: things that are
+Out of the box Tripvex runs the **high-certainty** rule set: things that are
 almost never benign, so there is nothing to tune and an alert means "look now".
 
 - **Honeytokens**: on first start the agent plants decoy credentials (fake AWS
@@ -79,7 +79,7 @@ dry_run = false           # true = log what would happen, do nothing
 
 | Action | What happens |
 |---|---|
-| `isolate` | **Default.** All network traffic is blocked except loopback, the Excubitor server, and `isolate_allow`. The agent keeps reporting. |
+| `isolate` | **Default.** All network traffic is blocked except loopback, the Tripvex server, and `isolate_allow`. The agent keeps reporting. |
 | `shutdown` | The machine powers off (`shutdown_mode = "poweroff"` is immediate; `"graceful"` runs a normal OS shutdown) |
 | `alert` | Alerts only, never contains |
 
@@ -96,7 +96,7 @@ never locked.
 **Recovery.** On the machine's console:
 
 ```bash
-excubitor-agent release
+tripvex-agent release
 ```
 
 reconnects the network and unlocks the accounts the agent locked, and prints
@@ -107,7 +107,7 @@ Safety rails that apply to `isolate` and `shutdown`:
 1. Findings from the scan the agent runs at start-up never trigger them.
 2. After one fires, it will not fire again for `cooldown_secs` (default 15
    minutes).
-3. `dry_run = true` (or `excubitor-agent run --dry-run`) logs the decision only.
+3. `dry_run = true` (or `tripvex-agent run --dry-run`) logs the decision only.
 
 Rails 1 and 2 exist so a finding that survives a reboot cannot boot-loop a
 machine.
@@ -117,16 +117,16 @@ machine.
 ### 1. Server
 
 ```bash
-excubitor-server gen-token        # run twice: one agent token, one admin token
-sudo install -m 600 crates/server/server.example.toml /etc/excubitor/server.toml
-sudoedit /etc/excubitor/server.toml   # tokens, TLS, notifiers
-excubitor-server check-config --config /etc/excubitor/server.toml
-excubitor-server test-notify  --config /etc/excubitor/server.toml
-excubitor-server run          --config /etc/excubitor/server.toml
+tripvex-server gen-token        # run twice: one agent token, one admin token
+sudo install -m 600 crates/server/server.example.toml /etc/tripvex/server.toml
+sudoedit /etc/tripvex/server.toml   # tokens, TLS, notifiers
+tripvex-server check-config --config /etc/tripvex/server.toml
+tripvex-server test-notify  --config /etc/tripvex/server.toml
+tripvex-server run          --config /etc/tripvex/server.toml
 ```
 
 A hardened systemd unit is in
-[packaging/excubitor-server.service](packaging/excubitor-server.service). The
+[packaging/tripvex-server.service](packaging/tripvex-server.service). The
 dashboard is served at `/`, Prometheus metrics at `/metrics`.
 
 Notifiers are `[[notifier]]` blocks in the server config; every type and
@@ -142,20 +142,20 @@ Copy the one binary to the machine and run one command as root / an elevated
 Administrator:
 
 ```bash
-excubitor-agent install --server https://excubitor.example.com:8443 --token <agent token>
+tripvex-agent install --server https://tripvex.example.com:8443 --token <agent token>
 ```
 
 That installs the binary, writes the config, registers a boot-time service
 (systemd, SysV init, launchd, or a SYSTEM scheduled task) and starts it. The
-token can also be passed in the `EXCUBITOR_TOKEN` environment variable to keep
+token can also be passed in the `TRIPVEX_TOKEN` environment variable to keep
 it out of the shell history. Verify the whole path with:
 
 ```bash
-excubitor-agent test-alert
+tripvex-agent test-alert
 ```
 
-The config lives at `/etc/excubitor/agent.toml` (or
-`C:\ProgramData\Excubitor\agent.toml`). Other commands: `check` (one local
+The config lives at `/etc/tripvex/agent.toml` (or
+`C:\ProgramData\Tripvex\agent.toml`). Other commands: `check` (one local
 scan, sends nothing), `baseline` (re-learn after planned changes), `release`
 (undo containment), `uninstall` (also removes the decoys), `default-config`.
 
@@ -183,7 +183,7 @@ The server runs on Linux and macOS.
   its config is readable by others.
 - The server treats everything an agent sends as untrusted input.
 - A host agent cannot stop an attacker who already holds root from disabling
-  it. Excubitor's answer is speed (respond within one polling interval) and the
+  it. Tripvex's answer is speed (respond within one polling interval) and the
   server-side dead-man switch. See the limits section of
   [docs/RULES.md](docs/RULES.md).
 

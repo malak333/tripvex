@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::state::State;
-use excubitor_common::{Finding, Listener, ProcInfo, Severity};
+use tripvex_common::{Finding, Listener, ProcInfo, Severity};
 
 /// Ports popular with bind shells, implants and IRC bots.
 const BACKDOOR_PORTS: &[u16] = &[

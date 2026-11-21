@@ -1,17 +1,17 @@
 [Unit]
-Description=Excubitor server (alert intake and notification fan-out)
+Description=Tripvex server (alert intake and notification fan-out)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/excubitor-server run --config ${CREDENTIALS_DIRECTORY}/server.toml
+ExecStart=/usr/local/bin/tripvex-server run --config ${CREDENTIALS_DIRECTORY}/server.toml
 Restart=always
 RestartSec=3
-# Dedicated unprivileged account; systemd creates /var/lib/excubitor-server.
+# Dedicated unprivileged account; systemd creates /var/lib/tripvex-server.
 DynamicUser=yes
-StateDirectory=excubitor-server
+StateDirectory=tripvex-server
 # The config holds tokens and notifier credentials: root-owned, mode 0600.
-LoadCredential=server.toml:/etc/excubitor/server.toml
+LoadCredential=server.toml:/etc/tripvex/server.toml
 # Sandboxing
 NoNewPrivileges=yes
 ProtectSystem=strict

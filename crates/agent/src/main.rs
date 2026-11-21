@@ -1,5 +1,5 @@
-//! Excubitor agent: watches a host for signs of a breach, reports each incident
-//! to the Excubitor server in three API calls, then responds (alert only,
+//! Tripvex agent: watches a host for signs of a breach, reports each incident
+//! to the Tripvex server in three API calls, then responds (alert only,
 //! network isolation, or shutdown).
 
 mod alert;
@@ -13,7 +13,6 @@ mod util;
 use alert::Dispatcher;
 use config::Config;
 use detect::Engine;
-use excubitor_common::{Action, Envelope, Finding, Heartbeat, Phase, ResponseKind, Severity};
 use state::State;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -21,14 +20,15 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tripvex_common::{Action, Envelope, Finding, Heartbeat, Phase, ResponseKind, Severity};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
 const USAGE: &str = "\
-excubitor-agent - host breach detection and response
+tripvex-agent - host breach detection and response
 
 USAGE:
-    excubitor-agent <command> [--config <path>]
+    tripvex-agent <command> [--config <path>]
 
 COMMANDS:
     run             Monitor this host (what the installed service runs)
@@ -38,7 +38,7 @@ COMMANDS:
     release         Undo network isolation applied by the agent
     install         Install the binary, a config, and a boot service.
                     One command:  install --server <url> --token <token>
-                    (token may also come from the EXCUBITOR_TOKEN environment
+                    (token may also come from the TRIPVEX_TOKEN environment
                     variable; --config <path> installs that file instead)
     uninstall       Remove the boot service and installed binary
     default-config  Print an annotated example configuration
@@ -47,7 +47,7 @@ COMMANDS:
 OPTIONS:
     -c, --config <path>   Configuration file
         --dry-run         With `run`: never isolate or shut down, only log it
-        --server <url>    With `install`: the Excubitor server URL
+        --server <url>    With `install`: the Tripvex server URL
         --token <token>   With `install`: the agent token
 ";
 
@@ -66,7 +66,7 @@ fn parse_args() -> Result<Args, String> {
         config: None,
         dry_run: false,
         server: None,
-        token: std::env::var("EXCUBITOR_TOKEN")
+        token: std::env::var("TRIPVEX_TOKEN")
             .ok()
             .filter(|t| !t.is_empty()),
     };
@@ -118,7 +118,7 @@ fn main() -> ExitCode {
         }
         "version" => {
             println!(
-                "excubitor-agent {} ({}-{})",
+                "tripvex-agent {} ({}-{})",
                 env!("CARGO_PKG_VERSION"),
                 std::env::consts::OS,
                 std::env::consts::ARCH
@@ -202,7 +202,7 @@ fn handle_incident(
     // Decide first, and resolve the servers before anything can cut the
     // network, so every call can say what is being blocked.
     let situation = respond::Situation {
-        now: excubitor_common::now(),
+        now: tripvex_common::now(),
         last_response_ts: engine.state.last_response_ts,
         alert_only_until: respond::alert_only_until(cfg, engine.state.first_seen_ts),
         startup,
@@ -225,7 +225,7 @@ fn handle_incident(
     if acting && !action.dry_run {
         if let Some(first) = findings.first_mut() {
             first.next_steps.push(match action.response {
-                ResponseKind::Isolate => "When the host is clean, reconnect it and unlock accounts with `excubitor-agent release` on its console.".to_string(),
+                ResponseKind::Isolate => "When the host is clean, reconnect it and unlock accounts with `tripvex-agent release` on its console.".to_string(),
                 _ => "The host is powered off. Investigate it offline or from a rescue environment before returning it to service.".to_string(),
             });
         }
@@ -234,7 +234,7 @@ fn handle_incident(
         incident_id: incident_id.clone(),
         phase,
         seq,
-        ts: excubitor_common::now(),
+        ts: tripvex_common::now(),
         agent: disp.agent.clone(),
         severity,
         summary: summary.clone(),
@@ -279,7 +279,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         .map_err(|e| format!("cannot open {}: {}", lock_path.display(), e))?;
     if lock.try_lock().is_err() {
         return Err(format!(
-            "another excubitor-agent is already running (lock held on {})",
+            "another tripvex-agent is already running (lock held on {})",
             lock_path.display()
         ));
     }
@@ -298,7 +298,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     let alert_only_until = respond::alert_only_until(&cfg, engine.state.first_seen_ts);
     install_signal_handlers();
     crate::info!(
-        "excubitor-agent {} started: agent id '{}', response '{}'{} at severity >= {}, alerts at >= {}",
+        "tripvex-agent {} started: agent id '{}', response '{}'{} at severity >= {}, alerts at >= {}",
         env!("CARGO_PKG_VERSION"),
         disp.agent.id,
         cfg.response.action,
@@ -309,7 +309,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     if learning {
         crate::info!("no baseline found: learning the current state of this host");
     }
-    if alert_only_until > excubitor_common::now() {
+    if alert_only_until > tripvex_common::now() {
         crate::info!(
             "alert-only period: '{}' arms on {}",
             cfg.response.action,
@@ -322,7 +322,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     let heartbeat =
         move |stopping: bool, d: &Dispatcher, total: &AtomicU64, cfg: &Config| Heartbeat {
             agent: d.agent.clone(),
-            ts: excubitor_common::now(),
+            ts: tripvex_common::now(),
             uptime_secs: started.elapsed().as_secs(),
             response: cfg.response.action,
             alert_only_until,
@@ -365,7 +365,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     let mut last_flush = Instant::now();
     while !STOP.load(Ordering::SeqCst) {
         let findings = engine.tick();
-        let now = excubitor_common::now();
+        let now = tripvex_common::now();
         recent.retain(|_, t| now.saturating_sub(*t) < cfg.alert.dedup_secs);
         let mut alertable = Vec::new();
         for f in findings {
@@ -400,7 +400,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     // A stop request may be routine (upgrade) or an intruder switching the
     // agent off, so it is always reported.
     crate::warn!("termination signal received: reporting and stopping");
-    let f = Finding::new("agent.stopped", Severity::Medium, "Excubitor agent was stopped")
+    let f = Finding::new("agent.stopped", Severity::Medium, "Tripvex agent was stopped")
         .detail("The agent received a termination signal. Expected during maintenance; otherwise someone turned monitoring off.");
     let f = detect::apply_rule_overrides(&cfg, vec![f]);
     if !f.is_empty() {
@@ -506,8 +506,8 @@ fn cmd_test_alert(cfg_path: &std::path::Path) -> Result<(), String> {
     let disp = Dispatcher::new(&cfg)?;
     let mut engine = Engine::new(cfg.clone(), State::default());
     engine.tick();
-    let f = Finding::new("test.alert", Severity::High, "Excubitor test alert")
-        .detail("Sent by `excubitor-agent test-alert` to verify the alert path end to end. No action is required.")
+    let f = Finding::new("test.alert", Severity::High, "Tripvex test alert")
+        .detail("Sent by `tripvex-agent test-alert` to verify the alert path end to end. No action is required.")
         .ev("requested_by", std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default());
     let id = alert::new_incident_id(&disp.agent.id);
     let mut ok = true;
@@ -520,7 +520,7 @@ fn cmd_test_alert(cfg_path: &std::path::Path) -> Result<(), String> {
             incident_id: id.clone(),
             phase,
             seq,
-            ts: excubitor_common::now(),
+            ts: tripvex_common::now(),
             agent: disp.agent.clone(),
             severity: Severity::High,
             summary: f.title.clone(),

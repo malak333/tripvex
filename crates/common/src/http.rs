@@ -1,7 +1,7 @@
 //! A deliberately tiny blocking HTTP/1.1 client.
 //!
 //! The agent must be one static binary that runs on very old systems, so this
-//! avoids async runtimes and large HTTP stacks. It does exactly what Excubitor
+//! avoids async runtimes and large HTTP stacks. It does exactly what Tripvex
 //! needs: send one request with `Connection: close` and read the reply.
 
 use std::collections::HashMap;
@@ -87,7 +87,7 @@ pub struct HttpClient {
 
 impl HttpClient {
     /// `ca_file`: optional PEM bundle trusted in addition to the built-in
-    /// public roots (use it for a self-signed Excubitor server certificate).
+    /// public roots (use it for a self-signed Tripvex server certificate).
     pub fn new(ca_file: Option<&Path>, timeout: Duration) -> Result<HttpClient, String> {
         #[cfg(feature = "tls")]
         {
@@ -132,7 +132,7 @@ impl HttpClient {
             format!("{}:{}", u.host, u.port)
         };
         let mut req = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: excubitor/{}\r\nAccept: */*\r\nConnection: close\r\nContent-Length: {}\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: tripvex/{}\r\nAccept: */*\r\nConnection: close\r\nContent-Length: {}\r\n",
             method,
             u.path,
             host_hdr,

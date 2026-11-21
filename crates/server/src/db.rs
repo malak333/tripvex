@@ -1,10 +1,10 @@
 //! SQLite storage. All methods are blocking; call them through
 //! `AppState::db` which moves the work onto the blocking thread pool.
 
-use excubitor_common::{AgentInfo, Envelope, Heartbeat, Phase, ResponseKind, Severity};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, MutexGuard};
+use tripvex_common::{AgentInfo, Envelope, Heartbeat, Phase, ResponseKind, Severity};
 
 const SEP: char = '\u{1f}';
 
@@ -318,7 +318,7 @@ impl Db {
         let status = if ok { "ok" } else { "failed" };
         conn.execute(
             "INSERT INTO deliveries(notifier, incident_id, phase, status, attempts, last_error, ts) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![notifier, incident, phase, status, attempts, last_error, excubitor_common::now() as i64],
+            params![notifier, incident, phase, status, attempts, last_error, tripvex_common::now() as i64],
         )
         .map_err(err)?;
         Db::bump_tx(&conn, &["notifications", notifier, status])
@@ -479,7 +479,7 @@ fn incident_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 mod tests {
     use super::*;
     use crate::notify::tests::sample;
-    use excubitor_common::Action;
+    use tripvex_common::Action;
 
     #[test]
     fn ingest_is_idempotent_and_tracks_state() {

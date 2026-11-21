@@ -1,8 +1,8 @@
 //! Local account monitoring: new accounts and new uid-0 accounts.
 
 use crate::state::State;
-use excubitor_common::{Finding, Severity};
 use std::collections::{BTreeMap, HashMap};
+use tripvex_common::{Finding, Severity};
 
 /// Parse passwd-format text into name -> uid.
 pub fn parse_passwd(text: &str) -> BTreeMap<String, u32> {

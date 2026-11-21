@@ -1,23 +1,23 @@
-# Excubitor agent configuration.
-# Default location: /etc/excubitor/agent.toml (Linux, macOS)
-#                   C:\ProgramData\Excubitor\agent.toml (Windows)
+# Tripvex agent configuration.
+# Default location: /etc/tripvex/agent.toml (Linux, macOS)
+#                   C:\ProgramData\Tripvex\agent.toml (Windows)
 # Keep this file readable by root/Administrators only: it holds the token.
 
 [agent]
 # Stable identifier shown on the server. Defaults to the hostname.
 # id = "web-01"
 # Baseline, spool and log directory.
-# state_dir = "/var/lib/excubitor"
+# state_dir = "/var/lib/tripvex"
 # Seconds between detection passes.
 interval_secs = 5
 
 [server]
-# Excubitor server base URLs, tried in order until one accepts the call.
-urls = ["https://excubitor.example.com:8443"]
-# Shared secret; generate with `excubitor-server gen-token`.
+# Tripvex server base URLs, tried in order until one accepts the call.
+urls = ["https://tripvex.example.com:8443"]
+# Shared secret; generate with `tripvex-server gen-token`.
 token = "CHANGE-ME"
 # Trust an extra CA bundle (PEM), e.g. for a self-signed server certificate.
-# ca_file = "/etc/excubitor/server-ca.pem"
+# ca_file = "/etc/tripvex/server-ca.pem"
 heartbeat_secs = 60
 timeout_secs = 5
 
@@ -30,9 +30,9 @@ dedup_secs = 600
 
 [response]
 # What to do when a finding reaches `min_severity` below:
-#   "isolate"  - cut the host off the network (default). Only the Excubitor
+#   "isolate"  - cut the host off the network (default). Only the Tripvex
 #                server and `isolate_allow` stay reachable.
-#                Undo with `excubitor-agent release`.
+#                Undo with `tripvex-agent release`.
 #   "shutdown" - power the host off
 #   "alert"    - only send the alerts
 action = "isolate"

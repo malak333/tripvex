@@ -4,8 +4,8 @@
 
 use crate::config::Config;
 use crate::util::basename;
-use excubitor_common::{Finding, ProcInfo, Severity};
 use std::collections::{HashMap, HashSet};
+use tripvex_common::{Finding, ProcInfo, Severity};
 
 const SHELLS: &[&str] = &[
     "sh",

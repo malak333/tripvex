@@ -1,4 +1,4 @@
-//! Types and helpers shared by the Excubitor agent and the Excubitor server.
+//! Types and helpers shared by the Tripvex agent and the Tripvex server.
 
 pub mod http;
 pub mod proto;

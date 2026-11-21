@@ -1,4 +1,4 @@
-//! Excubitor server: receives agent alerts, stores them, and notifies
+//! Tripvex server: receives agent alerts, stores them, and notifies
 //! downstream services (PagerDuty, Alertmanager, Slack, ...).
 
 mod app;
@@ -8,17 +8,17 @@ mod notify;
 mod util;
 
 use config::Config;
-use excubitor_common::{AgentInfo, Envelope, Finding, Phase, Severity};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
+use tripvex_common::{AgentInfo, Envelope, Finding, Phase, Severity};
 
-const DEFAULT_CONFIG: &str = "/etc/excubitor/server.toml";
+const DEFAULT_CONFIG: &str = "/etc/tripvex/server.toml";
 
-const USAGE: &str = "excubitor-server - Excubitor alert collection server
+const USAGE: &str = "tripvex-server - Tripvex alert collection server
 
 USAGE:
-    excubitor-server <COMMAND> [--config <path>]
+    tripvex-server <COMMAND> [--config <path>]
 
 COMMANDS:
     run            Start the server
@@ -29,7 +29,7 @@ COMMANDS:
     help           Show this help
 
 OPTIONS:
-    --config <path>   Configuration file (default: /etc/excubitor/server.toml)
+    --config <path>   Configuration file (default: /etc/tripvex/server.toml)
 ";
 
 fn main() -> ExitCode {
@@ -57,7 +57,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some("version") => {
-            println!("excubitor-server {}", env!("CARGO_PKG_VERSION"));
+            println!("tripvex-server {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Some("gen-token") => util::random_token().map(|t| println!("{}", t)),
@@ -128,7 +128,7 @@ async fn run(cfg: Config) -> Result<(), String> {
     let tls = cfg.tls().map(|(c, k)| (c.to_string(), k.to_string()));
     let state = app::AppState::new(cfg)?;
     info!(
-        "excubitor-server {} starting: db {}, {} notifier(s), agents considered offline after {}s",
+        "tripvex-server {} starting: db {}, {} notifier(s), agents considered offline after {}s",
         env!("CARGO_PKG_VERSION"),
         state.cfg.server.db_path,
         state.cfg.notifiers.iter().filter(|n| n.enabled).count(),
@@ -180,11 +180,11 @@ async fn test_notify(cfg: Config) -> Result<(), String> {
     if cfg.notifiers.is_empty() {
         return Err("no [[notifier]] entries are configured".into());
     }
-    let http = excubitor_common::http::HttpClient::new(None, Duration::from_secs(15))?;
-    let now = excubitor_common::now();
-    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "excubitor-server".into());
-    let finding = Finding::new("test.alert", Severity::Critical, "Excubitor notifier test")
-        .detail("This is a test sent by `excubitor-server test-notify`. No action is required.")
+    let http = tripvex_common::http::HttpClient::new(None, Duration::from_secs(15))?;
+    let now = tripvex_common::now();
+    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "tripvex-server".into());
+    let finding = Finding::new("test.alert", Severity::Critical, "Tripvex notifier test")
+        .detail("This is a test sent by `tripvex-server test-notify`. No action is required.")
         .ev("sent_at", util::rfc3339(now));
     let env = Envelope {
         incident_id: format!("test-{}", &util::random_token()?[..16]),
@@ -192,13 +192,13 @@ async fn test_notify(cfg: Config) -> Result<(), String> {
         seq: 1,
         ts: now,
         agent: AgentInfo {
-            id: "excubitor-server".into(),
+            id: "tripvex-server".into(),
             hostname: host,
             os: std::env::consts::OS.into(),
             ..Default::default()
         },
         severity: Severity::Critical,
-        summary: "Excubitor notifier test".into(),
+        summary: "Tripvex notifier test".into(),
         findings: vec![finding],
         context: None,
         action: None,

@@ -11,8 +11,8 @@ Where the product plan stands against what is in this repository.
 | Honeytokens planted automatically (fake AWS keys, SSH keys, database passwords) | Built for local detection (read / change / delete). Detecting use of a stolen key elsewhere needs the hosted service, below |
 | Steps in every alert: what happened, what was blocked, what to check | Built into every notifier |
 | Account cut-off on the machine | Built: the account named in the finding is locked and its sessions ended (`response.lock_account`) |
-| One command per machine | Built: `excubitor-agent install --server <url> --token <token>` |
-| Recovery: reconnect the machine, unlock the account | Built as a console command, `excubitor-agent release`, which logs what it restored |
+| One command per machine | Built: `tripvex-agent install --server <url> --token <token>` |
+| Recovery: reconnect the machine, unlock the account | Built as a console command, `tripvex-agent release`, which logs what it restored |
 
 ## Not built yet
 

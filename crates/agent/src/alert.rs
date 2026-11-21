@@ -3,12 +3,12 @@
 //! host goes down mid-incident.
 
 use crate::config::Config;
-use excubitor_common::http::HttpClient;
-use excubitor_common::{sign, AgentInfo, Envelope, Heartbeat, API_EVENTS, API_HEARTBEAT};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tripvex_common::http::HttpClient;
+use tripvex_common::{sign, AgentInfo, Envelope, Heartbeat, API_EVENTS, API_HEARTBEAT};
 
 const SPOOL_MAX_FILES: usize = 500;
 
@@ -62,7 +62,7 @@ impl Dispatcher {
     fn post(&self, api: &str, body: &[u8]) -> Result<(), SendError> {
         let mut last = SendError::Transient("no server urls configured".into());
         for base in &self.urls {
-            let ts = excubitor_common::now();
+            let ts = tripvex_common::now();
             let headers = vec![
                 (
                     "Authorization".to_string(),
@@ -202,7 +202,7 @@ impl Dispatcher {
     pub fn server_ips(&self) -> Vec<IpAddr> {
         let mut out = Vec::new();
         for u in &self.urls {
-            if let Ok(p) = excubitor_common::http::parse_url(u) {
+            if let Ok(p) = tripvex_common::http::parse_url(u) {
                 if let Ok(addrs) = (p.host.as_str(), p.port).to_socket_addrs() {
                     for a in addrs {
                         if !out.contains(&a.ip()) {
@@ -230,7 +230,7 @@ pub fn new_incident_id(agent_id: &str) -> String {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    excubitor_common::sha256_hex(seed.as_bytes())[..24].to_string()
+    tripvex_common::sha256_hex(seed.as_bytes())[..24].to_string()
 }
 
 #[cfg(test)]

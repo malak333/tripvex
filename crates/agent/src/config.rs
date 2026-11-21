@@ -1,9 +1,9 @@
 //! Agent configuration (TOML).
 
-use excubitor_common::{ResponseKind, Severity};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use tripvex_common::{ResponseKind, Severity};
 
 pub const EXAMPLE: &str = include_str!("../agent.example.toml");
 
@@ -35,7 +35,7 @@ pub struct AgentCfg {
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields, default)]
 pub struct ServerCfg {
-    /// Excubitor server base URLs, tried in order.
+    /// Tripvex server base URLs, tried in order.
     pub urls: Vec<String>,
     pub token: String,
     /// Extra PEM CA bundle to trust (self-signed server certificates).
@@ -215,17 +215,17 @@ impl Default for DetectCfg {
 
 pub fn default_config_path() -> PathBuf {
     if cfg!(windows) {
-        PathBuf::from(r"C:\ProgramData\Excubitor\agent.toml")
+        PathBuf::from(r"C:\ProgramData\Tripvex\agent.toml")
     } else {
-        PathBuf::from("/etc/excubitor/agent.toml")
+        PathBuf::from("/etc/tripvex/agent.toml")
     }
 }
 
 pub fn default_state_dir() -> PathBuf {
     if cfg!(windows) {
-        PathBuf::from(r"C:\ProgramData\Excubitor\state")
+        PathBuf::from(r"C:\ProgramData\Tripvex\state")
     } else {
-        PathBuf::from("/var/lib/excubitor")
+        PathBuf::from("/var/lib/tripvex")
     }
 }
 
@@ -259,7 +259,7 @@ impl Config {
             }
         }
         for u in &cfg.server.urls {
-            excubitor_common::http::parse_url(u).map_err(|e| format!("server.urls: {}", e))?;
+            tripvex_common::http::parse_url(u).map_err(|e| format!("server.urls: {}", e))?;
         }
         Ok(cfg)
     }
@@ -277,7 +277,7 @@ impl Config {
         }
         if self.server.token.len() < 24 {
             return Err(
-                "server.token must be at least 24 characters (see `excubitor-server gen-token`)"
+                "server.token must be at least 24 characters (see `tripvex-server gen-token`)"
                     .into(),
             );
         }
@@ -288,7 +288,7 @@ impl Config {
     pub fn warnings(&self, path: &Path) -> Vec<String> {
         let mut w = Vec::new();
         for u in &self.server.urls {
-            if let Ok(p) = excubitor_common::http::parse_url(u) {
+            if let Ok(p) = tripvex_common::http::parse_url(u) {
                 let local = p.host == "localhost" || p.host == "127.0.0.1" || p.host == "::1";
                 if !p.https && !local {
                     w.push(format!(

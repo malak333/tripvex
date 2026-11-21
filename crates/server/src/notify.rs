@@ -4,12 +4,12 @@
 use crate::app::AppState;
 use crate::config::NotifierCfg;
 use crate::util::{rfc3339, trunc};
-use excubitor_common::http::HttpClient;
-use excubitor_common::sign;
-use excubitor_common::{Envelope, Phase, ResponseKind, Severity};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
+use tripvex_common::http::HttpClient;
+use tripvex_common::sign;
+use tripvex_common::{Envelope, Phase, ResponseKind, Severity};
 
 pub const MAX_ATTEMPTS: u32 = 5;
 
@@ -62,14 +62,14 @@ pub fn title(env: &Envelope) -> String {
     let sev = env.severity.as_str().to_uppercase();
     match env.phase {
         Phase::Detected => format!(
-            "{}Excubitor {} on {}: {}",
+            "{}Tripvex {} on {}: {}",
             tag(env),
             sev,
             host(env),
             env.summary
         ),
         Phase::Evidence => format!(
-            "{}Excubitor evidence for {} on {}: {}",
+            "{}Tripvex evidence for {} on {}: {}",
             tag(env),
             sev,
             host(env),
@@ -84,7 +84,7 @@ pub fn title(env: &Envelope) -> String {
                 _ => "alert only",
             };
             format!(
-                "{}Excubitor response on {}: {} - {} {}",
+                "{}Tripvex response on {}: {} - {} {}",
                 tag(env),
                 host(env),
                 what,
@@ -210,9 +210,7 @@ fn details(env: &Envelope) -> Value {
 }
 
 fn first_rule(env: &Envelope) -> &str {
-    env.findings
-        .first()
-        .map_or("excubitor", |f| f.rule.as_str())
+    env.findings.first().map_or("tripvex", |f| f.rule.as_str())
 }
 
 fn header_safe(s: &str) -> String {
@@ -269,13 +267,13 @@ pub fn build(
                 "routing_key": n.routing_key.clone().unwrap_or_default(),
                 "event_action": "trigger",
                 "dedup_key": env.incident_id,
-                "client": "Excubitor",
+                "client": "Tripvex",
                 "payload": {
                     "summary": trunc(&title, 1024),
                     "source": host(env),
                     "severity": sev,
                     "timestamp": rfc3339(env.ts),
-                    "component": "excubitor-agent",
+                    "component": "tripvex-agent",
                     "group": env.agent.id,
                     "class": first_rule(env),
                     "custom_details": details(env),
@@ -283,7 +281,7 @@ pub fn build(
             });
             if let Some(l) = &link {
                 v["client_url"] = json!(l);
-                v["links"] = json!([{ "href": l, "text": "Excubitor incident" }]);
+                v["links"] = json!([{ "href": l, "text": "Tripvex incident" }]);
             }
             let url = n
                 .url
@@ -294,7 +292,7 @@ pub fn build(
         }
         "alertmanager" => {
             let mut labels = json!({
-                "alertname": "ExcubitorBreach",
+                "alertname": "TripvexBreach",
                 "severity": env.severity.as_str(),
                 "instance": host(env),
                 "agent": env.agent.id,
@@ -373,9 +371,9 @@ pub fn build(
                 "alias": env.incident_id,
                 "description": trunc(&text, 15000),
                 "priority": prio,
-                "source": "excubitor",
+                "source": "tripvex",
                 "entity": host(env),
-                "tags": ["excubitor", env.severity.as_str(), env.phase.as_str()],
+                "tags": ["tripvex", env.severity.as_str(), env.phase.as_str()],
                 "details": {
                     "incident_id": env.incident_id,
                     "agent": env.agent.id,
@@ -417,9 +415,9 @@ pub fn build(
                 "host": host(env),
                 "date_happened": env.ts,
                 "aggregation_key": env.incident_id,
-                "source_type_name": "excubitor",
+                "source_type_name": "tripvex",
                 "tags": [
-                    "source:excubitor",
+                    "source:tripvex",
                     format!("severity:{}", env.severity),
                     format!("phase:{}", env.phase.as_str()),
                     format!("rule:{}", first_rule(env)),
@@ -435,8 +433,8 @@ pub fn build(
             let v = json!({
                 "time": env.ts,
                 "host": host(env),
-                "source": "excubitor",
-                "sourcetype": "excubitor:incident",
+                "source": "tripvex",
+                "sourcetype": "tripvex:incident",
                 "event": { "title": title, "agent_response": action_text(env), "envelope": env },
             });
             json_out(
@@ -479,7 +477,7 @@ pub fn build(
             let mut headers = vec![
                 ("Title".to_string(), header_safe(&trunc(&title, 200))),
                 ("Priority".to_string(), prio.to_string()),
-                ("Tags".to_string(), "rotating_light,excubitor".to_string()),
+                ("Tags".to_string(), "rotating_light,tripvex".to_string()),
                 (
                     "Content-Type".to_string(),
                     "text/plain; charset=utf-8".to_string(),
@@ -496,7 +494,7 @@ pub fn build(
         }
         "webhook" => {
             let v = json!({
-                "event": format!("excubitor.{}", env.phase.as_str()),
+                "event": format!("tripvex.{}", env.phase.as_str()),
                 "title": title,
                 "text": text,
                 "envelope": env,
@@ -509,7 +507,7 @@ pub fn build(
                 .collect();
             headers.push(("Content-Type".into(), "application/json".into()));
             if let Some(secret) = n.secret.as_deref().filter(|s| !s.is_empty()) {
-                let ts = excubitor_common::now();
+                let ts = tripvex_common::now();
                 headers.push((sign::HDR_TIMESTAMP.into(), ts.to_string()));
                 headers.push((sign::HDR_SIGNATURE.into(), sign::sign(secret, ts, &bytes)));
             }
@@ -605,7 +603,7 @@ pub fn dispatch(state: &Arc<AppState>, env: &Envelope) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use excubitor_common::{Action, AgentInfo, Context, Finding, Session};
+    use tripvex_common::{Action, AgentInfo, Context, Finding, Session};
 
     pub fn sample(phase: Phase) -> Envelope {
         let finding = Finding::new(
@@ -752,7 +750,7 @@ pub mod tests {
             .headers
             .contains(&("Authorization".to_string(), "Bearer tok".to_string())));
         let v = parsed(&o);
-        assert_eq!(v[0]["labels"]["alertname"], "ExcubitorBreach");
+        assert_eq!(v[0]["labels"]["alertname"], "TripvexBreach");
         assert_eq!(v[0]["labels"]["severity"], "critical");
         assert_eq!(v[0]["labels"]["instance"], "web-01.example.com");
         assert_eq!(v[0]["labels"]["rule"], "proc.reverse_shell");
@@ -846,7 +844,7 @@ pub mod tests {
         n.headers.insert("X-Env".into(), "prod".into());
         let o = build(&n, &sample(Phase::Evidence), None).unwrap();
         let v = parsed(&o);
-        assert_eq!(v["event"], "excubitor.evidence");
+        assert_eq!(v["event"], "tripvex.evidence");
         assert_eq!(v["envelope"]["context"]["sessions"][0]["user"], "root");
         let get = |k: &str| {
             o.headers

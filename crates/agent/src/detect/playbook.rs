@@ -1,7 +1,7 @@
 //! "What to check" guidance attached to every finding, so the person who
 //! gets paged knows the next three moves without being a security expert.
 
-use excubitor_common::Finding;
+use tripvex_common::Finding;
 
 fn steps(rule: &str) -> &'static [&'static str] {
     match rule {
@@ -62,7 +62,7 @@ pub fn annotate(f: &mut Finding) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use excubitor_common::Severity;
+    use tripvex_common::Severity;
 
     #[test]
     fn every_finding_gets_steps() {

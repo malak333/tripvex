@@ -186,47 +186,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "excubitor-agent"
-version = "0.1.0"
-dependencies = [
- "excubitor-common",
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "toml",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "excubitor-common"
-version = "0.1.0"
-dependencies = [
- "hmac",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "webpki-roots",
-]
-
-[[package]]
-name = "excubitor-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "axum-server",
- "excubitor-common",
- "getrandom",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "tokio",
- "toml",
-]
-
-[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -963,6 +922,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+]
+
+[[package]]
+name = "tripvex-agent"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+ "tripvex-common",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "tripvex-common"
+version = "0.1.0"
+dependencies = [
+ "hmac",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "webpki-roots",
+]
+
+[[package]]
+name = "tripvex-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "axum-server",
+ "getrandom",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tripvex-common",
 ]
 
 [[package]]

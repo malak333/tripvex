@@ -22,12 +22,7 @@ pub fn log_to_dir(dir: &Path) {
 }
 
 pub fn log(level: &str, msg: &str) {
-    let line = format!(
-        "{} [{}] {}\n",
-        timestamp(excubitor_common::now()),
-        level,
-        msg
-    );
+    let line = format!("{} [{}] {}\n", timestamp(tripvex_common::now()), level, msg);
     eprint!("{}", line);
     if let Ok(mut g) = LOG_FILE.lock() {
         let mut rotate = false;
