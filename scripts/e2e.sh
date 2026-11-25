@@ -78,6 +78,8 @@ min_severity = "critical"
 alert_only_days = 0
 dry_run = $DRY
 lock_account = false
+# A network, and an address inside it: firewalls differ in what they accept.
+isolate_allow = ["192.0.2.0/24", "192.0.2.7", "2001:db8::/64"]
 
 [honeytokens]
 dir = "$WORK/honey"
@@ -122,6 +124,9 @@ decoy=$(find "$WORK/honey" -type f -name '*passwords*' | head -n 1)
 # Let the first (start-up) scan pass: its findings never trigger containment.
 sleep 3
 
+OUTSIDE=0
+if [ "$REAL" = 1 ] && curl -fsS -m 10 -o /dev/null https://1.1.1.1 2>/dev/null; then OUTSIDE=1; fi
+
 step "trip a decoy credential"
 echo "stolen" >> "$decoy"
 honey_incident() {
@@ -147,12 +152,21 @@ if [ "$REAL" = 1 ]; then
         [ "$nd" = 4 ] || fail "expected 4 IPv6 neighbour-discovery rules, found $nd"
     fi
     iptables -S TRIPVEX_ISOLATE 2>/dev/null | sed 's/^/  ipv4: /' || true
+    nft list table inet tripvex_isolate 2>/dev/null | sed 's/^/  nft: /' || true
+    if [ -n "${TRIPVEX_E2E_EXPECT:-}" ]; then
+        with_expected() { tr -d ' \n' < "$WORK/state/state.json" | grep -q "\"isolation\":\[\"$TRIPVEX_E2E_EXPECT\""; }
+        wait_for 20 "isolation with $TRIPVEX_E2E_EXPECT on record" with_expected
+    fi
     # Outside traffic is cut; the Tripvex server (here on loopback) is not.
     curl -fsS -m 5 "$URL/readyz" >/dev/null || fail "server unreachable while isolated"
     if curl -fsS -m 5 -o /dev/null https://1.1.1.1 2>/dev/null; then fail "outbound traffic still flows while isolated"; fi
     step "release undoes the isolation"
     "$AGENT" release --config "$WORK/agent.toml"
     if isolated; then fail "isolation still in place after release"; fi
+    if [ "$OUTSIDE" = 1 ]; then
+        curl -fsS -m 10 -o /dev/null https://1.1.1.1 || fail "no way out after release"
+        echo "  outside traffic: worked before, cut while isolated, works again"
+    fi
     echo "incident $INC: honeytoken.tripped, host really isolated, then released"
 else
     echo "$DETAIL" | json "d['incident']['dry_run']" | grep -q True || fail "dry run not honoured"

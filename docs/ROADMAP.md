@@ -16,7 +16,7 @@ Where the product plan stands against what is in this repository.
 | Recovery | Built: `tripvex-agent release` on the host; `restore-accounts` for directories and the fleet |
 | Audit-ready server | Built: hash-chained (HMAC) audit log of every change, sign-in failure, recovery and automatic action; verification and export; retention; named API keys with four roles. [API.md](API.md) |
 | Published false-alarm rate | Built: verdicts per incident, per-rule rates with 95% Wilson intervals and review coverage, in the API, dashboard and Prometheus, and optionally public |
-| Scale beyond a few thousand agents | Built: PostgreSQL with any number of servers, durable notification queue, coalesced heartbeats. Measured 300,000 simulated agents on one server process. [OPERATIONS.md](OPERATIONS.md) |
+| Scale beyond a few thousand agents | Built: PostgreSQL with any number of servers, durable notification queue, coalesced heartbeats. Measured 100,000 enrolled simulated agents on one server process. [OPERATIONS.md](OPERATIONS.md) |
 | Grouped incidents with duplicate removal | Built: one group per rule and indicator across hosts; one page, then summaries at 2, 5, 10, ... hosts |
 | Per-host credentials | Built: per-agent keys; one host cannot speak for another |
 | AI second opinion | Built: Claude review of incidents and an optional veto before containment, with proxy support and fail-open behaviour. [AI-REVIEW.md](AI-REVIEW.md) |

@@ -126,12 +126,7 @@ pub async fn set_disabled(d: &DirectoryCfg, login: &str, disable: bool) -> Resul
         .success()
         .map_err(transient("search"))?;
     let entry = match entries.len() {
-        0 => {
-            return Err(Fail::Permanent(format!(
-                "active directory: no user {}",
-                login
-            )))
-        }
+        0 => return Err(Fail::NoUser(format!("active directory: no user {}", login))),
         1 => SearchEntry::construct(entries.into_iter().next().unwrap_or_else(|| unreachable!())),
         n => {
             return Err(Fail::Permanent(format!(
@@ -165,7 +160,14 @@ pub async fn set_disabled(d: &DirectoryCfg, login: &str, disable: bool) -> Resul
                 )],
             )
             .await
-            .map_err(transient("modify"))?;
+            .map_err(|e| {
+                let f = transient("modify")(e);
+                if disable {
+                    f.while_locking()
+                } else {
+                    f
+                }
+            })?;
         if r.rc != 0 {
             return Err(Fail::Permanent(format!(
                 "active directory refused the change (rc {}): {}",

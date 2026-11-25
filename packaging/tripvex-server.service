@@ -1,6 +1,6 @@
 [Unit]
 Description=Tripvex server (alert intake, grouping, notification and directory lockout)
-Documentation=https://github.com/malak333/excubitor
+Documentation=https://github.com/malak333/tripvex
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0

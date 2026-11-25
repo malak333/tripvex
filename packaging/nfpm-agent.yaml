@@ -14,7 +14,7 @@ description: |
   incident to the Tripvex server and responds: alert, isolate from the
   network, or shut down. One static binary, no runtime dependencies.
 vendor: Tripvex
-homepage: https://github.com/malak333/excubitor
+homepage: https://github.com/malak333/tripvex
 license: Proprietary
 contents:
   - src: pkgbin/tripvex-agent

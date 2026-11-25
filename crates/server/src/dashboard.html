@@ -387,7 +387,7 @@ async function loadQuality() {
 }
 
 async function loadAudit() {
-  const d = await api("/api/v1/audit?limit=500&since=" + (Math.floor(Date.now() / 1000) - 30 * 86400));
+  const d = await api("/api/v1/audit?newest=true&limit=500&since=" + (Math.floor(Date.now() / 1000) - 30 * 86400));
   const t = $("audit"); t.replaceChildren();
   for (const e of d.entries.slice().reverse()) {
     const tr = el("tr");

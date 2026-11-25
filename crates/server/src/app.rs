@@ -30,6 +30,8 @@ use tripvex_common::{
 pub const BODY_LIMIT: usize = 2 * 1024 * 1024;
 const DASHBOARD: &str = include_str!("dashboard.html");
 
+const AI_REVIEWS_PER_AGENT_HOUR: u32 = 10;
+
 /// Which agents have commands waiting, as this server last read it.
 #[derive(Default)]
 struct PendingCommands {
@@ -66,10 +68,28 @@ pub struct AppState {
     pending_commands: Mutex<PendingCommands>,
     /// Claude reviewer, when `[ai] enabled = true`.
     pub reviewer: Option<Arc<crate::ai::Reviewer>>,
+    /// Advisory reviews running at once, and double-checks running at once.
+    ai_slots: Arc<tokio::sync::Semaphore>,
+    gate_slots: Arc<tokio::sync::Semaphore>,
+    /// agent id -> (hour, advisory reviews started).
+    ai_per_agent: Mutex<HashMap<String, (u64, u32)>>,
     /// Secret per-agent keys are derived from (loaded on first use).
     agent_secret: tokio::sync::OnceCell<Vec<u8>>,
     /// agent id -> (key generation and enrollment state, fetched at).
     key_cache: Mutex<HashMap<String, CachedKey>>,
+    /// (`agent_keys_version` the cache belongs to, when last checked).
+    keys_version: Mutex<(String, u64)>,
+    /// Counts everything that makes cached keys stale; an answer read before
+    /// it moved must not be cached after.
+    keys_epoch: std::sync::atomic::AtomicU64,
+    /// agent id -> when a refused enrollment was last put in the audit log.
+    denied_enroll: Mutex<HashMap<String, u64>>,
+    /// The metrics page as last rendered, and when.
+    metrics_page: Mutex<Option<(u64, String)>>,
+    /// The last readiness check. Held while checking: one at a time.
+    ready: Arc<tokio::sync::Mutex<Option<(std::time::Instant, bool)>>>,
+    /// (sender, agent id) -> window start, re-checks after a refused signature.
+    rechecked: Mutex<HashMap<(IpAddr, String), (u64, u32)>>,
 }
 
 impl AppState {
@@ -107,9 +127,18 @@ impl AppState {
             audit_key,
             break_glass_seen: Mutex::new(HashMap::new()),
             reviewer,
+            ai_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            gate_slots: Arc::new(tokio::sync::Semaphore::new(32)),
+            ai_per_agent: Mutex::new(HashMap::new()),
             pending_commands: Mutex::new(PendingCommands::default()),
             agent_secret: tokio::sync::OnceCell::new(),
             key_cache: Mutex::new(HashMap::new()),
+            keys_version: Mutex::new((String::new(), 0)),
+            rechecked: Mutex::new(HashMap::new()),
+            keys_epoch: Default::default(),
+            denied_enroll: Mutex::new(HashMap::new()),
+            metrics_page: Mutex::new(None),
+            ready: Default::default(),
         }))
     }
 
@@ -136,30 +165,64 @@ impl AppState {
             .cloned()
     }
 
-    /// Key generation of an enrolled agent (cached for 30 seconds, so a
-    /// reset reaches every server within half a minute).
+    /// Key generation of an enrolled agent, cached. A reset by any server
+    /// changes `agent_keys_version`, which is checked every five seconds.
     pub async fn agent_generation(&self, id: &str) -> Result<Option<(i64, bool)>, String> {
         let now = tripvex_common::now();
+        let check = {
+            let mut g = self.keys_version.lock().unwrap_or_else(|p| p.into_inner());
+            let due = now.saturating_sub(g.1) >= 5;
+            if due {
+                g.1 = now;
+            }
+            due
+        };
+        if check {
+            let v = self.tx(crate::agentkeys::version).await?;
+            let mut g = self.keys_version.lock().unwrap_or_else(|p| p.into_inner());
+            if g.0 != v {
+                g.0 = v;
+                self.keys_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.key_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
+            }
+        }
         if let Some((g, at)) = self
             .key_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(id)
         {
-            if now.saturating_sub(*at) < 30 {
+            // "Enrolled" is safe to keep (resets bump a version, below);
+            // "not enrolled" goes stale the moment the agent enrolls.
+            let ttl = if g.is_some() { 600 } else { 30 };
+            if now.saturating_sub(*at) < ttl {
                 return Ok(*g);
             }
         }
+        let epoch = self.keys_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let key = id.to_string();
         let g = self
             .tx(move |tx| crate::agentkeys::generation(tx, &key))
             .await?;
+        self.cache_generation(id, g, now, epoch);
+        Ok(g)
+    }
+
+    /// Cache what was read at `epoch`, unless a reset happened meanwhile: the
+    /// old generation would then be believed until it expires.
+    fn cache_generation(&self, id: &str, g: Option<(i64, bool)>, now: u64, epoch: u64) {
         let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if self.keys_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+            return;
+        }
         if cache.len() > 500_000 {
             cache.clear();
         }
         cache.insert(id.to_string(), (g, now));
-        Ok(g)
     }
 
     /// Re-read which agents have commands waiting.
@@ -256,11 +319,49 @@ impl AppState {
         }
     }
 
+    /// Counted per sender as well as per agent: junk sent in an agent's name
+    /// from elsewhere must not use up the agent's own re-checks.
+    fn may_recheck(&self, ip: IpAddr, id: &str, now: u64) -> bool {
+        let mut g = self.rechecked.lock().unwrap_or_else(|p| p.into_inner());
+        if g.len() > 100_000 {
+            g.retain(|_, (t, _)| now.saturating_sub(*t) < RECHECK_WINDOW_SECS);
+        }
+        let e = g.entry((ip, id.to_string())).or_insert((now, 0));
+        if now.saturating_sub(e.0) >= RECHECK_WINDOW_SECS {
+            *e = (now, 0);
+        }
+        e.1 += 1;
+        e.1 <= RECHECKS_PER_WINDOW
+    }
+
     pub fn forget_agent_key(&self, id: &str) {
+        let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
+        self.keys_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        cache.remove(id);
+    }
+
+    /// Read this agent's key generation afresh next time. Anyone can cause
+    /// this, so (unlike a reset) it does not concern other agents' entries.
+    fn drop_cached_key(&self, id: &str) {
         self.key_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(id);
+    }
+
+    /// Should this refused enrollment be audited? Once per agent and ten
+    /// minutes: an agent that keeps asking must not fill the log.
+    fn audit_denied(&self, id: &str, now: u64) -> bool {
+        let mut g = self.denied_enroll.lock().unwrap_or_else(|p| p.into_inner());
+        if g.len() > 100_000 {
+            g.retain(|_, t| now.saturating_sub(*t) < 600);
+        }
+        let due = g.get(id).is_none_or(|t| now.saturating_sub(*t) >= 600);
+        if due {
+            g.insert(id.to_string(), now);
+        }
+        due
     }
 
     /// Advisory AI review of an incident, in the background. One server
@@ -275,7 +376,24 @@ impl AppState {
         {
             return;
         }
+        if !self.may_review(&env.agent.id, tripvex_common::now() / 3600) {
+            crate::warn!(
+                "AI review of {} skipped: too many from {} this hour",
+                env.incident_id,
+                env.agent.id
+            );
+            return;
+        }
         self.review_incident(env.incident_id.clone());
+    }
+
+    /// One agent must not be able to run up the bill or starve the rest.
+    fn may_review(&self, agent: &str, hour: u64) -> bool {
+        let mut g = self.ai_per_agent.lock().unwrap_or_else(|p| p.into_inner());
+        g.retain(|_, (h, _)| *h == hour);
+        let e = g.entry(agent.to_string()).or_insert((hour, 0));
+        e.1 += 1;
+        e.1 <= AI_REVIEWS_PER_AGENT_HOUR
     }
 
     /// Run (or resume) the advisory review of one incident in the background.
@@ -285,6 +403,9 @@ impl AppState {
         };
         let st = self.clone();
         tokio::spawn(async move {
+            let Ok(_slot) = st.ai_slots.clone().acquire_owned().await else {
+                return;
+            };
             let now = tripvex_common::now();
             let iid = id.clone();
             let events = match st
@@ -396,10 +517,16 @@ impl FromRequestParts<Arc<AppState>> for Caller {
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0.ip())
             .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        let xff = parts
+        // Some proxies add a second header line instead of extending the
+        // first: only all of them together can be trusted.
+        let xff: Vec<&str> = parts
             .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok());
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        let xff = (!xff.is_empty()).then(|| xff.join(","));
+        let xff = xff.as_deref();
         Ok(Caller(auth::client_ip(
             peer,
             xff,
@@ -416,12 +543,9 @@ pub async fn authorize(
     perm: Perm,
 ) -> Result<Principal, ApiError> {
     let now = tripvex_common::now();
-    if state.admin_throttle.blocked(ip, now) {
-        return Err(fail(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many failed sign-ins from this address; try again in a minute",
-        ));
-    }
+    // A valid credential always gets in: otherwise anyone behind the same
+    // address could lock every responder out with twenty bad requests.
+    let blocked = state.admin_throttle.blocked(ip, now);
     let presented = bearer(headers).map(str::to_string);
     let admin = &state.cfg.server.admin_token;
     let found = match presented.as_deref() {
@@ -462,6 +586,12 @@ pub async fn authorize(
         }
         _ => None,
     };
+    if found.is_none() && blocked {
+        return Err(fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed sign-ins from this address; try again in a minute",
+        ));
+    }
     let Some(p) = found else {
         let n = state.admin_throttle.fail(ip, now);
         // Record the first few per minute; a flood is summarised by the 429s.
@@ -525,6 +655,9 @@ pub fn check_agent_auth(
     Ok(())
 }
 
+const RECHECK_WINDOW_SECS: u64 = 5;
+const RECHECKS_PER_WINDOW: u32 = 3;
+
 /// Who signed an agent request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentIdentity {
@@ -561,14 +694,7 @@ pub async fn agent_auth(
     if !valid_id(&id) {
         return Err(reject(state, ip, "invalid agent id header"));
     }
-    let Some((generation, _)) = state.agent_generation(&id).await.map_err(internal)? else {
-        return Err(reject(state, ip, "unknown agent key (enroll first)"));
-    };
-    let key = crate::agentkeys::derive(
-        &state.agent_secret().await.map_err(internal)?,
-        &id,
-        generation,
-    );
+    let secret = state.agent_secret().await.map_err(internal)?;
     let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let ts: u64 = get(sign::HDR_TIMESTAMP)
         .and_then(|v| v.trim().parse().ok())
@@ -581,8 +707,31 @@ pub async fn agent_auth(
         ));
     }
     let sig = get(sign::HDR_SIGNATURE).ok_or_else(|| reject(state, ip, "missing signature"))?;
-    if !sign::verify(&key, ts, body, sig.trim()) {
-        return Err(reject(state, ip, "bad signature for this agent's key"));
+    let matches = |g: Option<(i64, bool)>| {
+        g.is_some_and(|(generation, _)| {
+            let key = crate::agentkeys::derive(&secret, &id, generation);
+            sign::verify(&key, ts, body, sig.trim())
+        })
+    };
+    if !matches(state.agent_generation(&id).await.map_err(internal)?) {
+        // The cached answer may predate an enrollment or reset handled by
+        // another server: look once more before refusing.
+        // (A few times per sender and agent, so junk cannot load the database.)
+        if !state.may_recheck(ip, &id, now) {
+            return Err(reject(
+                state,
+                ip,
+                "unknown agent or bad signature for its key",
+            ));
+        }
+        state.drop_cached_key(&id);
+        if !matches(state.agent_generation(&id).await.map_err(internal)?) {
+            return Err(reject(
+                state,
+                ip,
+                "unknown agent or bad signature for its key",
+            ));
+        }
     }
     Ok(AgentIdentity::Key(id))
 }
@@ -646,7 +795,17 @@ async fn ingest_event(
     let out = state
         .tx(move |tx| pipeline::ingest(tx, &st.cfg, &stored, &raw, tripvex_common::now(), true))
         .await
-        .map_err(internal)?;
+        .map_err(|e| {
+            if e == db::FOREIGN_INCIDENT {
+                crate::warn!(
+                    "agent {} reported on an incident that is not its own",
+                    env.agent.id
+                );
+                fail(StatusCode::FORBIDDEN, &e)
+            } else {
+                internal(e)
+            }
+        })?;
     if out.fresh {
         crate::info!(
             "incident {} {} ({}/3) from {} severity {}{}{}: {}",
@@ -850,9 +1009,39 @@ async fn review(
     let rules: Vec<String> = events[0].findings.iter().map(|f| f.rule.clone()).collect();
     let doc = crate::ai::incident_document(&events, Some(&req.action));
     let r2 = r.clone();
-    let (out, ms) = tokio::task::spawn_blocking(move || r2.assess(&doc, true))
-        .await
-        .map_err(|e| internal(e.to_string()))?;
+    // The client's own timeout does not cover name resolution; this does.
+    let limit = Duration::from_secs(r.cfg.gate_timeout_secs);
+    let Ok(_slot) = state.gate_slots.clone().try_acquire_owned() else {
+        let out = crate::ai::Outcome::Skipped("too many double-checks at once".into());
+        let (proceed, reason) = r.decide(&out, &rules);
+        state
+            .audit(
+                Entry::system("ai.gate", &req.incident_id)
+                    .outcome(if proceed { "proceed" } else { "held" })
+                    .details(
+                        json!({ "agent": req.agent.id, "status": out.status(), "reason": reason }),
+                    ),
+            )
+            .await;
+        return Ok(Json(tripvex_common::ReviewDecision {
+            proceed,
+            reason,
+            status: out.status().into(),
+            ..Default::default()
+        })
+        .into_response());
+    };
+    let call = tokio::task::spawn_blocking(move || r2.assess(&doc, true));
+    let (out, ms) = match tokio::time::timeout(limit, call).await {
+        Ok(v) => v.map_err(|e| internal(e.to_string()))?,
+        Err(_) => {
+            r.trip();
+            (
+                crate::ai::Outcome::Unavailable(format!("no answer within {}s", limit.as_secs())),
+                limit.as_millis() as u64,
+            )
+        }
+    };
     let (proceed, reason) = r.decide(&out, &rules);
     let decision = tripvex_common::ReviewDecision {
         proceed,
@@ -936,18 +1125,26 @@ async fn enroll(
     }
     let secret = state.agent_secret().await.map_err(internal)?;
     let key = state.audit_key.clone();
-    let (aid, ipstr, host) = (id.clone(), ip.to_string(), req.agent.hostname.clone());
+    let (aid, ipstr, host) = (
+        id.clone(),
+        ip.to_string(),
+        crate::util::trunc(&req.agent.hostname, 255),
+    );
+    let proof = req.proof.clone();
+    let (aid2, host2) = (aid.clone(), host.clone());
     let outcome = state
         .tx(move |tx| {
             let now = tripvex_common::now();
-            let r = crate::agentkeys::enroll(tx, &aid, &ipstr, now)?;
+            let r = crate::agentkeys::enroll(tx, &aid, &ipstr, &proof, now)?;
             let issued = matches!(r, crate::agentkeys::Enrollment::Issued(_));
+            if !issued {
+                return Ok(r);
+            }
             audit::append(
                 tx,
                 key.as_deref(),
                 &Entry::new(&format!("agent:{}", aid), "agent", "agent.enroll", &aid)
                     .ip(&ipstr)
-                    .outcome(if issued { "ok" } else { "denied" })
                     .details(json!({ "hostname": host })),
                 now,
             )?;
@@ -955,6 +1152,17 @@ async fn enroll(
         })
         .await
         .map_err(internal)?;
+    let denied = matches!(outcome, crate::agentkeys::Enrollment::Taken);
+    if denied && state.audit_denied(&aid2, tripvex_common::now()) {
+        state
+            .audit(
+                Entry::new(&format!("agent:{}", aid2), "agent", "agent.enroll", &aid2)
+                    .ip(&ip.to_string())
+                    .outcome("denied")
+                    .details(json!({ "hostname": host2 })),
+            )
+            .await;
+    }
     state.forget_agent_key(&id);
     match outcome {
         crate::agentkeys::Enrollment::Issued(generation) => {
@@ -997,12 +1205,6 @@ async fn canary_aws(
         return Err(fail(StatusCode::NOT_FOUND, "not found"));
     }
     let now = tripvex_common::now();
-    if state.admin_throttle.blocked(ip, now) {
-        return Err(fail(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many failed attempts",
-        ));
-    }
     let presented = bearer(&headers)
         .or_else(|| {
             headers
@@ -1010,7 +1212,14 @@ async fn canary_aws(
                 .and_then(|v| v.to_str().ok())
         })
         .unwrap_or("");
+    // The right token always gets in, whatever others at that address do.
     if !ct_eq(presented, expected) {
+        if state.admin_throttle.blocked(ip, now) {
+            return Err(fail(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed attempts",
+            ));
+        }
         state.admin_throttle.fail(ip, now);
         return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
     }
@@ -1019,8 +1228,11 @@ async fn canary_aws(
     let hits = canary::aws_hits(&v, &state.cfg.canary);
     let mut raised = 0;
     for h in hits {
-        if canary::record(&state, h).await {
-            raised += 1;
+        match canary::record(&state, h).await {
+            Ok(true) => raised += 1,
+            Ok(false) => {}
+            // Not stored: make the sender retry.
+            Err(e) => return Err(internal(e)),
         }
     }
     Ok(Json(json!({ "ok": true, "hits": raised })).into_response())
@@ -1054,7 +1266,6 @@ async fn edge(
                         "http_path".to_string(),
                         crate::util::trunc(req.uri().path(), 300),
                     );
-                    detail.insert("http_host".to_string(), host.clone());
                     if let Some(ua) = req
                         .headers()
                         .get(header::USER_AGENT)
@@ -1069,7 +1280,11 @@ async fn edge(
                         detail,
                     };
                     let st = state.clone();
-                    tokio::spawn(async move { canary::record(&st, hit).await });
+                    tokio::spawn(async move {
+                        if let Err(e) = canary::record(&st, hit).await {
+                            crate::error!("decoy hit not recorded: {}", e);
+                        }
+                    });
                 }
             }
             return (StatusCode::NOT_FOUND, "Not Found").into_response();
@@ -1092,15 +1307,37 @@ async fn healthz() -> Json<Value> {
 
 /// Ready = the database answers. Load balancers should route on this.
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
-    let store = state.store.clone();
-    let r = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || store.ping()),
-    )
-    .await;
-    match r {
-        Ok(Ok(Ok(()))) => Json(json!({ "ok": true })).into_response(),
-        _ => (
+    // Open to anyone and not limited: the database is asked at most once a
+    // second, however many ask.
+    // The check runs to its end even if the client goes away, and holds the
+    // lock until then: a hung database gets one question, not one per client.
+    let check = {
+        let (ready, store) = (state.ready.clone(), state.store.clone());
+        async move {
+            let mut last = ready.lock_owned().await;
+            if let Some((at, ok)) = *last {
+                if at.elapsed() < Duration::from_secs(1) {
+                    return ok;
+                }
+            }
+            tokio::spawn(async move {
+                let ok = matches!(
+                    tokio::task::spawn_blocking(move || store.ping()).await,
+                    Ok(Ok(()))
+                );
+                *last = Some((std::time::Instant::now(), ok));
+                ok
+            })
+            .await
+            .unwrap_or(false)
+        }
+    };
+    let ok = tokio::time::timeout(Duration::from_secs(5), check)
+        .await
+        .unwrap_or(false);
+    match ok {
+        true => Json(json!({ "ok": true })).into_response(),
+        false => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "ok": false, "error": "database unavailable" })),
         )
@@ -1131,6 +1368,7 @@ pub fn render_metrics(snap: &db::MetricsSnapshot, fa: Option<&Value>) -> String 
     let mut findings = String::new();
     let mut notifications = String::new();
     let mut grouped = String::new();
+    let mut directory = String::new();
     let mut events = 0;
     for (key, value) in &snap.counters {
         let k: Vec<&str> = key.iter().map(String::as_str).collect();
@@ -1150,6 +1388,13 @@ pub fn render_metrics(snap: &db::MetricsSnapshot, fa: Option<&Value>) -> String 
             ["notifications", name, status] => notifications.push_str(&format!(
                 "tripvex_notifications_total{{notifier=\"{}\",status=\"{}\"}} {}\n",
                 label(name),
+                label(status),
+                value
+            )),
+            ["directory", name, action, status] => directory.push_str(&format!(
+                "tripvex_directory_actions_total{{directory=\"{}\",action=\"{}\",status=\"{}\"}} {}\n",
+                label(name),
+                label(action),
                 label(status),
                 value
             )),
@@ -1178,6 +1423,8 @@ pub fn render_metrics(snap: &db::MetricsSnapshot, fa: Option<&Value>) -> String 
     out.push_str(&format!("tripvex_events_received_total {}\n", events));
     out.push_str("# HELP tripvex_outbox_pending Notifications queued and not yet delivered.\n# TYPE tripvex_outbox_pending gauge\n");
     out.push_str(&format!("tripvex_outbox_pending {}\n", snap.outbox_pending));
+    out.push_str("# HELP tripvex_directory_actions_total Directory lockouts and restores, by directory, action and result.\n# TYPE tripvex_directory_actions_total counter\n");
+    out.push_str(&directory);
     out.push_str("# HELP tripvex_directory_actions_pending Directory lockouts or restores waiting to run.\n# TYPE tripvex_directory_actions_pending gauge\n");
     out.push_str(&format!(
         "tripvex_directory_actions_pending {}\n",
@@ -1186,7 +1433,7 @@ pub fn render_metrics(snap: &db::MetricsSnapshot, fa: Option<&Value>) -> String 
     out.push_str(
         "# HELP tripvex_agents Number of known agents, by status.\n# TYPE tripvex_agents gauge\n",
     );
-    for status in ["online", "offline", "contained", "stopped"] {
+    for status in ["online", "offline", "contained", "stopped", "blocked"] {
         let n = snap
             .agents_by_status
             .iter()
@@ -1239,30 +1486,67 @@ async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiR
     }
     let limit = state.cfg.server.metrics_agent_series_limit;
     let now = tripvex_common::now();
-    let (snap, fa) = state
-        .tx(move |tx| Ok((db::metrics(tx, limit)?, crate::stats::report(tx, now, 30)?)))
-        .await
-        .map_err(internal)?;
+    // Rendered at most every few seconds: the page is expensive, and open
+    // unless `metrics_token` is set.
+    let cached = state
+        .metrics_page
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .filter(|(at, _)| now.saturating_sub(*at) < METRICS_CACHE_SECS)
+        .map(|(_, t)| t.clone());
+    let text = match cached {
+        Some(t) => t,
+        None => {
+            let (snap, fa) = state
+                .tx(move |tx| Ok((db::metrics(tx, limit)?, crate::stats::report(tx, now, 30)?)))
+                .await
+                .map_err(internal)?;
+            let t = render_metrics(&snap, Some(&fa));
+            *state.metrics_page.lock().unwrap_or_else(|p| p.into_inner()) = Some((now, t.clone()));
+            t
+        }
+    };
     Ok((
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        render_metrics(&snap, Some(&fa)),
+        text,
     )
         .into_response())
+}
+
+const METRICS_CACHE_SECS: u64 = if cfg!(test) { 2 } else { 5 };
+
+/// How long a request waits for a free slot before it is turned away.
+const SLOT_WAIT: Duration = Duration::from_secs(5);
+
+/// At most `max_concurrent_requests` at once; the rest wait a little and are
+/// then told to come back, instead of queueing without end.
+async fn limit_concurrency(
+    State(slots): State<Arc<tokio::sync::Semaphore>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    match tokio::time::timeout(SLOT_WAIT, slots.acquire_owned()).await {
+        Ok(Ok(_slot)) => next.run(req).await,
+        _ => fail(StatusCode::SERVICE_UNAVAILABLE, "busy, try again").into_response(),
+    }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
     let timeout = Duration::from_secs(state.cfg.server.request_timeout_secs);
     let max = state.cfg.server.max_concurrent_requests;
-    Router::new()
+    let slots = Arc::new(tokio::sync::Semaphore::new(max));
+    let limited = Router::new()
         .route(API_EVENTS, post(ingest_event))
         .route(API_HEARTBEAT, post(ingest_heartbeat))
         .route(API_DECOYS, post(register_decoys))
         .route(tripvex_common::API_ENROLL, post(enroll))
         .route(tripvex_common::API_REVIEW, post(review))
         .route(tripvex_common::API_COMMAND_RESULT, post(command_result))
+        .route("/api/v1/agents/{id}/block", post(admin::block_agent))
         .route(
             "/api/v1/agents/{id}/reset-key",
             post(admin::reset_agent_key),
@@ -1293,16 +1577,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/keys/{id}", delete(admin::keys_revoke))
         .route("/metrics", get(metrics))
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
         .route("/", get(dashboard))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(middleware::from_fn_with_state(slots, limit_concurrency));
+    Router::new()
+        // Never behind the limit: a flood of requests must not make the
+        // server look dead to its load balancer or service manager.
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .merge(limited)
         .layer(middleware::from_fn_with_state(state.clone(), edge))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             timeout,
         ))
-        .layer(tower::limit::GlobalConcurrencyLimitLayer::new(max))
         .with_state(state)
 }
 

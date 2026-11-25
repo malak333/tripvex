@@ -497,13 +497,14 @@ async fn heartbeats_are_coalesced() {
         alert_only_until: 0,
         stopping: false,
     };
+    let at = tripvex_common::now() - 10;
     for i in 0..5 {
         hb.uptime_secs = i;
         state
             .heartbeats
             .lock()
             .unwrap()
-            .insert(hb.agent.id.clone(), (hb.clone(), 1000 + i));
+            .insert(hb.agent.id.clone(), (hb.clone(), at + i));
     }
     assert_eq!(
         state.heartbeats.lock().unwrap().len(),
@@ -523,7 +524,7 @@ async fn heartbeats_are_coalesced() {
         })
         .await
         .unwrap();
-    assert_eq!(rows[0]["last_seen"], 1004);
+    assert_eq!(rows[0]["last_seen"], at + 4);
     assert_eq!(rows[0]["response"], "isolate");
 }
 
@@ -1566,4 +1567,684 @@ async fn a_compromised_local_account_is_locked_on_every_host() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(unlocked);
+}
+
+/// Behind a load balancer, one server may have cached "not enrolled" just
+/// before another one enrolled the agent. The agent's first call must still
+/// be accepted, or it would treat its brand-new key as dead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enrollment_on_another_server_is_seen_at_once() {
+    let (base, state) = spawn_server("").await;
+    assert_eq!(state.agent_generation("web-77").await.unwrap(), None);
+    // "The other server" enrolls it straight in the database.
+    state
+        .tx(|tx| crate::agentkeys::enroll(tx, "web-77", "10.0.0.1", "", 1).map(|_| ()))
+        .await
+        .unwrap();
+    let key = crate::agentkeys::derive(&state.agent_secret().await.unwrap(), "web-77", 1);
+    let r = post_as_agent(
+        &base,
+        API_HEARTBEAT,
+        "web-77",
+        &key,
+        heartbeat_for("web-77", false),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // A reset elsewhere: the new key works here at once.
+    state
+        .tx(|tx| crate::agentkeys::reset(tx, "web-77", 2).map(|_| ()))
+        .await
+        .unwrap();
+    let new = crate::agentkeys::derive(&state.agent_secret().await.unwrap(), "web-77", 2);
+    let r = post_as_agent(
+        &base,
+        API_HEARTBEAT,
+        "web-77",
+        &new,
+        heartbeat_for("web-77", false),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn junk_from_elsewhere_does_not_use_up_an_agents_rechecks() {
+    let (_base, state) = spawn_server("").await;
+    let (bad, good): (IpAddr, IpAddr) =
+        ("203.0.113.1".parse().unwrap(), "10.0.0.1".parse().unwrap());
+    let tries = (0..50)
+        .filter(|_| state.may_recheck(bad, "web-1", 100))
+        .count();
+    assert_eq!(tries, RECHECKS_PER_WINDOW as usize);
+    assert!(state.may_recheck(good, "web-1", 100));
+    assert!(state.may_recheck(bad, "web-1", 100 + RECHECK_WINDOW_SECS));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_agent_stays_out() {
+    let (base, _state) = spawn_server("").await;
+    let k: tripvex_common::AgentKey =
+        serde_json::from_str(&enroll_agent(&base, "web-66").await.body).unwrap();
+    let hb = || heartbeat_for("web-66", false);
+    assert_eq!(
+        post_as_agent(&base, API_HEARTBEAT, "web-66", &k.key, hb())
+            .await
+            .status,
+        200
+    );
+    let r = admin_send(
+        "POST",
+        &base,
+        "/api/v1/agents/web-66/block",
+        ADMIN_TOKEN,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        post_as_agent(&base, API_HEARTBEAT, "web-66", &k.key, hb())
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        post_signed(&base, API_HEARTBEAT, AGENT_TOKEN, hb())
+            .await
+            .status,
+        401
+    );
+    assert_eq!(enroll_agent(&base, "web-66").await.status, 409);
+
+    // A heartbeat accepted just before does not bring it back to "online"...
+    let status = || {
+        _state.tx(|tx| {
+            Ok(tx
+                .one("SELECT status FROM agents WHERE id = 'web-66'", crate::p![])?
+                .map(|r| r.text(0)))
+        })
+    };
+    assert_eq!(status().await.unwrap().as_deref(), Some("blocked"));
+    let late: Heartbeat = serde_json::from_slice(&hb()).unwrap();
+    _state
+        .tx(move |tx| db::heartbeats(tx, &[(late.clone(), tripvex_common::now())]))
+        .await
+        .unwrap();
+    assert_eq!(status().await.unwrap().as_deref(), Some("blocked"));
+    // ...only a reset does, and then it can enroll again.
+    let r = admin_send(
+        "POST",
+        &base,
+        "/api/v1/agents/web-66/reset-key",
+        ADMIN_TOKEN,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(status().await.unwrap().as_deref(), Some("offline"));
+    assert_eq!(enroll_agent(&base, "web-66").await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_needs_per_agent_keys() {
+    let (base, _state) = spawn_server("agent_auth = \"shared\"\n").await;
+    let r = admin_send(
+        "POST",
+        &base,
+        "/api/v1/agents/web-66/block",
+        ADMIN_TOKEN,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+}
+
+/// A key reset by another server stops working here within seconds, without
+/// waiting for the cache to expire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_reset_elsewhere_stops_working_here() {
+    let (base, state) = spawn_server("").await;
+    let k: tripvex_common::AgentKey =
+        serde_json::from_str(&enroll_agent(&base, "web-55").await.body).unwrap();
+    let hb = || heartbeat_for("web-55", false);
+    let r = post_as_agent(&base, API_HEARTBEAT, "web-55", &k.key, hb()).await;
+    assert_eq!(r.status, 200);
+    state
+        .tx(|tx| crate::agentkeys::reset(tx, "web-55", 2).map(|_| ()))
+        .await
+        .unwrap();
+    state.keys_version.lock().unwrap().1 = 0; // the five seconds are over
+    let r = post_as_agent(&base, API_HEARTBEAT, "web-55", &k.key, hb()).await;
+    assert_eq!(r.status, 401);
+}
+
+/// A client can send a header line of its own; the proxy adds another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forged_forwarded_for_line_is_not_believed() {
+    let (base, state) = spawn_server("trusted_proxies = [\"127.0.0.0/8\"]\n").await;
+    let headers = vec![
+        ("X-Forwarded-For".to_string(), "198.51.100.1".to_string()),
+        ("X-Forwarded-For".to_string(), "203.0.113.9".to_string()),
+        ("Authorization".to_string(), "Bearer wrong".to_string()),
+    ];
+    let r = call("GET", format!("{}/api/v1/incidents", base), headers, vec![]).await;
+    assert_eq!(r.status, 401);
+    let ip = state
+        .tx(|tx| {
+            Ok(tx
+                .one(
+                    "SELECT source_ip FROM audit_log ORDER BY seq DESC LIMIT 1",
+                    crate::p![],
+                )?
+                .map(|r| r.text(0)))
+        })
+        .await
+        .unwrap();
+    assert_eq!(ip.as_deref(), Some("203.0.113.9"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_agent_cannot_use_up_the_ai_reviews() {
+    let (_base, state) = spawn_server("").await;
+    let n = (0..50).filter(|_| state.may_review("web-1", 7)).count();
+    assert_eq!(n, AI_REVIEWS_PER_AGENT_HOUR as usize);
+    assert!(state.may_review("web-2", 7), "others are not affected");
+    assert!(state.may_review("web-1", 8), "the next hour starts afresh");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reviews_beyond_the_limit_are_not_started() {
+    let (claude, calls) =
+        crate::directory::tests_support::mock(|_, _, _| (200, claude_answer("benign", 0.9, false)))
+            .await;
+    let extra = format!(
+        "[ai]\nenabled = true\napi_key = \"sk-test\"\nbase_url = \"{}\"\nmin_severity = \"high\"\n",
+        claude
+    );
+    let (_base, state) = spawn_server(&extra).await;
+    let env = sample(Phase::Evidence);
+    let hour = tripvex_common::now() / 3600;
+    while state.may_review(&env.agent.id, hour) {}
+    let raw = serde_json::to_string(&env).unwrap();
+    let (st, e) = (state.clone(), env.clone());
+    state
+        .tx(move |tx| crate::pipeline::ingest(tx, &st.cfg, &e, &raw, 1000, true).map(|_| ()))
+        .await
+        .unwrap();
+    state.review_in_background(&env);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(calls.lock().unwrap().is_empty());
+    // Another agent's is.
+    state.ai_per_agent.lock().unwrap().clear();
+    state.review_in_background(&env);
+    for _ in 0..100 {
+        if !calls.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+/// A key generation read before a reset must not be cached after it: the
+/// old key would be good for ten more minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_that_straddles_a_reset_is_not_cached() {
+    let (_base, state) = spawn_server("").await;
+    let cached = |id: &str| state.key_cache.lock().unwrap().contains_key(id);
+    let epoch = state.keys_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    state.cache_generation("web-1", Some((1, false)), 100, epoch);
+    assert!(cached("web-1"));
+    state.forget_agent_key("web-1"); // the reset, meanwhile
+    state.cache_generation("web-1", Some((1, false)), 100, epoch);
+    assert!(!cached("web-1"));
+    // Also when another server reset it.
+    let epoch = state.keys_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    state
+        .tx(|tx| {
+            crate::agentkeys::enroll(tx, "web-1", "", "", 1)?;
+            crate::agentkeys::reset(tx, "web-1", 2)
+        })
+        .await
+        .unwrap();
+    state.keys_version.lock().unwrap().1 = 0;
+    state.agent_generation("other").await.unwrap();
+    state.cache_generation("web-1", Some((1, false)), 100, epoch);
+    assert!(!cached("web-1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_enrollments_do_not_flood_the_audit_log() {
+    let (base, state) = spawn_server("").await;
+    assert_eq!(enroll_agent(&base, "web-44").await.status, 200);
+    for _ in 0..5 {
+        assert_eq!(enroll_agent(&base, "web-44").await.status, 409);
+    }
+    let n = state
+        .tx(|tx| {
+            Ok(tx
+                .one(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'agent.enroll' AND outcome = 'denied'",
+                    crate::p![],
+                )?
+                .map_or(0, |r| r.int(0)))
+        })
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    assert!(state.audit_denied("web-44", tripvex_common::now() + 600));
+}
+
+/// CloudTrail events with the right token get in, whatever others at the
+/// same address (a NAT) got wrong.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_valid_cloudtrail_token_is_never_throttled() {
+    let (base, _state) = spawn_server(
+        "[canary]\naws_ingest_token = \"aws-ingest-0123456789abcdef-0123\"\n[[canary.aws_key]]\naccess_key_id = \"AKIAABCDEFGHIJKLMNOP\"\nsecret_access_key = \"ssssssssssssssssssssssssssssssssssssssss\"\n",
+    )
+    .await;
+    let send = |token: &'static str| {
+        call(
+            "POST",
+            format!("{}/api/v1/canary/aws", base),
+            vec![("Authorization".into(), format!("Bearer {}", token))],
+            b"{}".to_vec(),
+        )
+    };
+    for _ in 0..25 {
+        send("wrong").await;
+    }
+    assert_eq!(send("wrong").await.status, 429);
+    assert_eq!(send("aws-ingest-0123456789abcdef-0123").await.status, 200);
+}
+
+/// With every slot taken, health checks still answer and the rest is turned
+/// away instead of queueing without end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_checks_answer_under_load() {
+    let (base, _state) = spawn_server("max_concurrent_requests = 1\n").await;
+    // A client that never finishes its request body holds the only slot.
+    let addr = base.trim_start_matches("http://").to_string();
+    let mut hog = std::net::TcpStream::connect(&addr).unwrap();
+    hog.write_all(
+        b"POST /api/v1/events HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\npartial",
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t = std::time::Instant::now();
+    for p in ["/healthz", "/readyz"] {
+        let r = call("GET", format!("{}{}", base, p), vec![], vec![]).await;
+        assert_eq!(r.status, 200, "{}", p);
+    }
+    assert!(t.elapsed() < Duration::from_secs(2));
+    let r = tokio::task::spawn_blocking({
+        let url = format!("{}/api/v1/whoami", base);
+        move || {
+            HttpClient::new(None, Duration::from_secs(15))
+                .unwrap()
+                .request("GET", &url, &[], b"")
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(r.status, 503, "{}", r.body);
+    drop(hog);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_metrics_page_is_rendered_once_in_a_while() {
+    let (base, state) = spawn_server("").await;
+    let get = || call("GET", format!("{}/metrics", base), vec![], vec![]);
+    assert!(get().await.body.contains("tripvex_build_info"));
+    let soon = tripvex_common::now() + 1;
+    *state.metrics_page.lock().unwrap() = Some((soon, "cached".into()));
+    assert_eq!(get().await.body, "cached");
+    *state.metrics_page.lock().unwrap() = Some((soon - 60, "old".into()));
+    assert!(get().await.body.contains("tripvex_build_info"));
+}
+
+/// During a rolling config change one server may not know a directory yet:
+/// the lockout waits for one that does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_unknown_here_is_left_for_another_server() {
+    let (_base, state) = spawn_server("").await;
+    state
+        .tx(|tx| {
+            tx.exec(
+                "INSERT INTO directory_actions(incident_id, directory, account, login, action, status, next_ms, actor, created_ts, updated_ts)
+                 VALUES('inc-1', 'elsewhere', 'a', 'a', 'disable', 'pending', 0, 'system', 1, 1)",
+                crate::p![],
+            )
+        })
+        .await
+        .unwrap();
+    let mut row = (String::new(), 0);
+    for _ in 0..200 {
+        row = state
+            .tx(|tx| {
+                let r = tx
+                    .one(
+                        "SELECT status, attempts FROM directory_actions",
+                        crate::p![],
+                    )?
+                    .unwrap();
+                Ok((r.text(0), r.int(1)))
+            })
+            .await
+            .unwrap();
+        if row.1 > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(row.1 > 0, "never tried");
+    let status = state
+        .tx(|tx| {
+            Ok(tx
+                .one("SELECT status FROM directory_actions", crate::p![])?
+                .unwrap()
+                .text(0))
+        })
+        .await
+        .unwrap();
+    assert_eq!(status, "pending");
+}
+
+/// A network split takes many agents at once: all of them are reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_silent_agent_is_reported() {
+    let (_base, state) = spawn_server("").await;
+    state
+        .tx(|tx| {
+            for i in 0..230 {
+                let a = tripvex_common::AgentInfo {
+                    id: format!("h-{}", i),
+                    ..Default::default()
+                };
+                db::upsert_agent(tx, &a, 1000, "online", None)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(worker::deadman_pass(&state, 5000).await.unwrap(), 230);
+    assert_eq!(worker::deadman_pass(&state, 5001).await.unwrap(), 0);
+}
+
+/// Junk signed for random ids must not stop other agents' keys from being
+/// cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn junk_does_not_disturb_the_key_cache() {
+    let (base, state) = spawn_server("").await;
+    let epoch = || state.keys_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    let before = epoch();
+    for i in 0..5 {
+        let id = format!("junk-{}", i);
+        let r = post_as_agent(&base, API_HEARTBEAT, &id, "k", heartbeat_for(&id, false)).await;
+        assert_eq!(r.status, 401);
+    }
+    // (Version checks may move it once; junk must not.)
+    assert!(epoch() <= before + 1, "{} -> {}", before, epoch());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_asks_the_database_once_a_second() {
+    let (base, state) = spawn_server("").await;
+    let get = || call("GET", format!("{}/readyz", base), vec![], vec![]);
+    assert_eq!(get().await.status, 200);
+    *state.ready.lock().await = Some((std::time::Instant::now(), false));
+    assert_eq!(get().await.status, 503, "answered from the last check");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(get().await.status, 200);
+}
+
+/// An account that does not exist in a directory is nobody's emergency.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_account_does_not_page() {
+    let (okta, calls) = crate::directory::tests_support::mock(|_, _, _| (404, "{}".into())).await;
+    let (base, state) = spawn_server(&format!(
+        "[[directory]]\ntype = \"okta\"\nurl = \"{}\"\napi_token = \"t\"\n",
+        okta
+    ))
+    .await;
+    let mut act = sample(Phase::Action);
+    act.action = Some(Action {
+        response: ResponseKind::Isolate,
+        accounts: vec!["ghost".into()],
+        ..Action::default()
+    });
+    let body = serde_json::to_vec(&act).unwrap();
+    let r = post_signed(&base, API_EVENTS, AGENT_TOKEN, body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    for _ in 0..200 {
+        if !calls.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let n = state
+        .tx(|tx| {
+            Ok(tx
+                .one("SELECT COUNT(*) FROM incidents", crate::p![])?
+                .unwrap()
+                .int(0))
+        })
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "only the incident itself");
+}
+
+/// Tripvex locked the account and was still ending its sessions when the
+/// settings changed: the lock must stay restorable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_outlives_a_settings_change_restorably() {
+    let (_base, state) = spawn_server(
+        "[[directory]]\ntype = \"okta\"\nname = \"okta\"\nurl = \"http://127.0.0.1:1\"\napi_token = \"t\"\nprotect = [\"alice\"]\n",
+    )
+    .await;
+    state
+        .tx(|tx| {
+            for (dir, attempts) in [
+                ("okta", 1),
+                ("gone", crate::directory::MAX_ATTEMPTS as i64 - 1),
+            ] {
+                tx.exec(
+                    "INSERT INTO directory_actions(incident_id, directory, account, login, action, status, next_ms, actor, created_ts, updated_ts, attempts, prior)
+                     VALUES('inc-1', $1, 'alice', 'alice', 'disable', 'pending', 0, 'system', 1, 1, $2, 'ours')",
+                    crate::p![dir, attempts],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    for _ in 0..200 {
+        got = state
+            .tx(|tx| {
+                Ok(tx
+                    .query(
+                        "SELECT status FROM directory_actions ORDER BY directory",
+                        crate::p![],
+                    )?
+                    .iter()
+                    .map(|r| r.text(0))
+                    .collect::<Vec<_>>())
+            })
+            .await
+            .unwrap();
+        if got.iter().all(|s| s != "pending") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(got, ["done", "done"]);
+    // And someone is told that the sessions were left open.
+    let audited = state
+        .tx(|tx| {
+            Ok(tx
+                .one(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'directory.disable' AND outcome = 'failed'",
+                    crate::p![],
+                )?
+                .map_or(0, |r| r.int(0)))
+        })
+        .await
+        .unwrap();
+    assert_eq!(audited, 2);
+}
+
+/// An answer that came after another attempt had begun no longer counts: no
+/// alarm and no audit entry about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_answer_is_not_announced() {
+    let cfg = Config::parse(&format!("{}{}", base(), db_line())).unwrap();
+    let state = AppState::build(cfg, 10, 20).unwrap();
+    let id = state
+        .tx(|tx| {
+            tx.exec(
+                "INSERT INTO directory_actions(incident_id, directory, account, login, action, status, next_ms, actor, created_ts, updated_ts, attempts)
+                 VALUES('inc-1', 'okta', 'a', 'a', 'disable', 'pending', 0, 'system', 1, 1, 2)",
+                crate::p![],
+            )?;
+            Ok(tx.one("SELECT id FROM directory_actions", crate::p![])?.unwrap().int(0))
+        })
+        .await
+        .unwrap();
+    let entries = || {
+        state.tx(|tx| {
+            Ok(tx
+                .one(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'directory.disable'",
+                    crate::p![],
+                )?
+                .unwrap()
+                .int(0))
+        })
+    };
+    for (attempts, want) in [(1, 0), (2, 1)] {
+        let job = crate::directory::Job {
+            id,
+            incident_id: "inc-1".into(),
+            directory: "okta".into(),
+            login: "a".into(),
+            action: "disable".into(),
+            attempts,
+            prior: crate::directory::Prior::Untouched,
+        };
+        let s = crate::directory::given_up(&job, "failed", "x");
+        worker::record_directory_job(&state, &job, s, 0, false).await;
+        assert_eq!(entries().await.unwrap(), want);
+    }
+}
+
+/// A lockout that failed for good is paged, not only recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_lockout_pages() {
+    let (okta, _c) = crate::directory::tests_support::mock(|_, _, _| (403, "{}".into())).await;
+    let (hook_url, got) = spawn_receiver().await;
+    let (base, _state) = spawn_server(&format!(
+        "{}[[directory]]\ntype = \"okta\"\nurl = \"{}\"\napi_token = \"t\"\n",
+        hook(&hook_url),
+        okta
+    ))
+    .await;
+    let k: tripvex_common::AgentKey =
+        serde_json::from_str(&enroll_agent(&base, "web-01").await.body).unwrap();
+    let mut act = sample(Phase::Action);
+    act.agent.id = "web-01".into();
+    act.action = Some(Action {
+        response: ResponseKind::Isolate,
+        accounts: vec!["ghost".into()],
+        ..Action::default()
+    });
+    let r = post_as_agent(
+        &base,
+        API_EVENTS,
+        "web-01",
+        &k.key,
+        serde_json::to_vec(&act).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    wait_for(&got, 2).await;
+    let all = format!("{:?}", got.lock().unwrap());
+    assert!(all.contains("Account lockout failed: ghost"), "{}", all);
+}
+
+/// NUL in text: PostgreSQL cannot store it, and an attacker controls what is
+/// in a command line. The alert must get through regardless.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nul_byte_does_not_stop_an_alert() {
+    let (base, _state) = spawn_server("").await;
+    let mut e = sample(Phase::Detected);
+    e.summary = "reverse\0shell".into();
+    e.findings[0].title = "a\0b".into();
+    e.findings[0]
+        .evidence
+        .insert("cmdline".into(), "x\0y".into());
+    e.agent.hostname = "web\0".into();
+    let r = post_signed(
+        &base,
+        API_EVENTS,
+        AGENT_TOKEN,
+        serde_json::to_vec(&e).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_cannot_write_to_another_agents_incident() {
+    let (base, _state) = spawn_server("").await;
+    let mut keys = HashMap::new();
+    for id in ["web-01", "web-02"] {
+        let k: tripvex_common::AgentKey =
+            serde_json::from_str(&enroll_agent(&base, id).await.body).unwrap();
+        keys.insert(id, k.key);
+    }
+    let send = |id: &'static str, phase| {
+        let mut e = sample(phase);
+        e.agent.id = id.into();
+        serde_json::to_vec(&e).unwrap()
+    };
+    let r = post_as_agent(
+        &base,
+        API_EVENTS,
+        "web-01",
+        &keys["web-01"],
+        send("web-01", Phase::Detected),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = post_as_agent(
+        &base,
+        API_EVENTS,
+        "web-02",
+        &keys["web-02"],
+        send("web-02", Phase::Evidence),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_sign_ins_never_lock_out_a_valid_key() {
+    let (base, _state) = spawn_server("").await;
+    for _ in 0..30 {
+        admin_get(&base, "/api/v1/incidents", "wrong").await;
+    }
+    assert_eq!(
+        admin_get(&base, "/api/v1/incidents", "wrong").await.status,
+        429
+    );
+    assert_eq!(
+        admin_get(&base, "/api/v1/incidents", ADMIN_TOKEN)
+            .await
+            .status,
+        200
+    );
 }

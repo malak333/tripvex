@@ -24,7 +24,7 @@ COPY --from=build /out/ /
 FROM scratch AS server
 LABEL org.opencontainers.image.title="tripvex-server" \
       org.opencontainers.image.description="Tripvex breach alert server" \
-      org.opencontainers.image.source="https://github.com/malak333/excubitor"
+      org.opencontainers.image.source="https://github.com/malak333/tripvex"
 COPY --from=build /out/tripvex-server /usr/bin/tripvex-server
 COPY --from=build --chown=65532:65532 /state /var/lib/tripvex-server
 USER 65532:65532

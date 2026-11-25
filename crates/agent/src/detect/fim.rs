@@ -69,7 +69,28 @@ pub fn default_watches() -> Vec<Watch> {
             w(
                 "/home/*/.ssh/authorized_keys",
                 "fim.authorized_keys",
-                Critical,
+                High,
+                "user SSH authorized keys",
+            ),
+            w(
+                "/home/*/.ssh/authorized_keys2",
+                "fim.authorized_keys",
+                High,
+                "user SSH authorized keys",
+            ),
+            // (High: people edit their own keys. That pages, but is no reason
+            // to cut the host off; root's keys are.)
+            // Homes that are elsewhere (/var/lib/..., /srv/...).
+            w(
+                "~*/.ssh/authorized_keys",
+                "fim.authorized_keys",
+                High,
+                "user SSH authorized keys",
+            ),
+            w(
+                "~*/.ssh/authorized_keys2",
+                "fim.authorized_keys",
+                High,
                 "user SSH authorized keys",
             ),
             w("/etc/passwd", "fim.passwd", Medium, "account database"),
@@ -165,7 +186,7 @@ pub fn default_watches() -> Vec<Watch> {
             w(
                 "/Users/*/.ssh/authorized_keys",
                 "fim.authorized_keys",
-                Critical,
+                High,
                 "user SSH authorized keys",
             ),
             w(
@@ -293,8 +314,35 @@ fn command_watches() -> Vec<(&'static str, Vec<&'static str>, &'static str)> {
     }
 }
 
-/// Expand a single `*` path component.
+/// Home directories in passwd-format text that no other watch covers, of
+/// accounts that can log in.
+fn other_homes(passwd: &str) -> Vec<PathBuf> {
+    let mut out = BTreeSet::new();
+    for l in passwd.lines() {
+        let f: Vec<&str> = l.split(':').collect();
+        if f.len() < 7 || f[6].ends_with("/nologin") || f[6].ends_with("/false") {
+            continue;
+        }
+        let home = Path::new(f[5]);
+        if home.is_absolute()
+            && home != Path::new("/")
+            && home != Path::new("/root")
+            && home.parent() != Some(Path::new("/home"))
+        {
+            out.insert(home.to_path_buf());
+        }
+    }
+    out.into_iter().take(MAX_DIR_ENTRIES).collect()
+}
+
+/// Expand a single `*` path component; `~*` is every account's home that
+/// other watches do not cover.
 pub fn expand(pattern: &str) -> Vec<PathBuf> {
+    if let Some(rest) = pattern.strip_prefix("~*/") {
+        return crate::util::read_lossy("/etc/passwd")
+            .map(|t| other_homes(&t).into_iter().map(|h| h.join(rest)).collect())
+            .unwrap_or_default();
+    }
     let sep = if pattern.contains('\\') && !pattern.contains('/') {
         '\\'
     } else {
@@ -327,13 +375,46 @@ pub fn expand(pattern: &str) -> Vec<PathBuf> {
 }
 
 /// Content fingerprint of one file, or `absent`.
+/// The state of the path could not be determined this time.
+const UNKNOWN: &str = "unknown";
+
+/// Does this error mean the file really is not there?
+pub fn gone(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::NotADirectory
+}
+
+/// Open without ever blocking, and only if what was opened is a regular
+/// file (it may have been swapped since it was looked at).
+pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let f = o.open(path)?;
+    Ok(f.metadata()?.is_file().then_some(f))
+}
+
 pub fn fingerprint(path: &Path) -> String {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
-        Err(_) => return ABSENT.to_string(),
+        Err(e) if gone(&e) => return ABSENT.to_string(),
+        // A link loop put in a file's place is a change, not a hiccup.
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return "special".to_string(),
+        // A network home that is failing over, a permission problem: not
+        // knowing is not the same as the file having been deleted.
+        Err(_) => return UNKNOWN.to_string(),
     };
     if meta.is_dir() {
         return "dir".to_string();
+    }
+    // FIFOs, devices and sockets: never opened. Any user can put one where
+    // a watched file was, and opening it as root could block forever.
+    if !meta.is_file() {
+        return "special".to_string();
     }
     if meta.len() > MAX_HASH_BYTES {
         let mtime = meta
@@ -344,8 +425,9 @@ pub fn fingerprint(path: &Path) -> String {
             .unwrap_or(0);
         return format!("big:{}:{}", meta.len(), mtime);
     }
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
+    let mut f = match open_regular(path) {
+        Ok(Some(f)) => f.take(MAX_HASH_BYTES + 1),
+        Ok(None) => return "special".to_string(),
         Err(e) => return format!("unreadable:{:?}", e.kind()),
     };
     let mut h = Sha256::new();
@@ -523,24 +605,84 @@ impl Fim {
     }
 }
 
+/// Homes of uid-0 accounts in passwd-format text, wherever they are.
+fn root_homes(passwd: &str) -> Vec<PathBuf> {
+    passwd
+        .lines()
+        .map(|l| l.split(':').collect::<Vec<_>>())
+        .filter(|f| f.len() >= 7 && f[2].trim().trim_start_matches(['+', '-']) == "0")
+        .map(|f| PathBuf::from(f[5]))
+        .filter(|h| h.is_absolute() && h != Path::new("/"))
+        .collect()
+}
+
 fn check_watch(wt: &Watch, state: &mut State, out: &mut Vec<Finding>) {
-    for path in expand(&wt.path) {
+    // Keys in a root account's home are as serious as root's, also when the
+    // path matches a watch for ordinary users.
+    let root = if wt.rule == "fim.authorized_keys" && wt.path.contains('*') && cfg!(unix) {
+        crate::util::read_lossy("/etc/passwd")
+            .map(|t| root_homes(&t))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    check_watch_with(wt, &root, state, out);
+}
+
+fn check_watch_with(wt: &Watch, root_homes: &[PathBuf], state: &mut State, out: &mut Vec<Finding>) {
+    let as_root = Watch {
+        severity: Severity::Critical,
+        ..wt.clone()
+    };
+    let paths = expand(&wt.path);
+    // For a pattern, a path never seen before means that a home appeared
+    // since the first pass: whatever is in it now is new. (Not when there
+    // are too many to list them all.)
+    let glob = wt.path.contains('*') && paths.len() < MAX_DIR_ENTRIES;
+    let appeared = glob && state.globs.contains(&wt.path);
+    for path in paths {
         if path.is_dir() {
             check_dir(wt, &path, state, out);
-        } else {
-            check_file(wt, &path, state, out);
+            continue;
+        }
+        let new = appeared && !state.files.contains_key(&*path.to_string_lossy());
+        let of_root = root_homes.iter().any(|h| path.starts_with(h));
+        check_file(if of_root { &as_root } else { wt }, &path, state, out);
+        if new {
+            if let Some(fp) = state.files.get(&*path.to_string_lossy()) {
+                if fp != ABSENT && fp != UNKNOWN {
+                    let mut f = finding(wt, &path.to_string_lossy(), ABSENT, fp);
+                    // A home that is mounted on login also looks like this:
+                    // worth a page, not worth cutting the host off.
+                    f.severity = f.severity.min(Severity::High);
+                    out.push(f);
+                }
+            }
         }
     }
+    if glob && state.globs.insert(wt.path.clone()) {
+        state.touch();
+    }
+}
+
+/// Stored by an older agent, and unchanged since: upgraded silently instead
+/// of alerting on every watched file after an upgrade.
+fn same_but_older_format(old: &str, new: &str) -> bool {
+    // Without mode and owner: same content means unchanged.
+    (!old.contains('|') && new.contains('|') && split_fp(new).0 == old)
+        // Older agents hashed what a link to a device led to; the recorded
+        // file type shows it was never a regular file.
+        || (new == "special" && mode_of(split_fp(old).1).is_some_and(|m| m & 0o170000 != 0o100000))
 }
 
 fn check_file(wt: &Watch, path: &Path, state: &mut State, out: &mut Vec<Finding>) {
     let key = path.to_string_lossy().to_string();
     let new = fingerprint(path);
+    if new == UNKNOWN {
+        return;
+    }
     match state.files.get(&key) {
-        // Stored by an older agent without mode and owner: same content
-        // means unchanged. Upgrade it silently instead of alerting on every
-        // watched file after an upgrade.
-        Some(old) if !old.contains('|') && new.contains('|') && split_fp(&new).0 == old => {
+        Some(old) if same_but_older_format(old, &new) => {
             state.files.insert(key, new);
             state.touch();
         }
@@ -571,13 +713,37 @@ fn check_dir(wt: &Watch, dir: &Path, state: &mut State, out: &mut Vec<Finding>) 
     }
     let learned = state.dirs.contains(&dir_key);
     let mut present = BTreeSet::new();
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten().take(MAX_DIR_ENTRIES) {
+    // Listed in full? If not, a missing entry proves nothing.
+    let mut complete = true;
+    let list = match std::fs::read_dir(dir) {
+        Ok(rd) => Some(rd),
+        Err(e) if gone(&e) => None,
+        // A mount that is failing over: learn nothing, conclude nothing.
+        Err(_) => return,
+    };
+    if let Some(rd) = list {
+        for (n, e) in rd.enumerate() {
+            let Some(e) = e.ok().filter(|_| n < MAX_DIR_ENTRIES) else {
+                complete = false;
+                break;
+            };
             let p = e.path();
             let key = p.to_string_lossy().to_string();
             let new = fingerprint(&p);
             present.insert(key.clone());
             match state.files.get(&key) {
+                _ if new == UNKNOWN => {
+                    // Cannot tell now. Before the baseline it is recorded as
+                    // such, so that reading it later is not "a new file".
+                    if !learned {
+                        state.files.insert(key, new);
+                        state.touch();
+                    }
+                }
+                Some(old) if old == UNKNOWN || same_but_older_format(old, &new) => {
+                    state.files.insert(key, new);
+                    state.touch();
+                }
                 Some(old) if *old != new => {
                     out.push(finding(wt, &key, old, &new));
                     state.files.insert(key, new);
@@ -597,6 +763,9 @@ fn check_dir(wt: &Watch, dir: &Path, state: &mut State, out: &mut Vec<Finding>) 
     if !learned {
         state.dirs.insert(dir_key);
         state.touch();
+        return;
+    }
+    if !complete {
         return;
     }
     // Entries that vanished from a learned directory.
@@ -941,24 +1110,17 @@ mod tests {
         // SAFETY: geteuid has no preconditions.
         let root = unsafe { libc::geteuid() } == 0;
         let out = pass(&wt, &mut st);
-        if root {
-            assert!(out.is_empty(), "root still reads the same content");
-        } else {
-            assert_eq!(out.len(), 1);
-            assert_eq!(
-                (out[0].rule.as_str(), out[0].severity),
-                ("fim.shadow", Severity::Medium)
-            );
+        // Root still reads the content: for it the mode is what changed.
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].rule, "fim.shadow");
+        if !root {
+            assert_eq!(out[0].severity, Severity::Medium);
             assert_eq!(out[0].evidence["change"], "modified");
             assert_eq!(out[0].evidence["new_sha256"], "unreadable:PermissionDenied");
         }
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
         let back = pass(&wt, &mut st);
-        assert_eq!(
-            back.len(),
-            usize::from(!root),
-            "readable again: one more change"
-        );
+        assert_eq!(back.len(), 1, "readable again: one more change");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1035,9 +1197,9 @@ mod tests {
             assert!(d
                 .iter()
                 .filter(|w| w.rule == "fim.authorized_keys")
-                .all(|w| w.severity == Severity::Critical
-                    && (w.path.ends_with("authorized_keys")
-                        || w.path.ends_with("authorized_keys2"))));
+                .all(
+                    |w| w.path.ends_with("authorized_keys") || w.path.ends_with("authorized_keys2")
+                ));
         }
     }
 
@@ -1151,6 +1313,252 @@ mod tests {
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o777)).unwrap();
         check_file(&wt, &f, &mut st, &mut out);
         assert!(out[0].evidence["change"].starts_with("permissions changed"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A second root account with its home among the users'.
+    #[cfg(unix)]
+    #[test]
+    fn keys_of_any_root_account_contain_the_host() {
+        let t = "root:x:0:0::/root:/bin/sh\ntoor:x:0:0::/home/toor:/bin/sh\nx:x: 0:0::/srv/x:/bin/sh\nbob:x:1000:1000::/home/bob:/bin/sh\nodd:x:0:0::/:/bin/sh\n";
+        let want = ["/root", "/home/toor", "/srv/x"].map(PathBuf::from);
+        assert_eq!(root_homes(t), want);
+        let d = tmpdir("roots");
+        let wt = Watch {
+            path: format!("{}/*/.ssh/authorized_keys", d.display()),
+            rule: "fim.authorized_keys",
+            severity: Severity::High,
+            what: "keys",
+        };
+        let key = |u: &str| d.join(u).join(".ssh/authorized_keys");
+        for u in ["toor", "toorist"] {
+            std::fs::create_dir_all(key(u).parent().unwrap()).unwrap();
+            std::fs::write(key(u), "a").unwrap();
+        }
+        let (mut st, mut out) = (State::default(), Vec::new());
+        let roots = [d.join("toor")];
+        check_watch_with(&wt, &roots, &mut st, &mut out);
+        for u in ["toor", "toorist"] {
+            std::fs::write(key(u), "b").unwrap();
+        }
+        check_watch_with(&wt, &roots, &mut st, &mut out);
+        let sev: Vec<_> = out.iter().map(|f| f.severity).collect();
+        assert_eq!(sev, [Severity::Critical, Severity::High]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Users change their own keys all the time: an alert. Root's: containment.
+    #[test]
+    fn only_roots_keys_contain_the_host() {
+        let keys: Vec<(String, Severity)> = default_watches()
+            .into_iter()
+            .filter(|w| w.rule == "fim.authorized_keys")
+            .map(|w| (w.path, w.severity))
+            .collect();
+        if cfg!(windows) {
+            return;
+        }
+        assert!(keys.len() >= 2, "{:?}", keys);
+        for (path, sev) in keys {
+            let root = path.starts_with("/root/") || path.starts_with("/var/root/");
+            let want = if root {
+                Severity::Critical
+            } else {
+                Severity::High
+            };
+            assert_eq!(sev, want, "{}", path);
+        }
+    }
+
+    /// A new home with a key already in it is not "how it always was".
+    #[test]
+    fn a_home_that_appears_later_is_reported_but_not_critical() {
+        let d = tmpdir("newhome");
+        std::fs::create_dir_all(d.join("alice/.ssh")).unwrap();
+        std::fs::write(d.join("alice/.ssh/authorized_keys"), "k").unwrap();
+        let pat = format!("{}/*/.ssh/authorized_keys", d.display());
+        let wt = Watch {
+            path: pat,
+            rule: "fim.authorized_keys",
+            severity: Severity::Critical,
+            what: "keys",
+        };
+        let (mut st, mut out) = (State::default(), Vec::new());
+        check_watch(&wt, &mut st, &mut out);
+        assert!(out.is_empty(), "the baseline is quiet");
+        std::fs::create_dir_all(d.join("mallory/.ssh")).unwrap();
+        std::fs::write(d.join("mallory/.ssh/authorized_keys"), "evil").unwrap();
+        std::fs::create_dir_all(d.join("bob")).unwrap();
+        check_watch(&wt, &mut st, &mut out);
+        assert_eq!(out.len(), 1, "{:?}", out);
+        assert!(out[0].evidence["path"].contains("mallory"));
+        assert_eq!(out[0].severity, Severity::High);
+        check_watch(&wt, &mut st, &mut out);
+        assert_eq!(out.len(), 1, "once");
+        // A change to it later is as serious as any.
+        std::fs::write(d.join("mallory/.ssh/authorized_keys"), "evil2").unwrap();
+        check_watch(&wt, &mut st, &mut out);
+        assert_eq!(out[1].severity, Severity::Critical);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn homes_elsewhere_are_found() {
+        let t = "root:x:0:0::/root:/bin/bash\nalice:x:1:1::/home/alice:/bin/bash\ngit:x:2:2::/srv/git:/bin/sh\nwww:x:3:3::/var/www:/usr/sbin/nologin\nx:x:4:4::/:/bin/sh\npg:x:5:5::/var/lib/pg:/bin/bash\n";
+        assert_eq!(
+            other_homes(t),
+            [PathBuf::from("/srv/git"), PathBuf::from("/var/lib/pg")]
+        );
+    }
+
+    /// A directory that cannot be read right now has not been emptied.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_is_not_an_emptied_one() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: reads this process's own effective uid.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root can read anything
+        }
+        let (d, far) = (tmpdir("unreadable"), tmpdir("unreadable-far"));
+        let (a, b) = (d.join("a"), d.join("b"));
+        std::fs::write(&a, "1").unwrap();
+        std::fs::write(far.join("b"), "1").unwrap();
+        // b leads to somewhere that may not be reachable (a network mount).
+        std::os::unix::fs::symlink(far.join("b"), &b).unwrap();
+        let perm = |p: &Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let wt = w("x", "fim.watched", Severity::High, "watched");
+        let (mut st, mut out) = (State::default(), Vec::new());
+        perm(&far, 0o000);
+        check_dir(&wt, &d, &mut st, &mut out); // baseline, b unreachable
+        perm(&far, 0o700);
+        check_dir(&wt, &d, &mut st, &mut out);
+        assert!(out.is_empty(), "first readable later: {:?}", out);
+        perm(&far, 0o000);
+        check_dir(&wt, &d, &mut st, &mut out);
+        perm(&far, 0o700);
+        perm(&d, 0o000);
+        check_dir(&wt, &d, &mut st, &mut out);
+        perm(&d, 0o700);
+        assert!(out.is_empty(), "unreadable is not deleted: {:?}", out);
+        check_dir(&wt, &d, &mut st, &mut out);
+        assert!(out.is_empty(), "back as it was: {:?}", out);
+        std::fs::remove_file(&a).unwrap();
+        check_dir(&wt, &d, &mut st, &mut out);
+        assert_eq!(out.len(), 1, "a real deletion still alerts");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Swapped for a FIFO between looking and opening: still no hang.
+    #[cfg(unix)]
+    #[test]
+    fn opening_never_blocks() {
+        let d = tmpdir("openfifo");
+        let fifo = d.join("fifo");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path in a directory this test owns.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(open_regular(&fifo).map(|f| f.is_none())));
+        let got = rx.recv_timeout(std::time::Duration::from_secs(3));
+        assert!(got.expect("open blocked").unwrap(), "a FIFO is not a file");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A file whose state cannot be determined has not changed.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreachable_file_is_not_a_deleted_one() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: reads this process's own effective uid.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root can reach anything
+        }
+        let d = tmpdir("unreachable");
+        let f = d.join("keys");
+        std::fs::write(&f, "1").unwrap();
+        let wt = w("x", "fim.watched", Severity::High, "watched");
+        let (mut st, mut out) = (State::default(), Vec::new());
+        check_file(&wt, &f, &mut st, &mut out);
+        let perm = |m| std::fs::set_permissions(&d, std::fs::Permissions::from_mode(m)).unwrap();
+        perm(0o000);
+        check_file(&wt, &f, &mut st, &mut out);
+        perm(0o700);
+        check_file(&wt, &f, &mut st, &mut out);
+        assert!(out.is_empty(), "{:?}", out);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An over-full directory is listed in part: nothing has vanished.
+    #[test]
+    fn an_over_full_directory_raises_no_deletions() {
+        let d = tmpdir("overfull");
+        let wt = w("x", "fim.watched", Severity::High, "watched");
+        let (mut st, mut out) = (State::default(), Vec::new());
+        std::fs::write(d.join("0first"), "1").unwrap();
+        check_dir(&wt, &d, &mut st, &mut out);
+        for i in 0..MAX_DIR_ENTRIES + 50 {
+            std::fs::write(d.join(format!("f{}", i)), "").unwrap();
+        }
+        // Remembered, and possibly beyond what is listed this time.
+        for i in 0..MAX_DIR_ENTRIES + 50 {
+            let k = d.join(format!("f{}", i)).to_string_lossy().to_string();
+            let v = fingerprint(&d.join(format!("f{}", i)));
+            st.files.insert(k, v);
+        }
+        check_dir(&wt, &d, &mut st, &mut out);
+        assert!(out.is_empty(), "{} false deletions", out.len());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_to_devices_upgrade_quietly_and_loops_alert() {
+        let d = tmpdir("links");
+        std::fs::create_dir_all(&d).unwrap();
+        let wt = w("x", "fim.watched", Severity::High, "watched file");
+        let (mut st, mut out) = (State::default(), Vec::new());
+        let masked = d.join("masked");
+        std::os::unix::fs::symlink("/dev/null", &masked).unwrap();
+        st.files.insert(
+            masked.to_string_lossy().into(),
+            "e3b0|m=20666|u=0|g=0".into(),
+        );
+        check_file(&wt, &masked, &mut st, &mut out);
+        assert!(out.is_empty(), "{:?}", out);
+        let keys = d.join("keys");
+        std::fs::write(&keys, "ssh-ed25519 A").unwrap();
+        check_file(&wt, &keys, &mut st, &mut out);
+        std::fs::remove_file(&keys).unwrap();
+        std::os::unix::fs::symlink(&keys, &keys).unwrap();
+        check_file(&wt, &keys, &mut st, &mut out);
+        assert_eq!(out.len(), 1, "a link loop must not be silent");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Any user can replace a file they own (~/.ssh/authorized_keys) with a
+    /// FIFO or a link to an endless device. The scan must not hang on it.
+    #[cfg(unix)]
+    #[test]
+    fn hostile_files_never_block_the_scan() {
+        let d = tmpdir("hostile");
+        std::fs::create_dir_all(&d).unwrap();
+        let fifo = d.join("fifo");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path in a directory this test owns.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let zero = d.join("zero");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        for f in [fifo, zero] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let p = f.clone();
+            std::thread::spawn(move || tx.send(fingerprint(&p)));
+            let got = rx.recv_timeout(std::time::Duration::from_secs(3));
+            assert!(got.is_ok(), "scan hung on {}", f.display());
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

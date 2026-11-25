@@ -18,7 +18,14 @@ pub fn decide(
     accounts: Option<&BTreeMap<String, u32>>,
     c: &Command,
 ) -> Result<(), (&'static str, String)> {
-    if !cfg.response.fleet_lockout {
+    // Undoing a lock is always allowed; only locking needs permission.
+    if c.kind == "lock_account" && cfg.response.action == tripvex_common::ResponseKind::Alert {
+        return Err((
+            "skipped",
+            "this host only alerts (response.action = alert)".into(),
+        ));
+    }
+    if c.kind == "lock_account" && !cfg.response.fleet_lockout {
         return Err((
             "skipped",
             "fleet lockout is disabled on this host (response.fleet_lockout)".into(),
@@ -72,14 +79,17 @@ pub fn decide(
                     Err(("skipped", "no such account on this host".into()))
                 }
                 Some(0) => Err(("skipped", "uid 0 account: never locked".into())),
-                _ if state.locked_accounts.iter().any(|a| a == u) => {
-                    Err(("skipped", "already locked by Tripvex".into()))
+                Some(uid) if !crate::detect::accounts::lockable_uid(*uid) => {
+                    Err(("skipped", "system or service account: never locked".into()))
                 }
+                // Asked again because the first answer was lost.
+                // (Locked for another incident: noted for this one as well.)
                 _ => Ok(()),
             }
         }
         "unlock_account" => {
-            if state.locked_accounts.iter().any(|a| a == u) {
+            // (Or it was being locked when the agent was killed.)
+            if state.locked_accounts.iter().any(|a| a == u) || state.lock_prior.contains_key(u) {
                 Ok(())
             } else {
                 Err(("skipped", "not locked by Tripvex on this host".into()))
@@ -91,33 +101,103 @@ pub fn decide(
 
 /// Carry out one command and return (status, result) for the server.
 pub fn run(cfg: &Config, state: &mut State, c: &Command) -> (&'static str, String) {
+    // A command acts once, however often it arrives (resent, or replayed).
+    let key = c.payload();
+    if let Some((_, r)) = state.done_commands.iter().find(|(k, _)| *k == key) {
+        return ("done", r.clone());
+    }
     let accounts = crate::detect::accounts::current();
-    if let Err(out) = decide(cfg, state, accounts.as_ref(), c) {
+    let (status, result) = run_once(cfg, state, accounts.as_ref(), c);
+    if status == "done" {
+        remember_done(state, key, &result);
+        state.touch();
+        state.save();
+    }
+    (status, result)
+}
+
+/// The account is locked here already: this incident wants it locked too.
+fn also_for(state: &mut State, user: &str, incident: &str) -> Option<(&'static str, String)> {
+    if !state.locked_accounts.iter().any(|a| a == user) {
+        return None;
+    }
+    let p = state
+        .lock_prior
+        .entry(user.to_string())
+        // Locked by an older version, for whom is not known: from here on it
+        // is for this incident, so that restoring that ends it.
+        .or_insert_with(|| crate::state::LockPrior {
+            incident: incident.to_string(),
+            ..Default::default()
+        });
+    if p.incident == incident || p.also.contains(incident) {
+        return Some(("done", "locked (reported again)".into()));
+    }
+    p.also.insert(incident.to_string());
+    state.touch();
+    state.save();
+    Some(("done", "locked already; kept for this incident too".into()))
+}
+
+/// One incident no longer wants the account locked. Who still does, if anyone.
+/// An incident that never had it locked here changes nothing.
+fn still_wanted(state: &mut State, user: &str, incident: &str) -> Option<String> {
+    // (No record: locked by an older version, for whom is not known.)
+    let p = state.lock_prior.get_mut(user)?;
+    if !p.also.remove(incident) && p.incident == incident {
+        p.incident = p.also.pop_first()?;
+    }
+    let other = match p.incident.as_str() {
+        "" => "this host's own response".to_string(),
+        i => i.to_string(),
+    };
+    state.touch();
+    state.save();
+    Some(other)
+}
+
+/// Remember the last 500 commands carried out.
+fn remember_done(state: &mut State, key: String, result: &str) {
+    while state.done_commands.len() >= 500 {
+        state.done_commands.remove(0);
+    }
+    state.done_commands.push((key, result.to_string()));
+}
+
+fn run_once(
+    cfg: &Config,
+    state: &mut State,
+    accounts: Option<&BTreeMap<String, u32>>,
+    c: &Command,
+) -> (&'static str, String) {
+    if let Err(out) = decide(cfg, state, accounts, c) {
         return out;
     }
     let u = c.arg.clone();
     if c.kind == "lock_account" {
-        if crate::respond::lock_account(&u) {
+        if let Some(out) = also_for(state, &u, &c.incident_id) {
+            return out;
+        }
+        if crate::respond::lock_account(state, &u, &c.incident_id) {
             crate::warn!(
                 "account '{}' locked on request of the server: it was compromised on another host (incident {})",
                 u, c.incident_id
             );
-            state.locked_accounts.push(u);
-            state.touch();
-            state.save();
             ("done", "locked and its sessions ended".into())
         } else {
             ("failed", "the lock command failed on this host".into())
         }
-    } else if crate::respond::unlock_account(&u) {
+    } else if let Some(other) = still_wanted(state, &u, &c.incident_id) {
+        (
+            "done",
+            format!("stays locked: still wanted for incident {}", other),
+        )
+    } else if crate::respond::unlock_account(state, &u) {
         crate::info!(
             "account '{}' unlocked on request of the server (incident {})",
             u,
             c.incident_id
         );
-        state.locked_accounts.retain(|a| a != &u);
-        state.touch();
-        state.save();
         (
             "done",
             "unlocked (set a new password before handing it back)".into(),
@@ -177,8 +257,8 @@ mod tests {
         st.locked_accounts.push("deploy".into());
         assert!(decide(&cfg, &st, Some(&acc), &cmd("unlock_account", "deploy")).is_ok());
         assert!(
-            decide(&cfg, &st, Some(&acc), &cmd("lock_account", "deploy")).is_err(),
-            "already locked"
+            decide(&cfg, &st, Some(&acc), &cmd("lock_account", "deploy")).is_ok(),
+            "already locked: noted for this incident too"
         );
         cfg.response.fleet_lockout = false;
         assert_eq!(
@@ -187,6 +267,136 @@ mod tests {
                 .0,
             "skipped"
         );
+    }
+
+    /// Two incidents want the account locked: undoing one keeps it locked.
+    #[test]
+    fn an_account_is_unlocked_after_the_last_incident() {
+        let mut st = State::default();
+        assert!(
+            also_for(&mut st, "alice", "inc-a").is_none(),
+            "not locked yet"
+        );
+        st.locked_accounts = vec!["alice".into()];
+        st.lock_prior.entry("alice".into()).or_default().incident = "inc-a".into();
+        assert_eq!(still_wanted(&mut st, "alice", "inc-a"), None, "only one");
+        let again = also_for(&mut st, "alice", "inc-a").unwrap();
+        assert!(again.1.contains("again"));
+        for _ in 0..2 {
+            assert_eq!(also_for(&mut st, "alice", "inc-b").unwrap().0, "done");
+        }
+        assert_eq!(st.lock_prior["alice"].also.len(), 1);
+        // Either way round.
+        let mut other = State::default();
+        other.locked_accounts = st.locked_accounts.clone();
+        other.lock_prior = st.lock_prior.clone();
+        assert_eq!(
+            still_wanted(&mut st, "alice", "inc-a").as_deref(),
+            Some("inc-b")
+        );
+        assert_eq!(still_wanted(&mut st, "alice", "inc-b"), None);
+        assert_eq!(
+            still_wanted(&mut other, "alice", "inc-b").as_deref(),
+            Some("inc-a")
+        );
+        assert_eq!(still_wanted(&mut other, "alice", "inc-a"), None);
+        // An incident that never locked it here does not unlock it, however
+        // often it asks.
+        let mut st = State::default();
+        st.locked_accounts = vec!["eve".into()];
+        st.lock_prior.entry("eve".into()).or_default().incident = "inc-b".into();
+        for _ in 0..2 {
+            assert_eq!(
+                still_wanted(&mut st, "eve", "inc-a").as_deref(),
+                Some("inc-b")
+            );
+        }
+        also_for(&mut st, "eve", "inc-a");
+        for _ in 0..2 {
+            assert_eq!(
+                still_wanted(&mut st, "eve", "inc-a").as_deref(),
+                Some("inc-b")
+            );
+        }
+        assert_eq!(still_wanted(&mut st, "eve", "inc-b"), None);
+        // Nor does it undo the host's own lock.
+        let mut st = State::default();
+        st.lock_prior.entry("eve".into()).or_default();
+        assert!(still_wanted(&mut st, "eve", "inc-a").is_some());
+        // Locked by an older agent: the first known incident ends it.
+        let mut st = State::default();
+        st.locked_accounts = vec!["old".into()];
+        assert_eq!(still_wanted(&mut st, "old", "inc-x"), None);
+        also_for(&mut st, "old", "inc-b");
+        assert_eq!(still_wanted(&mut st, "old", "inc-b"), None);
+        // Killed while locking it: undone by the restore, not kept for ever.
+        let mut st = State::default();
+        st.lock_prior.entry("mid".into()).or_default().incident = "inc-a".into();
+        let un = Command {
+            incident_id: "inc-a".into(),
+            ..cmd("unlock_account", "mid")
+        };
+        assert!(decide(&Config::default(), &st, None, &un).is_ok());
+        assert_eq!(still_wanted(&mut st, "mid", "inc-a"), None);
+        // The same through the commands. (An account that does not exist:
+        // nothing real could be locked by this.)
+        let mut cfg = Config::default();
+        cfg.response.alert_only_days = 0;
+        let u = "tvx-no-such-user";
+        let acc = BTreeMap::from([(u.to_string(), 1001u32)]);
+        let mut st = State::default();
+        st.locked_accounts = vec![u.into()];
+        st.lock_prior.entry(u.into()).or_default().incident = "inc-a".into();
+        let c = |kind: &str, inc: &str| Command {
+            incident_id: inc.into(),
+            ..cmd(kind, u)
+        };
+        let r = run_once(&cfg, &mut st, Some(&acc), &c("lock_account", "inc-b"));
+        assert_eq!(r.0, "done", "{}", r.1);
+        let r = run_once(&cfg, &mut st, Some(&acc), &c("unlock_account", "inc-a"));
+        assert!(r.0 == "done" && r.1.contains("inc-b"), "{}", r.1);
+        assert_eq!(st.locked_accounts, [u], "still locked");
+        // Locked by the host's own response: a fleet restore does not undo it.
+        let mut own = State::default();
+        own.locked_accounts = vec!["bob".into()];
+        own.lock_prior.entry("bob".into()).or_default();
+        also_for(&mut own, "bob", "inc-c");
+        assert!(still_wanted(&mut own, "bob", "inc-c")
+            .unwrap()
+            .contains("this host"));
+    }
+
+    #[test]
+    fn a_command_acts_once_and_the_newest_are_remembered() {
+        let cfg = Config::default();
+        let mut st = State::default();
+        let c = cmd("unlock_account", "ghost-user");
+        st.done_commands.push((c.payload(), "unlocked".into()));
+        assert_eq!(run(&cfg, &mut st, &c), ("done", "unlocked".to_string()));
+        let other = cmd("unlock_account", "someone-else");
+        assert_eq!(run(&cfg, &mut st, &other).0, "skipped", "not a replay");
+        for i in 0..600 {
+            remember_done(&mut st, format!("k{}", i), "r");
+        }
+        assert_eq!(st.done_commands.len(), 500);
+        assert_eq!(st.done_commands[0].0, "k100");
+        assert_eq!(st.done_commands[499].0, "k599");
+    }
+
+    #[test]
+    fn service_accounts_and_alert_only_hosts_are_left_alone() {
+        let mut acc = BTreeMap::new();
+        acc.insert("www-data".to_string(), 33);
+        acc.insert("deploy".to_string(), 1001);
+        let mut cfg = Config::default();
+        let st = State::default();
+        if cfg!(target_os = "linux") || cfg!(target_os = "macos") {
+            let e = decide(&cfg, &st, Some(&acc), &cmd("lock_account", "www-data")).unwrap_err();
+            assert!(e.1.contains("service account"), "{}", e.1);
+        }
+        cfg.response.action = tripvex_common::ResponseKind::Alert;
+        let e = decide(&cfg, &st, Some(&acc), &cmd("lock_account", "deploy")).unwrap_err();
+        assert!(e.1.contains("only alerts"), "{}", e.1);
     }
 
     #[test]

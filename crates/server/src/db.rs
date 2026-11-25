@@ -59,6 +59,75 @@ pub fn bump_by(tx: &mut dyn Tx, parts: &[&str], by: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// A report that is older than what is already stored (a coalesced heartbeat
+/// written late, or by another server) must not undo it: a clean stop or a
+/// containment would turn back into "online", and then into a false alarm.
+/// More than ten minutes "older" is something else: the stored time came from
+/// a clock that was ahead, and must not hide a silent agent until it is true.
+/// Only a key reset ends "blocked".
+const ON_AGENT_CONFLICT: &str =
+    "ON CONFLICT(id) DO UPDATE SET hostname = excluded.hostname, os = excluded.os,
+       os_version = excluded.os_version, arch = excluded.arch, version = excluded.version,
+       last_seen = CASE WHEN excluded.last_seen >= agents.last_seen OR agents.last_seen > excluded.last_seen + 600
+                        THEN excluded.last_seen ELSE agents.last_seen END,
+       response = CASE WHEN excluded.response = '' THEN agents.response ELSE excluded.response END,
+       status = CASE WHEN agents.status = 'blocked' THEN 'blocked'
+                     WHEN agents.last_seen > excluded.last_seen + 600 THEN excluded.status
+                     WHEN excluded.last_seen < agents.last_seen THEN agents.status
+                     WHEN excluded.last_seen = agents.last_seen AND excluded.status = 'online'
+                          AND agents.status IN ('stopped', 'contained') THEN agents.status
+                     ELSE excluded.status END";
+
+/// Columns of one agent row, as bound below.
+const AGENT_COLUMNS: usize = 9;
+
+fn agent_row(a: &AgentInfo, now: u64, status: &str, response: &str) -> Vec<Val> {
+    vec![
+        a.id.as_str().into(),
+        a.hostname.as_str().into(),
+        a.os.as_str().into(),
+        a.os_version.as_str().into(),
+        a.arch.as_str().into(),
+        a.version.as_str().into(),
+        now.into(),
+        response.into(),
+        status.into(),
+    ]
+}
+
+/// Insert or update agents in one statement (each id at most once).
+fn upsert_agents(tx: &mut dyn Tx, rows: Vec<Vec<Val>>) -> Result<(), String> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let values: Vec<String> = (0..rows.len())
+        .map(|i| {
+            let c = |n: usize| i * AGENT_COLUMNS + n;
+            format!(
+                "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
+                c(1),
+                c(2),
+                c(3),
+                c(4),
+                c(5),
+                c(6),
+                c(7),
+                c(7),
+                c(8),
+                c(9)
+            )
+        })
+        .collect();
+    let sql = format!(
+        "INSERT INTO agents(id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status)
+         VALUES {} {}",
+        values.join(", "),
+        ON_AGENT_CONFLICT
+    );
+    tx.exec(&sql, &rows.concat())?;
+    Ok(())
+}
+
 pub fn upsert_agent(
     tx: &mut dyn Tx,
     a: &AgentInfo,
@@ -66,34 +135,30 @@ pub fn upsert_agent(
     status: &str,
     response: Option<&str>,
 ) -> Result<(), String> {
-    tx.exec(
-        "INSERT INTO agents(id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status)
-         VALUES($1, $2, $3, $4, $5, $6, $7, $7, COALESCE($8, ''), $9)
-         ON CONFLICT(id) DO UPDATE SET hostname = excluded.hostname, os = excluded.os,
-           os_version = excluded.os_version, arch = excluded.arch, version = excluded.version,
-           last_seen = excluded.last_seen, response = COALESCE($8, agents.response), status = excluded.status",
-        p![&a.id, &a.hostname, &a.os, &a.os_version, &a.arch, &a.version, now, response, status],
-    )?;
-    Ok(())
+    upsert_agents(tx, vec![agent_row(a, now, status, response.unwrap_or(""))])
 }
 
 /// Store a batch of heartbeats (coalesced by the server, newest per agent).
 pub fn heartbeats(tx: &mut dyn Tx, batch: &[(Heartbeat, u64)]) -> Result<(), String> {
-    for (hb, now) in batch {
-        let status = if hb.stopping { "stopped" } else { "online" };
-        upsert_agent(tx, &hb.agent, *now, status, Some(hb.response.as_str()))?;
-    }
-    Ok(())
+    let rows = batch
+        .iter()
+        .map(|(hb, now)| {
+            let status = if hb.stopping { "stopped" } else { "online" };
+            agent_row(&hb.agent, *now, status, hb.response.as_str())
+        })
+        .collect();
+    upsert_agents(tx, rows)
 }
 
 /// Flip every online agent that has been silent since `cutoff` to offline
 /// and return them. The update is atomic, so when several servers run this
 /// at once each agent is still returned exactly once.
-pub fn mark_offline(tx: &mut dyn Tx, cutoff: u64) -> Result<Vec<OfflineAgent>, String> {
+pub fn mark_offline(tx: &mut dyn Tx, cutoff: u64, limit: u32) -> Result<Vec<OfflineAgent>, String> {
     let rows = tx.query(
         "UPDATE agents SET status = 'offline' WHERE status = 'online' AND last_seen < $1
+           AND id IN (SELECT id FROM agents WHERE status = 'online' AND last_seen < $1 ORDER BY id LIMIT $2)
          RETURNING id, hostname, os, os_version, arch, version, last_seen",
-        p![cutoff],
+        p![cutoff, limit],
     )?;
     Ok(rows
         .iter()
@@ -110,6 +175,13 @@ pub fn mark_offline(tx: &mut dyn Tx, cutoff: u64) -> Result<Vec<OfflineAgent>, S
         })
         .collect())
 }
+
+/// Incident ids only the server itself uses.
+pub const SERVER_ID_PREFIXES: &[&str] = &["decoy-", "offline-", "lockout-"];
+/// Error for a call about an incident that is not the agent's own.
+pub const FOREIGN_INCIDENT: &str = "this incident belongs to another agent";
+/// Findings of one call that are counted and indexed.
+const MAX_FINDINGS: usize = 200;
 
 /// Outcome of storing one envelope.
 #[derive(Debug, Clone, Default)]
@@ -133,6 +205,21 @@ pub fn store_event(
     now: u64,
     from_agent: bool,
 ) -> Result<Stored, String> {
+    if from_agent {
+        // An incident belongs to the agent that opened it, and the ids the
+        // server uses for its own alarms are off limits: otherwise one host
+        // could pre-empt (and so silence) another's alarm.
+        let reserved = SERVER_ID_PREFIXES
+            .iter()
+            .any(|p| env.incident_id.starts_with(p));
+        let owner = tx.one(
+            "SELECT agent_id, source FROM incidents WHERE incident_id = $1",
+            p![&env.incident_id],
+        )?;
+        if reserved || owner.is_some_and(|r| r.text(0) != env.agent.id || r.text(1) != "agent") {
+            return Err(FOREIGN_INCIDENT.into());
+        }
+    }
     let inserted = tx
         .query(
             "INSERT INTO events(incident_id, seq, phase, ts, received_ts, body) VALUES($1, $2, $3, $4, $5, $6)
@@ -220,7 +307,7 @@ pub fn store_event(
     bump(tx, &["events"])?;
     // Each incident's rules: every call repeats the findings, so the first
     // call to arrive (whichever phase) records them.
-    for f in &env.findings {
+    for f in env.findings.iter().take(MAX_FINDINGS) {
         tx.exec(
             "INSERT INTO incident_rules(incident_id, rule, severity, ts) VALUES($1, $2, $3, $4)
              ON CONFLICT(incident_id, rule) DO NOTHING",
@@ -228,8 +315,14 @@ pub fn store_event(
         )?;
     }
     if env.phase == Phase::Detected && !env.test {
-        for f in &env.findings {
-            bump(tx, &["findings", &f.rule, f.severity.as_str()])?;
+        for f in env.findings.iter().take(MAX_FINDINGS) {
+            // A rule name is a permanent counter key: keep junk out.
+            let sane = f.rule.len() <= 64
+                && f.rule
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+            let rule = if sane { f.rule.as_str() } else { "other" };
+            bump(tx, &["findings", rule, f.severity.as_str()])?;
         }
     }
     Ok(out)
@@ -600,7 +693,7 @@ mod tests {
             )?;
             assert_eq!(agents[0]["status"], "contained");
             // A contained agent is expected to go quiet: no offline alert.
-            assert!(mark_offline(tx, 10_000)?.is_empty());
+            assert!(mark_offline(tx, 10_000, 1000)?.is_empty());
 
             let detail = get_incident(tx, &env.incident_id)?.unwrap();
             assert_eq!(detail["events"].as_array().unwrap().len(), 2);
@@ -668,13 +761,45 @@ mod tests {
         };
         s.tx(|tx| {
             heartbeats(tx, &[(hb.clone(), 100)])?;
-            assert!(mark_offline(tx, 50)?.is_empty());
-            assert_eq!(mark_offline(tx, 200)?.len(), 1);
-            assert!(mark_offline(tx, 200)?.is_empty());
+            assert!(mark_offline(tx, 50, 1000)?.is_empty());
+            assert_eq!(mark_offline(tx, 200, 1000)?.len(), 1);
+            assert!(mark_offline(tx, 200, 1000)?.is_empty());
             heartbeats(tx, &[(hb.clone(), 300)])?;
             hb.stopping = true;
             heartbeats(tx, &[(hb.clone(), 301)])?;
-            assert!(mark_offline(tx, 1000)?.is_empty());
+            assert!(mark_offline(tx, 1000, 1000)?.is_empty());
+            // A heartbeat from before the stop, written late, changes nothing.
+            hb.stopping = false;
+            for late in [299, 301] {
+                heartbeats(tx, &[(hb.clone(), late)])?;
+                assert!(
+                    mark_offline(tx, 1000, 1000)?.is_empty(),
+                    "stop undone by {}",
+                    late
+                );
+            }
+            // Several at once, new and known; a later one counts.
+            let mut other = hb.clone();
+            other.agent.id = "another".into();
+            heartbeats(tx, &[(hb.clone(), 400), (other.clone(), 400)])?;
+            assert_eq!(mark_offline(tx, 401, 1)?.len(), 1, "in portions");
+            assert_eq!(mark_offline(tx, 401, 1000)?.len(), 1);
+            // Seen by a server whose clock was a year ahead: the next
+            // heartbeat corrects it, and silence is noticed again.
+            heartbeats(tx, &[(other.clone(), 400 + 31_000_000)])?;
+            heartbeats(tx, &[(other.clone(), 500)])?;
+            assert_eq!(mark_offline(tx, 900, 1000)?.len(), 1);
+            // Its status is corrected too, not frozen until the year is over.
+            tx.exec(
+                "UPDATE agents SET last_seen = 40000000, status = 'offline' WHERE id = 'another'",
+                p![],
+            )?;
+            heartbeats(tx, &[(other.clone(), 950)])?;
+            let r = tx.one("SELECT status FROM agents WHERE id = 'another'", p![])?;
+            assert_eq!(r.unwrap().text(0), "online");
+            hb.stopping = true;
+            heartbeats(tx, &[(hb.clone(), 402)])?;
+            tx.exec("DELETE FROM agents WHERE id = 'another'", p![])?;
             let (a, _) = list_agents(
                 tx,
                 &AgentFilter {

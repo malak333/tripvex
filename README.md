@@ -23,7 +23,7 @@ The server also:
 - keeps a **tamper-evident audit log**, gives people **named API keys with
   roles**, and **publishes its false-alarm rate**;
 - runs on SQLite for small fleets or **PostgreSQL with several servers** for
-  large ones (measured: 300,000 simulated agents on one server process).
+  large ones (measured: 100,000 enrolled simulated agents on one server process).
 
 ```
  monitored hosts                          Tripvex server                  your tools
@@ -53,7 +53,8 @@ almost never benign, so there is nothing to tune and an alert means "look now".
   to `sudo` / `wheel` / `admin` / the Windows Administrators group.
 - **Security logs being cleared** or truncated.
 - **A web server launching a shell** (nginx, Apache, php-fpm, IIS, Tomcat, ...).
-- **Changes to `sudoers` or `authorized_keys`.**
+- **Changes to `sudoers` or `authorized_keys`.** (Root's keys can contain the
+  host; other users change their own, so theirs only alert.)
 - **The agent going quiet**: the server raises an alert when an agent stops
   reporting without a clean shutdown.
 - **A decoy used somewhere else** (with a canary domain or decoy AWS keys on
@@ -125,7 +126,8 @@ tripvex-agent release
 ```
 
 reconnects the network and unlocks the accounts the agent locked, and prints
-what it did.
+what it did (`--keep-accounts` leaves them locked; removing the package does
+the same).
 
 Safety rails that apply to `isolate` and `shutdown`:
 

@@ -59,8 +59,15 @@ pub async fn deliveries(state: Arc<AppState>) {
 
 async fn deliver(state: &Arc<AppState>, item: outbox::Item) {
     let Some(n) = state.cfg.notifiers.iter().find(|n| n.name == item.notifier) else {
-        // The notifier was removed from the config since this was queued.
-        let id = item.id;
+        // Another server may already have the new config (rolling change):
+        // leave it for that one, and only give up after the usual retries.
+        let (id, next) = (item.id, now_ms() + backoff(state, item.attempts).max(5_000));
+        if item.attempts < notify::MAX_ATTEMPTS {
+            let _ = state
+                .tx(move |tx| outbox::retry(tx, id, next, "notifier not configured on this server"))
+                .await;
+            return;
+        }
         let _ = state.tx(move |tx| outbox::done(tx, id)).await;
         crate::warn!(
             "dropped queued notification for removed notifier {}",
@@ -149,7 +156,7 @@ pub async fn directory_jobs(state: Arc<AppState>) {
     loop {
         let now = now_ms();
         let jobs = match state
-            .tx(move |tx| directory::claim(tx, now, now + LEASE_MS, 16))
+            .tx(move |tx| directory::claim(tx, now, now + LEASE_MS, 1))
             .await
         {
             Ok(j) => j,
@@ -181,63 +188,102 @@ async fn run_directory_job(state: &Arc<AppState>, job: directory::Job) {
         .find(|d| d.name == job.directory)
         .cloned()
     else {
-        let id = job.id;
-        let _ = state
-            .tx(move |tx| {
-                directory::finish(
-                    tx,
-                    id,
-                    "failed",
-                    "directory no longer configured",
-                    0,
-                    tripvex_common::now(),
-                )
-            })
-            .await;
+        // Another server may already have the new config (rolling change):
+        // give up only after the usual retries.
+        let why = "directory not configured on this server";
+        let next = now_ms() + backoff(state, job.attempts).max(5_000);
+        let s = match job.attempts < directory::MAX_ATTEMPTS {
+            true => directory::Settled {
+                status: "pending",
+                note: why.into(),
+                retry: true,
+                prior: job.prior,
+            },
+            false => directory::given_up(&job, "failed", why),
+        };
+        let next = if s.retry { next } else { 0 };
+        record_directory_job(state, &job, s, next, false).await;
         return;
     };
+    // The settings may have changed since this was queued.
+    if disable && (!d.enabled || d.dry_run || d.protects(&job.login)) {
+        let why = "stopped: the directory's settings changed (disabled, dry run or protected)";
+        let s = directory::given_up(&job, "skipped", why);
+        record_directory_job(state, &job, s, 0, false).await;
+        return;
+    }
     let res = if d.kind == "fleet" {
         fleet_job(state, &job, disable).await
     } else {
         directory::execute(&state.http, &d, &job.login, disable).await
     };
-    let now = tripvex_common::now();
-    let (status, note, next) = match &res {
-        Ok(note) => ("done", note.clone(), 0),
-        Err(directory::Fail::Transient(e)) if job.attempts < directory::MAX_ATTEMPTS => (
-            "pending",
-            e.clone(),
-            now_ms() + backoff(state, job.attempts).max(5_000),
-        ),
-        Err(f) => ("failed", f.text().to_string(), 0),
+    let settled = directory::settle(&job, &res);
+    // An account that does not exist there needs no one's attention.
+    let no_user = matches!(res, Err(directory::Fail::NoUser(_)));
+    let next = if settled.retry {
+        now_ms() + backoff(state, job.attempts).max(5_000)
+    } else {
+        0
     };
+    record_directory_job(state, &job, settled, next, no_user).await;
+}
+
+/// Record the outcome of an attempt; page someone if a lockout went wrong.
+pub(crate) async fn record_directory_job(
+    state: &Arc<AppState>,
+    job: &directory::Job,
+    settled: directory::Settled,
+    next: u64,
+    no_user: bool,
+) {
+    let now = tripvex_common::now();
+    let directory::Settled {
+        status,
+        note,
+        prior,
+        ..
+    } = settled;
     if status == "pending" {
         crate::warn!(
             "{} {} in {} failed (attempt {}), will retry: {}",
             job.action,
             job.login,
-            d.name,
+            job.directory,
             job.attempts,
             note
         );
-    } else if status == "done" {
-        crate::warn!("{}: {} {} ({})", d.name, job.login, note, job.incident_id);
+    } else if status != "failed" {
+        crate::warn!(
+            "{}: {} {} ({})",
+            job.directory,
+            job.login,
+            note,
+            job.incident_id
+        );
     } else {
         crate::error!(
             "{}: could not {} {}: {}",
-            d.name,
+            job.directory,
             job.action,
             job.login,
             note
         );
     }
     let key = state.audit_key.clone();
+    let cfg = state.clone();
     let job2 = job.clone();
     let st = status.to_string();
     let r = state
         .tx(move |tx| {
-            directory::finish(tx, job2.id, &st, &note, next, now)?;
-            if st != "pending" {
+            // Another attempt has begun since, or it was restored: what this
+            // one found no longer counts.
+            let counts = directory::finish(tx, &job2, &st, &note, prior, next, now)?;
+            if counts && st != "pending" {
+                db::bump(tx, &["directory", &job2.directory, &job2.action, &st])?;
+                let bad = matches!(st.as_str(), "failed" | "interrupted") || note.contains("could NOT");
+                if job2.action == "disable" && bad && !no_user {
+                    lockout_alarm(tx, &cfg, &job2, &note, now)?;
+                }
                 audit::append(
                     tx,
                     key.as_deref(),
@@ -245,7 +291,7 @@ async fn run_directory_job(state: &Arc<AppState>, job: directory::Job) {
                         &format!("directory.{}", job2.action),
                         &format!("{}:{}", job2.directory, job2.login),
                     )
-                    .outcome(if st == "done" { "ok" } else { "failed" })
+                    .outcome(if st != "failed" && st != "interrupted" && !note.contains("could NOT") { "ok" } else { "failed" })
                     .details(json!({ "incident_id": job2.incident_id, "result": note, "attempts": job2.attempts })),
                     now,
                 )?;
@@ -256,6 +302,46 @@ async fn run_directory_job(state: &Arc<AppState>, job: directory::Job) {
     if let Err(e) = r {
         crate::error!("cannot record directory action: {}", e);
     }
+    state.wake();
+}
+
+/// Page someone: an account that was to be locked is not (or not fully).
+fn lockout_alarm(
+    tx: &mut dyn crate::store::Tx,
+    state: &AppState,
+    job: &directory::Job,
+    note: &str,
+    now: u64,
+) -> Result<(), String> {
+    let Some(r) = tx.one(
+        "SELECT a.id, a.hostname FROM incidents i JOIN agents a ON a.id = i.agent_id WHERE i.incident_id = $1",
+        crate::p![&job.incident_id],
+    )?
+    else {
+        return Ok(());
+    };
+    let agent = tripvex_common::AgentInfo {
+        id: r.text(0),
+        hostname: r.text(1),
+        ..Default::default()
+    };
+    let mut env = directory::alarm(
+        agent,
+        &format!("failed|{}", job.id),
+        format!(
+            "Account lockout failed: {} in {}: {}",
+            job.login,
+            job.directory,
+            crate::util::trunc(note, 200)
+        ),
+        now,
+    );
+    env.findings[0]
+        .evidence
+        .insert("incident".into(), job.incident_id.clone());
+    let raw = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    crate::pipeline::ingest(tx, &state.cfg, &env, &raw, now, false)?;
+    Ok(())
 }
 
 /// `fleet` directory: lock (or unlock) the same local account on every
@@ -292,18 +378,64 @@ async fn fleet_job(
     ))
 }
 
-/// Write coalesced heartbeats in one transaction.
+/// Agents per heartbeat transaction. Their rows stay locked until it commits,
+/// and an incident from any of them waits that long.
+const FLUSH_CHUNK: usize = 100;
+
+/// Coalesced heartbeats in small transactions, always in the same order (so
+/// two servers flushing the same agents cannot deadlock).
+fn flush_chunks<T>(batch: std::collections::HashMap<String, T>) -> impl Iterator<Item = Vec<T>> {
+    let mut all: Vec<(String, T)> = batch.into_iter().collect();
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut rest = all.into_iter().map(|(_, v)| v);
+    std::iter::from_fn(move || {
+        let c: Vec<T> = rest.by_ref().take(FLUSH_CHUNK).collect();
+        (!c.is_empty()).then_some(c)
+    })
+}
+
+/// Heartbeats kept through a database outage are worth nothing once they are
+/// old: the agent has sent newer ones, perhaps to another server.
+fn without_stale(
+    mut batch: std::collections::HashMap<String, (tripvex_common::Heartbeat, u64)>,
+    now: u64,
+) -> std::collections::HashMap<String, (tripvex_common::Heartbeat, u64)> {
+    batch.retain(|_, (_, at)| now.saturating_sub(*at) <= STALE_HEARTBEAT_SECS);
+    batch
+}
+
+/// Well under the ten minutes at which `db` takes a stored time for wrong.
+const STALE_HEARTBEAT_SECS: u64 = 120;
+
+/// Put heartbeats that could not be written back, unless the agent has sent
+/// a newer one since.
+fn keep_for_retry(
+    waiting: &std::sync::Mutex<std::collections::HashMap<String, (tripvex_common::Heartbeat, u64)>>,
+    failed: Vec<(tripvex_common::Heartbeat, u64)>,
+) {
+    let mut g = waiting.lock().unwrap_or_else(|p| p.into_inner());
+    for hb in failed {
+        g.entry(hb.0.agent.id.clone()).or_insert(hb);
+    }
+}
+
+/// Write coalesced heartbeats.
 pub async fn flush_heartbeats(state: &Arc<AppState>) {
-    let batch: Vec<_> = {
+    let batch = {
         let mut g = state.heartbeats.lock().unwrap_or_else(|p| p.into_inner());
-        if g.is_empty() {
-            return;
-        }
-        g.drain().map(|(_, v)| v).collect()
+        std::mem::take(&mut *g)
     };
-    let n = batch.len();
-    if let Err(e) = state.tx(move |tx| db::heartbeats(tx, &batch)).await {
-        crate::error!("could not store {} heartbeat(s): {}", n, e);
+    let now = tripvex_common::now();
+    for chunk in flush_chunks(without_stale(batch, now)) {
+        let copy = chunk.clone();
+        if let Err(e) = state.tx(move |tx| db::heartbeats(tx, &chunk)).await {
+            crate::error!(
+                "could not store {} heartbeat(s), will retry: {}",
+                copy.len(),
+                e
+            );
+            keep_for_retry(&state.heartbeats, copy);
+        }
     }
 }
 
@@ -318,9 +450,28 @@ pub async fn heartbeat_flusher(state: Arc<AppState>) {
 /// One pass of the dead-man switch: alert on agents that went silent
 /// without announcing containment or a clean stop.
 pub async fn deadman_pass(state: &Arc<AppState>, now: u64) -> Result<usize, String> {
+    let mut total = 0;
+    // In portions: a network split can take thousands at once, and each
+    // transaction holds up others that count and notify.
+    loop {
+        let n = deadman_portion(state, now).await?;
+        total += n;
+        if n < DEADMAN_PORTION as usize {
+            return Ok(total);
+        }
+    }
+}
+
+const DEADMAN_PORTION: u32 = 100;
+
+async fn deadman_portion(state: &Arc<AppState>, now: u64) -> Result<usize, String> {
     let cutoff = now.saturating_sub(state.cfg.server.offline_after_secs);
-    let gone = state.tx(move |tx| db::mark_offline(tx, cutoff)).await?;
-    let count = gone.len();
+    // One transaction: an agent is marked offline exactly when its alarm is
+    // stored, so a failure in between cannot lose the alarm.
+    let st = state.clone();
+    let raised = state.tx(move |tx| {
+    let gone = db::mark_offline(tx, cutoff, DEADMAN_PORTION)?;
+    let mut raised = Vec::new();
     for agent in gone {
         let silent = now.saturating_sub(agent.last_seen);
         let host = if agent.info.hostname.is_empty() {
@@ -336,7 +487,7 @@ pub async fn deadman_pass(state: &Arc<AppState>, now: u64) -> Result<usize, Stri
             .key(&agent.info.id)
             .ev("last_seen", rfc3339(agent.last_seen))
             .ev("silent_for_secs", silent)
-            .ev("offline_after_secs", state.cfg.server.offline_after_secs);
+            .ev("offline_after_secs", st.cfg.server.offline_after_secs);
         let env = Envelope {
             incident_id: format!(
                 "offline-{}",
@@ -354,9 +505,20 @@ pub async fn deadman_pass(state: &Arc<AppState>, now: u64) -> Result<usize, Stri
             test: false,
         };
         crate::warn!("agent {} is offline (silent for {}s)", env.agent.id, silent);
-        crate::pipeline::raise(state, env).await?;
+        let raw = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+        if crate::pipeline::ingest(tx, &st.cfg, &env, &raw, now, false)?.fresh {
+                raised.push(env);
+            }
     }
-    Ok(count)
+    Ok(raised)
+    }).await?;
+    if !raised.is_empty() {
+        state.wake();
+    }
+    for env in &raised {
+        state.review_in_background(env);
+    }
+    Ok(raised.len())
 }
 
 /// Spawn every background loop.
@@ -369,6 +531,9 @@ pub fn spawn_all(state: Arc<AppState>) {
     let s = state.clone();
     tokio::spawn(async move {
         let every = Duration::from_secs((s.cfg.server.offline_after_secs / 4).clamp(1, 30));
+        // After a server outage every agent looks silent: give them time to
+        // report before judging, or each one would raise a false alarm.
+        tokio::time::sleep(Duration::from_secs(s.cfg.server.offline_after_secs)).await;
         loop {
             tokio::time::sleep(every).await;
             if let Err(e) = deadman_pass(&s, tripvex_common::now()).await {
@@ -390,10 +555,23 @@ pub fn spawn_all(state: Arc<AppState>) {
             }
             if s.cfg.server.audit_retention_days > 0 {
                 let cutoff = now.saturating_sub(s.cfg.server.audit_retention_days * 86_400);
-                match s.tx(move |tx| audit::prune(tx, cutoff)).await {
-                    Ok(0) => {}
-                    Ok(n) => crate::info!("retention: pruned {} audit entr(ies)", n),
-                    Err(e) => crate::error!("audit retention failed: {}", e),
+                let mut total = 0;
+                loop {
+                    let akey = s.audit_key.clone();
+                    match s
+                        .tx(move |tx| audit::prune(tx, akey.as_deref(), cutoff))
+                        .await
+                    {
+                        Ok(0) => break,
+                        Ok(n) => total += n,
+                        Err(e) => {
+                            crate::error!("audit retention failed: {}", e);
+                            break;
+                        }
+                    }
+                }
+                if total > 0 {
+                    crate::info!("retention: pruned {} audit entr(ies)", total);
                 }
             }
             // Anchor the audit chain in the service log, where it is out of
@@ -426,9 +604,55 @@ pub fn spawn_all(state: Arc<AppState>) {
     if !state.cfg.canary.dns_listen.is_empty() {
         let s = state.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::canary::serve_dns(s).await {
-                crate::error!("{}", e);
+            // The port may be taken for a moment (a restart, another name
+            // server): decoys must not stay deaf because of that.
+            loop {
+                if let Err(e) = crate::canary::serve_dns(s.clone()).await {
+                    crate::error!("{}; trying again in 30s", e);
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeats_that_could_not_be_written_are_kept() {
+        let hb = |id: &str, ts| tripvex_common::Heartbeat {
+            agent: tripvex_common::AgentInfo {
+                id: id.into(),
+                ..Default::default()
+            },
+            ts,
+            uptime_secs: 1,
+            response: Default::default(),
+            findings_total: 0,
+            alert_only_until: 0,
+            stopping: false,
+        };
+        let waiting = std::sync::Mutex::new(std::collections::HashMap::from([(
+            "a".to_string(),
+            (hb("a", 20), 20),
+        )]));
+        keep_for_retry(&waiting, vec![(hb("a", 10), 10), (hb("b", 10), 10)]);
+        let g = waiting.into_inner().unwrap();
+        assert_eq!((g["a"].1, g["b"].1), (20, 10));
+        // After a long outage they are dropped, not written over newer ones.
+        let left = without_stale(g, 10 + STALE_HEARTBEAT_SECS + 1);
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn heartbeats_are_written_in_small_ordered_transactions() {
+        let batch: std::collections::HashMap<String, u32> =
+            (0..1050).map(|i| (format!("a{:05}", i), i)).collect();
+        let chunks: Vec<Vec<u32>> = flush_chunks(batch).collect();
+        assert!(chunks.iter().all(|c| c.len() <= FLUSH_CHUNK));
+        let flat: Vec<u32> = chunks.concat();
+        assert_eq!(flat, (0..1050).collect::<Vec<_>>());
     }
 }

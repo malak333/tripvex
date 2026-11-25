@@ -26,6 +26,8 @@ struct Args {
     incidents: f64,
     secs: u64,
     threads: usize,
+    /// Enroll every agent first and sign with its own key.
+    per_agent: bool,
 }
 
 fn parse() -> Result<Args, String> {
@@ -37,6 +39,7 @@ fn parse() -> Result<Args, String> {
         incidents: 1.0,
         secs: 30,
         threads: 64,
+        per_agent: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -49,6 +52,7 @@ fn parse() -> Result<Args, String> {
             "--heartbeat-secs" => a.heartbeat_secs = num(&v)?,
             "--incidents" => a.incidents = num(&v)?,
             "--secs" => a.secs = num(&v)? as u64,
+            "--per-agent" => a.per_agent = v == "1",
             "--threads" => a.threads = num(&v)? as usize,
             _ => return Err(format!("unknown option {}", k)),
         }
@@ -67,15 +71,26 @@ struct Stats {
     status: Mutex<std::collections::BTreeMap<String, u64>>,
 }
 
-fn post(client: &HttpClient, url: &str, token: &str, body: &[u8], stats: &Stats) {
+/// Signed headers: the agent's own key, or the shared token.
+fn headers(id: &str, key: Option<&str>, token: &str, body: &[u8]) -> Vec<(String, String)> {
     let ts = tripvex_common::now();
-    let headers = vec![
-        ("Authorization".to_string(), format!("Bearer {}", token)),
+    let (who, k) = match key {
+        Some(k) => ((sign::HDR_AGENT.to_string(), id.to_string()), k),
+        None => (
+            ("Authorization".to_string(), format!("Bearer {}", token)),
+            token,
+        ),
+    };
+    vec![
+        who,
         (sign::HDR_TIMESTAMP.to_string(), ts.to_string()),
-        (sign::HDR_SIGNATURE.to_string(), sign::sign(token, ts, body)),
-    ];
+        (sign::HDR_SIGNATURE.to_string(), sign::sign(k, ts, body)),
+    ]
+}
+
+fn post(client: &HttpClient, url: &str, hdrs: &[(String, String)], body: &[u8], stats: &Stats) {
     let t = Instant::now();
-    let r = client.post_json(url, &headers, body);
+    let r = client.post_json(url, hdrs, body);
     let us = t.elapsed().as_micros() as u64;
     stats.lat_us.lock().unwrap().push(us);
     let key = match r {
@@ -84,10 +99,55 @@ fn post(client: &HttpClient, url: &str, token: &str, body: &[u8], stats: &Stats)
             return;
         }
         Ok(r) => format!("http {}", r.status),
-        Err(e) => e.split(':').next().unwrap_or("error").to_string(),
+        Err(e) => e,
     };
     stats.errors.fetch_add(1, Ordering::Relaxed);
     *stats.status.lock().unwrap().entry(key).or_default() += 1;
+}
+
+/// Enroll the whole fleet; returns every agent's key.
+fn enroll_all(a: &Args, client: &HttpClient) -> Vec<String> {
+    let keys = Arc::new(Mutex::new(vec![String::new(); a.agents as usize]));
+    let next = Arc::new(AtomicU64::new(0));
+    let t = Instant::now();
+    let hs: Vec<_> = (0..a.threads)
+        .map(|_| {
+            let (keys, next, client) = (keys.clone(), next.clone(), client.clone());
+            let (url, token, n) = (a.url.clone(), a.token.clone(), a.agents);
+            std::thread::spawn(move || loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    return;
+                }
+                let body = serde_json::json!({ "agent": agent(i) }).to_string();
+                for _ in 0..5 {
+                    let h = headers("", None, &token, body.as_bytes());
+                    if let Ok(r) =
+                        client.post_json(&format!("{}/api/v1/enroll", url), &h, body.as_bytes())
+                    {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&r.body) {
+                            if let Some(k) = v["key"].as_str() {
+                                keys.lock().unwrap()[i as usize] = k.to_string();
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in hs {
+        let _ = h.join();
+    }
+    let keys = Arc::try_unwrap(keys).unwrap().into_inner().unwrap();
+    let got = keys.iter().filter(|k| !k.is_empty()).count();
+    println!(
+        "enrolled {} of {} agents in {:.1}s",
+        got,
+        a.agents,
+        t.elapsed().as_secs_f64()
+    );
+    keys
 }
 
 fn agent(i: u64) -> serde_json::Value {
@@ -112,12 +172,19 @@ fn main() {
     let next_agent = Arc::new(AtomicU64::new(0));
     let next_incident = Arc::new(AtomicU64::new(0));
     let client = HttpClient::new(None, Duration::from_secs(10)).expect("client");
+    let keys: Arc<Vec<String>> = Arc::new(if a.per_agent {
+        enroll_all(&a, &client)
+    } else {
+        Vec::new()
+    });
+    let contacted = Arc::new(Mutex::new(std::collections::HashSet::<u64>::new()));
     let started = Instant::now();
     let mut handles = Vec::new();
     let total_rate = hb_rate + a.incidents;
     for _ in 0..a.threads {
         let (stats, stop, client) = (stats.clone(), stop.clone(), client.clone());
         let (next_agent, next_incident) = (next_agent.clone(), next_incident.clone());
+        let (keys, contacted) = (keys.clone(), contacted.clone());
         let (url, token, agents, incidents) =
             (a.url.clone(), a.token.clone(), a.agents, a.incidents);
         let per_thread = total_rate / a.threads as f64;
@@ -130,7 +197,9 @@ fn main() {
                 let is_incident = incidents > 0.0 && (n as f64 * incidents / total_rate).fract() < incidents / total_rate;
                 if is_incident {
                     let k = next_incident.fetch_add(1, Ordering::Relaxed);
-                    let ag = agent(k % agents.max(1));
+                    let ai = k % agents.max(1);
+                    let ag = agent(ai);
+                    let aid = format!("load-{:06}", ai);
                     let id = format!("load-inc-{:010}-{}", k, std::process::id());
                     for (seq, phase) in [(1, "detected"), (2, "evidence"), (3, "action")] {
                         let body = serde_json::json!({
@@ -141,14 +210,20 @@ fn main() {
                                           "evidence": {"source": format!("198.51.100.{}", k % 200)}}],
                             "action": {"response": "alert", "reason": "load test"}, "test": false
                         });
-                        post(&client, &format!("{}/api/v1/events", url), &token, body.to_string().as_bytes(), &stats);
+                        let b = body.to_string();
+                        let h = headers(&aid, keys.get(ai as usize).map(String::as_str), &token, b.as_bytes());
+                        post(&client, &format!("{}/api/v1/events", url), &h, b.as_bytes(), &stats);
                     }
                 } else {
                     let body = serde_json::json!({
                         "agent": agent(n % agents.max(1)), "ts": tripvex_common::now(), "uptime_secs": 1,
                         "response": "isolate", "stopping": false
                     });
-                    post(&client, &format!("{}/api/v1/heartbeat", url), &token, body.to_string().as_bytes(), &stats);
+                    let ai = n % agents.max(1);
+                    let b = body.to_string();
+                    let h = headers(&format!("load-{:06}", ai), keys.get(ai as usize).map(String::as_str), &token, b.as_bytes());
+                    post(&client, &format!("{}/api/v1/heartbeat", url), &h, b.as_bytes(), &stats);
+                    contacted.lock().unwrap().insert(ai);
                 }
                 due += gap;
                 let now = Instant::now();
@@ -167,6 +242,10 @@ fn main() {
         let _ = h.join();
     }
     let secs = started.elapsed().as_secs_f64();
+    println!(
+        "distinct agents contacted: {}",
+        contacted.lock().unwrap().len()
+    );
     let mut lat = stats.lat_us.lock().unwrap().clone();
     lat.sort_unstable();
     let pct = |p: f64| {

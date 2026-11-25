@@ -69,6 +69,14 @@ pub fn assign(
     let Some(f) = primary(env) else {
         return Ok(None);
     };
+    // Each of these is about one particular host: a killed agent or a used
+    // decoy must never be folded into someone else's alarm.
+    if f.rule == "agent.offline"
+        || f.rule.starts_with("honeytoken.")
+        || f.rule.starts_with("directory.")
+    {
+        return Ok(None);
+    }
     let ind = indicator(f);
     let gkey = format!("{}|{}", f.rule, ind);
     let cutoff = now.saturating_sub(cfg.window_secs);
@@ -119,7 +127,7 @@ pub fn assign(
                host_count = host_count + $3,
                severity = CASE WHEN sev_rank < $4 THEN $5 ELSE severity END,
                sev_rank = CASE WHEN sev_rank < $4 THEN $4 ELSE sev_rank END
-             WHERE group_id = $1 RETURNING host_count, notified_hosts",
+             WHERE group_id = $1 RETURNING host_count, notified_hosts, notified_rank",
             p![&gid, now, new_host as i64, rank, env.severity.as_str()],
         )?
         .ok_or("grouping: group row missing")?;
@@ -147,7 +155,9 @@ pub fn assign(
         first: false,
         host_count: hosts,
         notify_summary,
-        notify_self: !new_host,
+        // Never folded into a group that has not paged for this severity:
+        // harmless incidents must not be able to swallow a critical one.
+        notify_self: !new_host || rank > row.int(2),
     }))
 }
 
@@ -239,6 +249,15 @@ pub fn summary_envelope(
     }))
 }
 
+/// Remember that this group has paged at `rank`.
+pub fn paged(tx: &mut dyn Tx, group_id: &str, rank: i64) -> Result<(), String> {
+    tx.exec(
+        "UPDATE incident_groups SET notified_rank = $2 WHERE group_id = $1 AND notified_rank < $2",
+        p![group_id, rank],
+    )?;
+    Ok(())
+}
+
 pub fn get_group(tx: &mut dyn Tx, group_id: &str) -> Result<Option<Value>, String> {
     let Some(g) = tx.one(
         "SELECT group_id, rule, indicator, title, first_ts, last_ts, severity, host_count, incident_count FROM incident_groups WHERE group_id = $1",
@@ -316,10 +335,15 @@ mod tests {
         e
     }
 
+    /// As the pipeline does it: what pages is remembered by the group.
     fn run(s: &Store, cfg: &CorrelationCfg, e: &Envelope, now: u64) -> Assignment {
         s.tx(|tx| {
             store_event(tx, e, "{}", now, true)?;
-            assign(tx, cfg, e, now)
+            let a = assign(tx, cfg, e, now)?;
+            if let Some(a) = a.as_ref().filter(|a| a.notify_self) {
+                paged(tx, &a.group_id, sev_rank(e.severity))?;
+            }
+            Ok(a)
         })
         .unwrap()
         .unwrap()

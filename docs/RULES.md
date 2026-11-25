@@ -61,7 +61,7 @@ from every process rule.
 
 | Rule | Default | Fires when | Platforms |
 |---|---|---|---|
-| `auth.bruteforce_success` | critical | A successful login from a source with `detect.bruteforce_threshold` or more failures in the previous 10 minutes | Linux (sshd), Windows (RDP / network logon) |
+| `auth.bruteforce_success` | high | A successful login from a source with `detect.bruteforce_threshold` or more failures in the previous 10 minutes | Linux (sshd), Windows (RDP / network logon) |
 | `auth.unknown_user` | high | `allow.users` is set and someone else logs in | all |
 | `auth.unknown_source` | high | `allow.login_sources` is set and a remote login comes from elsewhere | all |
 | `auth.root_remote_login` | medium | A remote login directly as root / Administrator | all |
@@ -69,7 +69,8 @@ from every process rule.
 | `auth.bruteforce` | low | Many failed logins from one source | Linux, Windows |
 | `auth.login` | info | Any other new interactive session | all |
 | `account.uid0` **HC** | critical | An account other than root has uid 0 | Linux, macOS |
-| `account.admin_added` **HC** | critical | An account is added to `sudo` / `wheel` / `admin` / `root`, or to the Windows Administrators group | all |
+| `account.admin_added` **HC** | critical | An account is added to `sudo` / `wheel` / `admin` / `root` (as a member or as its primary group), or to the Windows Administrators group | all |
+| `account.root_group_added` | high | An account joins a group that amounts to root: `docker`, `lxd`, `lxc`, `disk`, `libvirt`, `kmem` | Linux |
 | `account.created` | high | A local account is created | all |
 | `account.removed` | low | A local account is removed | Linux, macOS |
 
@@ -80,7 +81,7 @@ from every process rule.
 | `honeytoken.tripped` **HC** | critical | A decoy credential file planted by the agent was read, changed or deleted |
 | `canary.tripped` **HC** | critical | Paths listed in `watch.canaries`: created, modified or deleted |
 | `fim.ld_preload` | critical (`/etc/ld.so.preload`), high (`ld.so.conf*`) | Dynamic linker hooks (Linux) |
-| `fim.authorized_keys` **HC** | critical | SSH authorized keys of root and of every user |
+| `fim.authorized_keys` **HC** | critical (root), high (other users) | SSH authorized keys (`authorized_keys`, `authorized_keys2`) of root and of every user who can log in, wherever the home is. Users change their own keys, so theirs page but do not contain the host; set `[rules."fim.authorized_keys"] severity = "critical"` to contain for everyone. A home that appears with keys in it is reported too |
 | `fim.sudoers` **HC** | critical | `/etc/sudoers`, `/etc/sudoers.d` |
 | `fim.sshd_config` | high | SSH daemon configuration |
 | `fim.pam` | high | `/etc/pam.d` |

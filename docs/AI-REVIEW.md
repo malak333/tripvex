@@ -48,7 +48,9 @@ with the reason) is in the audit log as `ai.gate`.
 The API may be down, slow, rate-limited, refuse the key, or be blocked by a
 firewall. All of these end the same way:
 
-- The double-check waits at most `gate_timeout_secs` (12 s), then decides by
+- The server gives the double-check at most `gate_timeout_secs` (12 s,
+  including name resolution), and the agent waits at most its own
+  `response.review_timeout_secs` (20 s) in all. The server then decides by
   `on_unavailable`: `proceed` (default) carries out containment as if there
   were no review, `hold` alerts only. The reason says which, for example
   "AI review unavailable (cannot reach the Claude API ...; a firewall or proxy

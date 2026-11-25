@@ -279,6 +279,9 @@ mod pg {
                 Val::Null => Ok(IsNull::Yes),
                 Val::Int(i) => i.to_sql(ty, out),
                 Val::Bool(b) => b.to_sql(ty, out),
+                // PostgreSQL text cannot hold NUL; one hostile value must
+                // not fail a whole batch of other agents' writes.
+                Val::Text(s) if s.contains('\0') => s.replace('\0', "\u{fffd}").to_sql(ty, out),
                 Val::Text(s) => s.as_str().to_sql(ty, out),
             }
         }
@@ -436,13 +439,30 @@ impl Location {
                 let Some((scheme, rest)) = u.split_once("://") else {
                     return "postgres://".into();
                 };
-                match rest.split_once('@') {
+                // Passwords may contain '@', or be given as a parameter.
+                let (base, query) = match rest.split_once('?') {
+                    Some((b, q)) => (b, Some(q)),
+                    None => (rest, None),
+                };
+                let base = match base.rsplit_once('@') {
                     Some((creds, host)) => {
-                        let user = creds.split(':').next().unwrap_or("");
-                        format!("{}://{}:***@{}", scheme, user, host)
+                        format!("{}:***@{}", creds.split(':').next().unwrap_or(""), host)
                     }
-                    None => u.clone(),
-                }
+                    None => base.to_string(),
+                };
+                let query = query.map_or(String::new(), |q| {
+                    let safe: Vec<String> = q
+                        .split('&')
+                        .map(|kv| match kv.split_once('=') {
+                            Some((k, _)) if k.to_ascii_lowercase().contains("pass") => {
+                                format!("{}=***", k)
+                            }
+                            _ => kv.to_string(),
+                        })
+                        .collect();
+                    format!("?{}", safe.join("&"))
+                });
+                format!("{}://{}{}", scheme, base, query)
             }
         }
     }
@@ -451,6 +471,12 @@ impl Location {
 pub struct Options {
     pub pool_size: u32,
     pub ca_file: Option<std::path::PathBuf>,
+}
+
+/// Was the connection refused because of the options sent with it?
+fn options_refused(e: &postgres::Error) -> bool {
+    e.as_db_error()
+        .is_some_and(|d| d.message().contains("startup parameter"))
 }
 
 impl Store {
@@ -476,8 +502,33 @@ impl Store {
         let inner = match loc {
             Location::Sqlite(path) => Inner::Sqlite(Mutex::new(open_sqlite(path)?)),
             Location::Postgres(url) => {
-                let cfg: postgres::Config =
+                let mut cfg: postgres::Config =
                     url.parse().map_err(|e| format!("database_url: {}", e))?;
+                // A database that stops answering must not hang the server.
+                if cfg.get_connect_timeout().is_none() {
+                    cfg.connect_timeout(Duration::from_secs(5));
+                }
+                cfg.tcp_user_timeout(Duration::from_secs(30));
+                if cfg.get_options().is_none() {
+                    let plain = cfg.clone();
+                    cfg.options(
+                        "-c lock_timeout=20000 -c idle_in_transaction_session_timeout=60000",
+                    );
+                    // Connection poolers (PgBouncer) refuse such options.
+                    // (Not waiting longer than the pool itself would.)
+                    let (probe, tls) = (cfg.clone(), pg_tls(opts.ca_file.as_deref())?);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let e = probe.connect(tls).err();
+                        let _ = tx.send(e.is_some_and(|e| options_refused(&e)));
+                    });
+                    if rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false) {
+                        crate::warn!(
+                            "the database (a connection pooler?) takes no session options: set lock_timeout for the role itself, see OPERATIONS.md"
+                        );
+                        cfg = plain;
+                    }
+                }
                 let mgr = r2d2_postgres::PostgresConnectionManager::new(
                     cfg,
                     pg_tls(opts.ca_file.as_deref())?,
@@ -549,7 +600,11 @@ impl Store {
                 // A poisoned lock only means a thread panicked mid-query; the
                 // transaction was rolled back, so keep serving.
                 let mut conn = m.lock().unwrap_or_else(|p| p.into_inner());
-                let tx = conn.transaction().map_err(sqlite_err)?;
+                // Immediate: upgrading a read to a write fails at once (no
+                // waiting) when another process, such as the CLI, wrote.
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(sqlite_err)?;
                 let mut t = SqliteTx(tx);
                 let out = f(&mut t)?;
                 t.0.commit().map_err(sqlite_err)?;
@@ -653,6 +708,16 @@ pub fn test_location() -> Location {
             std::thread::spawn(move || {
                 let mut c = postgres::Client::connect(&admin2, postgres::NoTls)
                     .expect("connect to TRIPVEX_TEST_POSTGRES_URL");
+                // What earlier runs left behind would fill the disk in time.
+                // (One still in use is not dropped.)
+                static CLEAN: std::sync::Once = std::sync::Once::new();
+                CLEAN.call_once(|| {
+                    let old = "SELECT datname FROM pg_database WHERE datname LIKE 'tvx_test_%'";
+                    for r in c.query(old, &[]).unwrap_or_default() {
+                        let name: String = r.get(0);
+                        let _ = c.batch_execute(&format!("DROP DATABASE IF EXISTS {}", name));
+                    }
+                });
                 c.batch_execute(&format!("CREATE DATABASE {}", name2))
                     .unwrap();
             })
@@ -696,6 +761,10 @@ mod tests {
             "postgres://tripvex:***@db:5432/tripvex?sslmode=require"
         );
         assert!(!pg.redacted().contains("s3cret"));
+        let q = Location::parse("postgres://db/tv?user=u&password=s3cret").unwrap();
+        assert!(!q.redacted().contains("s3cret"));
+        let at = Location::parse("postgres://u:p@ss@db/tv").unwrap();
+        assert!(!at.redacted().contains("ss@"), "{}", at.redacted());
     }
 
     #[test]

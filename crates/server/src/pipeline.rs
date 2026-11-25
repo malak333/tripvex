@@ -86,6 +86,14 @@ pub fn ingest(
         out.suppressed = true;
         db::bump(tx, &["notifications_grouped", env.phase.as_str()])?;
     }
+    // Whichever call it was that paged (a notifier may want only "action").
+    let gid = out
+        .group
+        .as_ref()
+        .map_or(stored.group_id.as_str(), |g| g.group_id.as_str());
+    if out.queued > 0 && !gid.is_empty() {
+        correlate::paged(tx, gid, db::sev_rank(env.severity))?;
+    }
     if let Some(gid) = summary_of {
         if let Some(senv) = correlate::summary_envelope(tx, &gid, now)? {
             let payload = serde_json::to_string(&senv).map_err(|e| e.to_string())?;
@@ -99,7 +107,22 @@ pub fn ingest(
             }
         }
     }
-    out.directory_queued = directory::plan(tx, cfg, env, now)?;
+    let (queued, refused) = directory::plan(tx, cfg, env, now)?;
+    out.directory_queued = queued;
+    if !refused.is_empty() {
+        // Over the limit: not locked, and a person must decide.
+        let mut a = directory::alarm(
+            env.agent.clone(),
+            &format!("skipped|{}", env.incident_id),
+            format!("Account NOT locked, limit reached: {}", refused.join(", ")),
+            now,
+        );
+        a.findings[0]
+            .evidence
+            .insert("incident".into(), env.incident_id.clone());
+        let raw = serde_json::to_string(&a).map_err(|e| e.to_string())?;
+        out.queued += ingest(tx, cfg, &a, &raw, now, false)?.queued;
+    }
     Ok(out)
 }
 
@@ -201,6 +224,88 @@ mod tests {
         );
     }
 
+    /// Paged by its third call only: that still counts as having paged.
+    #[test]
+    fn a_group_paged_by_a_later_call_is_not_paged_again() {
+        let s = Store::memory();
+        let c = Config::parse(&format!(
+            "{}[[notifier]]\ntype = \"webhook\"\nurl = \"http://127.0.0.1:1/x\"\nphases = [\"action\"]\n",
+            base()
+        ))
+        .unwrap();
+        let rank = || {
+            s.tx(|tx| {
+                Ok(tx
+                    .one("SELECT MAX(notified_rank) FROM incident_groups", p![])?
+                    .map(|r| r.int(0)))
+            })
+            .unwrap()
+        };
+        let run = |e: &Envelope| s.tx(|tx| ingest(tx, &c, e, "{}", 1000, true)).unwrap();
+        assert_eq!(run(&sample(Phase::Detected)).queued, 0);
+        assert_eq!(rank(), Some(-1), "nobody paged yet");
+        assert_eq!(run(&sample(Phase::Action)).queued, 1);
+        assert_eq!(rank(), Some(db::sev_rank(sample(Phase::Action).severity)));
+    }
+
+    #[test]
+    fn agents_and_decoys_are_never_folded_together() {
+        let s = Store::memory();
+        let c = cfg();
+        for rule in [
+            "agent.offline",
+            "honeytoken.tripped",
+            "directory.lockout_failed",
+        ] {
+            for h in ["a", "b", "c"] {
+                let mut e = on_host(&sample(Phase::Detected), &format!("{}-{}", rule, h), h);
+                e.findings[0].rule = rule.into();
+                let o = s.tx(|tx| ingest(tx, &c, &e, "{}", 1000, true)).unwrap();
+                assert!(o.queued > 0 && !o.suppressed, "{} on {}", rule, h);
+            }
+        }
+    }
+
+    #[test]
+    fn harmless_incidents_cannot_swallow_a_critical_one() {
+        let s = Store::memory();
+        let c = cfg();
+        let run = |e: &Envelope| s.tx(|tx| ingest(tx, &c, e, "{}", 1000, true)).unwrap();
+        let mut quiet = sample(Phase::Detected);
+        quiet.severity = tripvex_common::Severity::Info;
+        quiet.findings[0].severity = tripvex_common::Severity::Info;
+        assert_eq!(run(&on_host(&quiet, "q1", "h1")).queued, 0);
+        assert_eq!(run(&on_host(&quiet, "q2", "h2")).queued, 0);
+        let o = run(&on_host(&sample(Phase::Detected), "real", "h3"));
+        assert!(!o.suppressed && o.queued >= 2, "{:?}", o);
+        let o = run(&on_host(&sample(Phase::Action), "real", "h3"));
+        assert!(!o.suppressed, "its containment pages too");
+    }
+
+    #[test]
+    fn one_agent_cannot_preempt_another_alarm() {
+        let s = Store::memory();
+        let c = cfg();
+        let mut e = sample(Phase::Detected);
+        for id in ["decoy-0123456789abcdef0123", "offline-0123456789abcdef0123"] {
+            e.incident_id = id.into();
+            let r = s.tx(|tx| ingest(tx, &c, &e, "{}", 1, true));
+            assert_eq!(r.unwrap_err(), db::FOREIGN_INCIDENT);
+            // The server's own alarm still goes through.
+            assert!(
+                s.tx(|tx| ingest(tx, &c, &e, "{}", 2, false))
+                    .unwrap()
+                    .queued
+                    > 0
+            );
+        }
+        // Nor can it write into another agent's incident.
+        let mine = on_host(&sample(Phase::Detected), "mine", "a");
+        s.tx(|tx| ingest(tx, &c, &mine, "{}", 3, true)).unwrap();
+        let theirs = on_host(&sample(Phase::Action), "mine", "b");
+        assert!(s.tx(|tx| ingest(tx, &c, &theirs, "{}", 4, true)).is_err());
+    }
+
     #[test]
     fn directory_lockout_is_queued_with_the_action() {
         let s = Store::memory();
@@ -217,5 +322,33 @@ mod tests {
         });
         let o = s.tx(|tx| ingest(tx, &c, &act, "{}", 1000, true)).unwrap();
         assert_eq!(o.directory_queued, 1);
+    }
+
+    /// Accounts beyond the limit are not locked: someone must be told.
+    #[test]
+    fn a_lockout_over_the_limit_pages() {
+        let s = Store::memory();
+        let c = Config::parse(&format!(
+            "{}[[notifier]]\ntype = \"webhook\"\nurl = \"http://127.0.0.1:1/x\"\nphases = [\"detected\"]\n[[directory]]\ntype = \"entra\"\ntenant_id = \"t\"\nclient_id = \"c\"\nclient_secret = \"s\"\nmax_per_hour = 2\n",
+            base()
+        ))
+        .unwrap();
+        let mut act = sample(Phase::Action);
+        act.action = Some(Action {
+            response: ResponseKind::Isolate,
+            accounts: vec!["mallory".into(), "eve".into()],
+            ..Action::default()
+        });
+        let o = s.tx(|tx| ingest(tx, &c, &act, "{}", 1000, true)).unwrap();
+        assert_eq!(o.directory_queued, 1);
+        let q = queued(&s);
+        assert_eq!(q.len(), 1, "{:?}", q);
+        assert!(q[0].1.starts_with("lockout-"));
+        // The agent cannot post under that id itself.
+        let mut e = sample(Phase::Detected);
+        e.incident_id = q[0].1.clone();
+        assert!(s.tx(|tx| ingest(tx, &c, &e, "{}", 1001, true)).is_err());
+        e.incident_id = "lockout-0123456789abcdef0123".into(); // nor beforehand
+        assert!(s.tx(|tx| ingest(tx, &c, &e, "{}", 1001, true)).is_err());
     }
 }

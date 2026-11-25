@@ -65,33 +65,100 @@ pub enum Enrollment {
     Taken,
 }
 
-pub fn enroll(tx: &mut dyn Tx, agent_id: &str, ip: &str, now: u64) -> Result<Enrollment, String> {
+pub fn enroll(
+    tx: &mut dyn Tx,
+    agent_id: &str,
+    ip: &str,
+    proof: &str,
+    now: u64,
+) -> Result<Enrollment, String> {
+    let proof = if proof.len() >= 32 {
+        tripvex_common::sha256_hex(proof.as_bytes())
+    } else {
+        String::new()
+    };
     let inserted = tx.query(
-        "INSERT INTO agent_keys(agent_id, generation, enroll_open, enrolled_ts, enrolled_ip) VALUES($1, 1, FALSE, $2, $3)
+        "INSERT INTO agent_keys(agent_id, generation, enroll_open, enrolled_ts, enrolled_ip, enroll_proof) VALUES($1, 1, FALSE, $2, $3, $4)
          ON CONFLICT(agent_id) DO NOTHING RETURNING generation",
-        p![agent_id, now, ip],
+        p![agent_id, now, ip, &proof],
     )?;
     if let Some(r) = inserted.first() {
         return Ok(Enrollment::Issued(r.int(0)));
     }
     // Re-opened by an admin reset: claim it (atomically, once).
     let reopened = tx.query(
-        "UPDATE agent_keys SET enroll_open = FALSE, enrolled_ts = $2, enrolled_ip = $3
+        "UPDATE agent_keys SET enroll_open = FALSE, enrolled_ts = $2, enrolled_ip = $3, enroll_proof = $4
          WHERE agent_id = $1 AND enroll_open = TRUE RETURNING generation",
-        p![agent_id, now, ip],
+        p![agent_id, now, ip, &proof],
     )?;
-    Ok(match reopened.first() {
-        Some(r) => Enrollment::Issued(r.int(0)),
-        None => Enrollment::Taken,
+    if let Some(r) = reopened.first() {
+        return Ok(Enrollment::Issued(r.int(0)));
+    }
+    // The same installation asking again: its first answer was lost.
+    let again = tx.one(
+        "SELECT generation, enroll_proof FROM agent_keys WHERE agent_id = $1",
+        p![agent_id],
+    )?;
+    Ok(match again {
+        Some(r) if !proof.is_empty() && crate::util::ct_eq(&r.text(1), &proof) => {
+            Enrollment::Issued(r.int(0))
+        }
+        _ => Enrollment::Taken,
     })
+}
+
+/// Changes whenever a key is reset, so every server drops its cached keys.
+pub fn version(tx: &mut dyn Tx) -> Result<String, String> {
+    Ok(tx
+        .one(
+            "SELECT value FROM settings WHERE key = 'agent_keys_version'",
+            p![],
+        )?
+        .map(|r| r.text(0))
+        .unwrap_or_default())
 }
 
 /// Invalidate an agent's key and let it enroll again. False if unknown.
 pub fn reset(tx: &mut dyn Tx, agent_id: &str, now: u64) -> Result<bool, String> {
-    Ok(tx.exec(
-        "UPDATE agent_keys SET generation = generation + 1, enroll_open = TRUE, reset_ts = $2 WHERE agent_id = $1",
+    let found = tx.exec(
+        "UPDATE agent_keys SET generation = generation + 1, enroll_open = TRUE, enroll_proof = '', reset_ts = $2 WHERE agent_id = $1",
         p![agent_id, now],
-    )? > 0)
+    )? > 0;
+    if found {
+        tx.exec(
+            "UPDATE agents SET status = 'offline' WHERE id = $1 AND status = 'blocked'",
+            p![agent_id],
+        )?;
+        tx.exec(
+            "INSERT INTO settings(key, value) VALUES('agent_keys_version', $1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            p![crate::util::random_token()?],
+        )?;
+    }
+    Ok(found)
+}
+
+/// Shut an agent out for good: its key stops working, and neither the
+/// shared token nor its enrollment proof can get it a new one. Only an admin
+/// `reset` lets it back in.
+pub fn block(tx: &mut dyn Tx, agent_id: &str, now: u64) -> Result<(), String> {
+    tx.exec(
+        "INSERT INTO agent_keys(agent_id, generation, enroll_open, reset_ts) VALUES($1, 1, FALSE, $2)
+         ON CONFLICT(agent_id) DO UPDATE SET generation = agent_keys.generation + 1, enroll_open = FALSE,
+           enroll_proof = '', reset_ts = $2",
+        p![agent_id, now],
+    )?;
+    // Expected to go quiet now: no dead-man alarm for it.
+    tx.exec(
+        "UPDATE agents SET status = 'blocked' WHERE id = $1",
+        p![agent_id],
+    )?;
+    tx.exec(
+        "INSERT INTO settings(key, value) VALUES('agent_keys_version', $1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        p![crate::util::random_token()?],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -115,10 +182,13 @@ mod tests {
             );
 
             assert_eq!(
-                enroll(tx, "web-01", "10.0.0.1", 100)?,
+                enroll(tx, "web-01", "10.0.0.1", "", 100)?,
                 Enrollment::Issued(1)
             );
-            assert_eq!(enroll(tx, "web-01", "10.6.6.6", 101)?, Enrollment::Taken);
+            assert_eq!(
+                enroll(tx, "web-01", "10.6.6.6", "", 101)?,
+                Enrollment::Taken
+            );
             assert_eq!(generation(tx, "web-01")?, Some((1, false)));
             let k1 = derive(&secret, "web-01", 1);
             assert_ne!(k1, derive(&secret, "web-02", 1));
@@ -127,15 +197,24 @@ mod tests {
             assert!(!reset(tx, "nobody", 200)?);
             assert_eq!(generation(tx, "web-01")?, Some((2, true)));
             assert_eq!(
-                enroll(tx, "web-01", "10.0.0.1", 201)?,
+                enroll(tx, "web-01", "10.0.0.1", "", 201)?,
                 Enrollment::Issued(2)
             );
-            assert_eq!(enroll(tx, "web-01", "10.0.0.1", 202)?, Enrollment::Taken);
+            assert_eq!(
+                enroll(tx, "web-01", "10.0.0.1", "", 202)?,
+                Enrollment::Taken
+            );
             assert_ne!(
                 derive(&secret, "web-01", 2),
                 k1,
                 "the old key stops working"
             );
+            // A lost answer: the same installation may ask again, nobody else.
+            let (mine, other) = ("m".repeat(64), "o".repeat(64));
+            assert_eq!(enroll(tx, "web-09", "ip", &mine, 1)?, Enrollment::Issued(1));
+            assert_eq!(enroll(tx, "web-09", "ip", &mine, 2)?, Enrollment::Issued(1));
+            assert_eq!(enroll(tx, "web-09", "ip", &other, 3)?, Enrollment::Taken);
+            assert_eq!(enroll(tx, "web-09", "ip", "", 4)?, Enrollment::Taken);
             Ok(())
         })
         .unwrap();

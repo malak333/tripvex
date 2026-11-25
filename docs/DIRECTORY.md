@@ -29,6 +29,9 @@ account. The rails limit what that can achieve:
 - `protect`: logins never touched (break-glass admins, service accounts).
 - `max_per_hour` (default 5): disables beyond it are recorded as **skipped**
   for a person to decide; a flood of incidents cannot lock out the company.
+- A lockout that fails for good, succeeds only in part (sessions not ended) or
+  is skipped because of `max_per_hour` raises a `directory.lockout_failed`
+  alarm: a person has to finish it.
 - `dry_run`: record what would happen, call nothing.
 - With per-agent keys (the default), a host can only report incidents in its
   own name.
@@ -122,6 +125,8 @@ receives a lock command in its next heartbeat answer and reports back.
   root, uid 0 or Administrator, never its `response.never_lock` list, only
   accounts that exist there, and only if `response.fleet_lockout = true`.
 - Restoring unlocks only on the hosts that reported the lock, and only
-  accounts Tripvex itself locked there.
+  accounts Tripvex itself locked there. An account that several incidents
+  (or the host's own response) want locked is unlocked after the last of them
+  is restored.
 - Hosts that are offline get the command when they return; commands not
   acknowledged within ten minutes are sent again.

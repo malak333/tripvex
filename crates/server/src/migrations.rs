@@ -275,7 +275,24 @@ ALTER TABLE incidents ADD COLUMN notify_self {bool} NOT NULL DEFAULT {true};
 INSERT INTO settings(key, value) VALUES('commands_version', '0') ON CONFLICT(key) DO NOTHING;
 ";
 
-pub const LATEST: i64 = 4;
+/// Highest severity a group has really paged anyone for.
+const V5: &str = "
+ALTER TABLE incident_groups ADD COLUMN notified_rank {int} NOT NULL DEFAULT -1;
+";
+
+/// Hash of the secret an agent enrolled with (to answer a repeat).
+const V6: &str = "
+ALTER TABLE agent_keys ADD COLUMN enroll_proof TEXT NOT NULL DEFAULT '';
+";
+
+/// Whose lock is on the account ('', trying, unsure, ours, theirs). A lockout
+/// under way during the upgrade may have taken effect.
+const V7: &str = "
+ALTER TABLE directory_actions ADD COLUMN prior TEXT NOT NULL DEFAULT '';
+UPDATE directory_actions SET prior = 'unsure' WHERE status = 'pending' AND attempts > 0;
+";
+
+pub const LATEST: i64 = 7;
 
 fn render(sql: &str, d: Dialect) -> String {
     let (int, serial, boolean, f, t) = match d {
@@ -308,6 +325,9 @@ fn script(version: i64, d: Dialect) -> String {
         (2, Dialect::Postgres) => render(V2, d),
         (3, _) => render(V3, d),
         (4, _) => render(V4, d),
+        (5, _) => render(V5, d),
+        (6, _) => render(V6, d),
+        (7, _) => render(V7, d),
         _ => String::new(),
     }
 }
@@ -376,6 +396,60 @@ mod tests {
         // Running again is a no-op.
         run(&s).unwrap();
         assert_eq!(version(&s).unwrap(), LATEST);
+    }
+
+    /// A lockout under way while the server is upgraded may have taken effect:
+    /// a restore must be able to undo it.
+    #[test]
+    fn lockouts_under_way_survive_the_upgrade() {
+        let dir = std::env::temp_dir().join(format!("tripvex-mig7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v6.db");
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_ts INTEGER NOT NULL);").unwrap();
+            for v in 1..=6 {
+                c.execute_batch(&script(v, Dialect::Sqlite)).unwrap();
+                c.execute("INSERT INTO schema_migrations VALUES(?1, 1)", [v])
+                    .unwrap();
+            }
+            for (login, status, attempts) in [
+                ("tried", "pending", 1),
+                ("new", "pending", 0),
+                ("old", "done", 1),
+            ] {
+                c.execute(
+                    "INSERT INTO directory_actions(incident_id, directory, account, login, action, status, next_ms, actor, created_ts, updated_ts, attempts)
+                     VALUES('i', 'd', ?1, ?1, 'disable', ?2, 0, 's', 1, 1, ?3)",
+                    rusqlite::params![login, status, attempts],
+                )
+                .unwrap();
+            }
+        }
+        let s = Store::open(
+            &Location::Sqlite(path.to_string_lossy().into()),
+            &Options {
+                pool_size: 1,
+                ca_file: None,
+            },
+        )
+        .unwrap();
+        let got: Vec<(String, String)> = s
+            .tx(|tx| {
+                Ok(tx
+                    .query(
+                        "SELECT login, prior FROM directory_actions ORDER BY login",
+                        p![],
+                    )?
+                    .iter()
+                    .map(|r| (r.text(0), r.text(1)))
+                    .collect())
+            })
+            .unwrap();
+        let want = [("new", ""), ("old", ""), ("tried", "unsure")];
+        assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -49,6 +49,8 @@ COMMANDS:
     api-key list
     api-key revoke <id>
     agent-key reset <agent id>   Invalidate an agent's key so it can enroll again
+    audit accept-start      Accept where the log starts (after an older server
+                            pruned it during an upgrade); recorded in the log
     audit verify            Re-compute the audit log's hash chain
     audit export [--after <seq>]   Print audit entries as JSON lines
     report false-alarms [--days <n>]   Print the false-alarm report (JSON)
@@ -325,7 +327,7 @@ fn audit_cmd(c: &Config, rest: &[&str], args: &Args) -> Result<(), String> {
     let key = c.server.audit_key.as_deref().map(str::as_bytes);
     match rest {
         ["verify"] => {
-            let v = s.tx(|tx| audit::verify(tx, key))?;
+            let v = audit::verify_store(&s, key)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&v.to_json()).map_err(|e| e.to_string())?
@@ -358,7 +360,16 @@ fn audit_cmd(c: &Config, rest: &[&str], args: &Args) -> Result<(), String> {
                 }
             }
         }
-        _ => Err("usage: audit verify | audit export [--after <seq>]".into()),
+        ["accept-start"] => {
+            let now = tripvex_common::now();
+            let seq = s.tx(|tx| audit::accept_start(tx, key, now))?;
+            println!(
+                "the audit log now starts at entry {}; this was recorded in it",
+                seq
+            );
+            Ok(())
+        }
+        _ => Err("usage: audit verify | audit accept-start | audit export [--after <seq>]".into()),
     }
 }
 

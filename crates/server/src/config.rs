@@ -614,6 +614,20 @@ impl Config {
         if s.agent_tokens.is_empty() {
             return Err("server.agent_tokens must contain at least one token (generate one with `tripvex-server gen-token`)".into());
         }
+        for (name, v) in s
+            .agent_tokens
+            .iter()
+            .map(|t| ("agent_tokens", t))
+            .chain([
+                ("admin_token", &s.admin_token),
+                ("canary.aws_ingest_token", &self.canary.aws_ingest_token),
+            ])
+            .chain(s.metrics_token.iter().map(|t| ("metrics_token", t)))
+        {
+            if v.starts_with("REPLACE-WITH") {
+                return Err(format!("{} still holds the example value, which is public: set your own (tripvex-server gen-token)", name));
+            }
+        }
         if s.agent_tokens.iter().any(|t| t.len() < MIN_TOKEN_LEN) {
             return Err(format!(
                 "every entry of server.agent_tokens must be at least {} characters",
@@ -726,6 +740,9 @@ impl Config {
         if a.gate_timeout_secs == 0 || a.gate_timeout_secs > 120 || a.timeout_secs == 0 {
             return Err("ai.gate_timeout_secs must be 1-120 and ai.timeout_secs positive".into());
         }
+        if a.enabled && a.gate_timeout_secs >= self.server.request_timeout_secs {
+            return Err("ai.gate_timeout_secs must be below server.request_timeout_secs".into());
+        }
         if a.enabled {
             if a.api_key.trim().is_empty() {
                 return Err(
@@ -735,7 +752,8 @@ impl Config {
             }
             parse_url(&a.base_url).map_err(|e| format!("ai.base_url: {}", e))?;
             if !a.proxy.is_empty() {
-                parse_url(&a.proxy).map_err(|e| format!("ai.proxy: {}", e))?;
+                tripvex_common::http::Proxy::parse(&a.proxy)
+                    .map_err(|e| format!("ai.proxy: {}", e))?;
             }
             if a.model.trim().is_empty() {
                 return Err("ai.model must not be empty".into());
@@ -764,6 +782,20 @@ impl Config {
                     "canary.domain '{}' is not a valid domain",
                     k.domain
                 ));
+            }
+            let own = self
+                .server
+                .public_url
+                .as_deref()
+                .and_then(|u| parse_url(u).ok());
+            if own.is_some_and(|u| {
+                let h = u.host.to_ascii_lowercase();
+                h == d || h.ends_with(&format!(".{}", d))
+            }) {
+                return Err(
+                    "canary.domain must not contain this server's own name (server.public_url)"
+                        .into(),
+                );
             }
             k.domain = d;
         }
@@ -1081,6 +1113,21 @@ pub mod tests {
     }
 
     #[test]
+    fn limits_that_only_matter_with_ai_do_not_stop_others() {
+        let t = format!("{}request_timeout_secs = 10\n", base());
+        assert!(Config::parse(&t).is_ok());
+        let ai = format!("{}[ai]\nenabled = true\napi_key = \"k\"\n", t);
+        assert!(Config::parse(&ai)
+            .unwrap_err()
+            .contains("gate_timeout_secs"));
+        let own = format!(
+            "{}public_url = \"https://tv.example.net\"\n[canary]\ndomain = \"example.net\"\n",
+            base()
+        );
+        assert!(Config::parse(&own).unwrap_err().contains("own name"));
+    }
+
+    #[test]
     fn notifier_validation() {
         let c = Config::parse(&format!(
             "{}[[notifier]]\ntype = \"pagerduty\"\nrouting_key = \"k\"\nmin_severity = \"high\"\n[[notifier]]\ntype = \"webhook\"\nurl = \"http://127.0.0.1:1/x\"\n[[notifier]]\ntype = \"webhook\"\nurl = \"http://127.0.0.1:1/y\"\nphases = [\"action\"]\n",
@@ -1119,6 +1166,9 @@ pub mod tests {
     #[test]
     fn example_config_parses() {
         let text = include_str!("../server.example.toml");
+        // As shipped it must be refused: its tokens are public.
+        assert!(Config::parse(text).unwrap_err().contains("example value"));
+        let text = &text.replace("REPLACE-WITH", "my-own-secret");
         let c = Config::parse(text).unwrap();
         assert!(!c.server.agent_tokens.is_empty());
 

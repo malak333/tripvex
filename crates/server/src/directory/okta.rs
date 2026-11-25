@@ -49,7 +49,7 @@ pub fn set_disabled(
 ) -> Result<String, Fail> {
     let user = call(http, d, "GET", &format!("/api/v1/users/{}", enc(login)))?;
     if user.0 == 404 {
-        return Err(Fail::Permanent(format!("okta: no user {}", login)));
+        return Err(Fail::NoUser(format!("okta: no user {}", login)));
     }
     let user: Value = serde_json::from_str(&ok("user lookup", user)?)
         .map_err(|_| Fail::Transient("okta: unreadable user record".into()))?;
@@ -62,15 +62,26 @@ pub fn set_disabled(
     if disable {
         let note = match status.as_str() {
             "ACTIVE" | "RECOVERY" | "PASSWORD_EXPIRED" | "LOCKED_OUT" => {
-                ok(
-                    "suspend",
-                    call(
-                        http,
-                        d,
-                        "POST",
-                        &format!("/api/v1/users/{}/lifecycle/suspend", enc(&id)),
-                    )?,
-                )?;
+                let r = call(
+                    http,
+                    d,
+                    "POST",
+                    &format!("/api/v1/users/{}/lifecycle/suspend", enc(&id)),
+                )
+                .map_err(Fail::while_locking)?;
+                if let Err(f) = ok("suspend", r).map_err(Fail::while_locking) {
+                    // Okta suspends only active users (an intruder can lock
+                    // the account on purpose): at least end the sessions.
+                    if status != "ACTIVE" {
+                        let _ = call(
+                            http,
+                            d,
+                            "DELETE",
+                            &format!("/api/v1/users/{}/sessions?oauthTokens=true", enc(&id)),
+                        );
+                    }
+                    return Err(f);
+                }
                 "suspended in Okta"
             }
             "SUSPENDED" => "already suspended in Okta",
@@ -81,15 +92,17 @@ pub fn set_disabled(
                 )))
             }
         };
-        ok(
-            "session revoke",
-            call(
-                http,
-                d,
-                "DELETE",
-                &format!("/api/v1/users/{}/sessions?oauthTokens=true", enc(&id)),
-            )?,
-        )?;
+        // From here on the user IS suspended: never report a plain failure.
+        let r = call(
+            http,
+            d,
+            "DELETE",
+            &format!("/api/v1/users/{}/sessions?oauthTokens=true", enc(&id)),
+        )
+        .unwrap_or_else(|f| (503, f.text().to_string()));
+        if !(200..300).contains(&r.0) {
+            return Err(Fail::partial(note, r.0, &r.1));
+        }
         Ok(format!("{}; sessions and OAuth tokens revoked", note))
     } else {
         if status != "SUSPENDED" {
@@ -124,6 +137,56 @@ mod tests {
             api_token: Some("00abc".into()),
             ..Default::default()
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_that_could_not_be_ended_are_reported() {
+        let (url, _c): (String, Calls) = mock(|method, path, _body| match (method, path) {
+            ("GET", "/api/v1/users/alice") => (200, r#"{"id":"u1","status":"ACTIVE"}"#.into()),
+            ("GET", "/api/v1/users/bob") => (200, r#"{"id":"u2","status":"SUSPENDED"}"#.into()),
+            ("POST", "/api/v1/users/u1/lifecycle/suspend") => (200, "{}".into()),
+            ("DELETE", "/api/v1/users/u1/sessions?oauthTokens=true") => (500, "{}".into()),
+            ("DELETE", "/api/v1/users/u2/sessions?oauthTokens=true") => (403, "{}".into()),
+            _ => (500, "unexpected".into()),
+        })
+        .await;
+        let http = HttpClient::new(None, std::time::Duration::from_secs(5)).unwrap();
+        let d = cfg(&url);
+        let (a, b) = tokio::task::spawn_blocking(move || {
+            (
+                set_disabled(&http, &d, "alice", true),
+                set_disabled(&http, &d, "bob", true),
+            )
+        })
+        .await
+        .unwrap();
+        match a {
+            Err(Fail::Partial { note, retry: true }) => assert!(note.contains("could NOT")),
+            other => panic!("{:?}", other),
+        }
+        match b {
+            Err(Fail::Partial { note, retry: false }) => assert!(note.starts_with("already")),
+            other => panic!("{:?}", other),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_locked_out_user_still_loses_the_sessions() {
+        let (url, calls): (String, Calls) = mock(|method, path, _body| match (method, path) {
+            ("GET", "/api/v1/users/alice") => (200, r#"{"id":"u1","status":"LOCKED_OUT"}"#.into()),
+            ("POST", _) => (403, r#"{"errorSummary":"not active"}"#.into()),
+            ("DELETE", "/api/v1/users/u1/sessions?oauthTokens=true") => (204, String::new()),
+            _ => (500, "unexpected".into()),
+        })
+        .await;
+        let http = HttpClient::new(None, std::time::Duration::from_secs(5)).unwrap();
+        let d = cfg(&url);
+        let r = tokio::task::spawn_blocking(move || set_disabled(&http, &d, "alice", true))
+            .await
+            .unwrap();
+        assert!(matches!(r, Err(Fail::Permanent(_))), "{:?}", r);
+        let seen = calls.lock().unwrap().clone();
+        assert!(seen.iter().any(|c| c.method == "DELETE"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -164,7 +227,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(matches!(missing, Err(Fail::Permanent(_))));
+        assert!(matches!(missing, Err(Fail::NoUser(_))));
         // Restoring a user who is not suspended is a no-op.
         let r = tokio::task::spawn_blocking(move || {
             set_disabled(&http, &d, "alice@example.com", false)

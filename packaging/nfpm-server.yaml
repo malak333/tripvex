@@ -13,7 +13,7 @@ description: |
   accounts in Okta, Entra ID or Active Directory, and keeps a tamper-evident
   audit log. SQLite or PostgreSQL. One static binary.
 vendor: Tripvex
-homepage: https://github.com/malak333/excubitor
+homepage: https://github.com/malak333/tripvex
 license: Proprietary
 contents:
   - src: pkgbin/tripvex-server

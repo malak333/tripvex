@@ -55,7 +55,11 @@ pub fn fan_out(
 ) -> Result<u64, String> {
     let n = tx.exec(
         "INSERT INTO agent_commands(agent_id, kind, arg, incident_id, status, created_ts)
-         SELECT id, $1, $2, $3, 'pending', $4 FROM agents WHERE id <> $5",
+         SELECT a.id, $1, $2, $3, 'pending', $4 FROM agents a WHERE a.id <> $5 AND a.status <> 'blocked'
+           -- Only hosts that can take commands; and once, if this is retried.
+           AND EXISTS (SELECT 1 FROM agent_keys k WHERE k.agent_id = a.id)
+           AND NOT EXISTS (SELECT 1 FROM agent_commands c WHERE c.agent_id = a.id AND c.incident_id = $3
+                           AND c.kind = $1 AND c.arg = $2)",
         p![kind, arg, incident, now, exclude],
     )?;
     bump(tx)?;
@@ -66,12 +70,26 @@ pub fn fan_out(
 pub fn fan_out_unlock(tx: &mut dyn Tx, incident: &str, arg: &str, now: u64) -> Result<u64, String> {
     let n = tx.exec(
         "INSERT INTO agent_commands(agent_id, kind, arg, incident_id, status, created_ts)
-         SELECT agent_id, $1, arg, incident_id, 'pending', $2 FROM agent_commands
-         WHERE incident_id = $3 AND kind = $4 AND arg = $5 AND status = 'done'",
+         SELECT agent_id, $1, arg, incident_id, 'pending', $2 FROM agent_commands l
+         WHERE incident_id = $3 AND kind = $4 AND arg = $5 AND status IN ('done', 'recalled')
+           -- Once, if this is retried; again where it failed.
+           AND NOT EXISTS (SELECT 1 FROM agent_commands u WHERE u.agent_id = l.agent_id
+                           AND u.incident_id = $3 AND u.kind = $1 AND u.arg = $5
+                           AND u.status <> 'failed')",
         p![UNLOCK, now, incident, LOCK, arg],
     )?;
     bump(tx)?;
     Ok(n)
+}
+
+/// Drop locks that no host has picked up yet (the incident was restored).
+pub fn cancel_locks(tx: &mut dyn Tx, incident: &str, now: u64) -> Result<u64, String> {
+    tx.exec(
+        // Delivered but unanswered: recalled, never sent again, and undone.
+        "UPDATE agent_commands SET status = CASE WHEN status = 'pending' THEN 'cancelled' ELSE 'recalled' END, done_ts = $2
+         WHERE incident_id = $1 AND kind = $3 AND status IN ('pending', 'sent')",
+        p![incident, now, LOCK],
+    )
 }
 
 /// Agents with commands waiting (for the heartbeat fast path).
@@ -128,7 +146,7 @@ pub fn finish(
     now: u64,
 ) -> Result<bool, String> {
     Ok(tx.exec(
-        "UPDATE agent_commands SET status = $3, result = $4, done_ts = $5 WHERE id = $1 AND agent_id = $2",
+        "UPDATE agent_commands SET status = $3, result = $4, done_ts = $5 WHERE id = $1 AND agent_id = $2 AND status IN ('sent', 'recalled')",
         p![id, agent, status, crate::util::trunc(result, 500), now],
     )? > 0)
 }
@@ -180,10 +198,27 @@ mod tests {
                     "online",
                     None,
                 )?;
+                crate::agentkeys::enroll(tx, id, "", "", 100)?;
+            }
+            // Cannot receive commands (no key), or must not (blocked).
+            for (id, blocked) in [("legacy", false), ("bad", true)] {
+                let a = AgentInfo {
+                    id: id.into(),
+                    ..Default::default()
+                };
+                upsert_agent(tx, &a, 100, "online", None)?;
+                if blocked {
+                    crate::agentkeys::block(tx, id, 100)?;
+                }
             }
             let v0 = version(tx)?;
             assert_eq!(fan_out(tx, "inc-1", "web-01", LOCK, "deploy", 100)?, 2);
             assert_ne!(version(tx)?, v0, "queuing commands changes the version");
+            assert_eq!(
+                fan_out(tx, "inc-1", "web-01", LOCK, "deploy", 100)?,
+                0,
+                "a retried job does not send it twice"
+            );
             let mut with: Vec<String> = agents_with_work(tx, 100)?;
             with.sort();
             assert_eq!(with, ["db-01", "web-02"]);
@@ -202,6 +237,36 @@ mod tests {
             assert!(finish(tx, "web-02", got[0].0, "done", "locked", 103)?);
             let d = take(tx, "db-01", 104)?;
             finish(tx, "db-01", d[0].0, "skipped", "no such account", 104)?;
+            // Restored while one lock is unanswered and one not yet fetched.
+            fan_out(tx, "inc-2", "web-01", LOCK, "ops", 300)?;
+            assert_eq!(take(tx, "web-02", 301)?.len(), 1);
+            cancel_locks(tx, "inc-2", 302)?;
+            assert_eq!(
+                fan_out_unlock(tx, "inc-2", "ops", 303)?,
+                1,
+                "only the host that may have acted"
+            );
+            assert_eq!(fan_out_unlock(tx, "inc-2", "ops", 304)?, 0, "once");
+            tx.exec(
+                "UPDATE agent_commands SET status = 'failed' WHERE kind = $1 AND arg = 'ops'",
+                p![UNLOCK],
+            )?;
+            assert_eq!(
+                fan_out_unlock(tx, "inc-2", "ops", 305)?,
+                1,
+                "it failed there"
+            );
+            tx.exec(
+                "DELETE FROM agent_commands WHERE kind = $1 AND status = 'failed'",
+                p![UNLOCK],
+            )?;
+            let later = take(tx, "web-02", 302 + 2 * RESEND_SECS)?;
+            assert!(
+                later.iter().all(|c| c.1 == UNLOCK),
+                "a recalled lock is never resent: {:?}",
+                later
+            );
+            assert!(take(tx, "db-01", 400)?.iter().all(|c| c.2 != "ops"));
             // Restoring unlocks only where the lock happened.
             assert_eq!(fan_out_unlock(tx, "inc-1", "deploy", 200)?, 1);
             let s = summary_for(tx, "inc-1")?;

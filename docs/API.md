@@ -45,10 +45,11 @@ the minute is over. Failed sign-ins and refused actions are audited.
 | `GET /api/v1/groups` | read | Attacks seen on several hosts (`min_hosts`, default 2) |
 | `GET /api/v1/groups/{id}` | read | Hosts and incidents of one group |
 | `GET /api/v1/agents` | read | Paged (`limit`, `after`, `status`), with counts per status |
+| `POST /api/v1/agents/{id}/block` | manage | Shut a compromised agent out until its key is reset. Rotate `agent_tokens` too: the shared token can still enroll new ids |
 | `POST /api/v1/agents/{id}/reset-key` | manage | Invalidate an agent's key so it enrolls again |
 | `GET /api/v1/decoys` | read | Planted canary decoys and how often each was used |
 | `GET /api/v1/stats/false-alarms` | read | False-alarm report (`days`, default 90) |
-| `GET /api/v1/audit` | audit | Entries oldest first: `after` (seq), `limit`, `since`, `action` (exact or prefix like `directory`), `actor`, `format=ndjson` |
+| `GET /api/v1/audit` | audit | Entries oldest first: `after` (seq), `limit`, `since`, `action` (exact or prefix like `directory`), `actor`, `newest=true` (the last `limit` entries), `format=ndjson` |
 | `GET /api/v1/audit/verify` | audit | Re-computes the hash chain |
 | `GET /api/v1/keys` | manage | API keys (never the secrets) |
 | `POST /api/v1/keys` | manage | `{"name": "...", "role": "...", "expires_days": 0}`; the answer holds the token, once |

@@ -124,7 +124,9 @@ impl LoginMon {
             if n >= cfg.detect.bruteforce_threshold {
                 out.push(ev(Finding::new(
                     "auth.bruteforce_success",
-                    Severity::Critical,
+                    // Local users can write lines into the auth log, so it
+                    // is worth a page but never, alone, cutting a host off.
+                    Severity::High,
                     format!("Login as '{}' from {} after {} failed attempts", user, host, n),
                 )
                 .detail("A source that had been failing logins repeatedly just logged in successfully. A password was most likely guessed.")
@@ -1059,7 +1061,7 @@ mod tests {
         }
         let out = feed(&mut m, &cfg, &[&ok("192.0.2.50")]);
         assert_eq!(rules(&out), vec!["auth.bruteforce_success"]);
-        assert_eq!(out[0].severity, Severity::Critical);
+        assert_eq!(out[0].severity, Severity::High);
         assert_eq!(out[0].evidence["failed_attempts"], "3");
         // Failures from elsewhere do not count against this source.
         assert_eq!(

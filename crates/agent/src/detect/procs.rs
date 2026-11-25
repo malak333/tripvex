@@ -4,7 +4,7 @@
 
 use crate::config::Config;
 use crate::util::basename;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tripvex_common::{Finding, ProcInfo, Severity};
 
 const SHELLS: &[&str] = &[
@@ -83,6 +83,13 @@ const TOOLS_HIGH: &[&str] = &[
     "nxc",
     "sliver",
 ];
+
+/// Programs in places ordinary users can write to are not system services.
+fn user_writable_exe(exe: &str) -> bool {
+    ["/tmp/", "/var/tmp/", "/dev/shm/", "/home/", "/run/user/"]
+        .iter()
+        .any(|d| exe.starts_with(d))
+}
 
 fn norm_name(name: &str) -> String {
     let n = name.to_ascii_lowercase();
@@ -300,6 +307,10 @@ pub fn evaluate(p: &ProcInfo, ancestors: &[&ProcInfo], cfg: &Config) -> Vec<Find
             let extra = cfg.detect.service_names.iter().any(|s| norm_name(s) == an);
             let web =
                 extra || matches_any(&an, WEB_SERVICES) || is_java_web_server(&an, &a.cmdline);
+            // Anyone can name a program of their own "nginx".
+            if !extra && user_writable_exe(&a.exe) {
+                continue;
+            }
             if web || matches_any(&an, OTHER_SERVICES) {
                 let sev = if web {
                     Severity::Critical
@@ -424,20 +435,95 @@ pub fn evaluate(p: &ProcInfo, ancestors: &[&ProcInfo], cfg: &Config) -> Vec<Find
 
 #[derive(Default)]
 pub struct ProcMon {
-    seen: HashSet<(u32, u64)>,
+    /// (pid, start) -> the program it was running when last looked at. A
+    /// process can wait and then exec something else.
+    seen: HashMap<(u32, u64), Option<Program>>,
+}
+
+/// The program a process is running: the file itself (device, inode) and the
+/// process name. Not its path, which also changes when a package upgrade
+/// replaces the file under a running process.
+type Program = (u64, u64, String);
+
+#[cfg(target_os = "linux")]
+fn program(p: &ProcInfo) -> Option<Program> {
+    let path = std::ffi::CString::new(format!("/proc/{}/exe", p.pid)).ok()?;
+    // What the kernel knows already, without asking a file server: a program
+    // on a dead network mount must not hang the scan.
+    // SAFETY: an all-zero statx is valid, and the call only writes to it.
+    let mut st: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a valid out pointer.
+    // (The system call itself: where the kernel lacks it, musl's wrapper
+    // tries something else and returns an unrelated error.)
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_STATX_DONT_SYNC,
+            libc::STATX_INO,
+            &mut st as *mut libc::statx,
+        )
+    };
+    if rc != 0 {
+        // Before Linux 4.11, or where a filter refuses it: go by the path.
+        // Otherwise (a zombie) nothing is known, and nothing has changed.
+        let e = std::io::Error::last_os_error().raw_os_error();
+        if !matches!(e, Some(libc::ENOSYS) | Some(libc::EPERM)) {
+            return None;
+        }
+        let exe = std::fs::read_link(format!("/proc/{}/exe", p.pid)).ok()?;
+        return Some(program_by_path(&exe.to_string_lossy(), &p.name));
+    }
+    let dev = (u64::from(st.stx_dev_major) << 32) | u64::from(st.stx_dev_minor);
+    Some((dev, st.stx_ino, norm_name(&p.name)))
+}
+
+/// The program by its path; a file replaced under it is still the same.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn program_by_path(exe: &str, name: &str) -> Program {
+    use std::hash::{Hash, Hasher};
+    let exe = exe
+        .trim_end_matches(" (deleted)")
+        .trim_end_matches(".dpkg-tmp");
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    exe.hash(&mut h);
+    (u64::MAX, h.finish(), norm_name(name))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn program(_p: &ProcInfo) -> Option<Program> {
+    None
 }
 
 impl ProcMon {
     /// Evaluate processes that appeared since the previous pass.
     pub fn scan(&mut self, cfg: &Config, procs: &mut [ProcInfo]) -> Vec<Finding> {
+        self.scan_with(cfg, procs, program)
+    }
+
+    fn scan_with(
+        &mut self,
+        cfg: &Config,
+        procs: &mut [ProcInfo],
+        program: impl Fn(&ProcInfo) -> Option<Program>,
+    ) -> Vec<Finding> {
         let me = std::process::id();
         let mut out = Vec::new();
-        let mut now = HashSet::with_capacity(procs.len());
+        let mut now = HashMap::with_capacity(procs.len());
         let mut fresh = Vec::new();
         for (i, p) in procs.iter().enumerate() {
             let id = (p.pid, p.start);
-            now.insert(id);
-            if !self.seen.contains(&id) && p.pid != me && p.ppid != me {
+            let new = program(p);
+            let old = self.seen.get(&id);
+            let known = match (old, &new) {
+                (None, _) => false,
+                (Some(Some(o)), Some(n)) => o == n,
+                _ => true,
+            };
+            let keep = new.or_else(|| old.cloned().flatten());
+            now.insert(id, keep);
+            if !known && p.pid != me && p.ppid != me {
                 fresh.push(i);
             }
         }
@@ -518,19 +604,22 @@ pub fn list() -> Vec<ProcInfo> {
     let Ok(rd) = std::fs::read_dir("/proc") else {
         return out;
     };
+    let own_ns = std::fs::read_link("/proc/self/ns/pid").ok();
+    let own_user_ns = std::fs::read_link("/proc/self/ns/user").ok();
     for e in rd.flatten() {
         let fname = e.file_name();
         let Some(pid) = fname.to_str().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
         let dir = e.path();
-        let Ok(stat) = std::fs::read_to_string(dir.join("stat")) else {
+        let Some(stat) = crate::util::read_lossy(dir.join("stat")) else {
             continue;
         };
         let Some((name, ppid, start)) = parse_stat(&stat) else {
             continue;
         };
-        let cmdline = std::fs::read(dir.join("cmdline"))
+        // Capped: a process can make its own command line gigabytes long.
+        let cmdline = crate::util::read_capped(dir.join("cmdline"), 16_384)
             .map(|b| {
                 let s: String = String::from_utf8_lossy(&b)
                     .chars()
@@ -544,6 +633,15 @@ pub fn list() -> Vec<ProcInfo> {
             .unwrap_or_default();
         let user = std::fs::metadata(&dir)
             .map(|m| {
+                // A container's uids are not this host's accounts: naming
+                // one would lock an unrelated host account.
+                let ns = std::fs::read_link(dir.join("ns/pid")).ok();
+                // With a user namespace of its own (rootless, unshare) the
+                // uid seen here is the real host account.
+                let uns = std::fs::read_link(dir.join("ns/user")).ok();
+                if ns.is_some() && own_ns.is_some() && ns != own_ns && uns == own_user_ns {
+                    return format!("container-uid:{}", m.uid());
+                }
                 users
                     .get(&m.uid())
                     .cloned()
@@ -694,6 +792,83 @@ mod tests {
     }
     fn rules(f: &[Finding]) -> Vec<&str> {
         f.iter().map(|f| f.rule.as_str()).collect()
+    }
+
+    /// Forking early and calling exec only after the next pass must not hide
+    /// what was executed. But a package upgrade, or the process having
+    /// exited, must not raise what was known all along.
+    #[test]
+    fn a_late_exec_is_looked_at_again_and_nothing_else_is() {
+        let cfg = Config::default();
+        let mut m = ProcMon::default();
+        let web = p(10, 1, "nginx", "/usr/sbin/nginx", "nginx: worker");
+        let child = p(11, 10, "nginx", "/usr/sbin/nginx", "nginx: worker");
+        let nginx = |_: &ProcInfo| Some((1, 100, "nginx".to_string()));
+        assert!(m
+            .scan_with(&cfg, &mut [web.clone(), child], nginx)
+            .is_empty());
+        let sh = |p: &ProcInfo| match p.pid {
+            11 => Some((1, 200, "sh".to_string())),
+            _ => Some((1, 100, "nginx".to_string())),
+        };
+        let execd = p(11, 10, "sh", "/bin/dash", "sh -c id");
+        let f = m.scan_with(&cfg, &mut [web.clone(), execd.clone()], sh);
+        assert!(rules(&f).contains(&"proc.service_shell"), "{:?}", f);
+        let quiet = |m: &mut ProcMon, q: ProcInfo, gone: bool| {
+            let id = |p: &ProcInfo| if gone { None } else { sh(p) };
+            let f = m.scan_with(&cfg, &mut [web.clone(), q], id);
+            assert!(f.is_empty(), "{:?}", f);
+        };
+        quiet(&mut m, execd.clone(), false);
+        // dash was upgraded under it; it has exited; and back again.
+        quiet(
+            &mut m,
+            p(11, 10, "sh", "/bin/dash (deleted)", "sh -c id"),
+            false,
+        );
+        quiet(&mut m, p(11, 10, "sh", "", ""), true);
+        quiet(&mut m, execd.clone(), false);
+        // Unreadable for one pass, then something else: still noticed.
+        quiet(&mut m, execd.clone(), true);
+        let other = |p: &ProcInfo| Some((1, p.pid as u64 + 900, norm_name(&p.name)));
+        let f = m.scan_with(&cfg, &mut [web.clone(), execd], other);
+        assert!(rules(&f).contains(&"proc.service_shell"), "{:?}", f);
+    }
+
+    #[test]
+    fn programs_by_path_survive_upgrades() {
+        let a = program_by_path("/usr/bin/dash", "sh");
+        for same in [
+            "/usr/bin/dash (deleted)",
+            "/usr/bin/dash.dpkg-tmp (deleted)",
+        ] {
+            assert_eq!(program_by_path(same, "sh"), a);
+        }
+        assert_ne!(program_by_path("/usr/bin/bash", "sh"), a);
+        assert_ne!(program_by_path("/usr/bin/dash", "x"), a);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_running_program_is_recognised() {
+        let me = p(std::process::id(), 1, "x", "", "");
+        assert!(program(&me).is_some());
+        assert_eq!(program(&me), program(&me));
+        assert!(program(&p(u32::MAX, 1, "x", "", "")).is_none());
+    }
+
+    #[test]
+    fn a_users_own_nginx_is_not_a_service_unless_listed() {
+        let mut cfg = Config::default();
+        let sh = p(11, 10, "sh", "/bin/sh", "sh");
+        let mine = p(10, 1, "nginx", "/home/bob/nginx", "nginx");
+        let real = p(10, 1, "nginx", "/usr/sbin/nginx", "nginx: worker");
+        assert!(evaluate(&sh, &[&mine], &cfg).is_empty());
+        assert!(rules(&evaluate(&sh, &[&real], &cfg)).contains(&"proc.service_shell"));
+        // A service the admin named counts wherever it is installed.
+        cfg.detect.service_names = vec!["myapp".into()];
+        let app = p(10, 1, "myapp", "/home/deploy/myapp", "myapp");
+        assert!(rules(&evaluate(&sh, &[&app], &cfg)).contains(&"proc.service_shell"));
     }
 
     #[test]

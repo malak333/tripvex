@@ -23,7 +23,8 @@ pub fn log_to_dir(dir: &Path) {
 
 pub fn log(level: &str, msg: &str) {
     let line = format!("{} [{}] {}\n", timestamp(tripvex_common::now()), level, msg);
-    eprint!("{}", line);
+    // Not eprint!: it panics when stderr is gone.
+    let _ = std::io::stderr().write_all(line.as_bytes());
     if let Ok(mut g) = LOG_FILE.lock() {
         let mut rotate = false;
         if let Some((_, f)) = g.as_mut() {
@@ -125,6 +126,56 @@ pub fn cmd_stdout(prog: &str, args: &[&str]) -> Option<String> {
         .map(|o| o.stdout)
 }
 
+static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static PROGRESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The detection loop (or the response it is carrying out) is moving.
+pub fn alive() {
+    let t = STARTED.get_or_init(Instant::now).elapsed().as_secs();
+    PROGRESS.store(t, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Seconds since the last `alive`.
+pub fn idle_secs() -> u64 {
+    let t = STARTED.get_or_init(Instant::now).elapsed().as_secs();
+    t.saturating_sub(PROGRESS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Run `f` on its own thread and wait at most `limit`. `None` = still
+/// running (it finishes in the background). Nothing on the network may hold
+/// up detection or containment.
+pub fn within<T: Send + 'static>(
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(limit).ok()
+}
+
+/// A text file with any invalid bytes replaced: one bad byte in
+/// /etc/passwd must not switch account checks off.
+pub fn read_lossy(path: impl AsRef<Path>) -> Option<String> {
+    std::fs::read(path)
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// At most `max` bytes of a file whose size someone else controls.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn read_capped(path: impl AsRef<Path>, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(max)
+        .read_to_end(&mut out)
+        .ok()?;
+    Some(out)
+}
+
 /// True when the command ran and exited successfully.
 pub fn cmd_ok(prog: &str, args: &[&str]) -> bool {
     run_cmd(prog, args, Duration::from_secs(15))
@@ -218,14 +269,31 @@ pub fn restrict_permissions(path: &Path) {
 
 /// Write a file atomically (temp file + rename) with owner-only permissions.
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    // Private from the first byte, and a name of its own: two processes of
+    // this agent may be writing at once.
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "{}-{}.tmp",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut o = OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut f = File::create(&tmp)?;
-        restrict_permissions(&tmp);
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let done = (|| {
+        let mut f = o.open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)
+    done
 }
 
 /// File name component of a path, for both `/` and `\` separators.
@@ -253,6 +321,61 @@ mod tests {
         assert_eq!(timestamp(0), "1970-01-01T00:00:00Z");
         assert_eq!(timestamp(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(timestamp(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn private_writes_replace_and_leave_nothing_behind() {
+        let d = std::env::temp_dir().join(format!("tripvex-wp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("state.json");
+        let hs: Vec<_> = (0..8)
+            .map(|i| {
+                let f = f.clone();
+                std::thread::spawn(move || {
+                    let body = vec![b'0' + i; 5000];
+                    for _ in 0..20 {
+                        write_private(&f, &body).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let got = std::fs::read(&f).unwrap();
+        assert!(
+            got.len() == 5000 && got.iter().all(|b| *b == got[0]),
+            "mixed"
+        );
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(&f).unwrap().permissions().mode();
+            assert_eq!(m & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn waiting_has_an_end() {
+        let t = std::time::Instant::now();
+        let slow = within(Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(5));
+            1
+        });
+        assert_eq!(slow, None);
+        assert!(t.elapsed() < Duration::from_secs(3));
+        assert_eq!(within(Duration::from_secs(5), || 1), Some(1));
+    }
+
+    #[test]
+    fn capped_reads_stop() {
+        let f = std::env::temp_dir().join(format!("tripvex-cap-{}", std::process::id()));
+        std::fs::write(&f, [b'x'; 1000]).unwrap();
+        assert_eq!(read_capped(&f, 10).unwrap().len(), 10);
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]

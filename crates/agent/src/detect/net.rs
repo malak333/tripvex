@@ -82,17 +82,18 @@ pub fn list(procs: &[ProcInfo]) -> Vec<Listener> {
     }
     out.sort();
     out.dedup();
+    // One pass over /proc for all of them: a user with thousands of
+    // listeners must not be able to slow every detection pass down.
+    let owners = socket_owners();
+    let names: std::collections::HashMap<u32, &str> =
+        procs.iter().map(|p| (p.pid, p.name.as_str())).collect();
     out.into_iter()
         .map(|(addr, port, inode)| {
-            let pid = if inode != 0 {
-                pid_for_socket(inode).unwrap_or(0)
-            } else {
-                0
-            };
-            let process = procs
-                .iter()
-                .find(|p| p.pid == pid && pid != 0)
-                .map(|p| p.name.clone())
+            let pid = owners.get(&inode).copied().unwrap_or(0);
+            let process = names
+                .get(&pid)
+                .filter(|_| pid != 0)
+                .map(|n| n.to_string())
                 .unwrap_or_default();
             Listener {
                 proto: "tcp".into(),
@@ -131,9 +132,12 @@ pub fn parse_proc_net_line(line: &str, v6: bool) -> Option<(String, u16, u64)> {
 }
 
 #[cfg(target_os = "linux")]
-fn pid_for_socket(inode: u64) -> Option<u32> {
-    let want = format!("socket:[{}]", inode);
-    for e in std::fs::read_dir("/proc").ok()?.flatten() {
+fn socket_owners() -> std::collections::HashMap<u64, u32> {
+    let mut m = std::collections::HashMap::new();
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return m;
+    };
+    for e in rd.flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
@@ -141,15 +145,19 @@ fn pid_for_socket(inode: u64) -> Option<u32> {
             continue;
         };
         for fd in fds.flatten() {
-            if std::fs::read_link(fd.path())
-                .map(|l| l.to_string_lossy() == want)
-                .unwrap_or(false)
-            {
-                return Some(pid);
+            let inode = std::fs::read_link(fd.path()).ok().and_then(|l| {
+                l.to_string_lossy()
+                    .strip_prefix("socket:[")?
+                    .strip_suffix(']')?
+                    .parse::<u64>()
+                    .ok()
+            });
+            if let Some(i) = inode {
+                m.entry(i).or_insert(pid);
             }
         }
     }
-    None
+    m
 }
 
 #[cfg(target_os = "macos")]

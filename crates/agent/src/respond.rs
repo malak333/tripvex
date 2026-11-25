@@ -100,18 +100,45 @@ pub fn lock_candidates(cfg: &Config, findings: &[tripvex_common::Finding]) -> Ve
     if !cfg.response.lock_account {
         return Vec::new();
     }
-    let uid0: Vec<String> = crate::detect::accounts::current()
-        .map(|m| {
-            m.into_iter()
-                .filter(|(_, uid)| *uid == 0)
-                .map(|(n, _)| n)
-                .collect()
-        })
-        .unwrap_or_default();
-    select_lock_candidates(cfg, findings, &uid0)
+    // Unknown accounts cannot be told from root or a service: lock nothing.
+    let accounts = match crate::detect::accounts::current() {
+        Some(a) => a,
+        // Windows has no list to check against (its event log names people).
+        None if cfg!(windows) => Default::default(),
+        None => return Vec::new(),
+    };
+    lock_candidates_among(cfg, findings, &accounts, domain_user_lockable)
 }
 
-/// `lock_candidates` with the host's uid-0 account names given. Pure.
+/// `lock_candidates` with the host's accounts given. Pure.
+fn lock_candidates_among(
+    cfg: &Config,
+    findings: &[tripvex_common::Finding],
+    accounts: &std::collections::BTreeMap<String, u32>,
+    domain_user: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let off_limits: Vec<String> = accounts
+        .iter()
+        .filter(|(_, uid)| !crate::detect::accounts::lockable_uid(**uid))
+        .map(|(n, _)| n.clone())
+        .collect();
+    select_lock_candidates(cfg, findings, &off_limits)
+        .into_iter()
+        .filter(|u| accounts.contains_key(u) || domain_user(u))
+        .collect()
+}
+
+/// A user who is not in /etc/passwd (SSSD, LDAP): the same uid rule applies.
+fn domain_user_lockable(user: &str) -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    crate::util::cmd_stdout("id", &["-u", "--", user])
+        .and_then(|t| t.trim().parse::<u32>().ok())
+        .is_some_and(crate::detect::accounts::lockable_uid)
+}
+
+/// `lock_candidates` with the host's root and system accounts given. Pure.
 fn select_lock_candidates(
     cfg: &Config,
     findings: &[tripvex_common::Finding],
@@ -141,7 +168,9 @@ fn select_lock_candidates(
             .never_lock
             .iter()
             .any(|n| n.eq_ignore_ascii_case(u));
-        if safe && !superuser && !protected && !out.contains(u) {
+        // A bare number is a uid without an account (pkill would take it).
+        let numeric = u.chars().all(|c| c.is_ascii_digit());
+        if safe && !numeric && !superuser && !protected && !out.contains(u) {
             out.push(u.clone());
         }
     }
@@ -170,15 +199,142 @@ pub fn describe_blocked(action: &Action, keep: &[IpAddr], lock: &[String]) -> Ve
         ResponseKind::Shutdown => out.push(format!("{}The whole host: it is being powered off.", pre)),
     }
     for u in lock {
-        out.push(format!(
-            "{}Account '{}': locked on this host and its sessions ended.",
-            pre, u
-        ));
+        out.push(if is_local_user(u) {
+            format!(
+                "{}Account '{}': locked on this host and its sessions ended.",
+                pre, u
+            )
+        } else {
+            format!(
+                "{}Account '{}' is not a local account: its sessions on this host are ended, but the account itself can only be locked in its directory.",
+                pre, u
+            )
+        });
     }
     out
 }
 
-pub fn lock_account(user: &str) -> bool {
+/// Is this account in /etc/passwd (rather than in a domain)? Yes if unsure.
+fn is_local_user(user: &str) -> bool {
+    !cfg!(target_os = "linux")
+        || crate::util::read_lossy("/etc/passwd")
+            .is_none_or(|t| t.lines().any(|l| l.split(':').next() == Some(user)))
+}
+
+/// The (password field, expiry field) of an account in shadow-format text.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn shadow_entry(text: &str, user: &str) -> Option<(String, String)> {
+    text.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 8 && f[0] == user).then(|| (f[1].to_string(), f[7].to_string()))
+    })
+}
+
+/// Lock an account and remember how it was. An account Tripvex already
+/// locked keeps its first record.
+pub fn lock_account(state: &mut State, user: &str, incident: &str) -> bool {
+    if !is_local_user(user) {
+        // There is nothing on this host to lock or, later, to unlock.
+        let _ = cmd_ok("pkill", &["-KILL", "-u", user]);
+        crate::warn!(
+            "'{}' is a domain account: only its sessions were ended",
+            user
+        );
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    let prior = crate::util::read_lossy("/etc/shadow")
+        .and_then(|t| shadow_entry(&t, user))
+        .map(|(pw, expire)| crate::state::LockPrior {
+            password_locked: pw.starts_with('!'),
+            expire,
+            incident: String::new(),
+            ..Default::default()
+        })
+        .unwrap_or_default();
+    #[cfg(not(target_os = "linux"))]
+    let prior = crate::state::LockPrior::default();
+    remember_prior(state, user, incident, prior_for(state, user, prior));
+    let ok = lock_now(user);
+    if ok && !state.locked_accounts.iter().any(|a| a == user) {
+        state.locked_accounts.push(user.to_string());
+    } else if !ok && !state.locked_accounts.iter().any(|a| a == user) {
+        state.lock_prior.remove(user);
+    }
+    state.touch();
+    state.save();
+    ok
+}
+
+/// What to record about an account. One that an older version locked, without
+/// a record, looks locked by us now: that is not how it was.
+fn prior_for(state: &State, user: &str, seen: crate::state::LockPrior) -> crate::state::LockPrior {
+    if state.locked_accounts.iter().any(|a| a == user) {
+        crate::state::LockPrior::default()
+    } else {
+        seen
+    }
+}
+
+/// Record how an account was, before acting (a crash must not lose it) and
+/// only once (a second attempt would see our own lock).
+fn remember_prior(state: &mut State, user: &str, incident: &str, prior: crate::state::LockPrior) {
+    if let Some(p) = state.lock_prior.get_mut(user) {
+        // Locked for another incident already: this one wants it as well.
+        if p.incident != incident && p.also.insert(incident.to_string()) {
+            state.touch();
+            state.save();
+        }
+        return;
+    }
+    state.lock_prior.insert(
+        user.to_string(),
+        crate::state::LockPrior {
+            incident: incident.to_string(),
+            ..prior
+        },
+    );
+    state.touch();
+    state.save();
+}
+
+/// Accounts to unlock on release, including one whose lock was interrupted
+/// by a crash.
+fn accounts_to_unlock(state: &State) -> Vec<String> {
+    let mut users = state.locked_accounts.clone();
+    for u in state.lock_prior.keys() {
+        if !users.contains(u) {
+            users.push(u.clone());
+        }
+    }
+    users
+}
+
+/// Put an account back the way it was before Tripvex locked it.
+pub fn unlock_account(state: &mut State, user: &str) -> bool {
+    let prior = state.lock_prior.get(user).cloned().unwrap_or_default();
+    let ok = unlock_now(user, &prior);
+    if ok {
+        state.locked_accounts.retain(|a| a != user);
+        state.lock_prior.remove(user);
+        state.touch();
+        state.save();
+    }
+    ok
+}
+
+/// `usermod` arguments that restore an account.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unlock_args(user: &str, prior: &crate::state::LockPrior) -> Vec<String> {
+    let mut a = Vec::new();
+    if !prior.password_locked {
+        a.push("-U".to_string());
+    }
+    a.extend(["-e".to_string(), prior.expire.clone(), user.to_string()]);
+    a
+}
+
+fn lock_now(user: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
         // Lock the password and expire the account (expiry also stops SSH keys).
@@ -205,11 +361,16 @@ pub fn lock_account(user: &str) -> bool {
     }
 }
 
-pub fn unlock_account(user: &str) -> bool {
+fn unlock_now(user: &str, prior: &crate::state::LockPrior) -> bool {
+    let _ = prior;
     #[cfg(target_os = "linux")]
     {
-        cmd_ok("usermod", &["-U", "-e", "", user])
-            || cmd_ok("/usr/sbin/usermod", &["-U", "-e", "", user])
+        let args = unlock_args(user, prior);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        cmd_ok("usermod", &args)
+            || cmd_ok("/usr/sbin/usermod", &args)
+            // Where it was locked with passwd, for want of usermod.
+            || (!prior.password_locked && cmd_ok("passwd", &["-u", user]))
     }
     #[cfg(target_os = "macos")]
     {
@@ -228,9 +389,17 @@ pub fn unlock_account(user: &str) -> bool {
 
 /// Carry out a decided action. `keep` lists addresses that must stay
 /// reachable during isolation (the Tripvex servers).
-pub fn execute(cfg: &Config, state: &mut State, action: &Action, keep: &[IpAddr], lock: &[String]) {
+/// Returns what could not be done, in plain sentences.
+pub fn execute(
+    cfg: &Config,
+    state: &mut State,
+    action: &Action,
+    keep: &[IpAddr],
+    lock: &[String],
+) -> Vec<String> {
+    let mut failed = Vec::new();
     if action.response == ResponseKind::Alert {
-        return;
+        return failed;
     }
     if action.dry_run {
         crate::warn!(
@@ -238,50 +407,74 @@ pub fn execute(cfg: &Config, state: &mut State, action: &Action, keep: &[IpAddr]
             action.response,
             action.mode
         );
-        return;
+        return failed;
     }
     state.last_response_ts = tripvex_common::now();
     state.touch();
     state.save();
+    // Cut the network first: locking accounts takes time (a minute each when
+    // someone holds the password file), and an attacker can add accounts.
+    if action.response == ResponseKind::Isolate {
+        isolate_now(cfg, state, keep, &mut failed);
+    }
     for user in lock {
-        if lock_account(user) {
+        crate::util::alive();
+        if lock_account(state, user, "") {
             crate::warn!("account '{}' locked and its sessions ended", user);
-            if !state.locked_accounts.contains(user) {
-                state.locked_accounts.push(user.clone());
-            }
         } else {
             crate::error!("could not lock account '{}'", user);
+            failed.push(format!(
+                "account '{}' could not be locked on the host",
+                user
+            ));
         }
     }
     state.touch();
     state.save();
     match action.response {
-        ResponseKind::Isolate => {
-            let mut allow: Vec<String> = keep.iter().map(|ip| ip.to_string()).collect();
-            allow.extend(cfg.response.isolate_allow.iter().cloned());
-            crate::warn!(
-                "ISOLATING HOST from the network (still reachable: {:?})",
-                allow
-            );
-            let methods = isolate(&allow, &cfg.agent.state_dir);
-            if methods.is_empty() {
-                crate::error!("network isolation FAILED: no supported firewall and interfaces could not be disabled");
-            } else {
-                crate::warn!(
-                    "host isolated via {}. Undo with `tripvex-agent release`.",
-                    methods.join(", ")
-                );
-                state.isolation = methods;
-                state.touch();
-                state.save();
-            }
-        }
+        ResponseKind::Isolate => {}
         ResponseKind::Shutdown => {
             crate::warn!("SHUTTING DOWN HOST ({})", action.mode);
             shutdown(&action.mode);
         }
         ResponseKind::Alert => {}
     }
+    failed
+}
+
+fn isolate_now(cfg: &Config, state: &mut State, keep: &[IpAddr], failed: &mut Vec<String>) {
+    let mut allow: Vec<String> = keep.iter().map(|ip| ip.to_string()).collect();
+    allow.extend(cfg.response.isolate_allow.iter().cloned());
+    crate::warn!(
+        "ISOLATING HOST from the network (still reachable: {:?})",
+        allow
+    );
+    let methods = isolate(&allow, &cfg.agent.state_dir);
+    if methods.is_empty() {
+        crate::error!(
+            "network isolation FAILED: no supported firewall and interfaces could not be disabled"
+        );
+        failed.push("the host could NOT be isolated from the network".to_string());
+        state.last_response_ts = retry_soon(tripvex_common::now(), cfg.response.cooldown_secs);
+    } else {
+        crate::warn!(
+            "host isolated via {}. Undo with `tripvex-agent release`.",
+            methods.join(", ")
+        );
+        if methods.iter().any(|m| m == IPV6_OPEN) {
+            failed.push("IPv6 could NOT be cut off (IPv4 is)".to_string());
+        }
+        state.isolation = carry_over(&state.isolation, methods);
+        state.isolation_managed = true;
+    }
+    state.touch();
+    state.save();
+}
+
+/// The `last_response_ts` after a response that did not work: try again in a
+/// minute, not after the whole cooldown and not on every finding.
+fn retry_soon(now: u64, cooldown: u64) -> u64 {
+    now.saturating_sub(cooldown.saturating_sub(60))
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -306,8 +499,11 @@ fn shutdown(mode: &str) {
         // userspace helper is involved, so a compromised PATH cannot stop it.
         // SAFETY: sync and reboot take no pointers; reboot needs CAP_SYS_BOOT
         // and simply fails without it.
-        unsafe {
+        // A hung network mount can block sync forever: not longer than this.
+        let _ = crate::util::within(std::time::Duration::from_secs(10), || unsafe {
             libc::sync();
+        });
+        unsafe {
             libc::reboot(libc::RB_POWER_OFF);
         }
         for (p, a) in [
@@ -428,6 +624,122 @@ fn iptables_family_rules(allow: &[String], v6: bool) -> Vec<Vec<String>> {
     v
 }
 
+/// Keeping the address: without renewing its DHCP lease an isolated host
+/// loses the way to its Tripvex server when the lease ends. Between the fixed
+/// ports of the protocol only, and only with the servers that gave the lease
+/// or on the local link: not a way out to just any address.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn iptables_dhcp_rules(v6: bool, servers: &[String]) -> Vec<Vec<String>> {
+    let rule = |text: String| {
+        let mut v = strings(&["-A", IPT_CHAIN, "-p", "udp"]);
+        v.extend(text.split_whitespace().map(String::from));
+        v.extend(strings(&["-j", "ACCEPT"]));
+        v
+    };
+    if v6 {
+        return ["ff02::1:2", "fe80::/10"]
+            .iter()
+            .map(|d| rule(format!("--sport 546 -d {} --dport 547", d)))
+            .chain([rule("-s fe80::/10 --sport 547 --dport 546".into())])
+            .collect();
+    }
+    let mut v = vec![
+        // Limited broadcast: never leaves the link, and is not forwarded.
+        rule("--sport 68 -d 255.255.255.255 --dport 67".into()),
+        rule("--sport 67 -d 255.255.255.255 --dport 68".into()),
+    ];
+    for s in servers {
+        // Not what the host forwards for containers.
+        v.push(rule(format!(
+            "--sport 68 -d {} --dport 67 -m addrtype --src-type LOCAL",
+            s
+        )));
+        v.push(rule(format!(
+            "-s {} --sport 67 --dport 68 -m addrtype --dst-type LOCAL",
+            s
+        )));
+    }
+    v
+}
+
+/// Server addresses in lease files (systemd-networkd, dhclient) and in what
+/// NetworkManager says, the latest last.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dhcp_servers_in(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim().trim_end_matches(';');
+            let a = l
+                .strip_prefix("SERVER_ADDRESS=")
+                .or_else(|| l.strip_prefix("option dhcp-server-identifier "))
+                .or_else(|| l.split_once("dhcp_server_identifier = ").map(|(_, a)| a))?;
+            a.trim().parse::<std::net::Ipv4Addr>().ok()
+        })
+        .filter(|a| !a.is_unspecified() && !a.is_broadcast() && !a.is_multicast())
+        .map(|a| a.to_string())
+        .collect()
+}
+
+/// The end of a lease file (the latest lease), and when it was written. Only
+/// regular files, opened without waiting: others may write there.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn lease_file(path: &std::path::Path) -> Option<(std::time::SystemTime, String)> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX: u64 = 64 * 1024;
+    let mut f = crate::detect::fim::open_regular(path).ok()??;
+    let m = f.metadata().ok()?;
+    f.seek(SeekFrom::Start(m.len().saturating_sub(MAX))).ok()?;
+    let mut b = Vec::new();
+    f.take(MAX).read_to_end(&mut b).ok()?;
+    Some((m.modified().ok()?, String::from_utf8_lossy(&b).into_owned()))
+}
+
+/// The latest four servers named in the files of these directories.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dhcp_servers_under(dirs: &[&str], more: &str) -> Vec<String> {
+    let mut files: Vec<(std::time::SystemTime, String)> = dirs
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|rd| rd.flatten().take(200))
+        .filter_map(|e| lease_file(&e.path()))
+        .collect();
+    files.sort_by_key(|(at, _)| *at);
+    let mut out: Vec<String> = Vec::new();
+    for t in files.iter().map(|(_, t)| t.as_str()).chain([more]) {
+        for a in dhcp_servers_in(t) {
+            out.retain(|k| *k != a);
+            out.push(a);
+        }
+    }
+    out.split_off(out.len().saturating_sub(4))
+}
+
+/// The DHCP servers this host has its addresses from. Containment does not
+/// wait for this: without it, renewal works on the local link only.
+#[cfg(target_os = "linux")]
+fn dhcp_servers() -> Vec<String> {
+    crate::util::within(std::time::Duration::from_secs(3), || {
+        // (NetworkManager's own client does not put it in a file.)
+        let nm = crate::util::run_cmd(
+            "nmcli",
+            &["-t", "-f", "DHCP4", "device", "show"],
+            std::time::Duration::from_secs(2),
+        )
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+        dhcp_servers_under(
+            &[
+                "/run/systemd/netif/leases",
+                "/var/lib/NetworkManager",
+                "/var/lib/dhcp",
+                "/var/lib/dhclient",
+            ],
+            &nm,
+        )
+    })
+    .unwrap_or_default()
+}
+
 /// Commands that send all traffic through the isolation chain first.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn iptables_hook_cmds() -> Vec<Vec<String>> {
@@ -453,18 +765,76 @@ fn iptables_teardown_cmds() -> Vec<Vec<String>> {
     vec![strings(&["-F", IPT_CHAIN]), strings(&["-X", IPT_CHAIN])]
 }
 
-/// nftables ruleset for hosts without iptables: same policy as the
-/// iptables chain, in a table of its own that `release` deletes.
+/// Addresses and networks, without those inside another one.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn nft_script(allow: &[String]) -> String {
+fn without_overlap(allow: &[String]) -> Vec<String> {
+    let parse = |a: &str| -> Option<(IpAddr, u32)> {
+        let (ip, len) = match a.split_once('/') {
+            Some((ip, len)) => (ip.parse().ok()?, len.parse().ok()?),
+            None => {
+                let ip: IpAddr = a.parse().ok()?;
+                (ip, if ip.is_ipv4() { 32 } else { 128 })
+            }
+        };
+        Some((ip, len))
+    };
+    let bits = |ip: &IpAddr| match ip {
+        IpAddr::V4(v) => (u32::from(*v) as u128) << 96,
+        IpAddr::V6(v) => u128::from(*v),
+    };
+    let inside = |a: &str, net: &str| match (parse(a), parse(net)) {
+        (Some((ip, l)), Some((nip, nl))) if ip.is_ipv4() == nip.is_ipv4() && nl <= l => {
+            let mask = if nl == 0 { 0 } else { u128::MAX << (128 - nl) };
+            bits(&ip) & mask == bits(&nip) & mask
+        }
+        _ => false,
+    };
+    let mut out: Vec<String> = Vec::new();
+    for (i, a) in allow.iter().enumerate() {
+        let covered = allow.iter().enumerate().any(|(j, n)| {
+            // Equal entries: the first one stays.
+            j != i && inside(a, n) && (!inside(n, a) || j < i)
+        });
+        if !covered {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
+/// nftables ruleset for hosts without iptables: same policy as the
+/// iptables chain, in a table of its own that `release` deletes. Loaded as one
+/// transaction that replaces whatever an earlier isolation left. (`fwd` is a
+/// word of the language, so the chains have names of their own.)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn nft_script(allow: &[String], dhcp: &[String]) -> String {
+    // nft refuses a set with overlapping entries.
+    let allow = &without_overlap(allow);
     let (v4, v6) = (
         family(allow, false).join(", "),
         family(allow, true).join(", "),
     );
     // IPv6 neighbour/router discovery stays on the local link; see ND_TYPES.
     let nd = "icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept; ";
-    let mut rules_in = format!("iif \"lo\" accept; {}", nd);
-    let mut rules_out = format!("oif \"lo\" accept; {}", nd);
+    // DHCP renewal; see iptables_dhcp_rules (chain tvx_fwd has no such rule).
+    let mut dhcp_in = String::from(
+        "ip daddr 255.255.255.255 udp sport 67 udp dport 68 accept; ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept; ",
+    );
+    let mut dhcp_out = String::from(
+        "ip daddr 255.255.255.255 udp sport 68 udp dport 67 accept; ip6 daddr { ff02::1:2, fe80::/10 } udp sport 546 udp dport 547 accept; ",
+    );
+    for s in dhcp {
+        dhcp_in.push_str(&format!(
+            "ip saddr {} udp sport 67 udp dport 68 accept; ",
+            s
+        ));
+        dhcp_out.push_str(&format!(
+            "ip daddr {} udp sport 68 udp dport 67 accept; ",
+            s
+        ));
+    }
+    let mut rules_in = format!("iif \"lo\" accept; {}{}", nd, dhcp_in);
+    let mut rules_out = format!("oif \"lo\" accept; {}{}", nd, dhcp_out);
     if !v4.is_empty() {
         rules_in.push_str(&format!("ip saddr {{ {} }} accept; ", v4));
         rules_out.push_str(&format!("ip daddr {{ {} }} accept; ", v4));
@@ -474,7 +844,7 @@ fn nft_script(allow: &[String]) -> String {
         rules_out.push_str(&format!("ip6 daddr {{ {} }} accept; ", v6));
     }
     format!(
-        "table inet {t} {{\n chain in {{ type filter hook input priority -300; policy drop; {i} }}\n chain out {{ type filter hook output priority -300; policy drop; {o} }}\n chain fwd {{ type filter hook forward priority -300; policy drop; }}\n}}\n",
+        "table inet {t}\ndelete table inet {t}\ntable inet {t} {{\n chain tvx_in {{ type filter hook input priority -300; policy drop; {i} }}\n chain tvx_out {{ type filter hook output priority -300; policy drop; {o} }}\n chain tvx_fwd {{ type filter hook forward priority -300; policy drop; }}\n}}\n",
         t = NFT_TABLE,
         i = rules_in,
         o = rules_out
@@ -563,7 +933,12 @@ fn run_args(prog: &str, args: &[String]) -> bool {
 /// what isolation did.
 #[cfg(target_os = "linux")]
 fn fw_run(bin: &str, args: &[String]) -> bool {
-    run_args(bin, args)
+    // Wait for the firewall lock where that is supported (not before
+    // iptables 1.4.20), so a busy firewall is not taken for a missing one.
+    let mut waiting = strings(&["-w", "5"]);
+    waiting.extend(args.iter().cloned());
+    run_args(bin, &waiting)
+        || run_args(bin, args)
         || run_args(&format!("/sbin/{}", bin), args)
         || run_args(&format!("/usr/sbin/{}", bin), args)
 }
@@ -573,19 +948,26 @@ fn fw_run(bin: &str, args: &[String]) -> bool {
 #[cfg(target_os = "linux")]
 fn isolate(allow: &[String], state_dir: &std::path::Path) -> Vec<String> {
     let mut methods = Vec::new();
-    if iptables_isolate("iptables", &family(allow, false)) {
+    let dhcp = dhcp_servers();
+    if iptables_isolate("iptables", &family(allow, false), &dhcp) {
         methods.push("iptables".to_string());
         if std::path::Path::new("/proc/net/if_inet6").exists() {
-            if iptables_isolate("ip6tables", &family(allow, true)) {
+            const OFF: &str = "/proc/sys/net/ipv6/conf/all/disable_ipv6";
+            let already = crate::util::read_lossy(OFF).is_some_and(|v| v.trim() == "1");
+            if iptables_isolate("ip6tables", &family(allow, true), &dhcp) {
                 methods.push("ip6tables".to_string());
-            } else if std::fs::write("/proc/sys/net/ipv6/conf/all/disable_ipv6", "1").is_ok() {
+            } else if already {
+                // Off before us: nothing to cut, and nothing to turn on later.
+            } else if std::fs::write(OFF, "1").is_ok() {
                 methods.push("ipv6-disabled".to_string());
+            } else {
+                methods.push(IPV6_OPEN.to_string());
             }
         }
         return methods;
     }
     // nftables-only hosts.
-    let script = nft_script(allow);
+    let script = nft_script(allow, &dhcp);
     let file = state_dir.join("isolate.nft");
     if crate::util::write_private(&file, script.as_bytes()).is_ok()
         && cmd_ok("nft", &["-f", &file.to_string_lossy()])
@@ -596,36 +978,48 @@ fn isolate(allow: &[String], state_dir: &std::path::Path) -> Vec<String> {
     // Last resort: take every non-loopback interface down. This also cuts
     // the path to the Tripvex server; spooled alerts go out after release.
     let mut any = false;
-    if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name == "lo" {
-                continue;
-            }
-            if cmd_ok("ip", &["link", "set", "dev", &name, "down"])
-                || cmd_ok("ifconfig", &[&name, "down"])
-                || cmd_ok("/sbin/ifconfig", &[&name, "down"])
-            {
-                any = true;
-                methods.push(format!("link-down:{}", name));
-            }
+    // Taking an interface down also loses the routes through it.
+    for fam in ["-4", "-6"] {
+        if let Some(t) = crate::util::cmd_stdout("ip", &[fam, "route", "show", "default"]) {
+            methods.extend(default_routes(fam, &t));
+        }
+    }
+    // Only what is up: `release` brings up what was taken down.
+    for name in up_interfaces() {
+        if cmd_ok("ip", &["link", "set", "dev", &name, "down"])
+            || cmd_ok("ifconfig", &[&name, "down"])
+            || cmd_ok("/sbin/ifconfig", &[&name, "down"])
+        {
+            any = true;
+            methods.push(format!("link-down:{}", name));
         }
     }
     if !any {
         methods.clear();
+        if std::path::Path::new("/sys/class/net/lo").exists() && up_interfaces().is_empty() {
+            // Nothing left to take down: cut off already.
+            methods.push(ALL_DOWN.to_string());
+        }
     }
     methods
 }
 
 #[cfg(target_os = "linux")]
-fn iptables_isolate(bin: &str, allow: &[String]) -> bool {
+fn iptables_isolate(bin: &str, allow: &[String], dhcp: &[String]) -> bool {
     let run = |args: &[String]| fw_run(bin, args);
     let _ = run(&strings(&["-N", IPT_CHAIN]));
     if !run(&strings(&["-F", IPT_CHAIN])) {
         return false;
     }
     let v6 = bin.ends_with("ip6tables");
-    let mut ok = iptables_family_rules(allow, v6).iter().all(|r| run(r));
+    let mut rules = iptables_family_rules(allow, v6);
+    let drop = rules.pop();
+    let mut ok = rules.iter().all(|r| run(r));
+    // Not worth failing for: `addrtype` may be missing.
+    for r in iptables_dhcp_rules(v6, dhcp) {
+        let _ = run(&r);
+    }
+    ok &= drop.is_some_and(|d| run(&d));
     if !ok {
         for c in iptables_teardown_cmds() {
             let _ = run(&c);
@@ -706,15 +1100,178 @@ fn isolate(_allow: &[String], _state_dir: &std::path::Path) -> Vec<String> {
     Vec::new()
 }
 
+/// Is every isolation method that was applied still in force?
+#[cfg(target_os = "linux")]
+fn isolation_intact(methods: &[String]) -> bool {
+    methods.iter().all(|m| match m.as_str() {
+        "iptables" | "ip6tables" => {
+            IPT_HOOKS
+                .iter()
+                .all(|h| fw_run(m, &strings(&["-C", h, "-j", IPT_CHAIN])))
+                && fw_run(m, &strings(&["-C", IPT_CHAIN, "-j", "DROP"]))
+        }
+        "nftables" => run_args("nft", &strings(&["list", "table", "inet", NFT_TABLE])),
+        "ipv6-disabled" => crate::util::read_lossy("/proc/sys/net/ipv6/conf/all/disable_ipv6")
+            .is_some_and(|v| v.trim() == "1"),
+        // Every interface, also one that was not up at the time.
+        m if m == ALL_DOWN || m.starts_with("link-down:") => up_interfaces().is_empty(),
+        _ => true,
+    })
+}
+
+/// Interfaces, other than loopback, that are up.
+#[cfg(target_os = "linux")]
+fn up_interfaces() -> Vec<String> {
+    up_interfaces_in(std::path::Path::new("/sys/class/net"))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn up_interfaces_in(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name() != "lo")
+        // (No flags: not an interface, such as "bonding_masters".)
+        .filter(|e| {
+            crate::util::read_lossy(e.path().join("flags")).is_some_and(|f| interface_is_up(&f))
+        })
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect()
+}
+
+/// `/sys/class/net/<if>/flags`: is the interface up (IFF_UP)?
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn interface_is_up(flags: &str) -> bool {
+    let hex = flags.trim().trim_start_matches("0x");
+    u32::from_str_radix(hex, 16).map_or(true, |f| f & 1 == 1)
+}
+
+/// Default routes as `ip route` shows them, as method entries. Routes learned
+/// from router advertisements come back by themselves.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn default_routes(family: &str, shown: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut inside = false;
+    for l in shown.lines() {
+        let t = l.trim();
+        if t.starts_with("nexthop ") {
+            // A further line of a route over several ways.
+            if let (true, Some(last)) = (inside, out.last_mut()) {
+                last.push(' ');
+                last.push_str(t);
+            }
+            continue;
+        }
+        inside = t.starts_with("default ") && !t.contains(" proto ra");
+        if inside {
+            out.push(format!("route:{} {}", family, t));
+        }
+    }
+    out
+}
+
+/// The `ip` arguments that put a saved route back.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn route_args(method: &str) -> Option<Vec<String>> {
+    let mut words = method.strip_prefix("route:")?.split_whitespace();
+    let mut v = strings(&[words.next()?, "route", "replace"]);
+    // What only describes the route's state is not accepted back.
+    while let Some(w) = words.next() {
+        match w {
+            "linkdown" | "dead" => {}
+            "expires" | "error" => {
+                let _ = words.next();
+            }
+            w => v.push(w.to_string()),
+        }
+    }
+    Some(v)
+}
+
+/// Every interface is down (taken down by an earlier isolation, say).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ALL_DOWN: &str = "all-interfaces-down";
+
+/// Interfaces and routes remembered for `release`, at most.
+const MAX_UNDO: usize = 256;
+
+/// IPv4 is cut, IPv6 could not be.
+const IPV6_OPEN: &str = "ipv6-open";
+
+/// Applying isolation again finds what it changed the first time already
+/// changed (IPv6 off, links down): `release` must still undo that.
+fn carry_over(before: &[String], mut now: Vec<String>) -> Vec<String> {
+    // The routes as they were at first: later ones may be anyone's.
+    if before.iter().any(|m| m.starts_with("route:")) {
+        now.retain(|m| !m.starts_with("route:"));
+    }
+    // Containers keep making interfaces; the first ones are the host's own.
+    if before.len() >= MAX_UNDO {
+        now.retain(|m| !m.starts_with("link-down:") || before.contains(m));
+    }
+    for m in before {
+        let undo = m == "ipv6-disabled" || m.starts_with("link-down:") || m.starts_with("route:");
+        if undo && !now.contains(m) {
+            now.push(m.clone());
+        }
+    }
+    now
+}
+
+/// Should isolation that went missing be put back?
+fn should_maintain(cfg: &Config, state: &State) -> bool {
+    state.isolation_managed
+        && !state.isolation.is_empty()
+        && !cfg.response.dry_run
+        && cfg.response.action == ResponseKind::Isolate
+        // Never cut a host off from the server as well.
+        && !state.server_ips.is_empty()
+}
+
+/// Keep an isolated host isolated: a reboot, a firewall reload or another
+/// tool may have removed the rules. Returns true when they were put back.
+pub fn maintain(cfg: &Config, state: &mut State) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if !should_maintain(cfg, state) || isolation_intact(&state.isolation) {
+            return false;
+        }
+        let mut allow = state.server_ips.clone();
+        allow.extend(cfg.response.isolate_allow.iter().cloned());
+        crate::warn!("isolation is no longer in force: applying it again");
+        let methods = isolate(&allow, &cfg.agent.state_dir);
+        if methods.is_empty() {
+            crate::error!("isolation could NOT be re-applied");
+            return false;
+        }
+        state.isolation = carry_over(&state.isolation, methods);
+        state.touch();
+        state.save();
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = should_maintain(cfg, state);
+        false
+    }
+}
+
 /// Undo isolation (`tripvex-agent release`). Returns human-readable notes.
-pub fn release(state: &mut State, state_dir: &std::path::Path) -> Vec<String> {
+/// `keep_accounts`: reconnect the host, but leave locked accounts locked.
+pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bool) -> Vec<String> {
     let mut notes = Vec::new();
     let methods = std::mem::take(&mut state.isolation);
+    state.isolation_managed = false;
     if methods.is_empty() {
         notes.push("no isolation recorded in state; attempting cleanup anyway".to_string());
     }
-    for user in std::mem::take(&mut state.locked_accounts) {
-        if unlock_account(&user) {
+    for user in accounts_to_unlock(state) {
+        if keep_accounts {
+            notes.push(format!("account '{}' stays locked", user));
+            continue;
+        }
+        if unlock_account(state, &user) {
             notes.push(format!(
                 "account '{}' unlocked (set a new password before handing it back)",
                 user
@@ -754,6 +1311,18 @@ pub fn release(state: &mut State, state_dir: &std::path::Path) -> Vec<String> {
                     "brought up"
                 } else {
                     "could not be brought up"
+                }
+            ));
+        }
+        for args in methods.iter().filter_map(|m| route_args(m)) {
+            let ok = run_args("ip", &args);
+            notes.push(format!(
+                "route '{}' {}",
+                args[3..].join(" "),
+                if ok {
+                    "restored"
+                } else {
+                    "could not be restored"
                 }
             ));
         }
@@ -921,7 +1490,10 @@ mod tests {
         let f = |user: &str, sev| {
             tripvex_common::Finding::new("account.admin_added", sev, "x").ev("user", user)
         };
-        let got = lock_candidates(
+        let mut acc = std::collections::BTreeMap::new();
+        acc.insert("mallory".to_string(), 1001u32);
+        acc.insert("root".to_string(), 0);
+        let got = lock_candidates_among(
             &c,
             &[
                 f("mallory", Severity::Critical),
@@ -932,6 +1504,8 @@ mod tests {
                 f("lowsev", Severity::Medium),
                 f("mallory", Severity::Critical),
             ],
+            &acc,
+            |_| false,
         );
         assert_eq!(got, vec!["mallory".to_string()]);
         let a = Action {
@@ -1177,16 +1751,21 @@ mod tests {
     #[test]
     fn lock_candidates_protect_this_hosts_root() {
         // End to end with the real account list of the test machine: root
-        // is uid 0 everywhere this runs and must never come back.
+        // is uid 0 everywhere this runs and must never come back. Nor may
+        // someone this host does not know (Linux; elsewhere the OS decides).
         let c = Config::default();
         let got = lock_candidates(
             &c,
             &[
                 user_finding("root", Severity::Critical),
-                user_finding("mallory", Severity::Critical),
+                user_finding("no-such-user-here", Severity::Critical),
             ],
         );
-        assert_eq!(got, vec!["mallory".to_string()]);
+        if cfg!(target_os = "linux") {
+            assert!(got.is_empty(), "{:?}", got);
+        } else {
+            assert_eq!(got, ["no-such-user-here"]);
+        }
     }
 
     #[test]
@@ -1369,20 +1948,28 @@ mod tests {
         assert!(!text.iter().any(|r| r.contains("echo")));
         let v4 = iptables_family_rules(&["192.0.2.1".to_string()], false);
         assert!(!v4.iter().any(|r| r.join(" ").contains("icmpv6")));
-        assert!(nft_script(&[]).contains("nd-neighbor-solicit"));
+        assert!(nft_script(&[], &[]).contains("nd-neighbor-solicit"));
     }
 
     #[test]
     fn nft_script_mirrors_the_iptables_policy() {
-        let s = nft_script(&allow());
-        assert!(s.starts_with("table inet tripvex_isolate {\n"));
+        let s = nft_script(&allow(), &[]);
+        // Created if need be, emptied and filled in one transaction.
+        assert!(s.starts_with(
+            "table inet tripvex_isolate\ndelete table inet tripvex_isolate\ntable inet tripvex_isolate {\n"
+        ));
+        // Words of the language cannot name a chain ("fwd" made every
+        // nftables-only host fail to isolate).
+        for word in ["in", "out", "fwd", "dup", "drop", "accept"] {
+            assert!(!s.contains(&format!("chain {} ", word)), "{}", word);
+        }
         let line = |chain: &str| {
             s.lines()
                 .find(|l| l.trim_start().starts_with(&format!("chain {} ", chain)))
                 .unwrap_or_else(|| panic!("no chain {} in {}", chain, s))
                 .to_string()
         };
-        let (cin, cout, fwd) = (line("in"), line("out"), line("fwd"));
+        let (cin, cout, fwd) = (line("tvx_in"), line("tvx_out"), line("tvx_fwd"));
         for c in [&cin, &cout, &fwd] {
             assert!(c.contains("priority -300; policy drop;"), "{}", c);
         }
@@ -1420,11 +2007,11 @@ mod tests {
 
     #[test]
     fn nft_script_omits_empty_families() {
-        let only_v4 = nft_script(&["192.0.2.1".to_string()]);
+        let only_v4 = nft_script(&["192.0.2.1".to_string()], &[]);
         assert!(only_v4.contains("ip saddr { 192.0.2.1 } accept;"));
-        assert!(!only_v4.contains("ip6 "));
-        let none = nft_script(&[]);
-        assert!(!none.contains("saddr") && !none.contains("daddr"));
+        assert!(!only_v4.contains("ip6 saddr {"));
+        let none = nft_script(&[], &[]);
+        assert!(!none.contains("ip saddr") && !none.contains("ip daddr {"));
         assert!(none.contains("iif \"lo\" accept;"));
         // An empty set "{ }" would be a syntax error.
         assert!(!none.contains("{  }"));
@@ -1432,10 +2019,10 @@ mod tests {
 
     #[test]
     fn nft_release_deletes_the_table_isolation_created() {
-        let s = nft_script(&allow());
+        let s = nft_script(&allow(), &[]);
         let rel = nft_release_args();
         assert_eq!(rel, strings(&["delete", "table", "inet", NFT_TABLE]));
-        assert!(s.starts_with(&format!("table {} {} {{", rel[2], rel[3])));
+        assert!(s.contains(&format!("\ntable {} {} {{", rel[2], rel[3])));
     }
 
     #[test]
@@ -1489,5 +2076,333 @@ mod tests {
         ];
         assert_eq!(downed_interfaces(&methods), vec!["eth0", "wlan0"]);
         assert!(downed_interfaces(&["pf".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn unlocking_restores_what_the_admin_had_set() {
+        let shadow =
+            "root:*:1:0:99999:7:::\nold:!$6$x:1:0:99999:7::19000:\nnew:$6$y:1:0:99999:7:::\n";
+        assert_eq!(
+            shadow_entry(shadow, "old"),
+            Some(("!$6$x".into(), "19000".into()))
+        );
+        assert_eq!(shadow_entry(shadow, "ghost"), None);
+        let p = crate::state::LockPrior {
+            password_locked: true,
+            expire: "19000".into(),
+            incident: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            unlock_args("old", &p),
+            ["-e", "19000", "old"],
+            "a disabled account stays disabled"
+        );
+        assert_eq!(
+            unlock_args("new", &Default::default()),
+            ["-U", "-e", "", "new"]
+        );
+    }
+
+    /// Only DHCP, only between its ports, and only with the servers known or
+    /// on the local link: not a way out to just any address.
+    #[test]
+    fn dhcp_is_the_only_way_out() {
+        let servers = vec!["10.0.0.53".to_string()];
+        for (v6, servers) in [(false, &servers[..]), (false, &[]), (true, &servers[..])] {
+            for r in iptables_dhcp_rules(v6, servers) {
+                let r = format!("{} ", r.join(" "));
+                assert!(r.contains("-p udp") && r.contains("--sport") && r.contains("--dport"));
+                let known = r.contains(" 10.0.0.53 ") && r.contains("-type LOCAL ");
+                let link = [
+                    "-d 255.255.255.255 ",
+                    "-d ff02::1:2 ",
+                    "-d fe80::/10 ",
+                    "-s fe80::/10 ",
+                ];
+                assert!(known || link.iter().any(|l| r.contains(l)), "{}", r);
+            }
+        }
+        let n = nft_script(&[], &servers);
+        let line = |c: &str| n.lines().find(|l| l.contains(c)).unwrap().to_string();
+        assert!(!line("chain tvx_fwd").contains("accept"));
+        for (chain, word) in [("chain tvx_in", "addr"), ("chain tvx_out", "addr")] {
+            for rule in line(chain).split(';').filter(|r| r.contains("udp")) {
+                assert!(rule.contains(word), "to or from anyone: {}", rule);
+            }
+        }
+        assert!(
+            line("chain tvx_out").contains("ip daddr 10.0.0.53 udp sport 68 udp dport 67 accept")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lease_files_cannot_hold_up_containment() {
+        let d = std::env::temp_dir().join(format!("tripvex-lease-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let fifo = std::ffi::CString::new(d.join("fifo").to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path in a directory this test owns.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // A long file: the latest lease is at its end.
+        let mut long = String::from("option dhcp-server-identifier 10.9.9.9;\n");
+        long.push_str(&"# filler\n".repeat(40_000));
+        long.push_str("option dhcp-server-identifier 10.0.0.1;\n");
+        std::fs::write(d.join("long"), long).unwrap();
+        // Old leases, listed in whatever order, do not push out the latest.
+        let t = std::time::SystemTime::now();
+        for i in 0..8u64 {
+            let f = d.join(format!("z{}", 9 - i));
+            std::fs::write(&f, format!("SERVER_ADDRESS=10.1.1.{}\n", i)).unwrap();
+            let at = t - std::time::Duration::from_secs(1000 - i);
+            std::fs::File::options()
+                .write(true)
+                .open(&f)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = d.to_string_lossy().to_string();
+        std::thread::spawn(move || {
+            tx.send(dhcp_servers_under(
+                &[dir.as_str()],
+                "x: dhcp_server_identifier = 10.2.2.2",
+            ))
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("hung on a FIFO");
+        assert_eq!(got, ["10.1.1.6", "10.1.1.7", "10.0.0.1", "10.2.2.2"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_interfaces_count_as_interfaces() {
+        let d = std::env::temp_dir().join(format!("tripvex-net-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for (name, flags) in [("eth0", "0x1003"), ("eth1", "0x1002"), ("lo", "0x9")] {
+            std::fs::create_dir_all(d.join(name)).unwrap();
+            std::fs::write(d.join(name).join("flags"), flags).unwrap();
+        }
+        std::fs::write(d.join("bonding_masters"), "bond0\n").unwrap();
+        assert_eq!(up_interfaces_in(&d), ["eth0"]);
+        let _ = std::fs::remove_dir_all(&d);
+        // What is remembered for `release` has an end.
+        let mut kept = vec!["link-down:eth0".to_string()];
+        for i in 0..2000 {
+            kept = carry_over(&kept, vec![format!("link-down:veth{}", i)]);
+        }
+        assert_eq!(kept.len(), MAX_UNDO);
+        assert!(
+            kept.iter().any(|m| m == "link-down:eth0"),
+            "the first stays"
+        );
+    }
+
+    #[test]
+    fn dhcp_servers_come_from_the_leases() {
+        let networkd = "ADDRESS=10.0.0.9\nSERVER_ADDRESS=10.0.0.1\nNEXT_SERVER=10.0.0.7\n";
+        let dhclient = "lease {\n  option dhcp-server-identifier 10.0.0.2;\n}\nlease {\n  option dhcp-server-identifier 10.0.0.3;\n}\n";
+        assert_eq!(dhcp_servers_in(networkd), ["10.0.0.1"]);
+        let nm = "DHCP4.OPTION[3]:dhcp_lease_time = 3600\nDHCP4.OPTION[4]:dhcp_server_identifier = 10.0.0.4\n";
+        assert_eq!(dhcp_servers_in(nm), ["10.0.0.4"]);
+        assert_eq!(dhcp_servers_in(dhclient), ["10.0.0.2", "10.0.0.3"]);
+        for bad in [
+            "SERVER_ADDRESS=0.0.0.0",
+            "SERVER_ADDRESS=x -j ACCEPT",
+            "SERVER_ADDRESS=255.255.255.255",
+        ] {
+            assert!(dhcp_servers_in(bad).is_empty(), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn reapplied_isolation_still_undoes_everything() {
+        let v = |l: &[&str]| -> Vec<String> { l.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(
+            carry_over(&v(&["iptables", "ipv6-disabled"]), v(&["iptables"])),
+            v(&["iptables", "ipv6-disabled"])
+        );
+        assert_eq!(
+            carry_over(&v(&["link-down:eth0"]), v(&["iptables", "ip6tables"])),
+            v(&["iptables", "ip6tables", "link-down:eth0"])
+        );
+        assert_eq!(
+            carry_over(&v(&["ipv6-open", "nftables"]), v(&["iptables"])),
+            v(&["iptables"])
+        );
+    }
+
+    #[test]
+    fn interfaces_down_can_be_undone_completely() {
+        assert!(interface_is_up("0x1003\n") && !interface_is_up("0x1002\n"));
+        assert!(interface_is_up("?"), "when in doubt, cut it");
+        let shown = "default via 172.18.0.1 dev eth0 proto dhcp metric 100 linkdown\nblackhole x\n";
+        let m = default_routes("-4", shown);
+        assert_eq!(m.len(), 1);
+        assert_eq!(
+            route_args(&m[0]).unwrap().join(" "),
+            "-4 route replace default via 172.18.0.1 dev eth0 proto dhcp metric 100"
+        );
+        // A gateway outside the subnet; several ways; one that comes back by
+        // itself.
+        let shown = "default via 172.31.1.1 dev eth0 onlink\ndefault proto static\n\tnexthop via 10.0.0.1 dev a weight 1\n\tnexthop via 10.0.1.1 dev b weight 1 dead\ndefault via fe80::1 dev a proto ra metric 1 expires 1795sec\n\tnexthop via x\n";
+        let m = default_routes("-4", shown);
+        let args: Vec<String> = m.iter().map(|m| route_args(m).unwrap().join(" ")).collect();
+        assert_eq!(
+            args,
+            [
+                "-4 route replace default via 172.31.1.1 dev eth0 onlink",
+                "-4 route replace default proto static nexthop via 10.0.0.1 dev a weight 1 nexthop via 10.0.1.1 dev b weight 1",
+            ]
+        );
+        assert!(route_args("iptables").is_none());
+        let v = |l: &[&str]| -> Vec<String> { l.iter().map(|s| s.to_string()).collect() };
+        let kept = carry_over(&v(&["route:-4 default dev x"]), v(&["link-down:x"]));
+        assert_eq!(kept, v(&["link-down:x", "route:-4 default dev x"]));
+        let again = carry_over(&kept, v(&["route:-4 default dev planted", "link-down:y"]));
+        assert_eq!(
+            again,
+            v(&["link-down:y", "link-down:x", "route:-4 default dev x"])
+        );
+    }
+
+    #[test]
+    fn allowed_addresses_do_not_overlap() {
+        let v = |l: &[&str]| -> Vec<String> { l.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(
+            without_overlap(&v(&[
+                "10.20.3.4",
+                "10.20.0.0/16",
+                "10.20.0.0/16",
+                "192.0.2.1",
+                "fd00:1::5",
+                "fd00:1::/64"
+            ])),
+            v(&["10.20.0.0/16", "192.0.2.1", "fd00:1::/64"])
+        );
+        assert_eq!(
+            without_overlap(&v(&["0.0.0.0/0", "192.0.2.1", "::1"])),
+            v(&["0.0.0.0/0", "::1"])
+        );
+    }
+
+    #[test]
+    fn only_people_known_here_are_locked() {
+        let cfg = Config::default();
+        let mut acc = std::collections::BTreeMap::new();
+        acc.insert("alice".to_string(), 1001u32);
+        acc.insert("www-data".to_string(), 33);
+        let fs: Vec<_> = ["alice", "www-data", "bob.domain", "nobody-knows"]
+            .iter()
+            .map(|u| user_finding(u, Severity::Critical))
+            .collect();
+        let got = lock_candidates_among(&cfg, &fs, &acc, |u| u == "bob.domain");
+        let mut want = vec!["alice".to_string(), "bob.domain".to_string()];
+        if !cfg!(unix) {
+            want.insert(1, "www-data".into());
+        }
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn the_first_record_of_an_account_survives_retries_and_crashes() {
+        let mut st = State::default();
+        let first = crate::state::LockPrior {
+            password_locked: false,
+            expire: "20000".into(),
+            incident: String::new(),
+            ..Default::default()
+        };
+        let ours = crate::state::LockPrior {
+            password_locked: true,
+            expire: "1".into(),
+            incident: String::new(),
+            ..Default::default()
+        };
+        remember_prior(&mut st, "alice", "inc-1", first);
+        remember_prior(&mut st, "alice", "inc-2", ours);
+        let p = &st.lock_prior["alice"];
+        assert_eq!(
+            (p.password_locked, p.expire.as_str(), p.incident.as_str()),
+            (false, "20000", "inc-1")
+        );
+        assert!(p.also.contains("inc-2"), "both want it locked");
+        let seen = crate::state::LockPrior {
+            password_locked: true,
+            ..Default::default()
+        };
+        assert!(prior_for(&st, "carol", seen.clone()).password_locked);
+        st.locked_accounts = vec!["carol".into()];
+        assert!(
+            !prior_for(&st, "carol", seen).password_locked,
+            "our own lock"
+        );
+        // Crashed between recording and locking: still undone on release.
+        st.locked_accounts = vec!["bob".into()];
+        assert_eq!(accounts_to_unlock(&st), ["bob", "alice"]);
+    }
+
+    #[test]
+    fn a_failed_response_is_tried_again_in_a_minute() {
+        let mut cfg = Config::default();
+        cfg.response.alert_only_days = 0;
+        let at = |now: u64, last: u64| {
+            let s = Situation {
+                now,
+                last_response_ts: last,
+                alert_only_until: 0,
+                startup: false,
+                test: false,
+            };
+            decide(&cfg, s, Severity::Critical).response
+        };
+        assert!(
+            cfg.response.cooldown_secs > 120,
+            "the test needs a cooldown"
+        );
+        let last = retry_soon(1_000_000, cfg.response.cooldown_secs);
+        assert_eq!(at(1_000_000 + 30, last), ResponseKind::Alert);
+        assert_eq!(at(1_000_000 + 61, last), ResponseKind::Isolate);
+    }
+
+    #[test]
+    fn only_known_live_isolation_is_kept_up() {
+        let cfg = Config::default();
+        let mut st = State::default();
+        st.isolation = vec!["iptables".into()];
+        st.server_ips = vec!["192.0.2.1".into()];
+        assert!(
+            !should_maintain(&cfg, &st),
+            "left over from an older version"
+        );
+        st.isolation_managed = true;
+        assert!(should_maintain(&cfg, &st));
+        st.server_ips.clear();
+        assert!(!should_maintain(&cfg, &st), "would cut off the server");
+        st.server_ips.push("192.0.2.1".into());
+        let mut dry = Config::default();
+        dry.response.dry_run = true;
+        assert!(!should_maintain(&dry, &st));
+        st.locked_accounts = vec!["tvx-no-such-user".into()];
+        let notes = release(&mut st, std::path::Path::new("/nonexistent"), true);
+        assert!(
+            notes.iter().any(|n| n.contains("stays locked")),
+            "{:?}",
+            notes
+        );
+        assert_eq!(st.locked_accounts.len(), 1, "still known, to unlock later");
+        assert!(!should_maintain(&cfg, &st), "released");
+    }
+
+    #[test]
+    fn service_and_unnamed_accounts_are_never_locked() {
+        let f = |u: &str| tripvex_common::Finding::new("r", Severity::Critical, "t").ev("user", u);
+        let cfg = Config::default();
+        let off = vec!["root".to_string(), "www-data".to_string()];
+        let fs = [f("www-data"), f("1001"), f("container-uid:101"), f("alice")];
+        assert_eq!(select_lock_candidates(&cfg, &fs, &off), ["alice"]);
     }
 }

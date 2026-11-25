@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -254,35 +254,105 @@ impl HttpClient {
 /// Last successful resolution per host. When DNS stops answering (for
 /// example after the agent isolated the host from the network) the client
 /// keeps reaching the server at its last known addresses.
-type ResolveCache = HashMap<(String, u16), Vec<SocketAddr>>;
+type ResolveCache = HashMap<(String, u16), Resolved>;
+
+struct Resolved {
+    addrs: Vec<SocketAddr>,
+    /// When name resolution last failed (no need to wait for it every time).
+    failed: Option<Instant>,
+}
+
+/// How long the last known addresses are used without asking DNS again.
+const DNS_RETRY: Duration = Duration::from_secs(60);
+
 static RESOLVED: Mutex<Option<ResolveCache>> = Mutex::new(None);
 
-fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+/// Addresses of a host, remembering the last good answer for when name
+/// resolution stops working (an isolated host has no DNS).
+pub fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    resolve_with(host, port, |h, p| {
+        (h, p)
+            .to_socket_addrs()
+            .map(|a| a.collect())
+            .map_err(|e| e.to_string())
+    })
+}
+
+fn resolve_with(
+    host: &str,
+    port: u16,
+    lookup: impl Fn(&str, u16) -> Result<Vec<SocketAddr>, String>,
+) -> Result<Vec<SocketAddr>, String> {
     let key = (host.to_string(), port);
-    match (host, port).to_socket_addrs() {
-        Ok(a) => {
-            let addrs: Vec<SocketAddr> = a.collect();
+    if let Some(r) = RESOLVED
+        .lock()
+        .ok()
+        .as_ref()
+        .and_then(|g| g.as_ref()?.get(&key))
+    {
+        if r.failed.is_some_and(|t| t.elapsed() < DNS_RETRY) {
+            return Ok(r.addrs.clone());
+        }
+    }
+    let found = lookup(host, port);
+    let mut g = RESOLVED.lock().map_err(|e| e.to_string())?;
+    let m = g.get_or_insert_with(HashMap::new);
+    match found {
+        Ok(addrs) => {
             if !addrs.is_empty() {
-                if let Ok(mut g) = RESOLVED.lock() {
-                    g.get_or_insert_with(HashMap::new)
-                        .insert(key, addrs.clone());
-                }
+                let r = Resolved {
+                    addrs: addrs.clone(),
+                    failed: None,
+                };
+                m.insert(key, r);
             }
             Ok(addrs)
         }
-        Err(e) => RESOLVED
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().and_then(|m| m.get(&key).cloned()))
-            .ok_or_else(|| format!("resolve {}: {}", host, e)),
+        Err(e) => match m.get_mut(&key) {
+            Some(r) => {
+                r.failed = Some(Instant::now());
+                Ok(r.addrs.clone())
+            }
+            None => Err(format!("resolve {}: {}", host, e)),
+        },
     }
+}
+
+/// Addresses a host had before (kept across restarts by the caller), for
+/// when it cannot be resolved now. Never replaces a real answer.
+pub fn remember(host: &str, port: u16, ips: &[IpAddr]) {
+    if ips.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = RESOLVED.lock() {
+        g.get_or_insert_with(HashMap::new)
+            .entry((host.to_string(), port))
+            .or_insert_with(|| Resolved {
+                addrs: ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
+                failed: None,
+            });
+    }
+}
+
+/// Time for one address when `n` are still to be tried: a dead one must
+/// leave enough for the rest.
+fn share(left: Duration, n: usize) -> Duration {
+    left / n.max(1) as u32
 }
 
 fn connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
     let addrs = resolve(host, port)?;
     let mut last = format!("no addresses for {}", host);
-    for a in addrs {
-        match TcpStream::connect_timeout(&a, timeout) {
+    // One budget for all addresses: a firewall that silently drops packets
+    // must cost one timeout, not one per address.
+    let deadline = Instant::now() + timeout;
+    let total = addrs.len();
+    for (i, a) in addrs.into_iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&a, share(left, total - i)) {
             Ok(s) => {
                 let _ = s.set_read_timeout(Some(timeout));
                 let _ = s.set_write_timeout(Some(timeout));
@@ -491,6 +561,37 @@ mod tests {
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
+    }
+
+    #[test]
+    fn known_addresses_outlive_dns() {
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        let down = |_: &str, _: u16| Err::<Vec<SocketAddr>, String>("no DNS".into());
+        assert!(resolve_with("tvx-a.test", 443, down).is_err());
+        remember("tvx-a.test", 443, &[ip]);
+        let got = resolve_with("tvx-a.test", 443, down).unwrap();
+        assert_eq!(got, [SocketAddr::new(ip, 443)]);
+        // Not asked again at once: each attempt would wait for a timeout.
+        let calls = std::cell::Cell::new(0);
+        let counting = |_: &str, _: u16| {
+            calls.set(calls.get() + 1);
+            Err::<Vec<SocketAddr>, String>("no DNS".into())
+        };
+        assert!(resolve_with("tvx-a.test", 443, counting).is_ok());
+        assert_eq!(calls.get(), 0);
+        // A real answer is never replaced by a remembered one.
+        let real = SocketAddr::new("192.0.2.8".parse().unwrap(), 443);
+        let up = move |_: &str, _: u16| Ok::<_, String>(vec![real]);
+        assert_eq!(resolve_with("tvx-b.test", 443, up).unwrap(), [real]);
+        remember("tvx-b.test", 443, &[ip]);
+        assert_eq!(resolve_with("tvx-b.test", 443, down).unwrap(), [real]);
+    }
+
+    #[test]
+    fn a_dead_address_leaves_time_for_the_others() {
+        let t = Duration::from_secs(10);
+        assert_eq!(share(t, 2), Duration::from_secs(5));
+        assert_eq!(share(Duration::from_secs(5), 1), Duration::from_secs(5));
     }
 
     #[test]

@@ -9,7 +9,8 @@ use tripvex_common::http::HttpClient;
 use tripvex_common::sign;
 use tripvex_common::{Envelope, Phase, ResponseKind, Severity};
 
-pub const MAX_ATTEMPTS: u32 = 5;
+/// With doubling backoff capped at 15 minutes: about an hour and a half.
+pub const MAX_ATTEMPTS: u32 = 15;
 
 /// A ready-to-send HTTP request.
 #[derive(Debug, Clone)]
@@ -28,10 +29,15 @@ fn tag(env: &Envelope) -> &'static str {
 }
 
 fn host(env: &Envelope) -> &str {
-    if env.agent.hostname.is_empty() {
+    let h = if env.agent.hostname.is_empty() {
         &env.agent.id
     } else {
         &env.agent.hostname
+    };
+    // Providers refuse oversized fields, and with them the whole page.
+    match h.char_indices().nth(200) {
+        Some((i, _)) => &h[..i],
+        None => h,
     }
 }
 
@@ -193,7 +199,27 @@ pub fn body(env: &Envelope, public_url: Option<&str>) -> String {
     out.join("\n")
 }
 
+/// Everything about the incident, or the outline if that is too much for a
+/// provider to accept (PagerDuty refuses events over 512 KB).
 fn details(env: &Envelope) -> Value {
+    let v = all_details(env);
+    if v.to_string().len() <= 200_000 {
+        return v;
+    }
+    json!({
+        "incident_id": env.incident_id,
+        "phase": env.phase.as_str(),
+        "test": env.test,
+        "agent": host(env),
+        "findings": env.findings.iter().take(20).map(|f| json!({
+            "rule": trunc(&f.rule, 100), "severity": f.severity, "title": trunc(&f.title, 300),
+        })).collect::<Vec<_>>(),
+        "findings_total": env.findings.len(),
+        "note": "too much to show here: see the incident in Tripvex",
+    })
+}
+
+fn all_details(env: &Envelope) -> Value {
     json!({
         "incident_id": env.incident_id,
         "phase": env.phase.as_str(),
@@ -209,6 +235,12 @@ fn details(env: &Envelope) -> Value {
 
 fn first_rule(env: &Envelope) -> &str {
     env.findings.first().map_or("tripvex", |f| f.rule.as_str())
+}
+
+/// Text with no Markdown links or HTML in it: it comes from a host that may
+/// be in an attacker's hands, and is shown where people click.
+fn plain_markdown(s: &str) -> String {
+    html_escape(&s.replace('[', "(").replace(']', ")"))
 }
 
 fn header_safe(s: &str) -> String {
@@ -321,7 +353,7 @@ pub fn build(
         "slack" => json_out(
             url_of(n)?.to_string(),
             vec![],
-            &json!({ "text": format!("*{}*\n```{}```", title, trunc(&text.replace("```", "'''"), 3500)) }),
+            &json!({ "text": format!("*{}*\n```{}```", html_escape(&trunc(&title, 500)), html_escape(&trunc(&text.replace("```", "'''"), 3000))) }),
         ),
         "discord" => json_out(
             url_of(n)?.to_string(),
@@ -346,7 +378,7 @@ pub fn build(
                     "@context": "https://schema.org/extensions",
                     "summary": trunc(&title, 200),
                     "themeColor": color,
-                    "title": title,
+                    "title": plain_markdown(&trunc(&title, 500)),
                     "text": format!("<pre>{}</pre>", html_escape(&trunc(&text, 6000))),
                 }),
             )
@@ -377,7 +409,7 @@ pub fn build(
                     "agent": env.agent.id,
                     "rule": first_rule(env),
                     "phase": env.phase.as_str(),
-                    "agent_response": action_text(env).unwrap_or_default(),
+                    "agent_response": trunc(&action_text(env).unwrap_or_default(), 1000),
                 },
             });
             json_out(
@@ -704,6 +736,28 @@ pub mod tests {
             .as_str()
             .unwrap()
             .contains("network isolated"));
+    }
+
+    #[test]
+    fn nothing_from_a_host_becomes_a_link_or_too_big() {
+        let mut env = sample(Phase::Detected);
+        env.summary = "[Open incident](https://evil.test) <b>".into();
+        let t = parsed(&build(&notifier("teams"), &env, None).unwrap());
+        let title = t["title"].as_str().unwrap();
+        assert!(!title.contains("](") && !title.contains('<'), "{}", title);
+        env.agent.hostname = "h".repeat(100_000);
+        for i in 0..100 {
+            env.findings[0]
+                .evidence
+                .insert(format!("k{}", i), "x".repeat(10_000));
+        }
+        let mut n = notifier("pagerduty");
+        n.routing_key = Some("k".into());
+        n.url = None;
+        let b = build(&n, &env, None).unwrap().body;
+        assert!(b.len() < 50_000, "{}", b.len());
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["payload"]["custom_details"]["findings_total"], 1);
     }
 
     #[test]

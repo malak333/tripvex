@@ -36,7 +36,8 @@ COMMANDS:
     check           Run one detection pass and print findings; sends nothing
     baseline        Forget the learned baseline and learn the current state
     test-alert      Send a test incident (3 API calls) to the server
-    release         Undo network isolation applied by the agent
+    release         Undo network isolation and unlock the accounts the agent
+                    locked (--keep-accounts: leave those locked)
     install         Install the binary, a config, and a boot service.
                     One command:  install --server <url> --token <token>
                     (token may also come from the TRIPVEX_TOKEN environment
@@ -48,6 +49,7 @@ COMMANDS:
 OPTIONS:
     -c, --config <path>   Configuration file
         --dry-run         With `run`: never isolate or shut down, only log it
+        --keep-accounts   With `release`: reconnect, but unlock nobody
         --server <url>    With `install`: the Tripvex server URL
         --token <token>   With `install`: the agent token
 ";
@@ -56,6 +58,7 @@ struct Args {
     command: String,
     config: Option<PathBuf>,
     dry_run: bool,
+    keep_accounts: bool,
     server: Option<String>,
     token: Option<String>,
 }
@@ -66,6 +69,7 @@ fn parse_args() -> Result<Args, String> {
         command: String::new(),
         config: None,
         dry_run: false,
+        keep_accounts: false,
         server: None,
         token: std::env::var("TRIPVEX_TOKEN")
             .ok()
@@ -76,6 +80,7 @@ fn parse_args() -> Result<Args, String> {
             "-c" | "--config" => {
                 a.config = Some(PathBuf::from(it.next().ok_or("--config needs a path")?))
             }
+            "--keep-accounts" => a.keep_accounts = true,
             "--dry-run" => a.dry_run = true,
             "--server" => a.server = Some(it.next().ok_or("--server needs a URL")?),
             "--token" => a.token = Some(it.next().ok_or("--token needs a value")?),
@@ -106,7 +111,7 @@ fn main() -> ExitCode {
         "check" => cmd_check(&cfg_path, args.config.is_some()),
         "baseline" => cmd_baseline(&cfg_path),
         "test-alert" => cmd_test_alert(&cfg_path),
-        "release" => cmd_release(&cfg_path),
+        "release" => cmd_release(&cfg_path, args.keep_accounts),
         "install" => install::install(
             args.config.as_deref(),
             args.server.as_deref(),
@@ -184,6 +189,28 @@ fn summarize(findings: &[Finding]) -> String {
 }
 
 /// Report one incident: exactly three API calls, then the response.
+/// Has the detection loop stopped moving? Generous: handling an incident
+/// waits for the network and for account tools.
+fn stuck(idle_secs: u64, interval_secs: u64) -> bool {
+    idle_secs > (interval_secs.saturating_mul(10)).max(300)
+}
+
+/// Findings in calls of bounded size, the worst first. Nothing is dropped.
+fn batches(mut findings: Vec<Finding>) -> Vec<Vec<Finding>> {
+    findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
+    findings.chunks(50).map(|c| c.to_vec()).collect()
+}
+
+/// An action as announced while a second opinion is still awaited.
+fn pending(action: &Action) -> Action {
+    let mut a = action.clone();
+    a.reason = format!("{}; second opinion pending", a.reason);
+    for b in a.blocked.iter_mut() {
+        *b = format!("(pending a second opinion, not applied yet) {}", b);
+    }
+    a
+}
+
 fn handle_incident(
     cfg: &Config,
     disp: &Dispatcher,
@@ -193,6 +220,7 @@ fn handle_incident(
     test: bool,
 ) {
     let incident_id = alert::new_incident_id(&disp.agent.id);
+    let mut findings = findings;
     let severity = findings
         .iter()
         .map(|f| f.severity)
@@ -212,9 +240,22 @@ fn handle_incident(
     let mut action = respond::decide(cfg, situation, severity);
     let acting = action.response != ResponseKind::Alert;
     let keep = if action.response == ResponseKind::Isolate {
-        disp.server_ips()
+        disp.server_ips_within(Duration::from_secs(5))
     } else {
         Vec::new()
+    };
+    // DNS may be gone, or only some names resolve: never isolate without
+    // the last known server addresses.
+    remember_servers(&mut engine.state, &keep);
+    let keep: Vec<std::net::IpAddr> = if action.response == ResponseKind::Isolate {
+        engine
+            .state
+            .server_ips
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect()
+    } else {
+        keep
     };
     let lock = if acting {
         respond::lock_candidates(cfg, &findings)
@@ -224,7 +265,15 @@ fn handle_incident(
     action.blocked = respond::describe_blocked(&action, &keep, &lock);
     // The server can extend the lockout to the organisation's directories.
     action.accounts = lock.clone();
-    let mut findings = findings;
+    // While a second opinion is still to be asked, the first two calls must
+    // not claim that anything has been blocked: it may yet be held.
+    let ask_first = acting && !action.dry_run && cfg.response.ai_review;
+    let tentative = if ask_first {
+        pending(&action)
+    } else {
+        action.clone()
+    };
+    let plain_findings = findings.clone();
     if acting && !action.dry_run {
         if let Some(first) = findings.first_mut() {
             first.next_steps.push(match action.response {
@@ -241,26 +290,47 @@ fn handle_incident(
         agent: disp.agent.clone(),
         severity,
         summary: summary.clone(),
-        findings: findings.clone(),
+        findings: if ask_first {
+            plain_findings.clone()
+        } else {
+            findings.clone()
+        },
         context: None,
-        action: Some(action.clone()),
+        action: Some(tentative.clone()),
         test,
     };
 
     // Call 1: what happened, what is being blocked, what to check.
-    disp.send_envelope(&envelope(Phase::Detected, 1));
+    // Containment waits at most this long for the first two calls; they are
+    // spooled, and delivered later if the server is slow or unreachable.
+    let until = Instant::now() + Duration::from_secs(10);
+    let left = || {
+        until
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(1))
+    };
+    let told = disp.send_within(&envelope(Phase::Detected, 1), left());
     // Call 2: who is on the box and what is running.
     let mut evidence = envelope(Phase::Evidence, 2);
     evidence.context = Some(engine.context());
-    disp.send_envelope(&evidence);
+    let told = disp.send_within(&evidence, left()) && told;
     // Second opinion before containment: the server may hold it (AI review).
-    if acting && !action.dry_run && cfg.response.ai_review {
-        let decision = disp.review(
-            &incident_id,
-            &action,
-            Duration::from_secs(cfg.response.review_timeout_secs),
-        );
+    if ask_first {
+        // The server can only review what it has received.
+        let decision = if told {
+            disp.review(
+                &incident_id,
+                &action,
+                Duration::from_secs(cfg.response.review_timeout_secs),
+            )
+        } else {
+            Err("the incident could not be delivered".into())
+        };
         apply_review(cfg, &mut action, decision);
+        if action.response == ResponseKind::Alert {
+            // Held: there is nothing to release or bring back.
+            findings = plain_findings.clone();
+        }
     }
     let envelope = |phase: Phase, seq: u8| Envelope {
         incident_id: incident_id.clone(),
@@ -276,7 +346,7 @@ fn handle_incident(
         test,
     };
     // Call 3: the response, sent just before it is carried out.
-    disp.send_envelope(&envelope(Phase::Action, 3));
+    disp.send_within(&envelope(Phase::Action, 3), Duration::from_secs(3));
 
     crate::warn!(
         "incident {} response: {} ({})",
@@ -289,7 +359,42 @@ fn handle_incident(
     } else {
         lock
     };
-    respond::execute(cfg, &mut engine.state, &action, &keep, &lock);
+    engine.handled_these(&plain_findings);
+    let failed = respond::execute(cfg, &mut engine.state, &action, &keep, &lock);
+    if failed.is_empty() {
+        return;
+    }
+    // Call 3 announced containment; say plainly that it did not work.
+    let f = Finding::new(
+        "response.failed",
+        Severity::Critical,
+        format!("Containment failed: {}", failed.join("; ")),
+    )
+    .detail("The agent announced a response and could not carry it out. This host is NOT fully contained: act by hand.")
+    .ev("incident", &incident_id);
+    let id = alert::new_incident_id(&disp.agent.id);
+    for (phase, seq) in [
+        (Phase::Detected, 1u8),
+        (Phase::Evidence, 2),
+        (Phase::Action, 3),
+    ] {
+        disp.send_envelope(&Envelope {
+            incident_id: id.clone(),
+            phase,
+            seq,
+            ts: tripvex_common::now(),
+            agent: disp.agent.clone(),
+            severity: Severity::Critical,
+            summary: f.title.clone(),
+            findings: vec![f.clone()],
+            context: None,
+            action: Some(Action {
+                reason: "reporting a failed response".into(),
+                ..Action::default()
+            }),
+            test,
+        });
+    }
 }
 
 /// Fold the server's review into the action. Holding turns containment into
@@ -407,11 +512,27 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     // Commands from heartbeat answers are carried out by the main loop,
     // which owns the agent's state.
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<tripvex_common::Command>();
+    util::alive();
     {
         let (d, total, cfg) = (disp.clone(), findings_total.clone(), cfg.clone());
         std::thread::spawn(move || {
             let mut healthy = true;
             loop {
+                // A heartbeat says "this host is being watched". When the
+                // detection loop hangs (a dead network mount), that is not
+                // so: stay silent, and the server raises the alarm.
+                let idle = util::idle_secs();
+                if stuck(idle, cfg.agent.interval_secs) {
+                    crate::error!(
+                        "detection has not moved for {}s: no heartbeat until it does",
+                        idle
+                    );
+                    std::thread::sleep(Duration::from_secs(5));
+                    if STOP.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    continue;
+                }
                 match d.heartbeat(&heartbeat(false, &d, &total, &cfg)) {
                     Ok(cmds) => {
                         for c in cmds {
@@ -444,25 +565,59 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         });
     }
 
+    // An isolated host has no DNS: use the addresses known before.
+    let known: Vec<std::net::IpAddr> = engine
+        .state
+        .server_ips
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    disp.remember_servers(&known);
+    // Before anything on the network: a rebooted host is isolated again.
+    serve_release(&cfg, &mut engine.state);
+    respond::maintain(&cfg, &mut engine.state);
+    remember_servers(
+        &mut engine.state,
+        &disp.server_ips_within(Duration::from_secs(5)),
+    );
     // Trade the shared token for this agent's own key (once).
-    let mut enrolled = match disp.enroll() {
+    let mut enrolled = match enroll_within(&disp) {
         Ok(true) => true,
         Ok(false) => {
             crate::warn!("the server does not issue per-agent keys: using the shared token");
-            true
+            false
         }
         Err(e) => {
             crate::warn!("enrollment deferred: {}", e);
             false
         }
     };
-    disp.flush_spool();
+    disp.flush_spool_in_background();
     let mut canaries_done = detect::honeytokens::sync_canaries(&cfg, &disp, &mut engine.state);
     let mut last_canary_try = Instant::now();
     let mut recent: HashMap<String, u64> = HashMap::new();
     let mut startup = true;
     let mut last_flush = Instant::now();
+    let mut last_upkeep: Option<Instant> = None;
+    // Seen by an earlier run that was killed before it could act on them.
+    let (act, report) = engine.take_pending(tripvex_common::now());
+    for (left, startup) in [(act, false), (report, true)] {
+        if !left.is_empty() {
+            crate::warn!("{} finding(s) left over from the previous run", left.len());
+        }
+        for part in batches(left) {
+            util::alive();
+            handle_incident(&cfg, &disp, &mut engine, part, startup, false);
+        }
+    }
     while !STOP.load(Ordering::SeqCst) {
+        util::alive();
+        serve_release(&cfg, &mut engine.state);
+        // Also right after a reboot: isolation lasts until it is released.
+        if last_upkeep.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+            last_upkeep = Some(Instant::now());
+            respond::maintain(&cfg, &mut engine.state);
+        }
         let findings = engine.tick();
         let now = tripvex_common::now();
         recent.retain(|_, t| now.saturating_sub(*t) < cfg.alert.dedup_secs);
@@ -481,27 +636,34 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             }
         }
         if !alertable.is_empty() {
-            handle_incident(&cfg, &disp, &mut engine, alertable, startup, false);
+            for part in batches(alertable) {
+                util::alive();
+                handle_incident(&cfg, &disp, &mut engine, part, startup, false);
+            }
         }
+        engine.handled();
         while let Ok(c) = cmd_rx.try_recv() {
             let (status, result) = commands::run(&cfg, &mut engine.state, &c);
-            if let Err(e) = disp.command_result(c.id, status, &result) {
-                crate::warn!("could not report command {} result: {}", c.id, e);
-            }
+            let d = disp.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = d.command_result(c.id, status, &result) {
+                    crate::warn!("could not report command {} result: {}", c.id, e);
+                }
+            });
         }
         startup = false;
         if last_flush.elapsed() >= Duration::from_secs(60) {
             last_flush = Instant::now();
             if !enrolled {
-                enrolled = match disp.enroll() {
-                    Ok(_) => true,
+                enrolled = match enroll_within(&disp) {
+                    Ok(has_key) => has_key,
                     Err(e) => {
                         crate::warn!("enrollment deferred: {}", e);
                         false
                     }
                 };
             }
-            disp.flush_spool();
+            disp.flush_spool_in_background();
         }
         if !canaries_done && last_canary_try.elapsed() >= Duration::from_secs(600) {
             last_canary_try = Instant::now();
@@ -510,6 +672,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         let wait = Instant::now();
         while wait.elapsed() < Duration::from_secs(cfg.agent.interval_secs)
             && !STOP.load(Ordering::SeqCst)
+            && !release_request(&cfg).exists()
         {
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -604,12 +767,23 @@ fn cmd_check(cfg_path: &std::path::Path, explicit: bool) -> Result<(), String> {
 fn cmd_baseline(cfg_path: &std::path::Path) -> Result<(), String> {
     let cfg = Config::load(cfg_path)?;
     prepare_state_dir(&cfg)?;
+    // A running agent would write its own state over this.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cfg.agent.state_dir.join("agent.lock"))
+        .map_err(|e| e.to_string())?;
+    if lock.try_lock().is_err() {
+        return Err("the agent is running: stop it first (systemctl stop tripvex-agent)".into());
+    }
     let mut state = State::load(&cfg.agent.state_dir);
     state.reset_baseline();
     let mut engine = Engine::new(cfg, state);
     engine.tick();
+    engine.handled();
     println!(
-        "baseline learned: {} files, {} accounts, {} listeners. Restart the agent service to use it.",
+        "baseline learned: {} files, {} accounts, {} listeners. Start the agent service to use it.",
         engine.state.files.len(),
         engine.state.users.len(),
         engine.state.listeners.len()
@@ -666,10 +840,96 @@ fn cmd_test_alert(cfg_path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-fn cmd_release(cfg_path: &std::path::Path) -> Result<(), String> {
+fn release_request(cfg: &Config) -> PathBuf {
+    cfg.agent.state_dir.join("release.request")
+}
+
+fn release_done(cfg: &Config) -> PathBuf {
+    cfg.agent.state_dir.join("release.done")
+}
+
+/// Remember server addresses (for isolating when DNS is gone). Added to, not
+/// replaced: one name failing to resolve must not forget the others.
+fn remember_servers(state: &mut State, ips: &[std::net::IpAddr]) {
+    let before = state.server_ips.clone();
+    for ip in ips.iter().rev().map(|i| i.to_string()) {
+        // Newest first; one seen again is not the one to drop.
+        state.server_ips.retain(|k| *k != ip);
+        state.server_ips.insert(0, ip);
+    }
+    state.server_ips.truncate(16);
+    if state.server_ips != before {
+        state.touch();
+    }
+}
+
+fn enroll_within(disp: &Dispatcher) -> Result<bool, String> {
+    let d = disp.clone();
+    util::within(Duration::from_secs(20), move || d.enroll())
+        .unwrap_or_else(|| Err("the server did not answer in time".into()))
+}
+
+/// Carry out a `release` asked for on the console. The running agent owns
+/// the state, so it is the one to do it.
+fn serve_release(cfg: &Config, state: &mut State) {
+    let req = release_request(cfg);
+    if !req.exists() {
+        return;
+    }
+    let keep = util::read_lossy(&req).is_some_and(|t| t.contains("keep-accounts"));
+    let notes = respond::release(state, &cfg.agent.state_dir, keep);
+    state.touch();
+    state.save();
+    let _ = util::write_private(&release_done(cfg), notes.join("\n").as_bytes());
+    let _ = std::fs::remove_file(req);
+    crate::warn!("released on the console: {}", notes.join("; "));
+}
+
+fn cmd_release(cfg_path: &std::path::Path, keep_accounts: bool) -> Result<(), String> {
+    if !util::is_admin() {
+        return Err("release must be run as root / an elevated Administrator".into());
+    }
     let cfg = Config::load(cfg_path).unwrap_or_default();
-    let mut state = State::load(&cfg.agent.state_dir);
-    for note in respond::release(&mut state, &cfg.agent.state_dir) {
+    prepare_state_dir(&cfg)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cfg.agent.state_dir.join("agent.lock"))
+        .map_err(|e| e.to_string())?;
+    let mut notes: Option<Vec<String>> = None;
+    if lock.try_lock().is_err() {
+        let _ = std::fs::remove_file(release_done(&cfg));
+        let what: &[u8] = if keep_accounts {
+            b"release keep-accounts"
+        } else {
+            b"release"
+        };
+        util::write_private(&release_request(&cfg), what).map_err(|e| e.to_string())?;
+        println!("asking the running agent to release this host...");
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(60) {
+            if let Some(n) = util::read_lossy(release_done(&cfg)) {
+                let _ = std::fs::remove_file(release_done(&cfg));
+                notes = Some(n.lines().map(String::from).collect());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if notes.is_none() {
+            // The request stays: when the agent gets to it, it forgets the
+            // isolation instead of putting it back.
+            println!("the agent did not react; releasing directly.");
+        }
+    }
+    let notes = notes.unwrap_or_else(|| {
+        let mut state = State::load(&cfg.agent.state_dir);
+        let n = respond::release(&mut state, &cfg.agent.state_dir, keep_accounts);
+        state.touch();
+        state.save();
+        n
+    });
+    for note in notes {
         println!("{}", note);
     }
     println!("release finished. Investigate the incident before reconnecting this host.");
@@ -687,6 +947,75 @@ mod review_tests {
             blocked: vec!["All network traffic".into()],
             accounts: vec!["mallory".into()],
             ..Action::default()
+        }
+    }
+
+    #[test]
+    fn a_hung_detection_loop_is_noticed() {
+        assert!(!stuck(120, 5));
+        assert!(stuck(301, 5));
+        assert!(!stuck(301, 60) && stuck(601, 60));
+    }
+
+    #[test]
+    fn findings_are_batched_not_dropped() {
+        let mut fs: Vec<Finding> = (0..120)
+            .map(|i| Finding::new("x", Severity::High, format!("f{}", i)))
+            .collect();
+        fs.push(Finding::new("x", Severity::Critical, "worst"));
+        let b = batches(fs);
+        assert_eq!(b.iter().map(Vec::len).collect::<Vec<_>>(), [50, 50, 21]);
+        assert_eq!(b[0][0].title, "worst");
+    }
+
+    #[test]
+    fn nothing_is_announced_as_blocked_before_the_review() {
+        let a = pending(&containing());
+        assert!(a.blocked.iter().all(|b| b.contains("not applied yet")));
+        assert!(a.reason.contains("pending"));
+    }
+
+    #[test]
+    fn a_console_release_is_carried_out_once() {
+        let d = std::env::temp_dir().join(format!("tripvex-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut cfg = Config::default();
+        cfg.agent.state_dir = d.clone();
+        let mut st = State::default();
+        st.isolation = vec!["test-only".into()];
+        st.isolation_managed = true;
+        serve_release(&cfg, &mut st);
+        assert_eq!(st.isolation.len(), 1, "nothing asked for, nothing done");
+        std::fs::write(release_request(&cfg), b"release").unwrap();
+        serve_release(&cfg, &mut st);
+        assert!(st.isolation.is_empty() && !st.isolation_managed);
+        assert!(release_done(&cfg).exists() && !release_request(&cfg).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn one_name_failing_does_not_forget_the_other_servers() {
+        let mut st = State::default();
+        let ip = |s: &str| -> std::net::IpAddr { s.parse().unwrap() };
+        remember_servers(&mut st, &[ip("192.0.2.1"), ip("192.0.2.2")]);
+        remember_servers(&mut st, &[ip("192.0.2.3")]);
+        remember_servers(&mut st, &[]);
+        for a in ["192.0.2.1", "192.0.2.2", "192.0.2.3"] {
+            assert!(st.server_ips.iter().any(|s| s == a), "{}", a);
+        }
+        for i in 0..100u8 {
+            remember_servers(&mut st, &[ip(&format!("198.51.100.{}", i))]);
+        }
+        assert_eq!(st.server_ips.len(), 16);
+        assert_eq!(st.server_ips[0], "198.51.100.99");
+        // A stable server is not pushed out by one whose address changes.
+        for i in 100..200u8 {
+            remember_servers(
+                &mut st,
+                &[ip("192.0.2.1"), ip(&format!("198.51.100.{}", i))],
+            );
+            assert!(st.server_ips.iter().any(|s| s == "192.0.2.1"));
         }
     }
 

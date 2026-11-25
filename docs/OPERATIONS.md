@@ -99,7 +99,7 @@ Set these three, each from `tripvex-server gen-token`:
 | Setting | Why |
 |---|---|
 | `agent_tokens` | Agents enroll with it. Rotate by listing old and new. |
-| `audit_key` | Keys the audit log's hash chain: database access alone cannot forge it. |
+| `audit_key` | Keys the audit log's hash chain: database access alone cannot forge or edit entries. It can still delete entries from either end *together with* the log's records in `settings`; export the log regularly to notice that. After a key change the old entries no longer verify, and entries that do not verify are never pruned. During a rolling upgrade from an older release, an old server may prune after a new one has recorded where the log starts; `audit verify` then says that the first entries are missing. If that is the reason, `tripvex-server audit accept-start` accepts it, and says so in the log. |
 | `agent_key_secret` | Per-agent keys are derived from it. Without it the secret is generated and kept in the database. |
 
 Leave `admin_token` empty in production and give people named API keys
@@ -113,27 +113,55 @@ Leave `admin_token` empty in production and give people named API keys
 | up to ~5,000 agents | SQLite (default) | one |
 | more, or you need the server to survive a host failure | PostgreSQL 13+ | two or more behind a load balancer |
 
+**Connection poolers.** The server works through PgBouncer in transaction mode
+(its whole test suite passes through PgBouncer 1.25). It needs 1.21 or later,
+with `max_prepared_statements` above 0. Poolers refuse the session options the
+server sets on direct connections, so set them for the role instead:
+`ALTER ROLE tripvex SET lock_timeout = '20s'` and
+`ALTER ROLE tripvex SET idle_in_transaction_session_timeout = '60s'`.
+
 Measured with `tripvex-loadgen` (in this repository) on one laptop (Apple
 M1 Pro, 10 cores) running the load generator, one release-build server and
-PostgreSQL 17 in Docker, plain HTTP, a new TCP connection per request as real
-agents use, 60-second heartbeats, plus a stream of three-call incidents:
+PostgreSQL 17 in Docker together, over plain HTTP with a new TCP connection
+per request, plus a stream of three-call incidents.
 
-| Simulated agents | Storage | Requests/s | Errors | p50 / p99 latency |
+**Whole fleets, per-agent keys (the default mode).** Every agent enrolled
+first, then heartbeat every 60 s for 130 s, so each was contacted at least
+twice:
+
+| Enrolled agents | Storage | Requests/s | Errors | p50 / p99 / max latency |
 |---|---|---|---|---|
-| 30,000 | SQLite | 517 | 0 | 7.6 / 21 ms |
-| 100,000 | SQLite | 1,696 | 0.2% (client side) | 16 / 42 ms |
-| 100,000 | PostgreSQL | 1,697 | 0 | 13 / 30 ms |
-| 300,000 | PostgreSQL | 5,058 | 0 | 12 / 47 ms |
+| 20,000 | PostgreSQL | 348 | 0 | 18 / 42 / 166 ms |
+| 100,000 | PostgreSQL | 1,685 | 0 | 2 / 11 / 115 ms |
 
-One server process on PostgreSQL handled 300,000 agents with headroom; the
-limit in that test was the shared laptop. The 0.2% errors in the SQLite run
-were read errors on the load generator's side with nothing logged by the
-server. Re-run the measurement on your own hardware before relying on it:
+The last row was measured with the server and the load generator in a Linux
+container on the same laptop (an earlier run on macOS lost 3.7% of its requests
+in the load generator, which had run out of local ports). Earlier builds showed
+maxima of 4.8 to 7.9 seconds: heartbeats were written in one long transaction,
+and an incident from any agent in it waited for that. They are now written 100
+at a time.
+
+Enrolling ran at 400 to 1,700 agents a second. The server used about 44 MB.
+
+**Request rate only.** Shorter runs (15-20 s) with the shared token. They show
+a rate, not a fleet of that size: only part of it was contacted.
+
+| Rate equivalent to | Storage | Requests/s | Errors | p50 / p99 / max latency |
+|---|---|---|---|---|
+| 30,000 agents | SQLite | 517 | 0 | 8 / 21 / 36 ms |
+| 100,000 agents | SQLite | 1,696 | 76 (0.2%) | 16 / 42 / 55 ms |
+| 300,000 agents | PostgreSQL | 5,058 | 0 | 12 / 47 / 2,947 ms |
+
+The 76 errors were connection read errors seen by the load generator with
+nothing in the server log; the cause was not established. The multi-second
+maximum in this table predates that change. TLS, a network between the parts, longer
+runs, SQLite with per-agent keys and fleets above 100,000 have **not** been
+measured. Re-run the measurement on your own hardware before relying on it:
 
 ```bash
 cargo build --release -p tripvex-loadgen
 target/release/tripvex-loadgen --url https://tripvex:8443 --token <agent token> \
-    --agents 100000 --heartbeat-secs 60 --incidents 10 --secs 60
+    --per-agent 1 --agents 100000 --heartbeat-secs 60 --incidents 10 --secs 130
 ```
 
 What makes this scale:
@@ -201,6 +229,7 @@ Scrape `/metrics` (set `metrics_token`). Alert on:
 | `tripvex_agents{status="offline"}` rising | hosts going dark (each also raises an incident) |
 | `tripvex_outbox_pending` growing for minutes | notifications not getting out |
 | `tripvex_notifications_total{status="failed"}` | a notifier is misconfigured or down |
+| `tripvex_directory_actions_total{status="failed"}` rising | lockouts that did not happen (each also raises a `directory.lockout_failed` alarm) |
 | `tripvex_directory_actions_pending` | account lockouts waiting on an identity provider |
 | `tripvex_false_alarm_ratio{rule="all"}` | detection quality (see [API.md](API.md)) |
 

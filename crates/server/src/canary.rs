@@ -95,7 +95,7 @@ pub fn register(
         tx.exec(
             "INSERT INTO decoys(token, kind, agent_id, hostname, path, created_ts) VALUES($1, $2, $3, $4, $5, $6)
              ON CONFLICT(token, agent_id) DO UPDATE SET hostname = excluded.hostname, path = excluded.path",
-            p![&d.token, &d.kind, &agent.id, &agent.hostname, &d.path, now],
+            p![&d.token, &d.kind, &agent.id, crate::util::trunc(&agent.hostname, 255), &d.path, now],
         )?;
     }
     Ok(decoys.len())
@@ -112,7 +112,7 @@ pub struct Owner {
 pub fn owners(tx: &mut dyn Tx, token: &str) -> Result<Vec<Owner>, String> {
     Ok(tx
         .query(
-            "SELECT agent_id, hostname, kind, path FROM decoys WHERE token = $1 ORDER BY agent_id LIMIT 200",
+            "SELECT agent_id, hostname, kind, path FROM decoys WHERE token = $1 ORDER BY created_ts, agent_id LIMIT 200",
             p![token],
         )?
         .iter()
@@ -248,7 +248,8 @@ pub fn incident_for(tx: &mut dyn Tx, hit: &Hit, now: u64) -> Result<Option<Envel
     let bucket = now / 600;
     let id = format!(
         "decoy-{}",
-        &tripvex_common::sha256_hex(format!("{}|{}", hit.token, bucket).as_bytes())[..20]
+        &tripvex_common::sha256_hex(format!("{}|{}|{}", hit.token, hit.via, bucket).as_bytes())
+            [..20]
     );
     Ok(Some(Envelope {
         incident_id: id,
@@ -412,6 +413,7 @@ fn encode_name(out: &mut Vec<u8>, name: &str) {
     out.push(0);
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum Answer {
     Refused,
     NxDomain,
@@ -496,11 +498,22 @@ pub fn classify(name: &str, cfg: &CanaryCfg) -> (Answer, Option<String>) {
     if name == *d {
         return (Answer::Apex, None);
     }
+    // The zone's own name servers (some resolvers insist on finding them).
+    if name == cfg.dns_ns_name || ["ns", "ns1"].iter().any(|n| name == format!("{}.{}", n, d)) {
+        return (Answer::Name(cfg.answer_ip), None);
+    }
     match token_from_host(name, d) {
         Some(t) => (Answer::Name(cfg.answer_ip), Some(t)),
         None if name.ends_with(&format!(".{}", d)) => (Answer::NxDomain, None),
         None => (Answer::Refused, None),
     }
+}
+
+/// A canary name without its token: whoever can read the incident could
+/// otherwise forge hits.
+fn without_token(name: &str, token: &str) -> String {
+    let short: String = token.chars().take(6).collect();
+    name.replace(token, &format!("{}…", short))
 }
 
 /// Serve DNS on `cfg.canary.dns_listen` until the process exits.
@@ -544,10 +557,15 @@ pub async fn serve_dns(state: std::sync::Arc<crate::app::AppState>) -> Result<()
                 let known = state
                     .tx(move |tx| Ok(!owners(tx, &t)?.is_empty()))
                     .await
-                    .unwrap_or(false);
+                    .unwrap_or_else(|e| {
+                        // Cannot tell: log it rather than lose it silently.
+                        crate::error!("decoy DNS query {} not checked: {}", q.name, e);
+                        false
+                    });
                 if known {
                     let mut detail = BTreeMap::new();
-                    detail.insert("dns_query".to_string(), q.name.clone());
+                    let t = token.as_deref().unwrap_or_default();
+                    detail.insert("dns_query".to_string(), without_token(&q.name, t));
                     detail.insert("dns_type".to_string(), q.qtype.to_string());
                     let hit = Hit {
                         token: token.clone().unwrap_or_default(),
@@ -556,7 +574,11 @@ pub async fn serve_dns(state: std::sync::Arc<crate::app::AppState>) -> Result<()
                         detail,
                     };
                     let st = state.clone();
-                    tokio::spawn(async move { record(&st, hit).await });
+                    tokio::spawn(async move {
+                        if let Err(e) = record(&st, hit).await {
+                            crate::error!("decoy hit not recorded: {}", e);
+                        }
+                    });
                     answer
                 } else {
                     Answer::NxDomain
@@ -570,16 +592,16 @@ pub async fn serve_dns(state: std::sync::Arc<crate::app::AppState>) -> Result<()
 }
 
 /// Raise the incident for a hit (shared by DNS, HTTP and AWS).
-pub async fn record(state: &std::sync::Arc<crate::app::AppState>, hit: Hit) -> bool {
+pub async fn record(
+    state: &std::sync::Arc<crate::app::AppState>,
+    hit: Hit,
+) -> Result<bool, String> {
     let now = tripvex_common::now();
     let h = hit.clone();
     let env = match state.tx(move |tx| incident_for(tx, &h, now)).await {
         Ok(Some(env)) => env,
-        Ok(None) => return false,
-        Err(e) => {
-            crate::error!("canary hit for {} not recorded: {}", hit.via, e);
-            return false;
-        }
+        Ok(None) => return Ok(false),
+        Err(e) => return Err(e),
     };
     crate::warn!(
         "decoy used: {} via {} from {} ({})",
@@ -588,10 +610,8 @@ pub async fn record(state: &std::sync::Arc<crate::app::AppState>, hit: Hit) -> b
         hit.source,
         env.incident_id
     );
-    if let Err(e) = crate::pipeline::raise(state, env).await {
-        crate::error!("canary incident not stored: {}", e);
-    }
-    true
+    crate::pipeline::raise(state, env).await?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -622,6 +642,23 @@ mod tests {
     }
 
     const TOKEN: &str = "abcdefghijklmnop2345";
+
+    #[test]
+    fn incidents_do_not_show_whole_tokens() {
+        let n = without_token(&format!("a.{}.canary.example.net", TOKEN), TOKEN);
+        assert_eq!(n, "a.abcdef….canary.example.net");
+    }
+
+    #[test]
+    fn the_zones_name_servers_resolve() {
+        let c = cfg();
+        for n in ["ns", "ns1"] {
+            let (a, t) = classify(&format!("{}.canary.example.net", n), &c);
+            assert!(matches!(a, Answer::Name(Some(_))) && t.is_none(), "{}", n);
+        }
+        let (a, _) = classify("www.canary.example.net", &c);
+        assert_eq!(a, Answer::NxDomain);
+    }
 
     #[test]
     fn hostnames_and_tokens() {

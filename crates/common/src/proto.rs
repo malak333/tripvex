@@ -332,6 +332,10 @@ pub struct DecoyConfig {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct EnrollRequest {
     pub agent: AgentInfo,
+    /// Secret chosen by the agent; repeating it gets the same key again
+    /// (the first answer was lost). Empty from older agents.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proof: String,
 }
 
 /// The agent's own key. Requests are then signed with it and carry the

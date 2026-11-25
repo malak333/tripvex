@@ -112,6 +112,18 @@ fn pin_times(path: &Path, mtime: u64) -> Option<(u64, u64)> {
     Some((secs(m.modified()), secs(m.accessed())))
 }
 
+fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)?.write_all(data)
+}
+
 fn write_decoy(path: &Path, content: &str) -> Option<(u64, u64, u64)> {
     if let Some(parent) = path.parent() {
         if !parent.exists() {
@@ -119,8 +131,9 @@ fn write_decoy(path: &Path, content: &str) -> Option<(u64, u64, u64)> {
             crate::util::restrict_permissions(parent);
         }
     }
-    std::fs::write(path, content).ok()?;
-    crate::util::restrict_permissions(path);
+    // Only ever a new file: an existing one, or a link put there by someone
+    // else, must not be written through (this runs as root).
+    write_new(path, content.as_bytes()).ok()?;
     let mtime = tripvex_common::now().saturating_sub(97 * DAY);
     let (m, a) = pin_times(path, mtime)?;
     Some((m, a, content.len() as u64))
@@ -143,7 +156,7 @@ pub fn plant(cfg: &Config, state: &mut State) {
     for (rel, content) in decoys(&seed) {
         let path = dir.join(rel);
         let key = path.to_string_lossy().to_string();
-        if state.honeytokens.contains_key(&key) || path.exists() {
+        if state.honeytokens.contains_key(&key) || path.symlink_metadata().is_ok() {
             continue;
         }
         match write_decoy(&path, &content) {
@@ -170,7 +183,8 @@ pub fn plant(cfg: &Config, state: &mut State) {
 fn reads_are_visible(dir: &Path) -> bool {
     let probe = dir.join(".tripvex-atime-probe");
     let ok = (|| {
-        std::fs::write(&probe, b"probe").ok()?;
+        let _ = std::fs::remove_file(&probe);
+        write_new(&probe, b"probe").ok()?;
         let (_, before) = pin_times(&probe, tripvex_common::now().saturating_sub(97 * DAY))?;
         std::fs::read(&probe).ok()?;
         let after = secs(std::fs::metadata(&probe).ok()?.accessed());
@@ -289,7 +303,7 @@ pub fn plant_canaries(cfg: &Config, state: &mut State, dc: &tripvex_common::Deco
     for (rel, content, mut decoy) in files {
         let path = dir.join(rel);
         let key = path.to_string_lossy().to_string();
-        if path.exists() || state.honeytokens.contains_key(&key) {
+        if path.symlink_metadata().is_ok() || state.honeytokens.contains_key(&key) {
             continue;
         }
         match write_decoy(&path, &content) {
@@ -314,6 +328,15 @@ pub fn plant_canaries(cfg: &Config, state: &mut State, dc: &tripvex_common::Deco
     planted
 }
 
+fn register(
+    disp: &crate::alert::Dispatcher,
+    decoys: &[tripvex_common::Decoy],
+) -> Result<tripvex_common::DecoyConfig, String> {
+    let (d, list) = (disp.clone(), decoys.to_vec());
+    crate::util::within(Duration::from_secs(15), move || d.register_decoys(&list))
+        .unwrap_or_else(|| Err("the server did not answer in time".into()))
+}
+
 /// Make sure the server knows this host's canaries: ask what it supports,
 /// plant, register. Returns true once registered (nothing left to do).
 pub fn sync_canaries(cfg: &Config, disp: &crate::alert::Dispatcher, state: &mut State) -> bool {
@@ -323,7 +346,7 @@ pub fn sync_canaries(cfg: &Config, disp: &crate::alert::Dispatcher, state: &mut 
     if state.decoys_registered {
         return true;
     }
-    let dc = match disp.register_decoys(&state.decoys) {
+    let dc = match register(disp, &state.decoys) {
         Ok(dc) => dc,
         Err(e) => {
             crate::warn!("canary registration deferred: {}", e);
@@ -331,7 +354,7 @@ pub fn sync_canaries(cfg: &Config, disp: &crate::alert::Dispatcher, state: &mut 
         }
     };
     if plant_canaries(cfg, state, &dc) > 0 {
-        if let Err(e) = disp.register_decoys(&state.decoys) {
+        if let Err(e) = register(disp, &state.decoys) {
             crate::warn!("canary registration deferred: {}", e);
             state.save();
             return false;
@@ -365,7 +388,11 @@ pub fn scan(cfg: &Config, state: &mut State) -> Vec<Finding> {
     for key in keys {
         let (mtime, atime, size) = state.honeytokens[&key];
         let path = Path::new(&key);
-        let Ok(meta) = std::fs::metadata(path) else {
+        let meta = std::fs::metadata(path);
+        if meta.as_ref().is_err_and(|e| !super::fim::gone(e)) {
+            continue; // cannot tell right now; not a deletion
+        }
+        let Ok(meta) = meta else {
             out.push(tripped(&key, "deleted", "The decoy was deleted or moved."));
             // Forget it; it is re-planted on the next agent start.
             state.honeytokens.remove(&key);
@@ -416,6 +443,45 @@ mod tests {
         assert!(a[2].1.contains("PGPASSWORD="));
         assert_ne!(a[0].1, b[0].1);
         assert_eq!(a[0].1, decoys("host-a")[0].1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_link_is_never_written_through() {
+        let (cfg, mut st, d) = setup("link");
+        let victim = d.join("victim");
+        for rel in [
+            ".aws/credentials.bak",
+            ".ssh/id_rsa.bak",
+            "db_backup_passwords.txt",
+        ] {
+            let p = d.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&victim, &p).unwrap(); // dangling
+        }
+        plant(&cfg, &mut st);
+        assert!(!victim.exists(), "root created a file through the link");
+        assert!(write_new(&d.join("db_backup_passwords.txt"), b"x").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreachable_decoy_is_not_a_deleted_one() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: reads this process's own effective uid.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root can reach anything
+        }
+        let (cfg, mut st, d) = setup("unreach");
+        plant(&cfg, &mut st);
+        let perm = |m| std::fs::set_permissions(&d, std::fs::Permissions::from_mode(m)).unwrap();
+        perm(0o000);
+        let f = scan(&cfg, &mut st);
+        perm(0o700);
+        assert!(f.is_empty(), "{:?}", f);
+        assert_eq!(st.honeytokens.len(), 3, "still watched");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

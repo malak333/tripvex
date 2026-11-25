@@ -3,7 +3,7 @@
 //! host goes down mid-incident.
 
 use crate::config::Config;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,21 @@ use tripvex_common::{
 
 const SPOOL_MAX_FILES: usize = 500;
 
+/// How often a refused agent asks for a new key.
+const REASK_SECS: u64 = 600;
+
+/// Is this the server saying it issues no keys (its own answer, or that of an
+/// older one without the route), rather than a proxy's error page?
+fn says_no_keys(body: &str, has_key: bool) -> bool {
+    let b = body.trim();
+    // An older server answers nothing at all; but it never issued a key.
+    (b.is_empty() && !has_key)
+        || serde_json::from_str::<serde_json::Value>(b).is_ok_and(|v| v["ok"] == false)
+}
+
+/// How long a 404 for enrollment is believed.
+const KEYS_OFF_SECS: u64 = 600;
+
 #[derive(Clone)]
 pub struct Dispatcher {
     urls: Vec<String>,
@@ -27,7 +42,10 @@ pub struct Dispatcher {
     key: Arc<Mutex<Option<AgentKey>>>,
     key_path: PathBuf,
     /// The server answered that it has no per-agent keys.
-    keys_unsupported: Arc<AtomicBool>,
+    /// Until then the server is taken not to issue keys (it said 404).
+    keys_off_until: Arc<AtomicU64>,
+    flushing: Arc<AtomicBool>,
+    asked_at: Arc<AtomicU64>,
 }
 
 enum SendError {
@@ -57,7 +75,9 @@ impl Dispatcher {
         Ok(Dispatcher {
             key: Arc::new(Mutex::new(key)),
             key_path,
-            keys_unsupported: Arc::new(AtomicBool::new(false)),
+            keys_off_until: Arc::new(AtomicU64::new(0)),
+            flushing: Arc::new(AtomicBool::new(false)),
+            asked_at: Arc::new(AtomicU64::new(0)),
             urls: cfg
                 .server
                 .urls
@@ -86,6 +106,10 @@ impl Dispatcher {
         self.key.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    fn keys_off(&self) -> bool {
+        tripvex_common::now() < self.keys_off_until.load(Ordering::Relaxed)
+    }
+
     pub fn has_key(&self) -> bool {
         self.current_key().is_some()
     }
@@ -94,7 +118,7 @@ impl Dispatcher {
     /// with the shared token.
     fn auth_headers(&self, body: &[u8], shared: bool) -> Vec<(String, String)> {
         let ts = tripvex_common::now();
-        match self.current_key().filter(|_| !shared) {
+        match self.current_key().filter(|_| !shared && !self.keys_off()) {
             Some(k) => vec![
                 (sign::HDR_AGENT.to_string(), k.agent_id.clone()),
                 (sign::HDR_TIMESTAMP.to_string(), ts.to_string()),
@@ -123,17 +147,45 @@ impl Dispatcher {
         if self.has_key() {
             return Ok(true);
         }
-        if self.keys_unsupported.load(Ordering::Relaxed) {
+        self.request_key()
+    }
+
+    /// A secret only this installation knows, sent with every enrollment.
+    /// If the answer is lost, asking again with it returns the same key
+    /// instead of "already taken".
+    fn enroll_proof(&self) -> String {
+        let path = self.key_path.with_file_name("enroll.proof");
+        if let Some(p) = crate::util::read_lossy(&path).filter(|p| p.len() == 64) {
+            return p;
+        }
+        let mut b = [0u8; 32];
+        if getrandom::getrandom(&mut b).is_err() {
+            return String::new();
+        }
+        let p = tripvex_common::hex(&b);
+        match crate::util::write_private(&path, p.as_bytes()) {
+            Ok(()) => p,
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Ask for a key and, only on success, replace the current one.
+    fn request_key(&self) -> Result<bool, String> {
+        if self.keys_off() {
             return Ok(false);
         }
         let body = serde_json::to_vec(&EnrollRequest {
             agent: self.agent.clone(),
+            proof: self.enroll_proof(),
         })
         .map_err(|e| e.to_string())?;
         let mut last = "no server urls configured".to_string();
         for base in &self.urls {
             let headers = self.auth_headers(&body, true);
-            match self.client.post_json(&format!("{}{}", base, API_ENROLL), &headers, &body) {
+            match self
+                .client
+                .post_json(&format!("{}{}", base, API_ENROLL), &headers, &body)
+            {
                 Ok(r) if r.ok() => {
                     let k: AgentKey = serde_json::from_str(&r.body)
                         .map_err(|_| "unreadable enrollment answer".to_string())?;
@@ -144,18 +196,36 @@ impl Dispatcher {
                     crate::util::write_private(&self.key_path, &bytes)
                         .map_err(|e| format!("cannot save {}: {}", self.key_path.display(), e))?;
                     *self.key.lock().unwrap_or_else(|p| p.into_inner()) = Some(k);
-                    crate::info!("enrolled with {}: this agent now signs with its own key", base);
+                    crate::info!(
+                        "enrolled with {}: this agent now signs with its own key",
+                        base
+                    );
                     return Ok(true);
                 }
-                Ok(r) if r.status == 404 => {
-                    self.keys_unsupported.store(true, Ordering::Relaxed);
+                Ok(r) if r.status == 404 && says_no_keys(&r.body, self.has_key()) => {
+                    // Believed for a while, not for good.
+                    self.keys_off_until
+                        .store(tripvex_common::now() + KEYS_OFF_SECS, Ordering::Relaxed);
                     return Ok(false);
                 }
                 Ok(r) if r.status == 409 => {
+                    // Another process of this agent (test-alert) may have
+                    // enrolled: its key is on disk.
+                    let disk = std::fs::read(&self.key_path)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<AgentKey>(&b).ok())
+                        .filter(|k| k.agent_id == self.agent.id && !k.key.is_empty());
+                    if let Some(k) = disk {
+                        let mut cur = self.key.lock().unwrap_or_else(|p| p.into_inner());
+                        if cur.as_ref() != Some(&k) {
+                            *cur = Some(k);
+                            return Ok(true);
+                        }
+                    }
                     return Err(format!(
                         "the server already has a key for agent id '{}' (another host with the same id, or this host's key file was lost): an admin must run `tripvex-server agent-key reset {}`",
                         self.agent.id, self.agent.id
-                    ))
+                    ));
                 }
                 Ok(r) => last = format!("{} answered HTTP {}", base, r.status),
                 Err(e) => last = format!("{}: {}", base, e),
@@ -164,12 +234,34 @@ impl Dispatcher {
         Err(last)
     }
 
-    /// The key was refused (an admin reset it): forget it and enroll again.
-    fn reenroll(&self) -> bool {
-        crate::warn!("the server no longer accepts this agent's key; enrolling again");
-        *self.key.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        let _ = std::fs::remove_file(&self.key_path);
-        matches!(self.enroll(), Ok(true))
+    /// Ten minutes since the last time it was *asked*; refusals in between
+    /// do not put it off, or it would never be asked again.
+    fn may_ask(&self, now: u64) -> bool {
+        let last = self.asked_at.load(Ordering::SeqCst);
+        now.saturating_sub(last) >= REASK_SECS
+            && self
+                .asked_at
+                .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+    }
+
+    /// A call signed with `used` was refused. Perhaps an admin reset the key,
+    /// but a wrong clock or a server that has not seen the enrollment yet
+    /// answers the same way, so the current key is kept until the server has
+    /// really issued another. True when there is now a different key to try.
+    fn reenroll(&self, used: &AgentKey) -> bool {
+        // At most every ten minutes: a blocked agent must not flood the server.
+        let now = tripvex_common::now();
+        if !self.may_ask(now) {
+            return self.current_key().is_some_and(|k| k != *used);
+        }
+        crate::warn!("the server refused this agent's key; asking for a new one");
+        if let Err(e) = self.request_key() {
+            crate::warn!("no new key issued, keeping the current one: {}", e);
+        }
+        // Another thread may have replaced it in the meantime; or the server
+        // was switched to the shared token (the key is kept, unused).
+        self.keys_off() || self.current_key().is_some_and(|k| k != *used)
     }
 
     /// POST to the first server that accepts it; returns the response body.
@@ -180,21 +272,22 @@ impl Dispatcher {
             let mut attempt = 0;
             loop {
                 attempt += 1;
-                let had_key = self.has_key();
+                let used = self.current_key();
                 let headers = self.auth_headers(body, false);
                 match self
                     .client
                     .post_json(&format!("{}{}", base, api), &headers, body)
                 {
                     Ok(r) if r.ok() => return Ok(r.body),
-                    Ok(r) if r.status == 401 && had_key && !reenrolled && attempt == 1 => {
+                    Ok(r) if r.status == 401 && used.is_some() && !reenrolled && attempt == 1 => {
                         reenrolled = true;
-                        if self.reenroll() {
+                        if used.as_ref().is_some_and(|k| self.reenroll(k)) {
                             continue;
                         }
                         last = SendError::Transient(format!("{} refused this agent's key", base));
                     }
-                    Ok(r) if r.status >= 500 || r.status == 429 || r.status == 408 => {
+                    // 404 too: a load balancer in the middle of a deploy.
+                    Ok(r) if r.status >= 500 || matches!(r.status, 404 | 408 | 429) => {
                         last = SendError::Transient(format!("{} answered HTTP {}", base, r.status));
                     }
                     // An auth failure keeps the call spooled: credentials
@@ -277,6 +370,35 @@ impl Dispatcher {
             );
         }
         false
+    }
+
+    /// `send_envelope`, but wait at most `limit` for it. The call is spooled
+    /// first, so one that does not make it in time is delivered later.
+    pub fn send_within(&self, env: &Envelope, limit: Duration) -> bool {
+        let (me, env) = (self.clone(), env.clone());
+        crate::util::within(limit, move || me.send_envelope(&env)).unwrap_or_else(|| {
+            crate::warn!("the server is slow: not waiting for it any longer");
+            false
+        })
+    }
+
+    /// `server_ips`, waiting at most `limit` for name resolution.
+    pub fn server_ips_within(&self, limit: Duration) -> Vec<IpAddr> {
+        let me = self.clone();
+        crate::util::within(limit, move || me.server_ips()).unwrap_or_default()
+    }
+
+    /// `flush_spool` in the background (never two at once): a slow server
+    /// must not hold up detection.
+    pub fn flush_spool_in_background(&self) {
+        if self.flushing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            me.flush_spool();
+            me.flushing.store(false, Ordering::SeqCst);
+        });
     }
 
     /// Retry spooled calls, oldest first. Stops at the first transient failure.
@@ -379,9 +501,25 @@ impl Dispatcher {
             .map_err(|_| "unreadable decoy configuration".to_string())
     }
 
-    /// Ask the server for its second opinion before containment. Uses its
-    /// own timeout: the server may wait on the Claude API.
+    /// Ask the server for its second opinion before containment. `timeout`
+    /// bounds the whole attempt (name resolution, every address and every
+    /// configured server): containment must never wait longer than that.
     pub fn review(
+        &self,
+        incident_id: &str,
+        action: &tripvex_common::Action,
+        timeout: Duration,
+    ) -> Result<tripvex_common::ReviewDecision, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (me, id, action) = (self.clone(), incident_id.to_string(), action.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(me.review_blocking(&id, &action, timeout));
+        });
+        rx.recv_timeout(timeout)
+            .unwrap_or_else(|_| Err(format!("no answer within {}s", timeout.as_secs())))
+    }
+
+    fn review_blocking(
         &self,
         incident_id: &str,
         action: &tripvex_common::Action,
@@ -407,7 +545,7 @@ impl Dispatcher {
                         .map_err(|_| "unreadable review answer".to_string())
                 }
                 // An older server without the endpoint: no review to wait for.
-                Ok(r) if r.status == 404 => {
+                Ok(r) if r.status == 404 && !r.body.contains("no such incident") => {
                     return Ok(tripvex_common::ReviewDecision {
                         proceed: true,
                         status: "disabled".into(),
@@ -422,11 +560,21 @@ impl Dispatcher {
     }
 
     /// Addresses of the configured servers, kept reachable during isolation.
+    /// Use these addresses for the servers while their names do not resolve
+    /// (an isolated host has no DNS, also after a restart).
+    pub fn remember_servers(&self, ips: &[IpAddr]) {
+        for u in &self.urls {
+            if let Ok(p) = tripvex_common::http::parse_url(u) {
+                tripvex_common::http::remember(&p.host, p.port, ips);
+            }
+        }
+    }
+
     pub fn server_ips(&self) -> Vec<IpAddr> {
         let mut out = Vec::new();
         for u in &self.urls {
             if let Ok(p) = tripvex_common::http::parse_url(u) {
-                if let Ok(addrs) = (p.host.as_str(), p.port).to_socket_addrs() {
+                if let Ok(addrs) = tripvex_common::http::resolve(&p.host, p.port) {
                     for a in addrs {
                         if !out.contains(&a.ip()) {
                             out.push(a.ip());
@@ -466,5 +614,252 @@ mod tests {
         let b = new_incident_id("h");
         assert_eq!(a.len(), 24);
         assert_ne!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn fake_server(status: u16, enroll_status: u16) -> String {
+        counting_server(status, enroll_status).0
+    }
+
+    /// Answers every request with `status` for normal calls and
+    /// `enroll_status` for enrollment. Also returns the enrollment bodies.
+    fn counting_server(status: u16, enroll_status: u16) -> (String, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let enrollments = seen.clone();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { break };
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let code = if head.contains(API_ENROLL) {
+                    enrollments.lock().unwrap().push(head.clone());
+                    enroll_status
+                } else {
+                    status
+                };
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 {} X\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{{\"ok\":false}}",
+                        code
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        (format!("http://{}", addr), seen)
+    }
+
+    fn agent(name: &str, url: &str, with_key: bool) -> (Dispatcher, PathBuf) {
+        let d = std::env::temp_dir().join(format!("tripvex-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut cfg = Config::default();
+        cfg.agent.id = "host-1".into();
+        cfg.agent.state_dir = d.clone();
+        cfg.server.token = "t".repeat(32);
+        cfg.server.urls = vec![url.to_string()];
+        if with_key {
+            let key = AgentKey {
+                agent_id: "host-1".into(),
+                key: "k".repeat(64),
+            };
+            std::fs::write(d.join("agent.key"), serde_json::to_vec(&key).unwrap()).unwrap();
+        }
+        (Dispatcher::new(&cfg).unwrap(), d)
+    }
+
+    #[test]
+    fn a_refused_agent_does_not_flood_the_server_with_enrollments() {
+        let (url, seen) = counting_server(401, 409);
+        let (disp, d) = agent("flood", &url, true);
+        for _ in 0..4 {
+            assert!(disp.post(API_HEARTBEAT, b"{}").is_err());
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // ...but it does ask again, however often it was refused meanwhile.
+        let t = disp.asked_at.load(Ordering::SeqCst);
+        let asked = (0..1500).filter(|s| disp.may_ask(t + s)).count();
+        assert_eq!(asked, 2, "after 600 and 1200 seconds");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A proxy's error page is not the server's word that it has no keys.
+    #[test]
+    fn a_proxys_404_does_not_switch_keys_off() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut s = s;
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let enroll = String::from_utf8_lossy(&buf[..n]).contains(API_ENROLL);
+                let (code, body) = if enroll {
+                    (404, "<html>Not Found</html>")
+                } else {
+                    (401, "{}")
+                };
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        code,
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let (disp, d) = agent("proxy404", &url, true);
+        assert!(disp.post(API_HEARTBEAT, b"{}").is_err());
+        assert!(!disp.keys_off());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A server switched to `agent_auth = "shared"` refuses keys and issues
+    /// none: the agent falls back to the token, without losing its key.
+    #[test]
+    fn a_server_without_keys_gets_the_shared_token_for_a_while() {
+        assert!(says_no_keys(r#"{"ok":false,"error":"x"}"#, true));
+        assert!(says_no_keys("", false) && !says_no_keys("", true));
+        for b in ["<html>404 Not Found</html>", "{}"] {
+            assert!(!says_no_keys(b, true) && !says_no_keys(b, false));
+        }
+        let (url, seen) = counting_server(401, 404);
+        let (disp, d) = agent("shared", &url, true);
+        assert!(disp.post(API_HEARTBEAT, b"{}").is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let auth = |d: &Dispatcher| d.auth_headers(b"x", false)[0].0.clone();
+        assert_eq!(auth(&disp), "Authorization");
+        assert!(disp.has_key() && d.join("agent.key").exists());
+        let until = disp.keys_off_until.load(Ordering::Relaxed);
+        assert!(
+            until <= tripvex_common::now() + KEYS_OFF_SECS,
+            "not for good"
+        );
+        // Later it tries its own key again.
+        disp.keys_off_until.store(1, Ordering::Relaxed);
+        assert_eq!(auth(&disp), sign::HDR_AGENT);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The proof is what lets this installation, and only it, ask again
+    /// after a lost answer: it must survive a restart.
+    #[test]
+    fn the_enrollment_proof_is_kept() {
+        let url = fake_server(401, 500);
+        let (disp, d) = agent("proof", &url, false);
+        let p = disp.enroll_proof();
+        assert_eq!(p.len(), 64);
+        assert_eq!(disp.enroll_proof(), p);
+        let mut cfg = Config::default();
+        cfg.agent.id = "host-1".into();
+        cfg.agent.state_dir = d.clone();
+        cfg.server.urls = vec![url];
+        assert_eq!(Dispatcher::new(&cfg).unwrap().enroll_proof(), p);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn spooled(d: &std::path::Path) -> usize {
+        std::fs::read_dir(d)
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                if e.path().is_dir() {
+                    spooled(&e.path())
+                } else {
+                    usize::from(e.path().extension().is_some_and(|x| x == "json"))
+                }
+            })
+            .sum()
+    }
+
+    /// A load balancer without a backend answers 404 for a while: an alert
+    /// must be kept, not dropped as refused.
+    #[test]
+    fn a_404_keeps_the_alert_for_later() {
+        let url = fake_server(404, 409);
+        let (disp, d) = agent("404", &url, true);
+        let e = Envelope {
+            incident_id: "inc-0123456789abcdef".into(),
+            phase: tripvex_common::Phase::Detected,
+            seq: 1,
+            ts: 1,
+            agent: disp.agent.clone(),
+            severity: tripvex_common::Severity::High,
+            summary: "s".into(),
+            findings: vec![],
+            context: None,
+            action: None,
+            test: false,
+        };
+        assert!(!disp.send_envelope(&e));
+        assert_eq!(spooled(&d), 1);
+        // Never two flushes at once...
+        let (ok, _) = counting_server(200, 409);
+        let mut good = disp.clone();
+        good.urls = vec![ok];
+        good.flushing.store(true, Ordering::SeqCst);
+        good.flush_spool_in_background();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(spooled(&d), 1);
+        // ...and the next one delivers.
+        good.flushing.store(false, Ordering::SeqCst);
+        good.flush_spool_in_background();
+        for _ in 0..50 {
+            if spooled(&d) == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(spooled(&d), 0);
+        for _ in 0..50 {
+            if !good.flushing.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            !good.flushing.load(Ordering::SeqCst),
+            "ready for the next flush"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A 401 is not proof the key is dead (clock skew, a server that has not
+    /// seen the enrollment yet). When re-enrolling is refused, the key must
+    /// survive, or the agent is locked out until an admin resets it.
+    #[test]
+    fn a_refused_call_does_not_destroy_the_key() {
+        let d = std::env::temp_dir().join(format!("tripvex-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut cfg = Config::default();
+        cfg.agent.id = "host-1".into();
+        cfg.agent.state_dir = d.clone();
+        cfg.server.token = "t".repeat(32);
+        cfg.server.urls = vec![fake_server(401, 409)];
+        let key = AgentKey {
+            agent_id: "host-1".into(),
+            key: "k".repeat(64),
+        };
+        std::fs::write(d.join("agent.key"), serde_json::to_vec(&key).unwrap()).unwrap();
+        let disp = Dispatcher::new(&cfg).unwrap();
+        assert!(disp.has_key());
+        assert!(disp.post(API_HEARTBEAT, b"{}").is_err());
+        assert!(disp.has_key(), "the key was thrown away after one 401");
+        assert!(
+            d.join("agent.key").exists(),
+            "the key file was deleted after one 401"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

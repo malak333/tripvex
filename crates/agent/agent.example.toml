@@ -109,12 +109,13 @@ canaries = true
 [detect]
 # "high_certainty" (default): only detections that are almost never benign:
 #   honeytokens and canaries, new admin accounts, security logs cleared,
-#   a web server launching a shell, changes to sudoers or authorized_keys.
+#   a web server launching a shell, changes to sudoers or authorized_keys
+#   (root's keys contain the host; other users' keys only alert).
 # "extended": every rule in docs/RULES.md, including noisier heuristics.
 profile = "high_certainty"
 fim_interval_secs = 30
 # Failed logins from one source within 10 minutes after which a successful
-# login from that source is treated as a brute-force success (critical).
+# login from that source is treated as a brute-force success (high).
 bruteforce_threshold = 5
 # Extra service process names whose shell children are flagged as critical.
 service_names = []

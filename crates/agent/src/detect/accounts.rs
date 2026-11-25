@@ -17,7 +17,13 @@ pub fn parse_passwd(text: &str) -> BTreeMap<String, u32> {
         }
         let f: Vec<&str> = l.split(':').collect();
         if f.len() >= 3 {
-            if let Ok(uid) = f[2].parse::<u32>() {
+            // The C library also reads " 0" and "-0" as uid 0.
+            let digits = f[2].trim().trim_start_matches(['+', '-']);
+            let signed = digits.len() != f[2].trim().len();
+            if let Ok(uid) = digits.parse::<u32>() {
+                if signed && uid != 0 {
+                    continue;
+                }
                 m.entry(f[0].to_string()).or_insert(uid);
             }
         }
@@ -29,7 +35,7 @@ pub fn parse_passwd(text: &str) -> BTreeMap<String, u32> {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn uid_names() -> HashMap<u32, String> {
     let mut m = HashMap::new();
-    if let Ok(t) = std::fs::read_to_string("/etc/passwd") {
+    if let Some(t) = crate::util::read_lossy("/etc/passwd") {
         for (name, uid) in parse_passwd(&t) {
             m.entry(uid).or_insert(name);
         }
@@ -37,12 +43,24 @@ pub fn uid_names() -> HashMap<u32, String> {
     m
 }
 
+/// May this local account ever be locked? Only people's accounts: locking a
+/// service account (www-data, postgres) takes the service down, on every
+/// host when a fleet lockout is involved.
+pub fn lockable_uid(uid: u32) -> bool {
+    let first = if cfg!(target_os = "linux") {
+        1000
+    } else if cfg!(target_os = "macos") {
+        500
+    } else {
+        1
+    };
+    uid >= first && uid != 65534 && uid != u32::MAX - 1
+}
+
 /// Current local accounts, or None when they cannot be enumerated here.
 pub fn current() -> Option<BTreeMap<String, u32>> {
     if cfg!(target_os = "linux") {
-        std::fs::read_to_string("/etc/passwd")
-            .ok()
-            .map(|t| parse_passwd(&t))
+        crate::util::read_lossy("/etc/passwd").map(|t| parse_passwd(&t))
     } else if cfg!(target_os = "macos") {
         let out = crate::util::cmd_stdout("/usr/bin/dscl", &[".", "-list", "/Users", "UniqueID"])?;
         let mut m = BTreeMap::new();
@@ -117,18 +135,81 @@ pub fn scan(state: &mut State, now: &BTreeMap<String, u32>) -> Vec<Finding> {
     out
 }
 
-const ADMIN_GROUPS: &[&str] = &["sudo", "wheel", "admin", "root", "adm"];
+const ADMIN_GROUPS: &[&str] = &["sudo", "wheel", "admin", "root"];
 
-/// Parse group-format text into "group:member" entries for admin groups.
-pub fn parse_admin_groups(text: &str) -> std::collections::BTreeSet<String> {
+/// Groups whose members can become root without being told so: whoever may
+/// talk to Docker or LXD, or write to the raw disk, owns the host.
+const ROOT_EQUIVALENT: &[&str] = &["docker", "lxd", "lxc", "disk", "libvirt", "kmem"];
+
+/// "group:user" for everyone in one of `groups`, as a listed member or as
+/// their primary group (which the group's own line does not show).
+pub fn group_members(
+    group: &str,
+    passwd: &str,
+    groups: &[&str],
+) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
-    for l in text.lines() {
+    let mut by_gid: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
+    for l in group.lines() {
         let f: Vec<&str> = l.split(':').collect();
-        if f.len() >= 4 && ADMIN_GROUPS.contains(&f[0]) {
-            for m in f[3].split(',').map(str::trim).filter(|m| !m.is_empty()) {
-                out.insert(format!("{}:{}", f[0], m));
-            }
+        if f.len() < 4 || !groups.contains(&f[0]) {
+            continue;
         }
+        if let Ok(gid) = f[2].trim().parse::<u32>() {
+            by_gid.entry(gid).or_default().push(f[0]);
+        }
+        for m in f[3].split(',').map(str::trim).filter(|m| !m.is_empty()) {
+            out.insert(format!("{}:{}", f[0], m));
+        }
+    }
+    for l in passwd.lines().filter(|l| !l.starts_with('#')) {
+        let f: Vec<&str> = l.split(':').collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let gid = f[3].trim().parse::<u32>().ok();
+        for g in gid.and_then(|g| by_gid.get(&g)).into_iter().flatten() {
+            out.insert(format!("{}:{}", g, f[0]));
+        }
+    }
+    out
+}
+
+/// Members of `ROOT_EQUIVALENT` groups (Linux only).
+pub fn current_root_groups() -> Option<std::collections::BTreeSet<String>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let g = crate::util::read_lossy("/etc/group")?;
+    let p = crate::util::read_lossy("/etc/passwd")?;
+    Some(group_members(&g, &p, ROOT_EQUIVALENT))
+}
+
+pub fn scan_root_groups(
+    state: &mut State,
+    now: &std::collections::BTreeSet<String>,
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    if state.root_groups_learned {
+        for entry in now.difference(&state.root_groups) {
+            let (group, user) = entry.split_once(':').unwrap_or(("", entry));
+            out.push(
+                Finding::new(
+                    "account.root_group_added",
+                    Severity::High,
+                    format!("Account '{}' joined '{}', which amounts to root", user, group),
+                )
+                .key(entry)
+                .detail("Members of this group can take over the host without a password (for example by starting a container with the host's disk in it).")
+                .ev("user", user)
+                .ev("group", group),
+            );
+        }
+    }
+    if !state.root_groups_learned || state.root_groups != *now {
+        state.root_groups = now.clone();
+        state.root_groups_learned = true;
+        state.touch();
     }
     out
 }
@@ -137,9 +218,9 @@ pub fn parse_admin_groups(text: &str) -> std::collections::BTreeSet<String> {
 /// Security event log covers this instead.
 pub fn current_admins() -> Option<std::collections::BTreeSet<String>> {
     if cfg!(target_os = "linux") {
-        std::fs::read_to_string("/etc/group")
-            .ok()
-            .map(|t| parse_admin_groups(&t))
+        let g = crate::util::read_lossy("/etc/group")?;
+        let p = crate::util::read_lossy("/etc/passwd")?;
+        Some(group_members(&g, &p, ADMIN_GROUPS))
     } else if cfg!(target_os = "macos") {
         let out = crate::util::cmd_stdout(
             "/usr/bin/dscl",
@@ -157,13 +238,44 @@ pub fn current_admins() -> Option<std::collections::BTreeSet<String>> {
     }
 }
 
+/// Admin group members by the group file alone.
+fn listed_members() -> Option<std::collections::BTreeSet<String>> {
+    crate::util::read_lossy("/etc/group").map(|t| group_members(&t, "", ADMIN_GROUPS))
+}
+
 pub fn scan_admins(state: &mut State, now: &std::collections::BTreeSet<String>) -> Vec<Finding> {
+    // Elsewhere primary groups are not looked at: nothing to catch up on.
+    let listed = if cfg!(target_os = "linux") {
+        listed_members()
+    } else {
+        None
+    };
+    scan_admins_with(state, now, listed)
+}
+
+fn scan_admins_with(
+    state: &mut State,
+    now: &std::collections::BTreeSet<String>,
+    listed: Option<std::collections::BTreeSet<String>>,
+) -> Vec<Finding> {
     let mut out = Vec::new();
     if !state.admins_learned {
         state.admins = now.clone();
         state.admins_learned = true;
+        state.admins_primary = true;
         state.touch();
         return out;
+    }
+    if !state.admins_primary {
+        // Learned by a version that did not look at primary groups (system
+        // accounts such as "operator" have gid 0): take those as they are.
+        if let Some(listed) = listed {
+            state
+                .admins
+                .extend(now.iter().filter(|e| !listed.contains(*e)).cloned());
+        }
+        state.admins_primary = true;
+        state.touch();
     }
     for entry in now.difference(&state.admins) {
         let (group, user) = entry.split_once(':').unwrap_or(("", entry));
@@ -191,6 +303,75 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
+    fn admin_members(group: &str) -> BTreeSet<String> {
+        group_members(group, "", ADMIN_GROUPS)
+    }
+
+    #[test]
+    fn primary_groups_count_and_upgrades_are_quiet() {
+        let group = "root:x:0:\nsudo:x:27:alice\ndocker:x:999:bob\n";
+        let passwd = "root:x:0:0::/root:/bin/sh\noperator:x:11:0::/root:/sbin/nologin\neve:x:1005:27::/home/eve:/bin/sh\nmal:x:1006:999::/:/bin/sh\n";
+        let got = group_members(group, passwd, ADMIN_GROUPS);
+        for want in ["sudo:alice", "sudo:eve", "root:operator"] {
+            assert!(got.contains(want), "{}: {:?}", want, got);
+        }
+        assert_eq!(
+            group_members(group, passwd, ROOT_EQUIVALENT),
+            BTreeSet::from(["docker:bob".to_string(), "docker:mal".to_string()])
+        );
+        // State from a version that knew listed members only.
+        let mut st = State::default();
+        st.admins_learned = true;
+        st.admins = BTreeSet::from(["root:nobody-listed".to_string()]);
+        let now = BTreeSet::from([
+            "root:nobody-listed".to_string(),
+            "root:tvx-not-in-any-group-file".to_string(),
+        ]);
+        let mut mac = State::default();
+        mac.admins_learned = true;
+        let on_mac = scan_admins_with(&mut mac, &now, None);
+        assert_eq!(on_mac.len(), 2, "nothing is taken on trust there");
+        let listed = BTreeSet::from(["root:nobody-listed".to_string()]);
+        let f = scan_admins_with(&mut st, &now, Some(listed));
+        assert!(f.is_empty(), "upgrade is quiet");
+        let mut later = now.clone();
+        later.insert("sudo:eve".into());
+        let f = scan_admins(&mut st, &later);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].evidence["user"], "eve");
+        // Root-equivalent groups: learned, then reported.
+        let mut st = State::default();
+        let none = BTreeSet::from(["docker:bob".to_string()]);
+        assert!(scan_root_groups(&mut st, &none).is_empty());
+        let more = BTreeSet::from(["docker:bob".to_string(), "docker:mal".to_string()]);
+        let f = scan_root_groups(&mut st, &more);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].rule.as_str(), f[0].severity),
+            ("account.root_group_added", Severity::High)
+        );
+        assert!(scan_root_groups(&mut st, &more).is_empty());
+    }
+
+    #[test]
+    fn only_peoples_accounts_may_be_locked() {
+        for uid in [0, 65534, u32::MAX - 1] {
+            assert!(!lockable_uid(uid), "{}", uid);
+        }
+        assert!(lockable_uid(1000) && lockable_uid(60_001));
+        if cfg!(target_os = "linux") {
+            assert!(!lockable_uid(33) && !lockable_uid(999));
+        }
+    }
+
+    /// The C library reads all of these as uid 0.
+    #[test]
+    fn odd_spellings_of_uid_0_are_seen() {
+        let m = parse_passwd("a:x: 0:0::/:/bin/sh\nb:x:-0:0::/:/bin/sh\nc:x:+0:0::/:/bin/sh\n");
+        assert_eq!(m.len(), 3);
+        assert!(m.values().all(|u| *u == 0));
+    }
+
     #[test]
     fn account_changes() {
         let base = parse_passwd("root:x:0:0:root:/root:/bin/bash\n# comment\nalice:x:1000:1000::/home/alice:/bin/bash\n");
@@ -213,11 +394,11 @@ mod tests {
 
     #[test]
     fn admin_group_changes() {
-        let base = parse_admin_groups("root:x:0:\nsudo:x:27:alice\nusers:x:100:bob,carol\n");
+        let base = admin_members("root:x:0:\nsudo:x:27:alice\nusers:x:100:bob,carol\n");
         assert_eq!(base.len(), 1);
         let mut st = State::default();
         assert!(scan_admins(&mut st, &base).is_empty());
-        let next = parse_admin_groups("sudo:x:27:alice,mallory\nwheel:x:10:mallory\n");
+        let next = admin_members("sudo:x:27:alice,mallory\nwheel:x:10:mallory\n");
         let f = scan_admins(&mut st, &next);
         assert_eq!(f.len(), 2);
         assert_eq!(f[0].rule, "account.admin_added");
@@ -323,7 +504,7 @@ mod tests {
 
     #[test]
     fn admin_group_parsing() {
-        let g = parse_admin_groups(
+        let g = admin_members(
             "root:x:0:\n\
              adm:x:4:syslog, alice\n\
              wheel:x:10:,bob,,\n\
@@ -334,26 +515,23 @@ mod tests {
              garbage\n",
         );
         let v: Vec<&str> = g.iter().map(String::as_str).collect();
-        assert_eq!(
-            v,
-            vec!["adm:alice", "adm:syslog", "admin:carol", "wheel:bob"]
-        );
+        assert_eq!(v, vec!["admin:carol", "wheel:bob"]);
     }
 
     #[test]
     fn admin_rights_granted_per_group_and_removals_are_quiet() {
         let mut st = State::default();
-        let base = parse_admin_groups("sudo:x:27:alice\nwheel:x:10:\n");
+        let base = admin_members("sudo:x:27:alice\nwheel:x:10:\n");
         assert!(scan_admins(&mut st, &base).is_empty());
         // alice into a second admin group is new admin rights there.
-        let next = parse_admin_groups("sudo:x:27:alice\nwheel:x:10:alice\n");
+        let next = admin_members("sudo:x:27:alice\nwheel:x:10:alice\n");
         let f = scan_admins(&mut st, &next);
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].evidence["group"], "wheel");
         assert_eq!(f[0].evidence["user"], "alice");
         assert_eq!(f[0].key, "account.admin_added|wheel:alice");
         // Losing admin rights is not an intrusion signal.
-        assert!(scan_admins(&mut st, &parse_admin_groups("sudo:x:27:\n")).is_empty());
+        assert!(scan_admins(&mut st, &admin_members("sudo:x:27:\n")).is_empty());
         // Re-adding later is reported again.
         assert_eq!(scan_admins(&mut st, &next).len(), 2);
     }
@@ -363,7 +541,7 @@ mod tests {
         let mut st = State::default();
         assert!(scan_admins(&mut st, &BTreeSet::new()).is_empty());
         assert!(st.admins_learned);
-        let f = scan_admins(&mut st, &parse_admin_groups("sudo:x:27:mallory\n"));
+        let f = scan_admins(&mut st, &admin_members("sudo:x:27:mallory\n"));
         assert_eq!(f.len(), 1);
     }
 }

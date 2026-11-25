@@ -395,6 +395,9 @@ pub struct AuditQuery {
     since: Option<u64>,
     action: Option<String>,
     actor: Option<String>,
+    /// The last `limit` entries instead of the first.
+    #[serde(default)]
+    newest: bool,
     /// "json" (default) or "ndjson" for export.
     format: Option<String>,
 }
@@ -412,6 +415,7 @@ pub async fn audit_list(
         since_ts: q.since.unwrap_or(0),
         action: q.action.clone().filter(|a| !a.is_empty()),
         actor: q.actor.clone().filter(|a| !a.is_empty()),
+        newest: q.newest,
     };
     let fc = f.clone();
     let rows = state
@@ -443,9 +447,10 @@ pub async fn audit_verify(
 ) -> ApiResult {
     let p = authorize(&state, &headers, ip, Perm::Audit).await?;
     let key = state.audit_key.clone();
-    let v = state
-        .tx(move |tx| audit::verify(tx, key.as_deref()))
+    let store = state.store.clone();
+    let v = tokio::task::spawn_blocking(move || audit::verify_store(&store, key.as_deref()))
         .await
+        .map_err(|e| internal(e.to_string()))?
         .map_err(internal)?;
     state
         .audit(
@@ -556,6 +561,34 @@ pub async fn keys_revoke(
         Some(_) => Ok(Json(json!({ "ok": true, "revoked": id })).into_response()),
         None => Err(fail(StatusCode::NOT_FOUND, "no such active key")),
     }
+}
+
+/// Shut a compromised agent out until an admin resets its key.
+pub async fn block_agent(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Manage).await?;
+    if state.cfg.server.agent_auth == "shared" {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "agent_auth = shared has no per-agent keys to block",
+        ));
+    }
+    let key = state.audit_key.clone();
+    let aid = id.clone();
+    state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            crate::agentkeys::block(tx, &aid, now)?;
+            audit::append(tx, key.as_deref(), &Entry::by(&p, "agent.block", &aid), now)
+        })
+        .await
+        .map_err(internal)?;
+    state.forget_agent_key(&id);
+    Ok(Json(json!({ "ok": true, "agent_id": id, "note": "if the host was compromised, rotate agent_tokens too: the shared token can still enroll new agent ids" })).into_response())
 }
 
 /// Invalidate an agent's key and let it enroll again (a host was rebuilt,
