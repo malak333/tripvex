@@ -1,0 +1,43 @@
+# Debian / RPM package for the agent:
+#   (binaries in ./pkgbin/)  VERSION=0.2.0 ARCH=amd64 nfpm pkg -f packaging/nfpm-agent.yaml -p deb -t dist/
+name: tripvex-agent
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: admin
+priority: optional
+maintainer: Tripvex maintainers <noreply@users.noreply.github.com>
+description: |
+  Tripvex host breach detection and response agent.
+  Watches the host for signs of a breach (decoy credentials, new admin
+  accounts, cleared security logs, web servers spawning shells), reports each
+  incident to the Tripvex server and responds: alert, isolate from the
+  network, or shut down. One static binary, no runtime dependencies.
+vendor: Tripvex
+homepage: https://github.com/malak333/excubitor
+license: Proprietary
+contents:
+  - src: pkgbin/tripvex-agent
+    dst: /usr/sbin/tripvex-agent
+    file_info:
+      mode: 0755
+  - src: packaging/tripvex-agent.service
+    dst: /usr/lib/systemd/system/tripvex-agent.service
+    file_info:
+      mode: 0644
+  - src: crates/agent/agent.example.toml
+    dst: /etc/tripvex/agent.toml
+    type: config|noreplace
+    file_info:
+      mode: 0600
+  - dst: /etc/tripvex
+    type: dir
+    file_info:
+      mode: 0755
+  - dst: /var/lib/tripvex
+    type: dir
+    file_info:
+      mode: 0700
+scripts:
+  postinstall: packaging/scripts/agent-postinstall.sh
+  preremove: packaging/scripts/agent-preremove.sh

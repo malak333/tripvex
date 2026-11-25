@@ -5,8 +5,6 @@ use crate::app::AppState;
 use crate::config::NotifierCfg;
 use crate::util::{rfc3339, trunc};
 use serde_json::{json, Value};
-use std::sync::Arc;
-use std::time::Duration;
 use tripvex_common::http::HttpClient;
 use tripvex_common::sign;
 use tripvex_common::{Envelope, Phase, ResponseKind, Severity};
@@ -537,67 +535,14 @@ pub fn send(client: &HttpClient, o: &Outbound) -> Result<(), String> {
     }
 }
 
-/// Deliver with retries and exponential backoff; returns (ok, attempts, last error).
-pub async fn deliver(state: &AppState, n: &NotifierCfg, env: &Envelope) -> (bool, u32, String) {
-    let mut last = String::new();
-    for attempt in 1..=MAX_ATTEMPTS {
-        // Rebuilt per attempt so signed timestamps stay fresh.
-        let out = match build(n, env, state.cfg.server.public_url.as_deref()) {
-            Ok(o) => o,
-            Err(e) => return (false, attempt, e),
-        };
-        let client = state.http.clone();
-        match tokio::task::spawn_blocking(move || send(&client, &out)).await {
-            Ok(Ok(())) => return (true, attempt, String::new()),
-            Ok(Err(e)) => last = e,
-            Err(e) => last = format!("send task failed: {}", e),
-        }
-        if attempt < MAX_ATTEMPTS {
-            tokio::time::sleep(Duration::from_millis(state.backoff_ms << (attempt - 1))).await;
-        }
-    }
-    (false, MAX_ATTEMPTS, last)
-}
-
-/// Fan an envelope out to every notifier that wants it. Never blocks the
-/// caller: each delivery runs in its own background task.
-pub fn dispatch(state: &Arc<AppState>, env: &Envelope) {
-    for (idx, n) in state.cfg.notifiers.iter().enumerate() {
-        if !n.wants(env.severity, env.phase) {
-            continue;
-        }
-        let state = state.clone();
-        let env = env.clone();
-        tokio::spawn(async move {
-            let n = &state.cfg.notifiers[idx];
-            let (ok, attempts, last) = deliver(&state, n, &env).await;
-            if ok {
-                crate::info!(
-                    "notified {} for incident {} ({}) after {} attempt(s)",
-                    n.name,
-                    env.incident_id,
-                    env.phase.as_str(),
-                    attempts
-                );
-            } else {
-                crate::error!(
-                    "notifier {} failed for incident {} ({}) after {} attempt(s): {}",
-                    n.name,
-                    env.incident_id,
-                    env.phase.as_str(),
-                    attempts,
-                    last
-                );
-            }
-            let (name, id, phase) = (n.name.clone(), env.incident_id.clone(), env.phase.as_str());
-            let res = state
-                .db(move |db| db.record_delivery(&name, &id, phase, ok, attempts, &last))
-                .await;
-            if let Err(e) = res {
-                crate::error!("cannot record delivery: {}", e);
-            }
-        });
-    }
+/// One delivery attempt (retries are scheduled by the queue worker).
+pub async fn deliver_once(state: &AppState, n: &NotifierCfg, env: &Envelope) -> Result<(), String> {
+    // Built per attempt so signed timestamps stay fresh.
+    let out = build(n, env, state.cfg.server.public_url.as_deref())?;
+    let client = state.http.clone();
+    tokio::task::spawn_blocking(move || send(&client, &out))
+        .await
+        .unwrap_or_else(|e| Err(format!("send task failed: {}", e)))
 }
 
 #[cfg(test)]
@@ -651,7 +596,7 @@ pub mod tests {
                     mode: "firewall".into(),
                     dry_run: false,
                     reason: "severity critical >= critical".into(),
-                    blocked: Vec::new(),
+                    ..Action::default()
                 }),
                 _ => None,
             },

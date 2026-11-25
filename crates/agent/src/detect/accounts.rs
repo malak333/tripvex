@@ -5,6 +5,10 @@ use std::collections::{BTreeMap, HashMap};
 use tripvex_common::{Finding, Severity};
 
 /// Parse passwd-format text into name -> uid.
+///
+/// When a name appears twice the first entry wins, as it does for
+/// getpwnam(): a uid-0 line inserted above a user's real entry is the one
+/// that takes effect, so it is the one that must be seen.
 pub fn parse_passwd(text: &str) -> BTreeMap<String, u32> {
     let mut m = BTreeMap::new();
     for l in text.lines() {
@@ -14,7 +18,7 @@ pub fn parse_passwd(text: &str) -> BTreeMap<String, u32> {
         let f: Vec<&str> = l.split(':').collect();
         if f.len() >= 3 {
             if let Ok(uid) = f[2].parse::<u32>() {
-                m.insert(f[0].to_string(), uid);
+                m.entry(f[0].to_string()).or_insert(uid);
             }
         }
     }
@@ -185,6 +189,7 @@ pub fn scan_admins(state: &mut State, now: &std::collections::BTreeSet<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn account_changes() {
@@ -219,5 +224,146 @@ mod tests {
         assert_eq!(f[0].severity, Severity::Critical);
         assert_eq!(f[0].evidence["user"], "mallory");
         assert!(scan_admins(&mut st, &next).is_empty());
+    }
+
+    #[test]
+    fn passwd_parsing_skips_malformed_lines() {
+        let m = parse_passwd(
+            "root:x:0:0:root:/root:/bin/bash\n\
+             \n\
+             # alice:x:0:0::/:/bin/sh\n\
+             +::::::\n\
+             broken line\n\
+             short:x\n\
+             baduid:x:abc:1::/:/bin/sh\n\
+             neg:x:-1:1::/:/bin/sh\n\
+             nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n\
+             svc:x:1001:1001\n",
+        );
+        let names: Vec<&str> = m.keys().map(String::as_str).collect();
+        assert_eq!(names, vec!["nobody", "root", "svc"]);
+        assert_eq!(m["nobody"], 65534);
+    }
+
+    #[test]
+    fn duplicate_passwd_entry_first_wins() {
+        // getpwnam("alice") returns the first line: alice is now root.
+        let m = parse_passwd(
+            "alice:x:0:0::/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n",
+        );
+        assert_eq!(m["alice"], 0);
+        let mut st = State::default();
+        assert!(scan(
+            &mut st,
+            &parse_passwd("root:x:0:0::/:/bin/sh\nalice:x:1000:1000::/:/bin/sh\n")
+        )
+        .is_empty());
+        let f = scan(
+            &mut st,
+            &parse_passwd(
+                "root:x:0:0::/:/bin/sh\nalice:x:0:0::/:/bin/sh\nalice:x:1000:1000::/:/bin/sh\n",
+            ),
+        );
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].rule, "account.uid0");
+        assert_eq!(f[0].evidence["previous_uid"], "1000");
+    }
+
+    #[test]
+    fn new_uid0_account_is_only_reported_as_uid0() {
+        let base = parse_passwd("root:x:0:0::/:/bin/sh\n");
+        let mut st = State::default();
+        scan(&mut st, &base);
+        let mut next = base.clone();
+        next.insert("sysbackup".into(), 0);
+        let f = scan(&mut st, &next);
+        assert_eq!(f.len(), 1, "not also account.created");
+        assert_eq!(
+            (f[0].rule.as_str(), f[0].severity),
+            ("account.uid0", Severity::Critical)
+        );
+        assert_eq!(f[0].evidence["previous_uid"], "none (new account)");
+        assert_eq!(f[0].evidence["uid"], "0");
+    }
+
+    #[test]
+    fn uid_changes_other_than_to_zero_are_quiet() {
+        let mut st = State::default();
+        let mut m = parse_passwd("root:x:0:0::/:/bin/sh\nalice:x:1000:1000::/:/bin/sh\n");
+        scan(&mut st, &m);
+        m.insert("alice".into(), 1500);
+        assert!(scan(&mut st, &m).is_empty());
+        assert_eq!(st.users["alice"], 1500, "baseline follows the change");
+        // root itself is never an "extra" uid-0 account.
+        let mut fresh = State::default();
+        scan(&mut fresh, &BTreeMap::new());
+        let f = scan(&mut fresh, &parse_passwd("root:x:0:0::/:/bin/sh\n"));
+        assert_eq!(rules_of(&f), vec!["account.created"]);
+    }
+
+    #[test]
+    fn removed_accounts_are_low_and_reported_once() {
+        let mut st = State::default();
+        let all = parse_passwd("root:x:0:0::/:/bin/sh\nbob:x:1001:1001::/:/bin/sh\n");
+        scan(&mut st, &all);
+        let fewer = parse_passwd("root:x:0:0::/:/bin/sh\n");
+        let f = scan(&mut st, &fewer);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].rule.as_str(), f[0].severity),
+            ("account.removed", Severity::Low)
+        );
+        assert_eq!(f[0].evidence["user"], "bob");
+        assert!(scan(&mut st, &fewer).is_empty());
+    }
+
+    fn rules_of(f: &[Finding]) -> Vec<&str> {
+        f.iter().map(|f| f.rule.as_str()).collect()
+    }
+
+    #[test]
+    fn admin_group_parsing() {
+        let g = parse_admin_groups(
+            "root:x:0:\n\
+             adm:x:4:syslog, alice\n\
+             wheel:x:10:,bob,,\n\
+             admin:x:110:carol\n\
+             sudo:x:27\n\
+             docker:x:999:mallory\n\
+             sudoers:x:28:eve\n\
+             garbage\n",
+        );
+        let v: Vec<&str> = g.iter().map(String::as_str).collect();
+        assert_eq!(
+            v,
+            vec!["adm:alice", "adm:syslog", "admin:carol", "wheel:bob"]
+        );
+    }
+
+    #[test]
+    fn admin_rights_granted_per_group_and_removals_are_quiet() {
+        let mut st = State::default();
+        let base = parse_admin_groups("sudo:x:27:alice\nwheel:x:10:\n");
+        assert!(scan_admins(&mut st, &base).is_empty());
+        // alice into a second admin group is new admin rights there.
+        let next = parse_admin_groups("sudo:x:27:alice\nwheel:x:10:alice\n");
+        let f = scan_admins(&mut st, &next);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].evidence["group"], "wheel");
+        assert_eq!(f[0].evidence["user"], "alice");
+        assert_eq!(f[0].key, "account.admin_added|wheel:alice");
+        // Losing admin rights is not an intrusion signal.
+        assert!(scan_admins(&mut st, &parse_admin_groups("sudo:x:27:\n")).is_empty());
+        // Re-adding later is reported again.
+        assert_eq!(scan_admins(&mut st, &next).len(), 2);
+    }
+
+    #[test]
+    fn empty_first_snapshot_is_still_a_baseline() {
+        let mut st = State::default();
+        assert!(scan_admins(&mut st, &BTreeSet::new()).is_empty());
+        assert!(st.admins_learned);
+        let f = scan_admins(&mut st, &parse_admin_groups("sudo:x:27:mallory\n"));
+        assert_eq!(f.len(), 1);
     }
 }

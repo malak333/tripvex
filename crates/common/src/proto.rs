@@ -14,6 +14,14 @@ use std::str::FromStr;
 
 pub const API_EVENTS: &str = "/api/v1/events";
 pub const API_HEARTBEAT: &str = "/api/v1/heartbeat";
+/// Agent trades the shared enrollment token for a key of its own.
+pub const API_ENROLL: &str = "/api/v1/enroll";
+/// Agent asks for a second opinion before isolating or shutting down.
+pub const API_REVIEW: &str = "/api/v1/review";
+/// Agent reports what it did with a command from a heartbeat answer.
+pub const API_COMMAND_RESULT: &str = "/api/v1/commands/result";
+/// Agent registers its decoy credentials and learns how to build canaries.
+pub const API_DECOYS: &str = "/api/v1/decoys";
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -234,6 +242,10 @@ pub struct Action {
     /// What is being blocked, one plain sentence per item (empty = nothing).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked: Vec<String>,
+    /// Local accounts the agent is locking on the host. The server can
+    /// extend the lockout to the organisation's identity providers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -275,4 +287,116 @@ pub struct Heartbeat {
     /// True on the final heartbeat of a clean stop (service stop / uninstall).
     #[serde(default)]
     pub stopping: bool,
+}
+
+/// One decoy credential planted on a host. `token` is the value that shows
+/// up when the decoy is used somewhere else: the canary hostname label, or
+/// the AWS access key id.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Decoy {
+    pub token: String,
+    /// `dns` (hostname that resolves through the Tripvex server) or `aws`.
+    pub kind: String,
+    /// Where the decoy file is on the host.
+    pub path: String,
+}
+
+/// Body of `POST /api/v1/decoys`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DecoyRegistration {
+    pub agent: AgentInfo,
+    #[serde(default)]
+    pub decoys: Vec<Decoy>,
+}
+
+/// A real, permissionless AWS access key handed to an agent to plant.
+/// Any use of it shows up in CloudTrail and is reported to Tripvex.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AwsDecoyKey {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+}
+
+/// Answer to `POST /api/v1/decoys`: what the agent may plant. Empty fields
+/// mean the server has no canary of that kind configured.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecoyConfig {
+    /// Canary domain: `<token>.<domain>` resolves through the Tripvex server.
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws: Option<AwsDecoyKey>,
+}
+
+/// Body of `POST /api/v1/enroll` (signed with the shared token).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct EnrollRequest {
+    pub agent: AgentInfo,
+}
+
+/// The agent's own key. Requests are then signed with it and carry the
+/// agent id in `X-Tripvex-Agent`; the shared token no longer speaks for
+/// this agent.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentKey {
+    pub agent_id: String,
+    pub key: String,
+}
+
+/// Body of `POST /api/v1/review`: the incident (already reported in calls 1
+/// and 2) and the containment the agent is about to carry out.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ReviewRequest {
+    pub agent: AgentInfo,
+    pub incident_id: String,
+    pub action: Action,
+}
+
+/// The server's answer: `proceed` true lets containment go ahead.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ReviewDecision {
+    pub proceed: bool,
+    /// One plain sentence for the action call and the alerts.
+    pub reason: String,
+    /// "ok", "unavailable", "disabled", "error".
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub summary: String,
+}
+
+/// An instruction for an agent, delivered in a heartbeat answer.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Command {
+    pub id: i64,
+    /// "lock_account" or "unlock_account".
+    pub kind: String,
+    pub arg: String,
+    pub incident_id: String,
+    /// HMAC of "<id>|<kind>|<arg>|<incident_id>" under the agent's own key,
+    /// so only the server that issued the key can command the agent.
+    pub sig: String,
+}
+
+impl Command {
+    pub fn payload(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.id, self.kind, self.arg, self.incident_id
+        )
+    }
+}
+
+/// Body of `POST /api/v1/commands/result`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CommandResult {
+    pub agent: AgentInfo,
+    pub id: i64,
+    /// "done", "failed" or "skipped".
+    pub status: String,
+    pub result: String,
 }

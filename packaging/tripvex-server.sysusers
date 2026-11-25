@@ -1,0 +1,2 @@
+# Account the Tripvex server runs as.
+u tripvex - "Tripvex server" /var/lib/tripvex-server /usr/sbin/nologin

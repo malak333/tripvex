@@ -54,6 +54,21 @@ shutdown_mode = "poweroff"
 cooldown_secs = 900
 # Extra IPs / IPv4 CIDRs that stay reachable while isolated.
 isolate_allow = []
+# Before isolating or shutting down, ask the server for a second opinion
+# from its AI review (see [ai] in the server config; without it the server
+# answers "go ahead" at once). Only the server can hold the containment.
+ai_review = true
+review_timeout_secs = 20
+# When the server cannot be asked: "proceed" (default) or "hold". "hold"
+# means anyone who can block this host's traffic to the server can stop
+# containment, so leave it at "proceed" unless you have a reason.
+review_unreachable = "proceed"
+# Lock local accounts on this host when the server asks, because the same
+# account was compromised on another host (directory type "fleet").
+fleet_lockout = true
+# Local accounts never locked, whoever asks. root and uid 0 are always
+# protected.
+never_lock = []
 
 [allow]
 # If non-empty, an interactive login by any other user is flagged (high).
@@ -84,6 +99,12 @@ disable_defaults = false
 enabled = true
 # Plant them somewhere else instead.
 # dir = "/srv/backup"
+# When the server has a canary domain or decoy AWS keys configured, also
+# plant decoys that report their own use from any machine: an SSH config,
+# git credentials and a database URL pointing at canary hostnames, and a
+# real (permissionless) AWS key. Someone who steals and uses one is caught
+# even if they never touch this host again.
+canaries = true
 
 [detect]
 # "high_certainty" (default): only detections that are almost never benign:

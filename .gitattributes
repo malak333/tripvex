@@ -1,0 +1,8 @@
+# Files installed on or run by Linux must keep LF line endings on every
+# checkout (Windows included).
+*.service text eol=lf
+*.sh text eol=lf
+*.conf text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+packaging/** text eol=lf

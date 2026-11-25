@@ -36,6 +36,24 @@ Be clear-eyed about this table before relying on a platform.
 | Windows 10+ (`x86_64-pc-windows-msvc`) | Built, unit-tested and linted on Windows in CI; the binary ran `version` and a full `check` pass (process snapshot, listeners, sessions) on a Windows Server runner | Event-log rules against real events, `install` (scheduled task), isolation (Windows Firewall), shutdown, account lock |
 | Windows 7 (`*-win7-windows-msvc`) | Built in CI; both binaries ran `version` and `check` on a modern Windows runner | Anything on an actual Windows 7 machine |
 
+## Added in 0.2
+
+| What | How it was exercised |
+|---|---|
+| Agent and server end to end (`scripts/e2e.sh`) | Real binaries on macOS, on Ubuntu 24.04 (arm64, static musl builds) and in CI on Linux, on SQLite and PostgreSQL 17: enrollment with a per-agent key, a tripped decoy, three calls, containment, a forged clean stop refused, a reported agent stop, audit chain verified |
+| Real network isolation | Privileged Ubuntu 24.04 container (iptables 1.8.10, nf_tables): IPv4 and IPv6 chains in place including IPv6 neighbour discovery, the server stays reachable, outbound traffic blocked, `release` restores it. Also in CI |
+| Packages | `.deb` installed, unit files checked with `systemd-analyze verify` and removed on Ubuntu 24.04 (systemd 255); `.rpm` the same on Rocky Linux 9 (systemd 252). Also in CI |
+| Server scale | `tripvex-loadgen`: 300,000 simulated agents against one server on PostgreSQL, see [OPERATIONS.md](OPERATIONS.md) |
+| systemd | Both packages installed in Ubuntu 24.04 booted with systemd 255 as PID 1: the server reached `active (running)` through `Type=notify` as the `tripvex` account; `systemd-analyze security` rates its unit 1.4 ("OK"); a frozen server (SIGSTOP) was killed by the watchdog and restarted; the agent ran with its memory and task caps, enrolled, and reported its stop |
+| Fleet lockout (`scripts/fleet-e2e.sh`) | Three containers, real Linux accounts: a user given sudo on host A, host A really isolated, the user locked on A and on B (password and expiry), an unrelated user untouched, restore through the API, `release` on A. Also in CI |
+| Active Directory (`scripts/ad-e2e.sh`) | Samba AD domain controller, LDAPS with a certificate from a private CA: account disabled (`userAccountControl` 512 to 514) and refused at sign-in, protected account untouched, unknown account failed without retries, restore re-enabled it. Also in CI |
+
+Not yet exercised: Okta and Microsoft Entra ID against real tenants (tested
+against mocks of their APIs; needs test tenants and credentials), the Claude
+API itself (tested against a mock, a failing and an unreachable endpoint;
+needs an API key), and a real Windows Active Directory domain controller
+(Samba implements the same LDAP and `userAccountControl` semantics).
+
 Before production use on Windows or on a real CentOS 5 kernel, run
 `tripvex-agent check`, `test-alert`, and a `dry_run = true` rehearsal there.
 

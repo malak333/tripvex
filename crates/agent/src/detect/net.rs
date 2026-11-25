@@ -323,4 +323,259 @@ mod tests {
         assert_eq!(f[0].rule, "net.backdoor_port");
         assert!(scan(&cfg, &mut st, &[ssh, bd]).is_empty());
     }
+
+    fn l(addr: &str, port: u16, pid: u32, process: &str) -> Listener {
+        Listener {
+            proto: "tcp".into(),
+            addr: addr.into(),
+            port,
+            pid,
+            process: process.into(),
+        }
+    }
+    const TAIL: &str = "00000000:00000000 00:00000000 00000000   101        0 4242 1 0000000000000000 100 0 0 10 0";
+
+    #[test]
+    fn proc_net_ipv4_addresses_and_ports() {
+        let row = |local: &str, st: &str| format!("   3: {} 00000000:0000 {} {}", local, st, TAIL);
+        assert_eq!(
+            parse_proc_net_line(&row("0500000A:1F90", "0A"), false),
+            Some(("10.0.0.5".into(), 8080, 4242))
+        );
+        assert_eq!(
+            parse_proc_net_line(&row("00000000:FFFF", "0A"), false),
+            Some(("0.0.0.0".into(), 65535, 4242))
+        );
+        // Every state other than LISTEN (0A) is ignored.
+        for st in ["01", "02", "06", "07", "08", "0B", "0a"] {
+            assert_eq!(
+                parse_proc_net_line(&row("00000000:0016", st), false),
+                None,
+                "{}",
+                st
+            );
+        }
+    }
+
+    #[test]
+    fn proc_net_ipv6_listeners() {
+        let row = |local: &str| {
+            format!(
+                "   0: {}:0050 00000000000000000000000000000000:0000 0A {}",
+                local, TAIL
+            )
+        };
+        assert_eq!(
+            parse_proc_net_line(&row("00000000000000000000000001000000"), true),
+            Some(("::1".into(), 80, 4242))
+        );
+        assert_eq!(
+            parse_proc_net_line(&row("00000000000000000000000000000000"), true),
+            Some(("::".into(), 80, 4242))
+        );
+        // Other IPv6 addresses are kept in kernel hex form (still not
+        // loopback, so they are reported).
+        let (addr, port, _) =
+            parse_proc_net_line(&row("B80D0120000000000000000001000000"), true).unwrap();
+        assert_eq!(
+            (addr.as_str(), port),
+            ("B80D0120000000000000000001000000", 80)
+        );
+        assert!(!is_loopback(&addr));
+    }
+
+    #[test]
+    fn proc_net_rejects_headers_and_garbage() {
+        let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode";
+        assert_eq!(parse_proc_net_line(header, false), None);
+        assert_eq!(parse_proc_net_line("", false), None);
+        assert_eq!(
+            parse_proc_net_line("   0: 00000000:0016 00000000:0000 0A", false),
+            None
+        );
+        let bad_port = format!("   0: 00000000:ZZZZ 00000000:0000 0A {}", TAIL);
+        assert_eq!(parse_proc_net_line(&bad_port, false), None);
+        let bad_ip = format!("   0: XYZ:0016 00000000:0000 0A {}", TAIL);
+        assert_eq!(parse_proc_net_line(&bad_ip, false), None);
+        let no_colon = format!("   0: 000000000016 00000000:0000 0A {}", TAIL);
+        assert_eq!(parse_proc_net_line(&no_colon, false), None);
+        // An unparsable inode still yields the listener, without a pid link.
+        let l =
+            "   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 x 1";
+        assert_eq!(
+            parse_proc_net_line(l, false),
+            Some(("0.0.0.0".into(), 22, 0))
+        );
+    }
+
+    #[test]
+    fn lsof_realistic_output() {
+        // `lsof -nP -iTCP -sTCP:LISTEN -F pcn` on macOS: lsof adds fd ('f')
+        // lines on its own, and dual-stack daemons appear twice.
+        let text = "p1\nclaunchd\nf8\nn*:22\nf9\nn*:22\n\
+                    p402\ncrapportd\nf4\nn127.0.0.1:49152\n\
+                    p733\ncControlCenter\nf10\nn*:7000\nf11\nn[::]:7000\n\
+                    p901\ncpostgres\nf7\nn[::1]:5432\nf8\nn127.0.0.1:5432\n\
+                    p950\ncweird\nf3\nnnot-an-address\nf4\nn*:*\n";
+        let v = parse_lsof(text);
+        let got: Vec<(u32, &str, &str, u16)> = v
+            .iter()
+            .map(|x| (x.pid, x.process.as_str(), x.addr.as_str(), x.port))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, "launchd", "*", 22),
+                (402, "rapportd", "127.0.0.1", 49152),
+                (733, "ControlCenter", "*", 7000),
+                (733, "ControlCenter", "::", 7000),
+                (901, "postgres", "::1", 5432),
+                (901, "postgres", "127.0.0.1", 5432),
+            ]
+        );
+        assert!(v.iter().all(|x| x.proto == "tcp"));
+        assert!(parse_lsof("").is_empty());
+    }
+
+    #[test]
+    fn netstat_realistic_output() {
+        let text = "\r\nActive Connections\r\n\r\n  Proto  Local Address          Foreign Address        State           PID\r\n  \
+            TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1044\r\n  \
+            TCP    0.0.0.0:3389           0.0.0.0:0              LISTENING       1312\r\n  \
+            TCP    127.0.0.1:5354         0.0.0.0:0              LISTENING       3920\r\n  \
+            TCP    10.0.0.7:49702         52.1.2.3:443           ESTABLISHED     6044\r\n  \
+            TCP    10.0.0.7:49703         52.1.2.3:443           TIME_WAIT       0\r\n  \
+            TCP    [::]:445               [::]:0                 LISTENING       4\r\n  \
+            TCP    [::1]:5357             [::]:0                 ABH\u{d6}REN         4\r\n  \
+            TCP    [fe80::1%5]:139        [::]:0                 LISTENING       4\r\n  \
+            UDP    0.0.0.0:123            *:*                                    1500\r\n";
+        let v = parse_netstat(text);
+        let got: Vec<(&str, u16, u32)> =
+            v.iter().map(|x| (x.addr.as_str(), x.port, x.pid)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("0.0.0.0", 135, 1044),
+                ("0.0.0.0", 3389, 1312),
+                ("127.0.0.1", 5354, 3920),
+                ("::", 445, 4),
+                ("::1", 5357, 4),
+                ("fe80::1%5", 139, 4),
+            ]
+        );
+        assert!(parse_netstat("").is_empty());
+        assert!(parse_netstat("  TCP 0.0.0.0:x 0.0.0.0:0 LISTENING 1\n").is_empty());
+    }
+
+    #[test]
+    fn new_listener_evidence_and_severity() {
+        let cfg = Config::default();
+        let mut st = State::default();
+        assert!(scan(&cfg, &mut st, &[l("0.0.0.0", 22, 1, "sshd")]).is_empty());
+        assert!(st.listeners_learned);
+        let f = scan(
+            &cfg,
+            &mut st,
+            &[l("0.0.0.0", 22, 1, "sshd"), l("::", 8443, 77, "java")],
+        );
+        assert_eq!(f.len(), 1);
+        let x = &f[0];
+        assert_eq!(
+            (x.rule.as_str(), x.severity),
+            ("net.new_listener", Severity::Medium)
+        );
+        assert_eq!(x.key, "net.new_listener|tcp:8443");
+        assert_eq!(x.evidence["port"], "8443");
+        assert_eq!(x.evidence["address"], "::");
+        assert_eq!(x.evidence["pid"], "77");
+        assert_eq!(x.evidence["process"], "java");
+        assert!(x.title.contains("java (pid 77)"));
+        let f = scan(&cfg, &mut st, &[l("0.0.0.0", 31337, 0, "")]);
+        assert_eq!(
+            (f[0].rule.as_str(), f[0].severity),
+            ("net.backdoor_port", Severity::High)
+        );
+        assert!(f[0].title.contains("unknown process"));
+        assert!(!f[0].evidence.contains_key("process"));
+    }
+
+    #[test]
+    fn allowed_ports_are_learned_without_alerting() {
+        let mut cfg = Config::default();
+        cfg.allow.listen_ports = vec![8080, 4444];
+        let mut st = State::default();
+        scan(&cfg, &mut st, &[]);
+        let f = scan(
+            &cfg,
+            &mut st,
+            &[
+                l("0.0.0.0", 8080, 5, "node"),
+                l("0.0.0.0", 4444, 6, "nc"),
+                l("0.0.0.0", 9090, 7, "x"),
+            ],
+        );
+        assert_eq!(f.len(), 1, "allow-list beats the backdoor list too");
+        assert_eq!(f[0].evidence["port"], "9090");
+        assert!(st.listeners.contains("tcp:8080") && st.listeners.contains("tcp:4444"));
+        // Taking a port off the allow-list later does not alert for it.
+        cfg.allow.listen_ports.clear();
+        assert!(scan(&cfg, &mut st, &[l("0.0.0.0", 8080, 5, "node")]).is_empty());
+    }
+
+    #[test]
+    fn loopback_listeners_are_skipped_unless_asked_for() {
+        let mut cfg = Config::default();
+        let mut st = State::default();
+        scan(&cfg, &mut st, &[]);
+        let lo = [
+            l("127.0.0.1", 6379, 3, "redis-server"),
+            l("::1", 5432, 4, "postgres"),
+            l("127.0.0.53", 53, 5, "systemd-resolve"),
+        ];
+        assert!(scan(&cfg, &mut st, &lo).is_empty());
+        assert!(st.listeners.is_empty(), "skipped listeners are not learned");
+        // The same port opening to the network is new.
+        let f = scan(&cfg, &mut st, &[l("0.0.0.0", 6379, 3, "redis-server")]);
+        assert_eq!(f.len(), 1);
+        // With include_loopback, loopback-only ports are reported as well.
+        cfg.detect.include_loopback = true;
+        let f = scan(&cfg, &mut st, &lo);
+        let ports: Vec<&str> = f.iter().map(|x| x.evidence["port"].as_str()).collect();
+        assert_eq!(ports, vec!["5432", "53"], "6379 is already known");
+        assert!(is_loopback("localhost") && !is_loopback("0.0.0.0") && !is_loopback("*"));
+    }
+
+    #[test]
+    fn same_port_on_both_families_alerts_once() {
+        let cfg = Config::default();
+        let mut st = State::default();
+        scan(&cfg, &mut st, &[]);
+        let f = scan(
+            &cfg,
+            &mut st,
+            &[
+                l("0.0.0.0", 9000, 8, "php-fpm"),
+                l("::", 9000, 8, "php-fpm"),
+            ],
+        );
+        assert_eq!(f.len(), 1);
+        assert!(
+            scan(&cfg, &mut st, &[l("10.0.0.5", 9000, 99, "other")]).is_empty(),
+            "keyed by port, not address"
+        );
+    }
+
+    #[test]
+    fn everything_seen_while_learning_is_quiet_including_backdoor_ports() {
+        let cfg = Config::default();
+        let mut st = State::default();
+        assert!(scan(
+            &cfg,
+            &mut st,
+            &[l("0.0.0.0", 4444, 1, "nc"), l("0.0.0.0", 80, 2, "nginx")]
+        )
+        .is_empty());
+        assert_eq!(st.listeners.len(), 2);
+        assert!(scan(&cfg, &mut st, &[l("0.0.0.0", 4444, 1, "nc")]).is_empty());
+    }
 }

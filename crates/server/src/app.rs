@@ -1,72 +1,378 @@
-//! HTTP API: agent ingest, admin API, metrics, dashboard, background tasks.
+//! HTTP server: shared state, middleware, agent intake, canary callbacks,
+//! health and metrics. Admin API handlers are in `admin.rs`.
 
+use crate::audit::{self, Entry};
+use crate::auth::{self, Perm, Principal, Role, Throttle};
 use crate::config::Config;
-use crate::db::Db;
-use crate::notify;
-use crate::util::{ct_eq, rfc3339};
+use crate::store::{Options, Store, Tx};
+use crate::util::ct_eq;
+use crate::{admin, canary, db, pipeline};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tripvex_common::http::HttpClient;
 use tripvex_common::sign;
-use tripvex_common::{Envelope, Finding, Heartbeat, Phase, Severity, API_EVENTS, API_HEARTBEAT};
+use tripvex_common::{
+    DecoyRegistration, Envelope, Heartbeat, API_DECOYS, API_EVENTS, API_HEARTBEAT,
+};
 
-const BODY_LIMIT: usize = 2 * 1024 * 1024;
+pub const BODY_LIMIT: usize = 2 * 1024 * 1024;
 const DASHBOARD: &str = include_str!("dashboard.html");
+
+/// Which agents have commands waiting, as this server last read it.
+#[derive(Default)]
+struct PendingCommands {
+    agents: std::collections::HashSet<String>,
+    /// `commands_version` when `agents` was loaded.
+    version: String,
+    /// When the version was last checked, and when `agents` was last loaded.
+    checked: u64,
+    loaded: u64,
+}
+
+/// (key generation and enrollment state, or none; when it was read).
+type CachedKey = (Option<(i64, bool)>, u64);
 
 pub struct AppState {
     pub cfg: Config,
-    pub db: Db,
+    pub store: Store,
     pub http: HttpClient,
     /// First retry delay for notifier deliveries (doubles each attempt).
     pub backoff_ms: u64,
+    /// How often idle queue workers look for work queued by other servers.
+    pub poll_ms: u64,
+    pub notify: Notify,
+    pub notify_directory: Notify,
+    /// Latest heartbeat per agent, waiting to be written.
+    pub heartbeats: Mutex<HashMap<String, (Heartbeat, u64)>>,
+    pub admin_throttle: Throttle,
+    pub agent_failures: Throttle,
+    pub canary_throttle: Throttle,
+    pub audit_key: Option<Vec<u8>>,
+    /// Last time break-glass use was audited, per address.
+    break_glass_seen: Mutex<HashMap<IpAddr, u64>>,
+    /// Agents with commands waiting, and when that was last read.
+    pending_commands: Mutex<PendingCommands>,
+    /// Claude reviewer, when `[ai] enabled = true`.
+    pub reviewer: Option<Arc<crate::ai::Reviewer>>,
+    /// Secret per-agent keys are derived from (loaded on first use).
+    agent_secret: tokio::sync::OnceCell<Vec<u8>>,
+    /// agent id -> (key generation and enrollment state, fetched at).
+    key_cache: Mutex<HashMap<String, CachedKey>>,
 }
 
 impl AppState {
     pub fn new(cfg: Config) -> Result<Arc<AppState>, String> {
-        let db = Db::open(&cfg.server.db_path)?;
+        AppState::build(cfg, 1000, 1000)
+    }
+
+    pub fn build(cfg: Config, backoff_ms: u64, poll_ms: u64) -> Result<Arc<AppState>, String> {
+        let store = Store::open(
+            &cfg.location(),
+            &Options {
+                pool_size: cfg.server.db_pool_size,
+                ca_file: cfg.server.db_ca_file.clone(),
+            },
+        )?;
         let http = HttpClient::new(None, Duration::from_secs(10))?;
+        let audit_key = cfg.server.audit_key.as_ref().map(|k| k.as_bytes().to_vec());
+        let reviewer = if cfg.ai.enabled {
+            Some(Arc::new(crate::ai::Reviewer::new(&cfg.ai)?))
+        } else {
+            None
+        };
         Ok(Arc::new(AppState {
             cfg,
-            db,
+            store,
             http,
-            backoff_ms: 1000,
+            backoff_ms,
+            poll_ms,
+            notify: Notify::new(),
+            notify_directory: Notify::new(),
+            heartbeats: Mutex::new(HashMap::new()),
+            admin_throttle: Throttle::new(20),
+            agent_failures: Throttle::new(u32::MAX),
+            canary_throttle: Throttle::new(600),
+            audit_key,
+            break_glass_seen: Mutex::new(HashMap::new()),
+            reviewer,
+            pending_commands: Mutex::new(PendingCommands::default()),
+            agent_secret: tokio::sync::OnceCell::new(),
+            key_cache: Mutex::new(HashMap::new()),
         }))
     }
 
-    /// Run a blocking database call off the async executor.
-    pub async fn db<T, F>(&self, f: F) -> Result<T, String>
+    /// Run a transaction on the blocking pool.
+    pub async fn tx<T, F>(&self, f: F) -> Result<T, String>
     where
         T: Send + 'static,
-        F: FnOnce(&Db) -> Result<T, String> + Send + 'static,
+        F: FnMut(&mut dyn Tx) -> Result<T, String> + Send + 'static,
     {
-        let db = self.db.clone();
-        tokio::task::spawn_blocking(move || f(&db))
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.tx(f))
             .await
             .map_err(|e| format!("database task failed: {}", e))?
     }
+
+    pub async fn agent_secret(&self) -> Result<Vec<u8>, String> {
+        let configured = self.cfg.server.agent_key_secret.clone();
+        self.agent_secret
+            .get_or_try_init(|| async move {
+                self.tx(move |tx| crate::agentkeys::load_secret(tx, configured.as_deref()))
+                    .await
+            })
+            .await
+            .cloned()
+    }
+
+    /// Key generation of an enrolled agent (cached for 30 seconds, so a
+    /// reset reaches every server within half a minute).
+    pub async fn agent_generation(&self, id: &str) -> Result<Option<(i64, bool)>, String> {
+        let now = tripvex_common::now();
+        if let Some((g, at)) = self
+            .key_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+        {
+            if now.saturating_sub(*at) < 30 {
+                return Ok(*g);
+            }
+        }
+        let key = id.to_string();
+        let g = self
+            .tx(move |tx| crate::agentkeys::generation(tx, &key))
+            .await?;
+        let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() > 500_000 {
+            cache.clear();
+        }
+        cache.insert(id.to_string(), (g, now));
+        Ok(g)
+    }
+
+    /// Re-read which agents have commands waiting.
+    pub async fn refresh_pending_commands(&self) {
+        let now = tripvex_common::now();
+        match self
+            .tx(move |tx| {
+                let v = crate::commands::version(tx)?;
+                Ok((v, crate::commands::agents_with_work(tx, now)?))
+            })
+            .await
+        {
+            Ok((version, ids)) => {
+                let mut g = self
+                    .pending_commands
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                *g = PendingCommands {
+                    agents: ids.into_iter().collect(),
+                    version,
+                    checked: now,
+                    loaded: now,
+                };
+            }
+            Err(e) => crate::error!("cannot read pending agent commands: {}", e),
+        }
+    }
+
+    /// Signed commands waiting for this agent. Cheap on the heartbeat path:
+    /// one small row (`commands_version`) is read at most every five
+    /// seconds, and the full waiting set only when it changed, or every ten
+    /// minutes so unacknowledged commands are sent again.
+    async fn commands_for(&self, agent: &str) -> Vec<tripvex_common::Command> {
+        let now = tripvex_common::now();
+        let (check, reload_due, known) = {
+            let g = self
+                .pending_commands
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                now.saturating_sub(g.checked) >= 5,
+                g.loaded == 0 || now.saturating_sub(g.loaded) >= 600,
+                g.version.clone(),
+            )
+        };
+        if reload_due {
+            self.refresh_pending_commands().await;
+        } else if check {
+            match self.tx(crate::commands::version).await {
+                Ok(v) if v != known => self.refresh_pending_commands().await,
+                Ok(_) => {
+                    self.pending_commands
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .checked = now;
+                }
+                Err(e) => crate::error!("cannot read the commands version: {}", e),
+            }
+        }
+        let has = self
+            .pending_commands
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agents
+            .contains(agent);
+        if !has {
+            return Vec::new();
+        }
+        let (Ok(secret), Ok(Some((generation, _)))) = (
+            self.agent_secret().await,
+            self.agent_generation(agent).await,
+        ) else {
+            return Vec::new();
+        };
+        let key = crate::agentkeys::derive(&secret, agent, generation);
+        let id = agent.to_string();
+        match self.tx(move |tx| crate::commands::take(tx, &id, now)).await {
+            Ok(list) => {
+                // Delivered (or nothing left): not asked again until the
+                // next change or the periodic reload.
+                self.pending_commands
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .agents
+                    .remove(agent);
+                list.iter()
+                    .map(|(id, kind, arg, inc)| crate::commands::sign(&key, *id, kind, arg, inc))
+                    .collect()
+            }
+            Err(e) => {
+                crate::error!("cannot hand out commands for {}: {}", agent, e);
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn forget_agent_key(&self, id: &str) {
+        self.key_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+    }
+
+    /// Advisory AI review of an incident, in the background. One server
+    /// claims each incident; failures are recorded, never retried in a loop.
+    pub fn review_in_background(self: &Arc<Self>, env: &Envelope) {
+        let Some(r) = self.reviewer.clone() else {
+            return;
+        };
+        if !r.cfg.review_incidents
+            || env.test
+            || env.severity < r.cfg.severity.unwrap_or(tripvex_common::Severity::High)
+        {
+            return;
+        }
+        self.review_incident(env.incident_id.clone());
+    }
+
+    /// Run (or resume) the advisory review of one incident in the background.
+    pub fn review_incident(self: &Arc<Self>, id: String) {
+        let Some(r) = self.reviewer.clone() else {
+            return;
+        };
+        let st = self.clone();
+        tokio::spawn(async move {
+            let now = tripvex_common::now();
+            let iid = id.clone();
+            let events = match st
+                .tx(move |tx| {
+                    if !crate::ai::claim(tx, &iid, now)? {
+                        return Ok(None);
+                    }
+                    crate::ai::load_events(tx, &iid).map(Some)
+                })
+                .await
+            {
+                Ok(Some(e)) if !e.is_empty() => e,
+                Ok(_) => return,
+                Err(e) => {
+                    crate::error!("AI review of {} not started: {}", id, e);
+                    return;
+                }
+            };
+            let doc = crate::ai::incident_document(&events, None);
+            let r2 = r.clone();
+            let Ok((out, ms)) = tokio::task::spawn_blocking(move || r2.assess(&doc, false)).await
+            else {
+                return;
+            };
+            match &out {
+                crate::ai::Outcome::Ok(a) => crate::info!(
+                    "AI review of {}: {} ({:.0}% confident) in {} ms",
+                    id,
+                    a.verdict,
+                    a.confidence * 100.0,
+                    ms
+                ),
+                other => crate::warn!("AI review of {}: {} ({:?})", id, other.status(), other),
+            }
+            let model = r.cfg.model.clone();
+            let iid = id.clone();
+            if let Err(e) = st
+                .tx(move |tx| {
+                    crate::ai::store(
+                        tx,
+                        &iid,
+                        "advisory",
+                        &model,
+                        &out,
+                        ms,
+                        tripvex_common::now(),
+                    )
+                })
+                .await
+            {
+                crate::error!("AI review of {} not stored: {}", id, e);
+            }
+        });
+    }
+
+    /// Wake the queue workers (new work was committed).
+    pub fn wake(&self) {
+        self.notify.notify_one();
+        self.notify_directory.notify_one();
+    }
+
+    /// Append to the audit log; failures are logged, never fatal to the caller.
+    pub async fn audit(&self, e: Entry) {
+        let key = self.audit_key.clone();
+        let now = tripvex_common::now();
+        let action = e.action.clone();
+        if let Err(err) = self
+            .tx(move |tx| audit::append(tx, key.as_deref(), &e, now).map(|_| ()))
+            .await
+        {
+            crate::error!("audit log write failed for {}: {}", action, err);
+        }
+    }
 }
 
-type ApiError = (StatusCode, Json<Value>);
-type ApiResult = Result<Response, ApiError>;
+pub type ApiError = (StatusCode, Json<Value>);
+pub type ApiResult = Result<Response, ApiError>;
 
-fn fail(code: StatusCode, msg: &str) -> ApiError {
+pub fn fail(code: StatusCode, msg: &str) -> ApiError {
     (code, Json(json!({ "ok": false, "error": msg })))
 }
 
-fn internal(e: String) -> ApiError {
+pub fn internal(e: String) -> ApiError {
     crate::error!("{}", e);
     fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = v.split_once(' ')?;
     if scheme.eq_ignore_ascii_case("bearer") {
@@ -74,6 +380,119 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// The client's address (see `auth::client_ip` for proxies).
+pub struct Caller(pub IpAddr);
+
+impl FromRequestParts<Arc<AppState>> for Caller {
+    type Rejection = std::convert::Infallible;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let xff = parts
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok());
+        Ok(Caller(auth::client_ip(
+            peer,
+            xff,
+            &state.cfg.server.proxies,
+        )))
+    }
+}
+
+/// Authenticate an admin API request and check its role allows `perm`.
+pub async fn authorize(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    ip: IpAddr,
+    perm: Perm,
+) -> Result<Principal, ApiError> {
+    let now = tripvex_common::now();
+    if state.admin_throttle.blocked(ip, now) {
+        return Err(fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed sign-ins from this address; try again in a minute",
+        ));
+    }
+    let presented = bearer(headers).map(str::to_string);
+    let admin = &state.cfg.server.admin_token;
+    let found = match presented.as_deref() {
+        Some(t) if !admin.is_empty() && ct_eq(t, admin) => {
+            let p = Principal {
+                actor: "admin_token (break-glass)".into(),
+                key_id: String::new(),
+                role: Role::Admin,
+                ip: ip.to_string(),
+            };
+            let first_in_a_while = {
+                let mut g = state
+                    .break_glass_seen
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let last = g.insert(ip, now).unwrap_or(0);
+                now.saturating_sub(last) >= 600
+            };
+            if first_in_a_while {
+                state
+                    .audit(Entry::by(&p, "auth.break_glass", "admin_token"))
+                    .await;
+            }
+            Some(p)
+        }
+        Some(t) if t.starts_with(auth::KEY_PREFIX) => {
+            let t = t.to_string();
+            state
+                .tx(move |tx| auth::lookup(tx, &t, now))
+                .await
+                .map_err(internal)?
+                .map(|(id, name, role)| Principal {
+                    actor: format!("{} ({})", name, id),
+                    key_id: id,
+                    role,
+                    ip: ip.to_string(),
+                })
+        }
+        _ => None,
+    };
+    let Some(p) = found else {
+        let n = state.admin_throttle.fail(ip, now);
+        // Record the first few per minute; a flood is summarised by the 429s.
+        if n <= 5 {
+            let reason = if presented.is_some() {
+                "invalid, expired or revoked credential"
+            } else {
+                "no credential"
+            };
+            state
+                .audit(
+                    Entry::new("anonymous", "", "auth.failure", "")
+                        .ip(&ip.to_string())
+                        .outcome("denied")
+                        .details(json!({ "reason": reason })),
+                )
+                .await;
+        }
+        return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    if !p.role.allows(perm) {
+        state
+            .audit(
+                Entry::by(&p, "auth.forbidden", "")
+                    .outcome("denied")
+                    .details(json!({ "needs": format!("{:?}", perm).to_lowercase() })),
+            )
+            .await;
+        return Err(fail(StatusCode::FORBIDDEN, "your role does not allow this"));
+    }
+    Ok(p)
 }
 
 /// Authenticate an agent request: bearer token plus HMAC over the raw body.
@@ -106,23 +525,102 @@ pub fn check_agent_auth(
     Ok(())
 }
 
-fn agent_auth(state: &AppState, headers: &HeaderMap, body: &[u8]) -> Result<(), ApiError> {
-    check_agent_auth(
-        &state.cfg.server.agent_tokens,
-        headers,
-        body,
-        tripvex_common::now(),
-    )
-    .map_err(|why| {
-        crate::warn!("rejected agent request: {}", why);
-        fail(StatusCode::UNAUTHORIZED, "unauthorized")
-    })
+/// Who signed an agent request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentIdentity {
+    /// Signed with this agent's own key.
+    Key(String),
+    /// Signed with a shared token.
+    Shared,
 }
 
-fn admin_auth(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
-    match bearer(headers) {
-        Some(t) if ct_eq(t, &state.cfg.server.admin_token) => Ok(()),
-        _ => Err(fail(StatusCode::UNAUTHORIZED, "unauthorized")),
+fn reject(state: &AppState, ip: IpAddr, why: &str) -> ApiError {
+    // Agent credentials are long and random: no lockout (it would also lock
+    // out healthy agents behind the same NAT), but keep the log readable.
+    if state.agent_failures.fail(ip, tripvex_common::now()) <= 10 {
+        crate::warn!("rejected agent request from {}: {}", ip, why);
+    }
+    fail(StatusCode::UNAUTHORIZED, "unauthorized")
+}
+
+/// Verify an agent request's signature: per-agent key (X-Tripvex-Agent) or
+/// shared token.
+pub async fn agent_auth(
+    state: &AppState,
+    ip: IpAddr,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<AgentIdentity, ApiError> {
+    let now = tripvex_common::now();
+    let Some(id) = headers.get(sign::HDR_AGENT).and_then(|v| v.to_str().ok()) else {
+        check_agent_auth(&state.cfg.server.agent_tokens, headers, body, now)
+            .map_err(|why| reject(state, ip, why))?;
+        return Ok(AgentIdentity::Shared);
+    };
+    let id = id.trim().to_string();
+    if !valid_id(&id) {
+        return Err(reject(state, ip, "invalid agent id header"));
+    }
+    let Some((generation, _)) = state.agent_generation(&id).await.map_err(internal)? else {
+        return Err(reject(state, ip, "unknown agent key (enroll first)"));
+    };
+    let key = crate::agentkeys::derive(
+        &state.agent_secret().await.map_err(internal)?,
+        &id,
+        generation,
+    );
+    let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let ts: u64 = get(sign::HDR_TIMESTAMP)
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or_else(|| reject(state, ip, "missing or invalid timestamp"))?;
+    if now.abs_diff(ts) > sign::MAX_SKEW_SECS {
+        return Err(reject(
+            state,
+            ip,
+            "timestamp outside the allowed clock skew",
+        ));
+    }
+    let sig = get(sign::HDR_SIGNATURE).ok_or_else(|| reject(state, ip, "missing signature"))?;
+    if !sign::verify(&key, ts, body, sig.trim()) {
+        return Err(reject(state, ip, "bad signature for this agent's key"));
+    }
+    Ok(AgentIdentity::Key(id))
+}
+
+/// The body names `claimed`: make sure the signer may speak for it.
+pub async fn bind_agent(
+    state: &AppState,
+    ip: IpAddr,
+    who: &AgentIdentity,
+    claimed: &str,
+) -> Result<(), ApiError> {
+    match who {
+        AgentIdentity::Key(id) if id == claimed => Ok(()),
+        AgentIdentity::Key(id) => {
+            crate::warn!("agent {} ({}) tried to speak for agent {}", id, ip, claimed);
+            Err(fail(
+                StatusCode::FORBIDDEN,
+                "the agent id does not match the key",
+            ))
+        }
+        AgentIdentity::Shared => match state.cfg.server.agent_auth.as_str() {
+            "shared" => Ok(()),
+            "per_agent" => Err(reject(
+                state,
+                ip,
+                "per-agent keys are required (agent_auth = per_agent)",
+            )),
+            _ => match state.agent_generation(claimed).await.map_err(internal)? {
+                // This agent has its own key: the shared token must not be
+                // able to speak for it (that is the whole point of the key).
+                Some(_) => Err(reject(
+                    state,
+                    ip,
+                    "this agent has its own key; the shared token cannot speak for it",
+                )),
+                None => Ok(()),
+            },
+        },
     }
 }
 
@@ -132,123 +630,489 @@ fn valid_id(s: &str) -> bool {
 
 async fn ingest_event(
     State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
-    agent_auth(&state, &headers, &body)?;
+    let who = agent_auth(&state, ip, &headers, &body).await?;
     let env: Envelope = serde_json::from_slice(&body)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid envelope"))?;
     if !valid_id(&env.incident_id) || !valid_id(&env.agent.id) || !(1..=3).contains(&env.seq) {
         return Err(fail(StatusCode::BAD_REQUEST, "invalid envelope"));
     }
+    bind_agent(&state, ip, &who, &env.agent.id).await?;
     let raw = String::from_utf8_lossy(&body).to_string();
-    let stored = env.clone();
-    let fresh = state
-        .db(move |db| db.ingest_event(&stored, &raw, tripvex_common::now(), true))
+    let (st, stored) = (state.clone(), env.clone());
+    let out = state
+        .tx(move |tx| pipeline::ingest(tx, &st.cfg, &stored, &raw, tripvex_common::now(), true))
         .await
         .map_err(internal)?;
-    if fresh {
+    if out.fresh {
         crate::info!(
-            "incident {} {} ({}/3) from {} severity {}{}: {}",
+            "incident {} {} ({}/3) from {} severity {}{}{}: {}",
             env.incident_id,
             env.phase.as_str(),
             env.seq,
             env.agent.id,
             env.severity,
             if env.test { " [test]" } else { "" },
+            match &out.group {
+                Some(g) if !g.first =>
+                    format!(" [grouped into {}, {} hosts]", g.group_id, g.host_count),
+                _ => String::new(),
+            },
             env.summary
         );
-        notify::dispatch(&state, &env);
+        state.wake();
+        if env.phase == tripvex_common::Phase::Evidence {
+            state.review_in_background(&env);
+        }
     }
-    Ok(Json(json!({ "ok": true, "duplicate": !fresh })).into_response())
+    Ok(Json(json!({ "ok": true, "duplicate": !out.fresh })).into_response())
 }
 
 async fn ingest_heartbeat(
     State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
-    agent_auth(&state, &headers, &body)?;
+    let who = agent_auth(&state, ip, &headers, &body).await?;
     let hb: Heartbeat = serde_json::from_slice(&body)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid heartbeat"))?;
     if !valid_id(&hb.agent.id) {
         return Err(fail(StatusCode::BAD_REQUEST, "invalid heartbeat"));
     }
+    bind_agent(&state, ip, &who, &hb.agent.id).await?;
+    let now = tripvex_common::now();
     if hb.stopping {
         crate::info!("agent {} announced a clean stop", hb.agent.id);
     }
-    state
-        .db(move |db| db.heartbeat(&hb, tripvex_common::now()))
+    if state.cfg.server.heartbeat_flush_ms == 0 || hb.stopping {
+        // A clean stop is written at once so the dead-man switch sees it.
+        {
+            let mut g = state.heartbeats.lock().unwrap_or_else(|p| p.into_inner());
+            g.remove(&hb.agent.id);
+        }
+        state
+            .tx(move |tx| db::heartbeats(tx, &[(hb.clone(), now)]))
+            .await
+            .map_err(internal)?;
+    } else {
+        let mut g = state.heartbeats.lock().unwrap_or_else(|p| p.into_inner());
+        g.insert(hb.agent.id.clone(), (hb, now));
+    }
+    // Commands only for agents that prove who they are with their own key:
+    // the shared token could otherwise fetch (and the commands could be
+    // forged for) any host.
+    let commands = match &who {
+        AgentIdentity::Key(id) => state.commands_for(id).await,
+        AgentIdentity::Shared => Vec::new(),
+    };
+    if commands.is_empty() {
+        return Ok(Json(json!({ "ok": true })).into_response());
+    }
+    Ok(Json(json!({ "ok": true, "commands": commands })).into_response())
+}
+
+async fn register_decoys(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let who = agent_auth(&state, ip, &headers, &body).await?;
+    let reg: DecoyRegistration = serde_json::from_slice(&body)
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid registration"))?;
+    if !valid_id(&reg.agent.id) {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid registration"));
+    }
+    bind_agent(&state, ip, &who, &reg.agent.id).await?;
+    let st = state.clone();
+    let (agent, decoys) = (reg.agent.clone(), reg.decoys.clone());
+    let n = state
+        .tx(move |tx| canary::register(tx, &st.cfg.canary, &agent, &decoys, tripvex_common::now()))
+        .await
+        .map_err(|e| {
+            if e.starts_with("invalid decoy") || e.starts_with("too many") {
+                fail(StatusCode::BAD_REQUEST, &e)
+            } else {
+                internal(e)
+            }
+        })?;
+    if n > 0 {
+        crate::info!("agent {} registered {} decoy(s)", reg.agent.id, n);
+    }
+    let cfg = canary::decoy_config(&state.cfg.canary, &reg.agent.id);
+    Ok(Json(json!({ "ok": true, "registered": n, "config": cfg })).into_response())
+}
+
+/// An agent reports what it did with a command.
+async fn command_result(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let who = agent_auth(&state, ip, &headers, &body).await?;
+    let r: tripvex_common::CommandResult = serde_json::from_slice(&body)
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid command result"))?;
+    bind_agent(&state, ip, &who, &r.agent.id).await?;
+    if !matches!(r.status.as_str(), "done" | "failed" | "skipped") {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "status must be done, failed or skipped",
+        ));
+    }
+    let key = state.audit_key.clone();
+    let rr = r.clone();
+    let found = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            let found =
+                crate::commands::finish(tx, &rr.agent.id, rr.id, &rr.status, &rr.result, now)?;
+            if found && rr.status != "skipped" {
+                audit::append(
+                    tx,
+                    key.as_deref(),
+                    &Entry::new(
+                        &format!("agent:{}", rr.agent.id),
+                        "agent",
+                        "fleet.command",
+                        &rr.id.to_string(),
+                    )
+                    .outcome(if rr.status == "done" { "ok" } else { "failed" })
+                    .details(json!({ "result": rr.result })),
+                    now,
+                )?;
+            }
+            Ok(found)
+        })
         .await
         .map_err(internal)?;
+    if !found {
+        return Err(fail(
+            StatusCode::NOT_FOUND,
+            "no such command for this agent",
+        ));
+    }
+    if r.status != "skipped" {
+        crate::info!(
+            "agent {} command {}: {} ({})",
+            r.agent.id,
+            r.id,
+            r.status,
+            r.result
+        );
+    }
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
-#[derive(Deserialize)]
-struct ListQuery {
-    limit: Option<u32>,
-    agent: Option<String>,
-    min_severity: Option<String>,
-}
-
-async fn list_incidents(
+/// The containment double-check: an agent about to isolate or shut down a
+/// host asks for a second opinion on the incident it already reported.
+async fn review(
     State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
     headers: HeaderMap,
-    Query(q): Query<ListQuery>,
+    body: Bytes,
 ) -> ApiResult {
-    admin_auth(&state, &headers)?;
-    let min = match q.min_severity.as_deref().filter(|s| !s.is_empty()) {
-        Some(s) => Some(
-            s.parse::<Severity>()
-                .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid min_severity"))?,
-        ),
-        None => None,
+    let who = agent_auth(&state, ip, &headers, &body).await?;
+    let req: tripvex_common::ReviewRequest = serde_json::from_slice(&body)
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid review request"))?;
+    bind_agent(&state, ip, &who, &req.agent.id).await?;
+    let disabled = |why: &str| {
+        Json(tripvex_common::ReviewDecision {
+            proceed: true,
+            reason: String::new(),
+            status: why.into(),
+            ..Default::default()
+        })
+        .into_response()
     };
-    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
-    let agent = q.agent.filter(|a| !a.is_empty());
-    let rows = state
-        .db(move |db| db.list_incidents(limit, agent.as_deref(), min))
+    let Some(r) = state.reviewer.clone() else {
+        return Ok(disabled("disabled"));
+    };
+    if r.cfg.gate == "off" || !crate::ai::wants_containment(&req.action) {
+        return Ok(disabled("disabled"));
+    }
+    let (iid, aid) = (req.incident_id.clone(), req.agent.id.clone());
+    let events = state
+        .tx(move |tx| crate::ai::load_events(tx, &iid))
         .await
         .map_err(internal)?;
-    Ok(Json(json!({ "incidents": rows })).into_response())
+    // Only the agent that reported an incident may ask about it.
+    if events.is_empty() || events.iter().any(|e| e.agent.id != aid) {
+        return Err(fail(
+            StatusCode::NOT_FOUND,
+            "no such incident for this agent",
+        ));
+    }
+    let rules: Vec<String> = events[0].findings.iter().map(|f| f.rule.clone()).collect();
+    let doc = crate::ai::incident_document(&events, Some(&req.action));
+    let r2 = r.clone();
+    let (out, ms) = tokio::task::spawn_blocking(move || r2.assess(&doc, true))
+        .await
+        .map_err(|e| internal(e.to_string()))?;
+    let (proceed, reason) = r.decide(&out, &rules);
+    let decision = tripvex_common::ReviewDecision {
+        proceed,
+        reason: reason.clone(),
+        status: out.status().into(),
+        verdict: match &out {
+            crate::ai::Outcome::Ok(a) => a.verdict.clone(),
+            _ => String::new(),
+        },
+        confidence: match &out {
+            crate::ai::Outcome::Ok(a) => a.confidence,
+            _ => 0.0,
+        },
+        summary: match &out {
+            crate::ai::Outcome::Ok(a) => a.summary.clone(),
+            _ => String::new(),
+        },
+    };
+    let key = state.audit_key.clone();
+    let model = r.cfg.model.clone();
+    let (iid, aid, st) = (
+        req.incident_id.clone(),
+        req.agent.id.clone(),
+        out.status().to_string(),
+    );
+    let res = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            crate::ai::store(tx, &iid, "gate", &model, &out, ms, now)?;
+            audit::append(
+                tx,
+                key.as_deref(),
+                &Entry::system("ai.gate", &iid)
+                    .outcome(if proceed { "proceed" } else { "held" })
+                    .details(
+                        json!({ "agent": aid, "status": st, "reason": reason, "latency_ms": ms }),
+                    ),
+                now,
+            )?;
+            Ok(())
+        })
+        .await;
+    if let Err(e) = res {
+        crate::error!("AI gate decision not stored: {}", e);
+    }
+    crate::warn!(
+        "AI double-check for {} on {}: {} ({})",
+        req.incident_id,
+        req.agent.id,
+        if decision.proceed { "proceed" } else { "HOLD" },
+        decision.reason
+    );
+    Ok(Json(decision).into_response())
 }
 
-async fn get_incident(
+/// Trade the shared token for the agent's own key (once per agent id).
+async fn enroll(
     State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    body: Bytes,
 ) -> ApiResult {
-    admin_auth(&state, &headers)?;
-    match state
-        .db(move |db| db.get_incident(&id))
+    if state.cfg.server.agent_auth == "shared" {
+        return Err(fail(
+            StatusCode::NOT_FOUND,
+            "per-agent keys are disabled (agent_auth = shared)",
+        ));
+    }
+    check_agent_auth(
+        &state.cfg.server.agent_tokens,
+        &headers,
+        &body,
+        tripvex_common::now(),
+    )
+    .map_err(|why| reject(&state, ip, why))?;
+    let req: tripvex_common::EnrollRequest = serde_json::from_slice(&body)
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid enrollment"))?;
+    let id = req.agent.id.clone();
+    if !valid_id(&id) {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid enrollment"));
+    }
+    let secret = state.agent_secret().await.map_err(internal)?;
+    let key = state.audit_key.clone();
+    let (aid, ipstr, host) = (id.clone(), ip.to_string(), req.agent.hostname.clone());
+    let outcome = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            let r = crate::agentkeys::enroll(tx, &aid, &ipstr, now)?;
+            let issued = matches!(r, crate::agentkeys::Enrollment::Issued(_));
+            audit::append(
+                tx,
+                key.as_deref(),
+                &Entry::new(&format!("agent:{}", aid), "agent", "agent.enroll", &aid)
+                    .ip(&ipstr)
+                    .outcome(if issued { "ok" } else { "denied" })
+                    .details(json!({ "hostname": host })),
+                now,
+            )?;
+            Ok(r)
+        })
         .await
-        .map_err(internal)?
-    {
-        Some(v) => Ok(Json(v).into_response()),
-        None => Err(fail(StatusCode::NOT_FOUND, "no such incident")),
+        .map_err(internal)?;
+    state.forget_agent_key(&id);
+    match outcome {
+        crate::agentkeys::Enrollment::Issued(generation) => {
+            crate::info!(
+                "agent {} enrolled from {} (key generation {})",
+                id,
+                ip,
+                generation
+            );
+            let k = tripvex_common::AgentKey {
+                agent_id: id.clone(),
+                key: crate::agentkeys::derive(&secret, &id, generation),
+            };
+            Ok(Json(k).into_response())
+        }
+        crate::agentkeys::Enrollment::Taken => {
+            crate::warn!(
+                "refused enrollment of {} from {}: it already has a key",
+                id,
+                ip
+            );
+            Err(fail(
+                StatusCode::CONFLICT,
+                "this agent id already has a key; an admin must reset it first (tripvex-server agent-key reset <id>)",
+            ))
+        }
     }
 }
 
-async fn list_agents(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult {
-    admin_auth(&state, &headers)?;
-    let rows = state.db(|db| db.list_agents()).await.map_err(internal)?;
-    Ok(
-        Json(json!({ "agents": rows, "offline_after_secs": state.cfg.server.offline_after_secs }))
-            .into_response(),
-    )
+/// CloudTrail events for the decoy AWS keys (EventBridge API destination,
+/// or any forwarder). Authenticated with `canary.aws_ingest_token`.
+async fn canary_aws(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let expected = &state.cfg.canary.aws_ingest_token;
+    if expected.is_empty() {
+        return Err(fail(StatusCode::NOT_FOUND, "not found"));
+    }
+    let now = tripvex_common::now();
+    if state.admin_throttle.blocked(ip, now) {
+        return Err(fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed attempts",
+        ));
+    }
+    let presented = bearer(&headers)
+        .or_else(|| {
+            headers
+                .get("x-tripvex-canary-token")
+                .and_then(|v| v.to_str().ok())
+        })
+        .unwrap_or("");
+    if !ct_eq(presented, expected) {
+        state.admin_throttle.fail(ip, now);
+        return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let v: Value =
+        serde_json::from_slice(&body).map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid JSON"))?;
+    let hits = canary::aws_hits(&v, &state.cfg.canary);
+    let mut raised = 0;
+    for h in hits {
+        if canary::record(&state, h).await {
+            raised += 1;
+        }
+    }
+    Ok(Json(json!({ "ok": true, "hits": raised })).into_response())
+}
+
+/// Requests for canary hostnames never reach the API or the dashboard: they
+/// are recorded as decoy use and answered with a dull 404. Every other
+/// response gets baseline security headers.
+async fn edge(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    req: Request,
+    next: Next,
+) -> Response {
+    let domain = &state.cfg.canary.domain;
+    if !domain.is_empty() {
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .or_else(|| req.uri().host().map(str::to_string))
+            .unwrap_or_default();
+        if canary::is_canary_host(&host, domain) {
+            if let Some(token) = canary::token_from_host(&host, domain) {
+                let now = tripvex_common::now();
+                if state.canary_throttle.fail(ip, now) <= 600 {
+                    let mut detail = BTreeMap::new();
+                    detail.insert("http_method".to_string(), req.method().to_string());
+                    detail.insert(
+                        "http_path".to_string(),
+                        crate::util::trunc(req.uri().path(), 300),
+                    );
+                    detail.insert("http_host".to_string(), host.clone());
+                    if let Some(ua) = req
+                        .headers()
+                        .get(header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        detail.insert("user_agent".to_string(), ua.to_string());
+                    }
+                    let hit = canary::Hit {
+                        token,
+                        via: "http".into(),
+                        source: ip.to_string(),
+                        detail,
+                    };
+                    let st = state.clone();
+                    tokio::spawn(async move { canary::record(&st, hit).await });
+                }
+            }
+            return (StatusCode::NOT_FOUND, "Not Found").into_response();
+        }
+    }
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    h.entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    h.entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
+    resp
 }
 
 async fn healthz() -> Json<Value> {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
 }
 
+/// Ready = the database answers. Load balancers should route on this.
+async fn readyz(State(state): State<Arc<AppState>>) -> Response {
+    let store = state.store.clone();
+    let r = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || store.ping()),
+    )
+    .await;
+    match r {
+        Ok(Ok(Ok(()))) => Json(json!({ "ok": true })).into_response(),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "database unavailable" })),
+        )
+            .into_response(),
+    }
+}
+
 async fn dashboard() -> Response {
     (
         [
             (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::REFERRER_POLICY, "no-referrer"),
-            (header::CACHE_CONTROL, "no-store"),
+            (header::X_FRAME_OPTIONS, "DENY"),
         ],
         Html(DASHBOARD),
     )
@@ -262,10 +1126,11 @@ fn label(v: &str) -> String {
 }
 
 /// Render the Prometheus text exposition.
-pub fn render_metrics(snap: &crate::db::MetricsSnapshot) -> String {
+pub fn render_metrics(snap: &db::MetricsSnapshot, fa: Option<&Value>) -> String {
     let mut incidents = String::new();
     let mut findings = String::new();
     let mut notifications = String::new();
+    let mut grouped = String::new();
     let mut events = 0;
     for (key, value) in &snap.counters {
         let k: Vec<&str> = key.iter().map(String::as_str).collect();
@@ -288,32 +1153,80 @@ pub fn render_metrics(snap: &crate::db::MetricsSnapshot) -> String {
                 label(status),
                 value
             )),
+            ["notifications_grouped", phase] => grouped.push_str(&format!(
+                "tripvex_notifications_grouped_total{{phase=\"{}\"}} {}\n",
+                label(phase),
+                value
+            )),
             _ => {}
         }
     }
     let mut out = String::new();
+    out.push_str(&format!(
+        "# HELP tripvex_build_info Server version.\n# TYPE tripvex_build_info gauge\ntripvex_build_info{{version=\"{}\"}} 1\n",
+        env!("CARGO_PKG_VERSION")
+    ));
     out.push_str("# HELP tripvex_incidents_total Incidents received, by highest severity at first report.\n# TYPE tripvex_incidents_total counter\n");
     out.push_str(&incidents);
     out.push_str("# HELP tripvex_findings_total Findings reported by agents, by rule and severity.\n# TYPE tripvex_findings_total counter\n");
     out.push_str(&findings);
     out.push_str("# HELP tripvex_notifications_total Notifier deliveries, by notifier and final status.\n# TYPE tripvex_notifications_total counter\n");
     out.push_str(&notifications);
+    out.push_str("# HELP tripvex_notifications_grouped_total Incident calls not notified separately because their incident joined an existing cross-host group.\n# TYPE tripvex_notifications_grouped_total counter\n");
+    out.push_str(&grouped);
     out.push_str("# HELP tripvex_events_received_total Agent API calls stored (three per incident).\n# TYPE tripvex_events_received_total counter\n");
     out.push_str(&format!("tripvex_events_received_total {}\n", events));
+    out.push_str("# HELP tripvex_outbox_pending Notifications queued and not yet delivered.\n# TYPE tripvex_outbox_pending gauge\n");
+    out.push_str(&format!("tripvex_outbox_pending {}\n", snap.outbox_pending));
+    out.push_str("# HELP tripvex_directory_actions_pending Directory lockouts or restores waiting to run.\n# TYPE tripvex_directory_actions_pending gauge\n");
+    out.push_str(&format!(
+        "tripvex_directory_actions_pending {}\n",
+        snap.directory_pending
+    ));
     out.push_str(
         "# HELP tripvex_agents Number of known agents, by status.\n# TYPE tripvex_agents gauge\n",
     );
     for status in ["online", "offline", "contained", "stopped"] {
-        let n = snap.agents.iter().filter(|(_, s, _)| s == status).count();
+        let n = snap
+            .agents_by_status
+            .iter()
+            .find(|(s, _)| s == status)
+            .map_or(0, |(_, n)| *n);
         out.push_str(&format!("tripvex_agents{{status=\"{}\"}} {}\n", status, n));
     }
-    out.push_str("# HELP tripvex_agent_last_seen_timestamp_seconds Unix time each agent last reported.\n# TYPE tripvex_agent_last_seen_timestamp_seconds gauge\n");
-    for (id, _, seen) in &snap.agents {
-        out.push_str(&format!(
-            "tripvex_agent_last_seen_timestamp_seconds{{agent=\"{}\"}} {}\n",
-            label(id),
-            seen
-        ));
+    if !snap.agents.is_empty() {
+        out.push_str("# HELP tripvex_agent_last_seen_timestamp_seconds Unix time each agent last reported.\n# TYPE tripvex_agent_last_seen_timestamp_seconds gauge\n");
+        for (id, _, seen) in &snap.agents {
+            out.push_str(&format!(
+                "tripvex_agent_last_seen_timestamp_seconds{{agent=\"{}\"}} {}\n",
+                label(id),
+                seen
+            ));
+        }
+    }
+    if let Some(fa) = fa {
+        out.push_str("# HELP tripvex_false_alarm_ratio False positives / reviewed incidents over the last 30 days, by rule (\"all\" = every rule).\n# TYPE tripvex_false_alarm_ratio gauge\n");
+        out.push_str("# HELP tripvex_review_coverage_ratio Share of incidents of the last 30 days with a verdict.\n# TYPE tripvex_review_coverage_ratio gauge\n");
+        if let Some(r) = fa["overall"]["false_alarm_rate"].as_f64() {
+            out.push_str(&format!(
+                "tripvex_false_alarm_ratio{{rule=\"all\"}} {}\n",
+                r
+            ));
+        }
+        for rule in fa["rules"].as_array().into_iter().flatten() {
+            if let (Some(name), Some(r)) =
+                (rule["rule"].as_str(), rule["false_alarm_rate"].as_f64())
+            {
+                out.push_str(&format!(
+                    "tripvex_false_alarm_ratio{{rule=\"{}\"}} {}\n",
+                    label(name),
+                    r
+                ));
+            }
+        }
+        if let Some(c) = fa["overall"]["coverage"].as_f64() {
+            out.push_str(&format!("tripvex_review_coverage_ratio {}\n", c));
+        }
     }
     out
 }
@@ -324,569 +1237,74 @@ async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiR
             return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
         }
     }
-    let snap = state.db(|db| db.metrics()).await.map_err(internal)?;
+    let limit = state.cfg.server.metrics_agent_series_limit;
+    let now = tripvex_common::now();
+    let (snap, fa) = state
+        .tx(move |tx| Ok((db::metrics(tx, limit)?, crate::stats::report(tx, now, 30)?)))
+        .await
+        .map_err(internal)?;
     Ok((
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        render_metrics(&snap),
+        render_metrics(&snap, Some(&fa)),
     )
         .into_response())
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
+    let timeout = Duration::from_secs(state.cfg.server.request_timeout_secs);
+    let max = state.cfg.server.max_concurrent_requests;
     Router::new()
         .route(API_EVENTS, post(ingest_event))
         .route(API_HEARTBEAT, post(ingest_heartbeat))
-        .route("/api/v1/incidents", get(list_incidents))
-        .route("/api/v1/incidents/{id}", get(get_incident))
-        .route("/api/v1/agents", get(list_agents))
+        .route(API_DECOYS, post(register_decoys))
+        .route(tripvex_common::API_ENROLL, post(enroll))
+        .route(tripvex_common::API_REVIEW, post(review))
+        .route(tripvex_common::API_COMMAND_RESULT, post(command_result))
+        .route(
+            "/api/v1/agents/{id}/reset-key",
+            post(admin::reset_agent_key),
+        )
+        .route("/api/v1/canary/aws", post(canary_aws))
+        .route("/api/v1/whoami", get(admin::whoami))
+        .route("/api/v1/incidents", get(admin::list_incidents))
+        .route("/api/v1/incidents/{id}", get(admin::get_incident))
+        .route("/api/v1/incidents/{id}/verdict", post(admin::set_verdict))
+        .route(
+            "/api/v1/incidents/{id}/restore-accounts",
+            post(admin::restore_accounts),
+        )
+        .route("/api/v1/groups", get(admin::list_groups))
+        .route("/api/v1/groups/{id}", get(admin::get_group))
+        .route("/api/v1/agents", get(admin::list_agents))
+        .route("/api/v1/decoys", get(admin::list_decoys))
+        .route("/api/v1/stats/false-alarms", get(admin::false_alarms))
+        .route(
+            "/api/v1/public/false-alarm-rate",
+            get(admin::public_false_alarms),
+        )
+        .route("/api/v1/audit", get(admin::audit_list))
+        .route("/api/v1/audit/verify", get(admin::audit_verify))
+        .route(
+            "/api/v1/keys",
+            get(admin::keys_list).post(admin::keys_create),
+        )
+        .route("/api/v1/keys/{id}", delete(admin::keys_revoke))
         .route("/metrics", get(metrics))
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/", get(dashboard))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(middleware::from_fn_with_state(state.clone(), edge))
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            timeout,
+        ))
+        .layer(tower::limit::GlobalConcurrencyLimitLayer::new(max))
         .with_state(state)
 }
 
-/// One pass of the dead-man switch: alert on agents that went silent without
-/// announcing containment or a clean stop.
-pub async fn deadman_pass(state: &Arc<AppState>, now: u64) -> Result<usize, String> {
-    let cutoff = now.saturating_sub(state.cfg.server.offline_after_secs);
-    let gone = state.db(move |db| db.mark_offline(cutoff)).await?;
-    let count = gone.len();
-    for agent in gone {
-        let silent = now.saturating_sub(agent.last_seen);
-        let host = if agent.info.hostname.is_empty() {
-            agent.info.id.clone()
-        } else {
-            agent.info.hostname.clone()
-        };
-        let finding = Finding::new("agent.offline", Severity::High, format!("Agent on {} stopped reporting", host))
-            .detail(
-                "The agent stopped sending heartbeats without announcing a shutdown, network isolation or a clean stop. \
-                 The host may be down, off the network, or the agent may have been killed or tampered with.",
-            )
-            .key(&agent.info.id)
-            .ev("last_seen", rfc3339(agent.last_seen))
-            .ev("silent_for_secs", silent)
-            .ev("offline_after_secs", state.cfg.server.offline_after_secs);
-        let env = Envelope {
-            incident_id: format!(
-                "offline-{}",
-                &tripvex_common::sha256_hex(format!("{}|{}", agent.info.id, now).as_bytes())[..20]
-            ),
-            phase: Phase::Detected,
-            seq: 1,
-            ts: now,
-            agent: agent.info,
-            severity: Severity::High,
-            summary: finding.title.clone(),
-            findings: vec![finding],
-            context: None,
-            action: None,
-            test: false,
-        };
-        crate::warn!("agent {} is offline (silent for {}s)", env.agent.id, silent);
-        let raw = serde_json::to_string(&env).map_err(|e| e.to_string())?;
-        let stored = env.clone();
-        state
-            .db(move |db| db.ingest_event(&stored, &raw, now, false))
-            .await?;
-        notify::dispatch(state, &env);
-    }
-    Ok(count)
-}
-
-/// Spawn the dead-man switch and retention pruning loops.
-pub fn spawn_background(state: Arc<AppState>) {
-    let s = state.clone();
-    tokio::spawn(async move {
-        let every = Duration::from_secs((s.cfg.server.offline_after_secs / 4).clamp(1, 30));
-        loop {
-            tokio::time::sleep(every).await;
-            if let Err(e) = deadman_pass(&s, tripvex_common::now()).await {
-                crate::error!("dead-man check failed: {}", e);
-            }
-        }
-    });
-    if state.cfg.server.retention_days > 0 {
-        tokio::spawn(async move {
-            loop {
-                let cutoff =
-                    tripvex_common::now().saturating_sub(state.cfg.server.retention_days * 86_400);
-                match state.db(move |db| db.prune(cutoff)).await {
-                    Ok(0) => {}
-                    Ok(n) => crate::info!("retention: pruned {} incident(s)", n),
-                    Err(e) => crate::error!("retention pruning failed: {}", e),
-                }
-                tokio::time::sleep(Duration::from_secs(3600)).await;
-            }
-        });
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::tests::{base, ADMIN_TOKEN, AGENT_TOKEN};
-    use crate::notify::tests::sample;
-    use axum::http::HeaderValue;
-    use std::sync::Mutex;
-    use tripvex_common::{Action, ResponseKind};
-
-    fn signed_headers(token: &str, ts: u64, body: &[u8]) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", token)).unwrap(),
-        );
-        h.insert(
-            sign::HDR_TIMESTAMP,
-            HeaderValue::from_str(&ts.to_string()).unwrap(),
-        );
-        h.insert(
-            sign::HDR_SIGNATURE,
-            HeaderValue::from_str(&sign::sign(token, ts, body)).unwrap(),
-        );
-        h
-    }
-
-    #[test]
-    fn agent_auth_rules() {
-        let tokens = vec![
-            AGENT_TOKEN.to_string(),
-            "second-agent-token-0123456789abcd".to_string(),
-        ];
-        let body = b"{\"x\":1}";
-        let now = 1_700_000_000;
-        assert!(
-            check_agent_auth(&tokens, &signed_headers(AGENT_TOKEN, now, body), body, now).is_ok()
-        );
-        assert!(
-            check_agent_auth(&tokens, &signed_headers(&tokens[1], now, body), body, now).is_ok()
-        );
-        // Wrong token, tampered body, stale timestamp, missing pieces.
-        assert!(check_agent_auth(
-            &tokens,
-            &signed_headers("wrong-token-0123456789abcdefgh", now, body),
-            body,
-            now
-        )
-        .is_err());
-        assert!(check_agent_auth(
-            &tokens,
-            &signed_headers(AGENT_TOKEN, now, body),
-            b"{\"x\":2}",
-            now
-        )
-        .is_err());
-        assert!(check_agent_auth(
-            &tokens,
-            &signed_headers(AGENT_TOKEN, now - 10_000, body),
-            body,
-            now
-        )
-        .is_err());
-        assert!(check_agent_auth(
-            &tokens,
-            &signed_headers(AGENT_TOKEN, now + 10_000, body),
-            body,
-            now
-        )
-        .is_err());
-        let mut h = signed_headers(AGENT_TOKEN, now, body);
-        h.remove(sign::HDR_SIGNATURE);
-        assert!(check_agent_auth(&tokens, &h, body, now).is_err());
-        let mut h = signed_headers(AGENT_TOKEN, now, body);
-        h.remove(header::AUTHORIZATION);
-        assert!(check_agent_auth(&tokens, &h, body, now).is_err());
-        // Signature made with a different valid token must not verify.
-        let mut h = signed_headers(AGENT_TOKEN, now, body);
-        h.insert(
-            sign::HDR_SIGNATURE,
-            HeaderValue::from_str(&sign::sign(&tokens[1], now, body)).unwrap(),
-        );
-        assert!(check_agent_auth(&tokens, &h, body, now).is_err());
-    }
-
-    #[test]
-    fn metrics_rendering_escapes_labels() {
-        let snap = crate::db::MetricsSnapshot {
-            counters: vec![
-                (vec!["events".into()], 3),
-                (vec!["incidents".into(), "critical".into()], 1),
-                (
-                    vec!["findings".into(), "evil\"rule\n".into(), "high".into()],
-                    2,
-                ),
-                (vec!["notifications".into(), "pd".into(), "ok".into()], 4),
-            ],
-            agents: vec![("a\"1".into(), "online".into(), 42)],
-        };
-        let text = render_metrics(&snap);
-        assert!(text.contains("tripvex_events_received_total 3\n"));
-        assert!(text.contains("tripvex_incidents_total{severity=\"critical\"} 1\n"));
-        assert!(
-            text.contains("tripvex_findings_total{rule=\"evil\\\"rule\\n\",severity=\"high\"} 2\n")
-        );
-        assert!(text.contains("tripvex_notifications_total{notifier=\"pd\",status=\"ok\"} 4\n"));
-        assert!(text.contains("tripvex_agents{status=\"online\"} 1\n"));
-        assert!(text.contains("tripvex_agent_last_seen_timestamp_seconds{agent=\"a\\\"1\"} 42\n"));
-    }
-
-    type Received = Arc<Mutex<Vec<Value>>>;
-
-    /// Local webhook receiver; fails the first request to exercise retries.
-    async fn spawn_receiver() -> (String, Received) {
-        let got: Received = Arc::new(Mutex::new(Vec::new()));
-        let failed_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let app = Router::new().route(
-            "/hook",
-            post({
-                let got = got.clone();
-                move |headers: HeaderMap, body: Bytes| {
-                    let got = got.clone();
-                    let failed_once = failed_once.clone();
-                    async move {
-                        if !failed_once.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                            return StatusCode::SERVICE_UNAVAILABLE;
-                        }
-                        let ts: u64 = headers[sign::HDR_TIMESTAMP]
-                            .to_str()
-                            .unwrap()
-                            .parse()
-                            .unwrap();
-                        let sig = headers[sign::HDR_SIGNATURE].to_str().unwrap();
-                        assert!(sign::verify("hook-secret", ts, &body, sig));
-                        got.lock()
-                            .unwrap()
-                            .push(serde_json::from_slice(&body).unwrap());
-                        StatusCode::OK
-                    }
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (format!("http://{}/hook", addr), got)
-    }
-
-    async fn spawn_server(extra: &str) -> (String, Arc<AppState>) {
-        let cfg = Config::parse(&format!("{}offline_after_secs = 60\n{}", base(), extra)).unwrap();
-        let db = Db::open(":memory:").unwrap();
-        let http = HttpClient::new(None, Duration::from_secs(5)).unwrap();
-        let state = Arc::new(AppState {
-            cfg,
-            db,
-            http,
-            backoff_ms: 10,
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = router(state.clone());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (format!("http://{}", addr), state)
-    }
-
-    async fn call(
-        method: &'static str,
-        url: String,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-    ) -> tripvex_common::http::Response {
-        tokio::task::spawn_blocking(move || {
-            HttpClient::new(None, Duration::from_secs(5))
-                .unwrap()
-                .request(method, &url, &headers, &body)
-                .unwrap()
-        })
-        .await
-        .unwrap()
-    }
-
-    async fn post_signed(
-        base: &str,
-        path: &str,
-        token: &str,
-        body: Vec<u8>,
-    ) -> tripvex_common::http::Response {
-        let ts = tripvex_common::now();
-        let headers = vec![
-            ("Authorization".to_string(), format!("Bearer {}", token)),
-            (sign::HDR_TIMESTAMP.to_string(), ts.to_string()),
-            (
-                sign::HDR_SIGNATURE.to_string(),
-                sign::sign(token, ts, &body),
-            ),
-            ("Content-Type".to_string(), "application/json".to_string()),
-        ];
-        call("POST", format!("{}{}", base, path), headers, body).await
-    }
-
-    async fn admin_get(base: &str, path: &str, token: &str) -> tripvex_common::http::Response {
-        call(
-            "GET",
-            format!("{}{}", base, path),
-            vec![("Authorization".to_string(), format!("Bearer {}", token))],
-            vec![],
-        )
-        .await
-    }
-
-    async fn wait_for(got: &Received, n: usize) {
-        for _ in 0..500 {
-            if got.lock().unwrap().len() >= n {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!(
-            "expected {} notifications, got {}",
-            n,
-            got.lock().unwrap().len()
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn three_phase_incident_end_to_end() {
-        let (hook, got) = spawn_receiver().await;
-        let (base, state) = spawn_server(&format!(
-            "[[notifier]]\ntype = \"webhook\"\nname = \"hook\"\nurl = \"{}\"\nsecret = \"hook-secret\"\nmin_severity = \"low\"\n",
-            hook
-        ))
-        .await;
-
-        // Unauthenticated and badly signed requests are refused.
-        let body = serde_json::to_vec(&sample(Phase::Detected)).unwrap();
-        let r = call(
-            "POST",
-            format!("{}{}", base, API_EVENTS),
-            vec![],
-            body.clone(),
-        )
-        .await;
-        assert_eq!(r.status, 401);
-        let r = post_signed(
-            &base,
-            API_EVENTS,
-            "not-a-real-token-0123456789abcdef",
-            body.clone(),
-        )
-        .await;
-        assert_eq!(r.status, 401);
-        let r = post_signed(&base, API_EVENTS, AGENT_TOKEN, b"{not json".to_vec()).await;
-        assert_eq!(r.status, 400);
-
-        // The three calls of one incident, with a retried first call.
-        let mut action = sample(Phase::Action);
-        action.action = Some(Action {
-            response: ResponseKind::Shutdown,
-            mode: "poweroff".into(),
-            dry_run: false,
-            reason: "critical".into(),
-            blocked: Vec::new(),
-        });
-        for env in [
-            sample(Phase::Detected),
-            sample(Phase::Detected),
-            sample(Phase::Evidence),
-            action,
-        ] {
-            let r = post_signed(
-                &base,
-                API_EVENTS,
-                AGENT_TOKEN,
-                serde_json::to_vec(&env).unwrap(),
-            )
-            .await;
-            assert_eq!(r.status, 200, "{}", r.body);
-            assert!(r.body.contains("\"ok\":true"));
-        }
-        wait_for(&got, 3).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        {
-            let got = got.lock().unwrap();
-            assert_eq!(got.len(), 3, "duplicate delivery must not re-notify");
-            let mut events: Vec<&str> = got.iter().map(|v| v["event"].as_str().unwrap()).collect();
-            events.sort();
-            assert_eq!(
-                events,
-                ["tripvex.action", "tripvex.detected", "tripvex.evidence"]
-            );
-            assert!(got
-                .iter()
-                .all(|v| v["envelope"]["incident_id"] == "inc-0123456789abcdef"));
-        }
-
-        // Admin API.
-        assert_eq!(
-            admin_get(&base, "/api/v1/incidents", "wrong").await.status,
-            401
-        );
-        assert_eq!(
-            admin_get(&base, "/api/v1/incidents", AGENT_TOKEN)
-                .await
-                .status,
-            401
-        );
-        let r = admin_get(
-            &base,
-            "/api/v1/incidents?min_severity=high&agent=web-01",
-            ADMIN_TOKEN,
-        )
-        .await;
-        assert_eq!(r.status, 200);
-        let v: Value = serde_json::from_str(&r.body).unwrap();
-        assert_eq!(v["incidents"].as_array().unwrap().len(), 1);
-        assert_eq!(v["incidents"][0]["response"], "shutdown");
-        assert_eq!(
-            admin_get(&base, "/api/v1/incidents?min_severity=bogus", ADMIN_TOKEN)
-                .await
-                .status,
-            400
-        );
-        assert_eq!(
-            admin_get(&base, "/api/v1/incidents/nope", ADMIN_TOKEN)
-                .await
-                .status,
-            404
-        );
-
-        // Deliveries are recorded (first one needed a retry).
-        let mut detail = Value::Null;
-        for _ in 0..200 {
-            let r = admin_get(&base, "/api/v1/incidents/inc-0123456789abcdef", ADMIN_TOKEN).await;
-            detail = serde_json::from_str(&r.body).unwrap();
-            if detail["deliveries"].as_array().map_or(0, |d| d.len()) == 3 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(detail["events"].as_array().unwrap().len(), 3);
-        let deliveries = detail["deliveries"].as_array().unwrap();
-        assert_eq!(deliveries.len(), 3);
-        assert!(deliveries.iter().all(|d| d["status"] == "ok"));
-        assert!(deliveries
-            .iter()
-            .any(|d| d["attempts"].as_i64().unwrap() > 1));
-
-        let r = admin_get(&base, "/api/v1/agents", ADMIN_TOKEN).await;
-        let v: Value = serde_json::from_str(&r.body).unwrap();
-        assert_eq!(v["agents"][0]["status"], "contained");
-
-        // Metrics, health and dashboard are served.
-        let m = call("GET", format!("{}/metrics", base), vec![], vec![]).await;
-        assert!(m.body.contains("tripvex_events_received_total 3"));
-        assert!(m
-            .body
-            .contains("tripvex_notifications_total{notifier=\"hook\",status=\"ok\"} 3"));
-        assert!(m.body.contains("tripvex_agents{status=\"contained\"} 1"));
-        assert_eq!(
-            call("GET", format!("{}/healthz", base), vec![], vec![])
-                .await
-                .status,
-            200
-        );
-        assert!(call("GET", format!("{}/", base), vec![], vec![])
-            .await
-            .body
-            .contains("Tripvex"));
-
-        // A contained agent going quiet is expected: no offline alert.
-        assert_eq!(
-            deadman_pass(&state, tripvex_common::now() + 10_000)
-                .await
-                .unwrap(),
-            0
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn silent_agent_raises_offline_incident_once() {
-        let (hook, got) = spawn_receiver().await;
-        let (base, state) = spawn_server(&format!(
-            "[[notifier]]\ntype = \"webhook\"\nurl = \"{}\"\nsecret = \"hook-secret\"\n",
-            hook
-        ))
-        .await;
-        let hb = Heartbeat {
-            agent: sample(Phase::Detected).agent,
-            ts: tripvex_common::now(),
-            uptime_secs: 5,
-            response: ResponseKind::Alert,
-            findings_total: 0,
-            alert_only_until: 0,
-            stopping: false,
-        };
-        let r = post_signed(
-            &base,
-            API_HEARTBEAT,
-            AGENT_TOKEN,
-            serde_json::to_vec(&hb).unwrap(),
-        )
-        .await;
-        assert_eq!(r.status, 200);
-        let now = tripvex_common::now();
-        assert_eq!(deadman_pass(&state, now).await.unwrap(), 0);
-        assert_eq!(deadman_pass(&state, now + 61).await.unwrap(), 1);
-        assert_eq!(deadman_pass(&state, now + 120).await.unwrap(), 0);
-        wait_for(&got, 1).await;
-        let first = got.lock().unwrap()[0].clone();
-        assert_eq!(first["envelope"]["findings"][0]["rule"], "agent.offline");
-        assert_eq!(first["envelope"]["severity"], "high");
-        let r = admin_get(&base, "/api/v1/agents", ADMIN_TOKEN).await;
-        assert!(r.body.contains("\"status\":\"offline\""));
-
-        // The agent comes back, then stops cleanly: no second alert.
-        let mut stop = hb.clone();
-        stop.stopping = true;
-        post_signed(
-            &base,
-            API_HEARTBEAT,
-            AGENT_TOKEN,
-            serde_json::to_vec(&stop).unwrap(),
-        )
-        .await;
-        assert_eq!(deadman_pass(&state, now + 10_000).await.unwrap(), 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn metrics_token_and_body_limit() {
-        let (base, _state) =
-            spawn_server("metrics_token = \"metrics-token-0123456789abcdef\"\n").await;
-        assert_eq!(
-            call("GET", format!("{}/metrics", base), vec![], vec![])
-                .await
-                .status,
-            401
-        );
-        let ok = admin_get(&base, "/metrics", "metrics-token-0123456789abcdef").await;
-        assert_eq!(ok.status, 200);
-        // Oversized bodies are refused. The server may close the socket
-        // before the client finishes writing, which is also a refusal.
-        let big = vec![b'a'; BODY_LIMIT + 1024];
-        let url = format!("{}{}", base, API_EVENTS);
-        let res = tokio::task::spawn_blocking(move || {
-            let ts = tripvex_common::now();
-            let headers = vec![
-                (
-                    "Authorization".to_string(),
-                    format!("Bearer {}", AGENT_TOKEN),
-                ),
-                (sign::HDR_TIMESTAMP.to_string(), ts.to_string()),
-                (
-                    sign::HDR_SIGNATURE.to_string(),
-                    sign::sign(AGENT_TOKEN, ts, &big),
-                ),
-            ];
-            HttpClient::new(None, Duration::from_secs(5))
-                .unwrap()
-                .request("POST", &url, &headers, &big)
-        })
-        .await
-        .unwrap();
-        assert!(res.map_or(true, |r| r.status == 413));
-    }
-}
+mod tests;

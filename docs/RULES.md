@@ -105,6 +105,8 @@ from every process rule.
 | `kernel.module_loaded` | low | A kernel module is loaded after the agent started (Linux) |
 | `agent.stopped` **HC** | medium | The agent received a termination signal (sent by the agent on its way out) |
 | `agent.offline` | high | Raised by the **server** when an agent stops sending heartbeats without a clean stop or an announced containment |
+| `honeytoken.used_elsewhere` | critical | Raised by the **server** when a canary decoy planted on a host is used from anywhere (DNS lookup, HTTPS request, or a CloudTrail call with a decoy AWS key). See [HONEYTOKENS.md](HONEYTOKENS.md) |
+| `correlation.multi_host` | as the group | Raised by the **server** as a summary when the same rule and indicator have fired on 2, 5, 10, ... hosts within `correlation.window_secs` |
 
 ## Honeytokens
 

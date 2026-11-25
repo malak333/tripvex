@@ -10,11 +10,26 @@ the network, or shut it down. The server logs every incident and forwards it
 to the services your team already watches (PagerDuty, Prometheus /
 Alertmanager, Slack, and more).
 
+The server also:
+
+- **groups one attack across many machines** into a single incident, so
+  responders are paged once, not once per host;
+- **locks the compromised account everywhere**: in Okta, Entra ID or Active
+  Directory, and as a local account on every other host;
+- catches **stolen decoy credentials being used elsewhere** (canary hostnames,
+  real permissionless AWS keys);
+- can ask **Claude for a second opinion** before a host is cut off, and keeps
+  working when that API is unreachable;
+- keeps a **tamper-evident audit log**, gives people **named API keys with
+  roles**, and **publishes its false-alarm rate**;
+- runs on SQLite for small fleets or **PostgreSQL with several servers** for
+  large ones (measured: 300,000 simulated agents on one server process).
+
 ```
  monitored hosts                          Tripvex server                  your tools
 ┌──────────────────┐  1 detected   ┌──────────────────────┐   ┌────────────────────────┐
 │  tripvex-agent   │ ────────────▶ │  verify + store      │ ─▶│ PagerDuty  Alertmanager│
-│  (one static     │  2 evidence   │  (SQLite)            │   │ Slack  Teams  Discord  │
+│  (one static     │  2 evidence   │  (SQLite / Postgres) │   │ Slack  Teams  Discord  │
 │   binary)        │ ────────────▶ │  fan out to notifiers│   │ Opsgenie  Datadog      │
 │                  │  3 action     │  dead-man switch     │   │ Splunk  Telegram  ntfy │
 │  then: alert /   │ ────────────▶ │  /metrics  dashboard │   │ generic webhook        │
@@ -41,6 +56,8 @@ almost never benign, so there is nothing to tune and an alert means "look now".
 - **Changes to `sudoers` or `authorized_keys`.**
 - **The agent going quiet**: the server raises an alert when an agent stops
   reporting without a clean shutdown.
+- **A decoy used somewhere else** (with a canary domain or decoy AWS keys on
+  the server): see [docs/HONEYTOKENS.md](docs/HONEYTOKENS.md).
 
 Setting `detect.profile = "extended"` adds the broader heuristics: reverse
 shells, attack tools and cryptominers, programs running from temp directories,
@@ -91,7 +108,15 @@ alert states the date containment arms. Set it to `0` to arm immediately.
 **Account cut-off.** When containment fires and the finding names an account
 (for example the account that was just given admin rights), that account is
 locked on the machine and its sessions are ended. Root and Administrator are
-never locked.
+never locked. The server can extend this to Okta, Entra ID, Active Directory
+and the same local account on every other host, with protected accounts and
+an hourly cap: see [docs/DIRECTORY.md](docs/DIRECTORY.md).
+
+**Second opinion.** Before isolating or shutting down, the agent asks the
+server, which can ask Claude. By default the assessment is only recorded; with
+`gate = "veto"` a confident "benign" holds the containment. If the API or the
+server cannot be reached, containment proceeds. See
+[docs/AI-REVIEW.md](docs/AI-REVIEW.md).
 
 **Recovery.** On the machine's console:
 
@@ -116,18 +141,22 @@ machine.
 
 ### 1. Server
 
+Install the `.deb` / `.rpm` package (or the container image), then:
+
 ```bash
-tripvex-server gen-token        # run twice: one agent token, one admin token
-sudo install -m 600 crates/server/server.example.toml /etc/tripvex/server.toml
-sudoedit /etc/tripvex/server.toml   # tokens, TLS, notifiers
+tripvex-server gen-token        # agent token, audit key, agent key secret
+sudoedit /etc/tripvex/server.toml   # tokens, TLS, storage, notifiers
 tripvex-server check-config --config /etc/tripvex/server.toml
 tripvex-server test-notify  --config /etc/tripvex/server.toml
-tripvex-server run          --config /etc/tripvex/server.toml
+tripvex-server api-key create --name alice --role admin --config /etc/tripvex/server.toml
+sudo systemctl enable --now tripvex-server
 ```
 
-A hardened systemd unit is in
-[packaging/tripvex-server.service](packaging/tripvex-server.service). The
-dashboard is served at `/`, Prometheus metrics at `/metrics`.
+The package ships a hardened systemd unit
+([packaging/tripvex-server.service](packaging/tripvex-server.service)). The
+dashboard is served at `/` (sign in with an API key), Prometheus metrics at
+`/metrics`. Production guide: [docs/OPERATIONS.md](docs/OPERATIONS.md). API and
+roles: [docs/API.md](docs/API.md).
 
 Notifiers are `[[notifier]]` blocks in the server config; every type and
 option is documented in
@@ -138,8 +167,8 @@ option is documented in
 
 ### 2. Agent
 
-Copy the one binary to the machine and run one command as root / an elevated
-Administrator:
+Install the package (Linux), or copy the one binary to the machine and run one
+command as root / an elevated Administrator:
 
 ```bash
 tripvex-agent install --server https://tripvex.example.com:8443 --token <agent token>
@@ -174,9 +203,13 @@ The server runs on Linux and macOS.
 
 ## Security model
 
-- Agent-to-server calls carry a bearer token and an HMAC-SHA256 signature over
-  a timestamp and the body; the server rejects stale or unsigned calls and
-  de-duplicates replays.
+- Each agent enrolls once with a shared token and then signs every call with
+  a key of its own (HMAC-SHA256 over a timestamp and the body). The server
+  takes the agent's identity from that key, so one host cannot speak for
+  another; it rejects stale or unsigned calls and de-duplicates replays.
+- People use named API keys with roles (viewer, responder, auditor, admin);
+  every change, sign-in failure and recovery action is in a hash-chained
+  audit log that `tripvex-server audit verify` checks.
 - Use HTTPS (built-in TLS or a reverse proxy). The agent trusts public CAs
   plus an optional `ca_file`.
 - Config files hold secrets and are created owner-only; the agent warns when
@@ -195,9 +228,12 @@ Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+TRIPVEX_TEST_POSTGRES_URL=postgres://... cargo test -p tripvex-server   # same tests on PostgreSQL
+cargo build -p tripvex-server -p tripvex-agent && scripts/e2e.sh          # real agent + server
 ```
 
 What is built and what is planned: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Layout: `crates/common` (wire protocol, signing, minimal HTTP client),
-`crates/agent`, `crates/server`.
+`crates/agent`, `crates/server`, `crates/loadgen` (load generator, not
+shipped), `packaging/` (systemd units, .deb/.rpm definitions), `Dockerfile`.

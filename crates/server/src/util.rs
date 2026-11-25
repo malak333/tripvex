@@ -27,13 +27,66 @@ pub fn rfc3339(ts: u64) -> String {
     )
 }
 
+static JSON_LOGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Switch log output to one JSON object per line (`server.log_format`).
+pub fn set_json_logs(on: bool) {
+    JSON_LOGS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn log_line(level: &str, msg: &str) {
+    let ts = rfc3339(tripvex_common::now());
+    // Logs go to stderr (journald and container runtimes collect it), so a
+    // command's real output on stdout stays clean for scripts.
+    if JSON_LOGS.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "{}",
+            serde_json::json!({ "ts": ts, "level": level.to_ascii_lowercase(), "msg": msg })
+        );
+        return;
+    }
     // Keep log lines single-line even when they embed untrusted text.
     let clean: String = msg
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    println!("{} {:5} {}", rfc3339(tripvex_common::now()), level, clean);
+    eprintln!("{} {:5} {}", ts, level, clean);
+}
+
+/// Tell systemd about the service state (`Type=notify`, `WatchdogSec=`).
+/// A no-op when not started by systemd.
+pub fn sd_notify(state: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::net::UnixDatagram;
+        let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
+            return;
+        };
+        let Ok(sock) = UnixDatagram::unbound() else {
+            return;
+        };
+        let bytes = path.as_encoded_bytes();
+        let _ = if let Some(abstract_name) = bytes.strip_prefix(b"@") {
+            use std::os::linux::net::SocketAddrExt;
+            std::os::unix::net::SocketAddr::from_abstract_name(abstract_name)
+                .and_then(|a| sock.send_to_addr(state.as_bytes(), &a))
+        } else {
+            sock.send_to(state.as_bytes(), std::path::Path::new(&path))
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = state;
+}
+
+/// Watchdog interval requested by systemd, if any.
+pub fn watchdog_interval() -> Option<std::time::Duration> {
+    let usec: u64 = std::env::var("WATCHDOG_USEC").ok()?.parse().ok()?;
+    if let Ok(pid) = std::env::var("WATCHDOG_PID") {
+        if pid.parse::<u32>().ok()? != std::process::id() {
+            return None;
+        }
+    }
+    Some(std::time::Duration::from_micros(usec / 2))
 }
 
 #[macro_export]

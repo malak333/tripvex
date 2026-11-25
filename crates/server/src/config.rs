@@ -1,9 +1,15 @@
 //! Server configuration (TOML).
+//!
+//! Any secret can be kept out of the file: a value of `"file:/path"` is
+//! replaced by the contents of that file (trailing newline removed) and
+//! `"env:NAME"` by that environment variable. This works with systemd
+//! credentials (`LoadCredential=`), Kubernetes secrets and vault agents.
 
+use crate::store::Location;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
-use std::net::SocketAddr;
-use std::path::Path;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use tripvex_common::http::parse_url;
 use tripvex_common::{Phase, Severity};
 
@@ -23,12 +29,22 @@ pub const NOTIFIER_TYPES: &[&str] = &[
     "webhook",
 ];
 
+pub const DIRECTORY_TYPES: &[&str] = &["okta", "entra", "active_directory", "fleet"];
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: ServerCfg,
     #[serde(default, rename = "notifier")]
     pub notifiers: Vec<NotifierCfg>,
+    #[serde(default)]
+    pub correlation: CorrelationCfg,
+    #[serde(default)]
+    pub canary: CanaryCfg,
+    #[serde(default, rename = "directory")]
+    pub directories: Vec<DirectoryCfg>,
+    #[serde(default)]
+    pub ai: AiCfg,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -36,10 +52,35 @@ pub struct Config {
 pub struct ServerCfg {
     #[serde(default = "d_listen")]
     pub listen: String,
+    /// `sqlite:///path/to/file.db` or `postgres://user:pass@host/db`.
+    /// When unset, `db_path` is used with SQLite.
+    #[serde(default)]
+    pub database_url: Option<String>,
     #[serde(default = "d_db")]
     pub db_path: String,
+    /// PostgreSQL connections per server process.
+    #[serde(default = "d_pool")]
+    pub db_pool_size: u32,
+    /// Extra CA certificate (PEM) trusted for the PostgreSQL connection.
+    #[serde(default)]
+    pub db_ca_file: Option<PathBuf>,
     #[serde(default)]
     pub agent_tokens: Vec<String>,
+    /// How agents authenticate:
+    /// * "mixed" (default): agents enroll with a shared token and then use
+    ///   their own key; the shared token still works for agents that have
+    ///   not enrolled yet, never for one that has.
+    /// * "per_agent": the shared token is only good for enrolling.
+    /// * "shared": every agent uses the shared token (not recommended: any
+    ///   host can then speak for any other).
+    #[serde(default = "d_agent_auth")]
+    pub agent_auth: String,
+    /// Secret from which per-agent keys are derived. When unset, one is
+    /// generated and kept in the database (shared by every server).
+    #[serde(default)]
+    pub agent_key_secret: Option<String>,
+    /// Break-glass administrator token. Empty disables it; day-to-day access
+    /// should use named API keys (`tripvex-server api-key create`).
     #[serde(default)]
     pub admin_token: String,
     #[serde(default)]
@@ -54,13 +95,59 @@ pub struct ServerCfg {
     pub retention_days: u64,
     #[serde(default)]
     pub public_url: Option<String>,
+
+    /// Key for the audit log's HMAC chain. Without it the chain uses plain
+    /// SHA-256, which still detects edits by anyone who does not recompute
+    /// every later entry.
+    #[serde(default)]
+    pub audit_key: Option<String>,
+    /// Audit entries older than this are deleted. 0 keeps them forever.
+    #[serde(default = "d_audit_retention")]
+    pub audit_retention_days: u64,
+    /// Also audit reads of incident details (not only changes).
+    #[serde(default)]
+    pub audit_reads: bool,
+    /// Reverse proxies whose X-Forwarded-For header is believed (CIDRs).
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    /// Serve the aggregate false-alarm rate without authentication at
+    /// `/api/v1/public/false-alarm-rate`.
+    #[serde(default)]
+    pub publish_false_alarm_rate: bool,
+    /// Per-agent series in /metrics are dropped above this many agents.
+    #[serde(default = "d_series")]
+    pub metrics_agent_series_limit: u32,
+    /// "text" or "json".
+    #[serde(default = "d_log_format")]
+    pub log_format: String,
+    #[serde(default = "d_req_timeout")]
+    pub request_timeout_secs: u64,
+    #[serde(default = "d_max_conc")]
+    pub max_concurrent_requests: usize,
+    /// Heartbeats are written in batches at most this often.
+    #[serde(default = "d_hb_flush")]
+    pub heartbeat_flush_ms: u64,
+    /// Notifier deliveries attempted at the same time.
+    #[serde(default = "d_parallel")]
+    pub delivery_concurrency: usize,
+
+    #[serde(skip)]
+    pub proxies: Vec<(IpAddr, u8)>,
+    #[serde(skip)]
+    pub location: Option<Location>,
 }
 
+fn d_agent_auth() -> String {
+    "mixed".into()
+}
 fn d_listen() -> String {
     "0.0.0.0:8443".into()
 }
 fn d_db() -> String {
     "/var/lib/tripvex-server/tripvex.db".into()
+}
+fn d_pool() -> u32 {
+    16
 }
 fn d_offline() -> u64 {
     180
@@ -68,11 +155,47 @@ fn d_offline() -> u64 {
 fn d_retention() -> u64 {
     90
 }
+fn d_audit_retention() -> u64 {
+    400
+}
+fn d_series() -> u32 {
+    1000
+}
+fn d_log_format() -> String {
+    "text".into()
+}
+fn d_req_timeout() -> u64 {
+    30
+}
+fn d_max_conc() -> usize {
+    4096
+}
+fn d_hb_flush() -> u64 {
+    2000
+}
+fn d_parallel() -> usize {
+    32
+}
 fn d_true() -> bool {
     true
 }
 fn d_min_sev() -> String {
     "medium".into()
+}
+fn d_window() -> u64 {
+    1800
+}
+fn d_notify_at() -> Vec<u64> {
+    vec![2, 5, 10, 25, 50, 100, 250, 500, 1000]
+}
+fn d_dir_sev() -> String {
+    "critical".into()
+}
+fn d_per_hour() -> u32 {
+    5
+}
+fn d_login() -> String {
+    "{user}".into()
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -125,6 +248,212 @@ impl NotifierCfg {
     }
 }
 
+/// Cross-host grouping: incidents with the same rule and indicator (source
+/// address, account, program, file) on different hosts become one group,
+/// and responders are paged once per group instead of once per host.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub struct CorrelationCfg {
+    pub enabled: bool,
+    /// An incident joins a group whose latest incident is at most this old.
+    pub window_secs: u64,
+    /// After the first host, notify again when the group reaches these
+    /// host counts.
+    pub notify_at_hosts: Vec<u64>,
+}
+
+impl Default for CorrelationCfg {
+    fn default() -> Self {
+        CorrelationCfg {
+            enabled: true,
+            window_secs: d_window(),
+            notify_at_hosts: d_notify_at(),
+        }
+    }
+}
+
+/// Decoys that report their own use from anywhere.
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct CanaryCfg {
+    /// Domain delegated to this server (or with a wildcard record pointing
+    /// at it). Agents plant decoys that point at `<token>.<domain>`.
+    pub domain: String,
+    /// UDP address for the built-in authoritative DNS responder, e.g.
+    /// "0.0.0.0:53". Empty = no DNS listener (HTTP hits still work).
+    pub dns_listen: String,
+    /// IPv4 address returned for `<token>.<domain>` so follow-up HTTP
+    /// requests reach this server. Empty = answer with no address.
+    pub dns_answer_ip: String,
+    /// Name server name for the delegated zone (NS/SOA answers).
+    pub dns_ns_name: String,
+    /// Shared secret for `POST /api/v1/canary/aws` (CloudTrail events).
+    pub aws_ingest_token: String,
+    #[serde(rename = "aws_key")]
+    pub aws_keys: Vec<AwsKeyCfg>,
+
+    #[serde(skip)]
+    pub answer_ip: Option<std::net::Ipv4Addr>,
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AwsKeyCfg {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+}
+
+/// AI review of incidents through the Claude API (Anthropic).
+///
+/// The server sends an incident's findings and host snapshot to Claude and
+/// stores the assessment with the incident. Before an agent isolates or
+/// shuts down a host it can ask for the same review as a double-check:
+///
+/// * `gate = "advise"` (default): the assessment is recorded and quoted in
+///   the alerts, but never stops containment.
+/// * `gate = "veto"`: containment is held (the host is only alerted on)
+///   when Claude judges the activity benign with at least
+///   `veto_confidence`, except for rules in `never_veto`.
+/// * `gate = "off"`: no review before containment.
+///
+/// When the API cannot be reached (outage, timeout, firewall, bad key),
+/// `on_unavailable` decides: "proceed" (default) acts as if there were no
+/// review, "hold" alerts only. After a failure, calls are skipped for
+/// `breaker_secs` so a blocked API does not slow every incident down.
+/// Evidence comes from possibly hostile hosts, so it is passed to the model
+/// strictly as data, and a veto never applies to the rules in `never_veto`.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub struct AiCfg {
+    pub enabled: bool,
+    pub api_key: String,
+    pub model: String,
+    /// API base URL: an internal gateway or proxy endpoint if direct access
+    /// is not allowed.
+    pub base_url: String,
+    /// HTTP(S) proxy for outbound calls, e.g. "http://proxy.internal:3128".
+    pub proxy: String,
+    /// Review every incident at or above `min_severity` (advisory).
+    pub review_incidents: bool,
+    pub min_severity: String,
+    pub gate: String,
+    pub veto_confidence: f64,
+    pub never_veto: Vec<String>,
+    pub on_unavailable: String,
+    /// Time allowed for the containment double-check.
+    pub gate_timeout_secs: u64,
+    /// Time allowed for advisory reviews.
+    pub timeout_secs: u64,
+    pub max_tokens: u32,
+    pub breaker_secs: u64,
+
+    #[serde(skip)]
+    pub severity: Option<Severity>,
+}
+
+impl Default for AiCfg {
+    fn default() -> Self {
+        AiCfg {
+            enabled: false,
+            api_key: String::new(),
+            model: "claude-sonnet-5-5".into(),
+            base_url: "https://api.anthropic.com".into(),
+            proxy: String::new(),
+            review_incidents: true,
+            min_severity: "high".into(),
+            gate: "advise".into(),
+            veto_confidence: 0.9,
+            never_veto: vec![
+                "honeytoken.tripped".into(),
+                "honeytoken.used_elsewhere".into(),
+                "fim.canary".into(),
+            ],
+            on_unavailable: "proceed".into(),
+            gate_timeout_secs: 12,
+            timeout_secs: 45,
+            max_tokens: 1500,
+            breaker_secs: 300,
+            severity: None,
+        }
+    }
+}
+
+/// An identity provider in which accounts are disabled when an agent
+/// locks them on a host.
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryCfg {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    /// Act only for incidents at or above this severity.
+    #[serde(default = "d_dir_sev")]
+    pub min_severity: String,
+    /// Record what would be done without calling the provider.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// How a host account name maps to a directory login: `{user}` is the
+    /// local name, e.g. "{user}@example.com".
+    #[serde(default = "d_login")]
+    pub login_format: String,
+    /// Logins never disabled (break-glass and service accounts).
+    #[serde(default)]
+    pub protect: Vec<String>,
+    /// Hard cap on disables per hour, so a flood of incidents (or an
+    /// attacker gaming the agent) cannot lock out the whole company.
+    #[serde(default = "d_per_hour")]
+    pub max_per_hour: u32,
+    /// Okta org URL, or Active Directory LDAP URL (ldaps://dc:636).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Okta API token (SSWS).
+    #[serde(default)]
+    pub api_token: Option<String>,
+    /// Entra ID.
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    /// Overrides for sovereign clouds and tests.
+    #[serde(default)]
+    pub login_url: Option<String>,
+    #[serde(default)]
+    pub graph_url: Option<String>,
+    /// Active Directory.
+    #[serde(default)]
+    pub bind_dn: Option<String>,
+    #[serde(default)]
+    pub bind_password: Option<String>,
+    #[serde(default)]
+    pub base_dn: Option<String>,
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// Upgrade a plain ldap:// connection with StartTLS.
+    #[serde(default)]
+    pub starttls: bool,
+
+    #[serde(skip)]
+    pub severity: Option<Severity>,
+}
+
+impl DirectoryCfg {
+    pub fn min(&self) -> Severity {
+        self.severity.unwrap_or(Severity::Critical)
+    }
+    /// Directory login for a local account name.
+    pub fn login_for(&self, user: &str) -> String {
+        self.login_format.replace("{user}", user)
+    }
+    pub fn protects(&self, login: &str) -> bool {
+        self.protect.iter().any(|p| p.eq_ignore_ascii_case(login))
+    }
+}
+
 fn parse_phase(s: &str) -> Result<Phase, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "detected" => Ok(Phase::Detected),
@@ -141,6 +470,69 @@ fn present(v: &Option<String>) -> bool {
     v.as_deref().is_some_and(|s| !s.trim().is_empty())
 }
 
+/// Replace `file:` / `env:` references with the secret they point to.
+pub fn resolve_secret(field: &str, v: &mut String) -> Result<(), String> {
+    if let Some(path) = v.strip_prefix("file:") {
+        let text = std::fs::read_to_string(path.trim())
+            .map_err(|e| format!("{}: cannot read {}: {}", field, path.trim(), e))?;
+        *v = text.trim_end_matches(['\r', '\n']).to_string();
+    } else if let Some(name) = v.strip_prefix("env:") {
+        *v = std::env::var(name.trim())
+            .map_err(|_| format!("{}: environment variable {} is not set", field, name.trim()))?;
+    }
+    Ok(())
+}
+
+fn resolve_opt(field: &str, v: &mut Option<String>) -> Result<(), String> {
+    if let Some(s) = v.as_mut() {
+        resolve_secret(field, s)?;
+    }
+    Ok(())
+}
+
+/// Parse "10.0.0.0/8", "192.0.2.7" or "2001:db8::/32".
+pub fn parse_cidr(s: &str) -> Result<(IpAddr, u8), String> {
+    let (ip, bits) = match s.trim().split_once('/') {
+        Some((ip, b)) => (ip, Some(b)),
+        None => (s.trim(), None),
+    };
+    let ip: IpAddr = ip
+        .parse()
+        .map_err(|_| format!("'{}' is not an address or CIDR", s))?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let bits = match bits {
+        Some(b) => b
+            .parse::<u8>()
+            .ok()
+            .filter(|b| *b <= max)
+            .ok_or_else(|| format!("'{}' has an invalid prefix length", s))?,
+        None => max,
+    };
+    Ok((ip, bits))
+}
+
+pub fn cidr_contains(net: &(IpAddr, u8), ip: &IpAddr) -> bool {
+    match (net.0, ip) {
+        (IpAddr::V4(n), IpAddr::V4(a)) => {
+            let mask = if net.1 == 0 {
+                0
+            } else {
+                u32::MAX << (32 - net.1)
+            };
+            u32::from(n) & mask == u32::from(*a) & mask
+        }
+        (IpAddr::V6(n), IpAddr::V6(a)) => {
+            let mask = if net.1 == 0 {
+                0
+            } else {
+                u128::MAX << (128 - net.1)
+            };
+            u128::from(n) & mask == u128::from(*a) & mask
+        }
+        _ => false,
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(path)
@@ -150,6 +542,7 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Config, String> {
         let mut cfg: Config = toml::from_str(text).map_err(|e| format!("config error: {}", e))?;
+        cfg.resolve_secrets()?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -171,6 +564,48 @@ impl Config {
         }
     }
 
+    pub fn location(&self) -> Location {
+        self.server
+            .location
+            .clone()
+            .unwrap_or_else(|| Location::Sqlite(self.server.db_path.clone()))
+    }
+
+    fn resolve_secrets(&mut self) -> Result<(), String> {
+        let s = &mut self.server;
+        for t in s.agent_tokens.iter_mut() {
+            resolve_secret("server.agent_tokens", t)?;
+        }
+        resolve_secret("server.admin_token", &mut s.admin_token)?;
+        resolve_opt("server.metrics_token", &mut s.metrics_token)?;
+        resolve_opt("server.audit_key", &mut s.audit_key)?;
+        resolve_opt("server.database_url", &mut s.database_url)?;
+        resolve_opt("server.agent_key_secret", &mut s.agent_key_secret)?;
+        resolve_secret("ai.api_key", &mut self.ai.api_key)?;
+        resolve_secret("canary.aws_ingest_token", &mut self.canary.aws_ingest_token)?;
+        for k in self.canary.aws_keys.iter_mut() {
+            resolve_secret("canary.aws_key.secret_access_key", &mut k.secret_access_key)?;
+        }
+        for n in self.notifiers.iter_mut() {
+            for v in [
+                &mut n.url,
+                &mut n.routing_key,
+                &mut n.api_key,
+                &mut n.token,
+                &mut n.bot_token,
+                &mut n.secret,
+            ] {
+                resolve_opt("notifier", v)?;
+            }
+        }
+        for d in self.directories.iter_mut() {
+            for v in [&mut d.api_token, &mut d.client_secret, &mut d.bind_password] {
+                resolve_opt("directory", v)?;
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&mut self) -> Result<(), String> {
         let s = &mut self.server;
         s.listen
@@ -185,14 +620,29 @@ impl Config {
                 MIN_TOKEN_LEN
             ));
         }
-        if s.admin_token.len() < MIN_TOKEN_LEN {
-            return Err(format!(
-                "server.admin_token must be at least {} characters",
-                MIN_TOKEN_LEN
-            ));
+        if !matches!(s.agent_auth.as_str(), "mixed" | "per_agent" | "shared") {
+            return Err("server.agent_auth must be \"mixed\", \"per_agent\" or \"shared\"".into());
         }
-        if s.agent_tokens.iter().any(|t| t == &s.admin_token) {
-            return Err("server.admin_token must differ from the agent tokens".into());
+        if let Some(k) = &s.agent_key_secret {
+            if k.is_empty() {
+                s.agent_key_secret = None;
+            } else if k.len() < MIN_TOKEN_LEN {
+                return Err(format!(
+                    "server.agent_key_secret must be at least {} characters",
+                    MIN_TOKEN_LEN
+                ));
+            }
+        }
+        if !s.admin_token.is_empty() {
+            if s.admin_token.len() < MIN_TOKEN_LEN {
+                return Err(format!(
+                    "server.admin_token must be at least {} characters (or empty to disable it)",
+                    MIN_TOKEN_LEN
+                ));
+            }
+            if s.agent_tokens.iter().any(|t| t == &s.admin_token) {
+                return Err("server.admin_token must differ from the agent tokens".into());
+            }
         }
         if let Some(t) = &s.metrics_token {
             if t.is_empty() {
@@ -200,6 +650,16 @@ impl Config {
             } else if t.len() < MIN_TOKEN_LEN {
                 return Err(format!(
                     "server.metrics_token must be at least {} characters",
+                    MIN_TOKEN_LEN
+                ));
+            }
+        }
+        if let Some(k) = &s.audit_key {
+            if k.is_empty() {
+                s.audit_key = None;
+            } else if k.len() < MIN_TOKEN_LEN {
+                return Err(format!(
+                    "server.audit_key must be at least {} characters",
                     MIN_TOKEN_LEN
                 ));
             }
@@ -219,6 +679,133 @@ impl Config {
         }
         if s.db_path.trim().is_empty() {
             return Err("server.db_path must not be empty".into());
+        }
+        s.location = match s.database_url.as_deref().filter(|u| !u.trim().is_empty()) {
+            Some(u) => Some(Location::parse(u)?),
+            None => None,
+        };
+        if !(1..=512).contains(&s.db_pool_size) {
+            return Err("server.db_pool_size must be between 1 and 512".into());
+        }
+        s.proxies = s
+            .trusted_proxies
+            .iter()
+            .map(|c| parse_cidr(c).map_err(|e| format!("server.trusted_proxies: {}", e)))
+            .collect::<Result<_, _>>()?;
+        if !matches!(s.log_format.as_str(), "text" | "json") {
+            return Err("server.log_format must be \"text\" or \"json\"".into());
+        }
+        if s.request_timeout_secs == 0 || s.max_concurrent_requests == 0 {
+            return Err(
+                "server.request_timeout_secs and server.max_concurrent_requests must be positive"
+                    .into(),
+            );
+        }
+        if s.heartbeat_flush_ms > 30_000 {
+            return Err("server.heartbeat_flush_ms must be at most 30000".into());
+        }
+        if s.delivery_concurrency == 0 {
+            return Err("server.delivery_concurrency must be positive".into());
+        }
+
+        let a = &mut self.ai;
+        a.severity = Some(
+            a.min_severity
+                .parse::<Severity>()
+                .map_err(|e| format!("ai.min_severity: {}", e))?,
+        );
+        if !matches!(a.gate.as_str(), "off" | "advise" | "veto") {
+            return Err("ai.gate must be \"off\", \"advise\" or \"veto\"".into());
+        }
+        if !matches!(a.on_unavailable.as_str(), "proceed" | "hold") {
+            return Err("ai.on_unavailable must be \"proceed\" or \"hold\"".into());
+        }
+        if !(0.5..=1.0).contains(&a.veto_confidence) {
+            return Err("ai.veto_confidence must be between 0.5 and 1.0".into());
+        }
+        if a.gate_timeout_secs == 0 || a.gate_timeout_secs > 120 || a.timeout_secs == 0 {
+            return Err("ai.gate_timeout_secs must be 1-120 and ai.timeout_secs positive".into());
+        }
+        if a.enabled {
+            if a.api_key.trim().is_empty() {
+                return Err(
+                    "ai.api_key is required when ai.enabled = true (use \"env:ANTHROPIC_API_KEY\")"
+                        .into(),
+                );
+            }
+            parse_url(&a.base_url).map_err(|e| format!("ai.base_url: {}", e))?;
+            if !a.proxy.is_empty() {
+                parse_url(&a.proxy).map_err(|e| format!("ai.proxy: {}", e))?;
+            }
+            if a.model.trim().is_empty() {
+                return Err("ai.model must not be empty".into());
+            }
+        }
+
+        let c = &mut self.correlation;
+        if c.window_secs < 60 {
+            return Err("correlation.window_secs must be at least 60".into());
+        }
+        c.notify_at_hosts.sort_unstable();
+        c.notify_at_hosts.dedup();
+        c.notify_at_hosts.retain(|n| *n >= 2);
+
+        let k = &mut self.canary;
+        if !k.domain.is_empty() {
+            let d = k.domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            if d.split('.').count() < 2
+                || d.split('.').any(|l| {
+                    l.is_empty()
+                        || l.len() > 63
+                        || !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                })
+            {
+                return Err(format!(
+                    "canary.domain '{}' is not a valid domain",
+                    k.domain
+                ));
+            }
+            k.domain = d;
+        }
+        if !k.dns_listen.is_empty() {
+            if k.domain.is_empty() {
+                return Err("canary.dns_listen needs canary.domain".into());
+            }
+            k.dns_listen
+                .parse::<SocketAddr>()
+                .map_err(|_| format!("canary.dns_listen '{}' is not ip:port", k.dns_listen))?;
+        }
+        if !k.dns_answer_ip.is_empty() {
+            k.answer_ip = Some(k.dns_answer_ip.parse().map_err(|_| {
+                format!(
+                    "canary.dns_answer_ip '{}' is not an IPv4 address",
+                    k.dns_answer_ip
+                )
+            })?);
+        }
+        if !k.aws_ingest_token.is_empty() && k.aws_ingest_token.len() < MIN_TOKEN_LEN {
+            return Err(format!(
+                "canary.aws_ingest_token must be at least {} characters",
+                MIN_TOKEN_LEN
+            ));
+        }
+        for key in &k.aws_keys {
+            let id = &key.access_key_id;
+            if !(id.starts_with("AKIA")
+                && id.len() == 20
+                && id.chars().all(|c| c.is_ascii_alphanumeric()))
+                || key.secret_access_key.len() < 30
+            {
+                return Err(format!(
+                    "canary.aws_key '{}' is not an AWS access key pair",
+                    id
+                ));
+            }
+        }
+        if !k.aws_keys.is_empty() && k.aws_ingest_token.is_empty() {
+            return Err(
+                "canary.aws_key needs canary.aws_ingest_token, or nobody can report its use".into(),
+            );
         }
 
         let mut names = HashSet::new();
@@ -301,6 +888,75 @@ impl Config {
                 }
             }
         }
+
+        let mut names = HashSet::new();
+        for (i, d) in self.directories.iter_mut().enumerate() {
+            let at = format!("directory #{} ({})", i + 1, d.kind);
+            if !DIRECTORY_TYPES.contains(&d.kind.as_str()) {
+                return Err(format!(
+                    "{}: unknown type; supported: {}",
+                    at,
+                    DIRECTORY_TYPES.join(", ")
+                ));
+            }
+            if d.name.trim().is_empty() {
+                d.name = d.kind.clone();
+            }
+            if d.name.chars().any(|c| c.is_control()) || d.name.len() > 64 {
+                return Err(format!("{}: invalid name", at));
+            }
+            if !names.insert(d.name.clone()) {
+                return Err(format!("{}: duplicate directory name '{}'", at, d.name));
+            }
+            d.severity = Some(
+                d.min_severity
+                    .parse::<Severity>()
+                    .map_err(|e| format!("{}: min_severity: {}", at, e))?,
+            );
+            if !d.login_format.contains("{user}") {
+                return Err(format!("{}: login_format must contain {{user}}", at));
+            }
+            if d.max_per_hour == 0 {
+                return Err(format!(
+                    "{}: max_per_hour must be at least 1 (set enabled = false to turn it off)",
+                    at
+                ));
+            }
+            let need = |ok: bool, field: &str| {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(format!("{}: '{}' is required", at, field))
+                }
+            };
+            match d.kind.as_str() {
+                "okta" => {
+                    need(present(&d.url), "url")?;
+                    need(present(&d.api_token), "api_token")?;
+                    parse_url(d.url.as_deref().unwrap_or(""))
+                        .map_err(|e| format!("{}: url: {}", at, e))?;
+                }
+                "entra" => {
+                    need(present(&d.tenant_id), "tenant_id")?;
+                    need(present(&d.client_id), "client_id")?;
+                    need(present(&d.client_secret), "client_secret")?;
+                }
+                "active_directory" => {
+                    need(present(&d.url), "url")?;
+                    need(present(&d.bind_dn), "bind_dn")?;
+                    need(present(&d.bind_password), "bind_password")?;
+                    need(present(&d.base_dn), "base_dn")?;
+                    let u = d.url.as_deref().unwrap_or("");
+                    if !(u.starts_with("ldaps://") || (u.starts_with("ldap://") && d.starttls)) {
+                        return Err(format!(
+                            "{}: url must be ldaps://, or ldap:// with starttls = true (credentials and account changes must be encrypted)",
+                            at
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 }
@@ -325,6 +981,8 @@ pub mod tests {
         assert_eq!(c.server.offline_after_secs, 180);
         assert_eq!(c.server.retention_days, 90);
         assert!(c.tls().is_none());
+        assert_eq!(c.location(), Location::Sqlite(":memory:".into()));
+        assert!(c.correlation.enabled);
     }
 
     #[test]
@@ -335,12 +993,54 @@ pub mod tests {
         );
         let short = base().replace(AGENT_TOKEN, "short");
         assert!(Config::parse(&short).unwrap_err().contains("at least 24"));
-        let no_admin = base().replace(ADMIN_TOKEN, "");
-        assert!(Config::parse(&no_admin)
+        let short_admin = base().replace(ADMIN_TOKEN, "short");
+        assert!(Config::parse(&short_admin)
             .unwrap_err()
             .contains("admin_token"));
+        // An empty admin token disables break-glass access.
+        let none = base().replace(ADMIN_TOKEN, "");
+        assert!(Config::parse(&none).unwrap().server.admin_token.is_empty());
         let same = base().replace(ADMIN_TOKEN, AGENT_TOKEN);
         assert!(Config::parse(&same).unwrap_err().contains("differ"));
+    }
+
+    #[test]
+    fn secrets_from_files_and_environment() {
+        let dir = std::env::temp_dir().join(format!("tripvex-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("admin");
+        std::fs::write(&f, format!("{}\n", ADMIN_TOKEN)).unwrap();
+        std::env::set_var("TRIPVEX_TEST_AGENT_TOKEN", AGENT_TOKEN);
+        let text = base()
+            .replace(
+                &format!("\"{}\"", AGENT_TOKEN),
+                "\"env:TRIPVEX_TEST_AGENT_TOKEN\"",
+            )
+            .replace(ADMIN_TOKEN, &format!("file:{}", f.display()));
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(c.server.admin_token, ADMIN_TOKEN);
+        assert_eq!(c.server.agent_tokens[0], AGENT_TOKEN);
+        let missing = base().replace(ADMIN_TOKEN, "env:TRIPVEX_TEST_NOT_SET_ANYWHERE");
+        assert!(Config::parse(&missing).unwrap_err().contains("not set"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_and_proxies() {
+        let c = Config::parse(&format!(
+            "{}database_url = \"postgres://tv:pw@db/tripvex\"\ntrusted_proxies = [\"10.0.0.0/8\", \"::1\"]\n",
+            base()
+        ))
+        .unwrap();
+        assert!(matches!(c.location(), Location::Postgres(_)));
+        let net = c.server.proxies[0];
+        assert!(cidr_contains(&net, &"10.9.8.7".parse().unwrap()));
+        assert!(!cidr_contains(&net, &"11.0.0.1".parse().unwrap()));
+        assert!(cidr_contains(&c.server.proxies[1], &"::1".parse().unwrap()));
+        assert!(Config::parse(&format!("{}database_url = \"mysql://x\"\n", base())).is_err());
+        assert!(
+            Config::parse(&format!("{}trusted_proxies = [\"10.0.0.0/40\"]\n", base())).is_err()
+        );
     }
 
     #[test]
@@ -349,6 +1049,35 @@ pub mod tests {
         assert!(Config::parse(&format!("{}tls_cert = \"/x.pem\"\n", base()))
             .unwrap_err()
             .contains("together"));
+    }
+
+    #[test]
+    fn directory_and_canary_validation() {
+        let ok = format!(
+            "{}[canary]\ndomain = \"Canary.Example.NET.\"\ndns_listen = \"127.0.0.1:5353\"\ndns_answer_ip = \"192.0.2.10\"\n\
+             [[directory]]\ntype = \"okta\"\nurl = \"https://example.okta.com\"\napi_token = \"t\"\nlogin_format = \"{{user}}@example.com\"\n\
+             [[directory]]\ntype = \"active_directory\"\nurl = \"ldaps://dc01.example.com\"\nbind_dn = \"CN=x\"\nbind_password = \"p\"\nbase_dn = \"DC=example,DC=com\"\n",
+            base()
+        );
+        let c = Config::parse(&ok).unwrap();
+        assert_eq!(c.canary.domain, "canary.example.net");
+        assert_eq!(c.directories[0].login_for("alice"), "alice@example.com");
+        assert_eq!(c.directories[1].min(), Severity::Critical);
+        let plain_ldap = ok.replace("ldaps://dc01", "ldap://dc01");
+        assert!(Config::parse(&plain_ldap)
+            .unwrap_err()
+            .contains("encrypted"));
+        let no_user = ok.replace("{user}@example.com", "everyone@example.com");
+        assert!(Config::parse(&no_user).unwrap_err().contains("{user}"));
+        let bad_domain = ok.replace("Canary.Example.NET.", "not a domain");
+        assert!(Config::parse(&bad_domain).is_err());
+        let orphan_key = format!(
+            "{}[[canary.aws_key]]\naccess_key_id = \"AKIAABCDEFGHIJKLMNOP\"\nsecret_access_key = \"0123456789012345678901234567890123456789\"\n",
+            base()
+        );
+        assert!(Config::parse(&orphan_key)
+            .unwrap_err()
+            .contains("aws_ingest_token"));
     }
 
     #[test]
@@ -402,12 +1131,27 @@ pub mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        // The examples reference secrets in files and environment variables
+        // that do not exist here; stand in plain values for them.
+        let mut full = full;
+        for scheme in ["\"file:", "\"env:"] {
+            while let Some(start) = full.find(scheme) {
+                let end = start + 1 + full[start + 1..].find('"').unwrap();
+                full.replace_range(start..=end, "\"example-secret-value-0123456789abcdef\"");
+            }
+        }
         let c = Config::parse(&full).unwrap();
         let mut kinds: Vec<&str> = c.notifiers.iter().map(|n| n.kind.as_str()).collect();
         kinds.sort();
         let mut all = NOTIFIER_TYPES.to_vec();
         all.sort();
         assert_eq!(kinds, all, "the example must document every notifier type");
+        let mut dirs: Vec<&str> = c.directories.iter().map(|d| d.kind.as_str()).collect();
+        dirs.sort();
+        let mut all = DIRECTORY_TYPES.to_vec();
+        all.sort();
+        assert_eq!(dirs, all, "the example must document every directory type");
         assert!(c.tls().is_some());
+        assert!(!c.canary.domain.is_empty());
     }
 }

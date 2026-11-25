@@ -51,6 +51,69 @@ jobs:
           cargo clippy -p tripvex-agent --all-targets --locked -- -D warnings
           cargo test -p tripvex-common -p tripvex-agent --locked
 
+  test-postgres:
+    name: Test server on PostgreSQL
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: tripvex
+          POSTGRES_PASSWORD: tripvex
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U tripvex" --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      TRIPVEX_TEST_POSTGRES_URL: postgres://tripvex:tripvex@127.0.0.1:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Every server test, including two servers sharing one database.
+      - run: cargo test -p tripvex-server --locked
+
+  e2e:
+    name: Agent and server end to end
+    # Pinned: the binaries built here also run inside ubuntu:24.04 containers.
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: tripvex
+          POSTGRES_PASSWORD: tripvex
+          POSTGRES_DB: tripvex_e2e
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U tripvex" --health-interval 2s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p tripvex-server -p tripvex-agent
+      - name: End to end on SQLite
+        run: scripts/e2e.sh target/debug
+      - name: End to end on PostgreSQL
+        env:
+          TRIPVEX_E2E_DATABASE_URL: postgres://tripvex:tripvex@127.0.0.1:5432/tripvex_e2e?sslmode=disable
+        run: scripts/e2e.sh target/debug
+      # The agent really cuts a (throwaway, privileged) container off the
+      # network with iptables/ip6tables, the server stays reachable, and
+      # `release` restores it.
+      - name: Real network isolation and release
+        run: |
+          docker run --rm --privileged -v "$PWD:/src" -w /src ubuntu:24.04 bash -c '
+            apt-get update -qq && apt-get install -y -qq curl openssl python3 iptables ca-certificates >/dev/null
+            TRIPVEX_E2E_REAL_ISOLATION=1 scripts/e2e.sh target/debug'
+      # A compromised local account locked on every other host, on real
+      # Linux accounts across three containers, then restored.
+      - name: Fleet-wide local account lockout
+        run: scripts/fleet-e2e.sh target/debug
+      # Samba AD domain controller with LDAPS: disable, refuse sign-in,
+      # protected and unknown accounts, restore.
+      - name: Active Directory lockout against a real domain controller
+        run: scripts/ad-e2e.sh target/debug
+
   audit:
     name: Dependency audit
     runs-on: ubuntu-latest
@@ -98,11 +161,92 @@ jobs:
           dist/tripvex-agent-${{ matrix.target }} version
           dist/tripvex-agent-${{ matrix.target }} check
           dist/tripvex-server-${{ matrix.target }} version
+      - name: Build .deb and .rpm packages
+        if: matrix.server
+        run: |
+          case "${{ matrix.target }}" in
+            x86_64-*) ARCH=amd64 ;;
+            aarch64-*) ARCH=arm64 ;;
+          esac
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          mkdir -p pkgbin
+          cp target/${{ matrix.target }}/release/tripvex-agent target/${{ matrix.target }}/release/tripvex-server pkgbin/
+          for pkg in agent server; do
+            for fmt in deb rpm; do
+              docker run --rm -v "$PWD:/src" -w /src -e VERSION="$VERSION" -e ARCH="$ARCH" \
+                goreleaser/nfpm:v2.43.0 pkg -f packaging/nfpm-$pkg.yaml -p $fmt -t dist/
+            done
+          done
+          ls -la dist/
       - uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+
+  packages:
+    name: Install packages (${{ matrix.image }})
+    needs: build-linux
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "ubuntu:24.04", fmt: deb }
+          - { image: "rockylinux:9", fmt: rpm }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-x86_64-unknown-linux-musl
+          path: dist
+      - name: Install, verify units, remove
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src ${{ matrix.image }} sh -euxc '
+            if [ "${{ matrix.fmt }}" = deb ]; then
+              apt-get update -qq && apt-get install -y -qq systemd >/dev/null
+              dpkg -i dist/tripvex-agent_*.deb dist/tripvex-server_*.deb
+            else
+              dnf install -y -q systemd >/dev/null
+              rpm -i dist/tripvex-agent-*.rpm dist/tripvex-server-*.rpm
+            fi
+            tripvex-agent version && tripvex-server version
+            test "$(stat -c %a /etc/tripvex/agent.toml)" = 600
+            test "$(stat -c %a:%G /etc/tripvex/server.toml)" = 640:tripvex
+            getent passwd tripvex
+            systemd-analyze verify /usr/lib/systemd/system/tripvex-agent.service /usr/lib/systemd/system/tripvex-server.service
+            tripvex-server check-config --config /etc/tripvex/server.toml
+            if [ "${{ matrix.fmt }}" = deb ]; then dpkg -r tripvex-agent tripvex-server; else rpm -e tripvex-agent tripvex-server; fi
+            test ! -e /usr/sbin/tripvex-agent
+          '
+
+  docker:
+    name: Server container image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: server
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/tripvex-server:${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'ci' }}
+      - name: The image starts and refuses a missing config
+        run: |
+          docker build -q --target server -t tripvex-server:ci .
+          docker run --rm tripvex-server:ci version
+          ! docker run --rm tripvex-server:ci check-config --config /nope.toml
 
   build-macos:
     name: Build macOS (aarch64)
@@ -165,7 +309,7 @@ jobs:
   release:
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint, test, audit, build-linux, build-macos, build-windows]
+    needs: [lint, test, test-postgres, e2e, audit, build-linux, packages, docker, build-macos, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

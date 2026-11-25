@@ -32,6 +32,10 @@ pub struct State {
     pub admins_learned: bool,
     /// Planted honeytokens: path -> (mtime, atime, size) as last set.
     pub honeytokens: BTreeMap<String, (u64, u64, u64)>,
+    /// Canary decoys planted on this host (also watched as honeytokens).
+    pub decoys: Vec<tripvex_common::Decoy>,
+    /// The server has acknowledged `decoys`.
+    pub decoys_registered: bool,
     #[serde(skip)]
     path: PathBuf,
     #[serde(skip)]

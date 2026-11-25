@@ -1,79 +1,30 @@
-//! SQLite storage. All methods are blocking; call them through
-//! `AppState::db` which moves the work onto the blocking thread pool.
+//! Repository functions for agents, incidents, events, counters and
+//! deliveries. Each takes an open transaction (see `store::Store::tx`), so a
+//! caller can combine several of them atomically.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::p;
+use crate::store::{Row, Tx, Val};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tripvex_common::{AgentInfo, Envelope, Heartbeat, Phase, ResponseKind, Severity};
 
 const SEP: char = '\u{1f}';
-
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS agents (
-  id TEXT PRIMARY KEY,
-  hostname TEXT NOT NULL DEFAULT '',
-  os TEXT NOT NULL DEFAULT '',
-  os_version TEXT NOT NULL DEFAULT '',
-  arch TEXT NOT NULL DEFAULT '',
-  version TEXT NOT NULL DEFAULT '',
-  first_seen INTEGER NOT NULL,
-  last_seen INTEGER NOT NULL,
-  response TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'online'
-);
-CREATE TABLE IF NOT EXISTS incidents (
-  incident_id TEXT PRIMARY KEY,
-  agent_id TEXT NOT NULL,
-  hostname TEXT NOT NULL DEFAULT '',
-  first_ts INTEGER NOT NULL,
-  last_ts INTEGER NOT NULL,
-  severity TEXT NOT NULL,
-  sev_rank INTEGER NOT NULL,
-  summary TEXT NOT NULL DEFAULT '',
-  response TEXT NOT NULL DEFAULT '',
-  dry_run INTEGER NOT NULL DEFAULT 0,
-  test INTEGER NOT NULL DEFAULT 0,
-  phases TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS incidents_ts ON incidents(first_ts);
-CREATE INDEX IF NOT EXISTS incidents_agent ON incidents(agent_id);
-CREATE TABLE IF NOT EXISTS events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  incident_id TEXT NOT NULL,
-  seq INTEGER NOT NULL,
-  phase TEXT NOT NULL,
-  ts INTEGER NOT NULL,
-  received_ts INTEGER NOT NULL,
-  body TEXT NOT NULL,
-  UNIQUE(incident_id, seq)
-);
-CREATE TABLE IF NOT EXISTS deliveries (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  notifier TEXT NOT NULL,
-  incident_id TEXT NOT NULL,
-  phase TEXT NOT NULL,
-  status TEXT NOT NULL,
-  attempts INTEGER NOT NULL,
-  last_error TEXT NOT NULL DEFAULT '',
-  ts INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS deliveries_incident ON deliveries(incident_id);
-CREATE TABLE IF NOT EXISTS counters (
-  key TEXT PRIMARY KEY,
-  value INTEGER NOT NULL
-);
-";
+/// Counter rows per key; writers spread over them to avoid one hot row.
+const COUNTER_SHARDS: u64 = 16;
 
 pub fn sev_rank(s: Severity) -> i64 {
     s as i64
 }
 
-fn err(e: rusqlite::Error) -> String {
-    format!("database: {}", e)
+pub fn severity_from_rank(r: i64) -> Severity {
+    match r {
+        4 => Severity::Critical,
+        3 => Severity::High,
+        2 => Severity::Medium,
+        1 => Severity::Low,
+        _ => Severity::Info,
+    }
 }
-
-#[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
 
 /// Row of the `agents` table needed to build an offline alert.
 #[derive(Debug, Clone)]
@@ -84,446 +35,628 @@ pub struct OfflineAgent {
 
 pub struct MetricsSnapshot {
     pub counters: Vec<(Vec<String>, i64)>,
-    /// (agent id, status, last_seen)
+    /// (status, count)
+    pub agents_by_status: Vec<(String, i64)>,
+    /// (agent id, status, last_seen); empty when there are too many agents.
     pub agents: Vec<(String, String, i64)>,
+    pub outbox_pending: i64,
+    pub directory_pending: i64,
 }
 
-impl Db {
-    pub fn open(path: &str) -> Result<Db, String> {
-        let conn = if path == ":memory:" {
-            Connection::open_in_memory().map_err(err)?
-        } else {
-            if let Some(dir) = std::path::Path::new(path).parent() {
-                if !dir.as_os_str().is_empty() {
-                    std::fs::create_dir_all(dir)
-                        .map_err(|e| format!("create {}: {}", dir.display(), e))?;
-                }
-            }
-            Connection::open(path).map_err(|e| format!("open {}: {}", path, e))?
-        };
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(err)?;
-        // journal_mode returns a row, so it cannot go through execute_batch.
-        let _mode: String = conn
-            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
-            .map_err(err)?;
-        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
-            .map_err(err)?;
-        conn.execute_batch(SCHEMA).map_err(err)?;
-        Ok(Db(Arc::new(Mutex::new(conn))))
-    }
+pub fn bump(tx: &mut dyn Tx, parts: &[&str]) -> Result<(), String> {
+    bump_by(tx, parts, 1)
+}
 
-    fn lock(&self) -> MutexGuard<'_, Connection> {
-        // A poisoned lock only means another thread panicked mid-query;
-        // SQLite itself is still consistent, so keep serving.
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
-    }
+pub fn bump_by(tx: &mut dyn Tx, parts: &[&str], by: i64) -> Result<(), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let key = parts.join(&SEP.to_string());
+    let shard = NEXT.fetch_add(1, Ordering::Relaxed) % COUNTER_SHARDS;
+    tx.exec(
+        "INSERT INTO counters(key, shard, value) VALUES($1, $2, $3)
+         ON CONFLICT(key, shard) DO UPDATE SET value = counters.value + excluded.value",
+        p![key, shard, by],
+    )?;
+    Ok(())
+}
 
-    fn bump_tx(tx: &Connection, parts: &[&str]) -> Result<(), String> {
-        let key = parts.join(&SEP.to_string());
-        tx.execute(
-            "INSERT INTO counters(key, value) VALUES(?1, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1",
-            params![key],
-        )
-        .map_err(err)?;
-        Ok(())
-    }
+pub fn upsert_agent(
+    tx: &mut dyn Tx,
+    a: &AgentInfo,
+    now: u64,
+    status: &str,
+    response: Option<&str>,
+) -> Result<(), String> {
+    tx.exec(
+        "INSERT INTO agents(id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status)
+         VALUES($1, $2, $3, $4, $5, $6, $7, $7, COALESCE($8, ''), $9)
+         ON CONFLICT(id) DO UPDATE SET hostname = excluded.hostname, os = excluded.os,
+           os_version = excluded.os_version, arch = excluded.arch, version = excluded.version,
+           last_seen = excluded.last_seen, response = COALESCE($8, agents.response), status = excluded.status",
+        p![&a.id, &a.hostname, &a.os, &a.os_version, &a.arch, &a.version, now, response, status],
+    )?;
+    Ok(())
+}
 
-    fn upsert_agent(
-        tx: &Connection,
-        a: &AgentInfo,
-        now: u64,
-        status: &str,
-        response: Option<&str>,
-    ) -> Result<(), String> {
-        tx.execute(
-            "INSERT INTO agents(id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, COALESCE(?8, ''), ?9)
-             ON CONFLICT(id) DO UPDATE SET hostname=excluded.hostname, os=excluded.os, os_version=excluded.os_version,
-               arch=excluded.arch, version=excluded.version, last_seen=excluded.last_seen,
-               response=COALESCE(?8, response), status=excluded.status",
-            params![a.id, a.hostname, a.os, a.os_version, a.arch, a.version, now as i64, response, status],
-        )
-        .map_err(err)?;
-        Ok(())
-    }
-
-    /// Store one envelope. Returns `false` when this (incident, seq) was
-    /// already received (a retry), in which case nothing changes.
-    /// `from_agent` is false for incidents the server synthesises itself.
-    pub fn ingest_event(
-        &self,
-        env: &Envelope,
-        raw: &str,
-        now: u64,
-        from_agent: bool,
-    ) -> Result<bool, String> {
-        let mut conn = self.lock();
-        let tx = conn.transaction().map_err(err)?;
-        let inserted = tx
-            .execute(
-                "INSERT OR IGNORE INTO events(incident_id, seq, phase, ts, received_ts, body) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                params![env.incident_id, env.seq as i64, env.phase.as_str(), env.ts as i64, now as i64, raw],
-            )
-            .map_err(err)?;
-        if inserted == 0 {
-            return Ok(false);
-        }
-        let contained = env.action.as_ref().is_some_and(|a| {
-            env.phase == Phase::Action
-                && a.response != ResponseKind::Alert
-                && !a.dry_run
-                && !env.test
-        });
-        if from_agent {
-            Db::upsert_agent(
-                &tx,
-                &env.agent,
-                now,
-                if contained { "contained" } else { "online" },
-                None,
-            )?;
-        }
-
-        let existing: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT sev_rank, phases FROM incidents WHERE incident_id = ?1",
-                params![env.incident_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(err)?;
-        let rank = sev_rank(env.severity);
-        match existing {
-            None => {
-                tx.execute(
-                    "INSERT INTO incidents(incident_id, agent_id, hostname, first_ts, last_ts, severity, sev_rank, summary, test, phases)
-                     VALUES(?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        env.incident_id,
-                        env.agent.id,
-                        env.agent.hostname,
-                        now as i64,
-                        env.severity.as_str(),
-                        rank,
-                        env.summary,
-                        env.test,
-                        env.phase.as_str()
-                    ],
-                )
-                .map_err(err)?;
-                if !env.test {
-                    Db::bump_tx(&tx, &["incidents", env.severity.as_str()])?;
-                }
-            }
-            Some((old_rank, phases)) => {
-                let phases = format!("{},{}", phases, env.phase.as_str());
-                tx.execute(
-                    "UPDATE incidents SET last_ts = ?2, phases = ?3 WHERE incident_id = ?1",
-                    params![env.incident_id, now as i64, phases],
-                )
-                .map_err(err)?;
-                if rank > old_rank {
-                    tx.execute(
-                        "UPDATE incidents SET severity = ?2, sev_rank = ?3 WHERE incident_id = ?1",
-                        params![env.incident_id, env.severity.as_str(), rank],
-                    )
-                    .map_err(err)?;
-                }
-                if env.phase == Phase::Detected && !env.summary.is_empty() {
-                    tx.execute(
-                        "UPDATE incidents SET summary = ?2 WHERE incident_id = ?1",
-                        params![env.incident_id, env.summary],
-                    )
-                    .map_err(err)?;
-                }
-            }
-        }
-        if let (Phase::Action, Some(a)) = (env.phase, &env.action) {
-            tx.execute(
-                "UPDATE incidents SET response = ?2, dry_run = ?3 WHERE incident_id = ?1",
-                params![env.incident_id, a.response.as_str(), a.dry_run],
-            )
-            .map_err(err)?;
-        }
-        Db::bump_tx(&tx, &["events"])?;
-        if env.phase == Phase::Detected && !env.test {
-            for f in &env.findings {
-                Db::bump_tx(&tx, &["findings", &f.rule, f.severity.as_str()])?;
-            }
-        }
-        tx.commit().map_err(err)?;
-        Ok(true)
-    }
-
-    pub fn heartbeat(&self, hb: &Heartbeat, now: u64) -> Result<(), String> {
+/// Store a batch of heartbeats (coalesced by the server, newest per agent).
+pub fn heartbeats(tx: &mut dyn Tx, batch: &[(Heartbeat, u64)]) -> Result<(), String> {
+    for (hb, now) in batch {
         let status = if hb.stopping { "stopped" } else { "online" };
-        Db::upsert_agent(
-            &self.lock(),
-            &hb.agent,
-            now,
-            status,
-            Some(hb.response.as_str()),
-        )
+        upsert_agent(tx, &hb.agent, *now, status, Some(hb.response.as_str()))?;
     }
-
-    /// Flip every online agent that has been silent since `cutoff` to
-    /// offline and return them (each agent is returned once per transition).
-    pub fn mark_offline(&self, cutoff: u64) -> Result<Vec<OfflineAgent>, String> {
-        let mut conn = self.lock();
-        let tx = conn.transaction().map_err(err)?;
-        let mut out = Vec::new();
-        {
-            let mut st = tx
-                .prepare("SELECT id, hostname, os, os_version, arch, version, last_seen FROM agents WHERE status = 'online' AND last_seen < ?1")
-                .map_err(err)?;
-            let rows = st
-                .query_map(params![cutoff as i64], |r| {
-                    Ok(OfflineAgent {
-                        info: AgentInfo {
-                            id: r.get(0)?,
-                            hostname: r.get(1)?,
-                            os: r.get(2)?,
-                            os_version: r.get(3)?,
-                            arch: r.get(4)?,
-                            version: r.get(5)?,
-                        },
-                        last_seen: r.get::<_, i64>(6)?.max(0) as u64,
-                    })
-                })
-                .map_err(err)?;
-            for r in rows {
-                out.push(r.map_err(err)?);
-            }
-        }
-        tx.execute(
-            "UPDATE agents SET status = 'offline' WHERE status = 'online' AND last_seen < ?1",
-            params![cutoff as i64],
-        )
-        .map_err(err)?;
-        tx.commit().map_err(err)?;
-        Ok(out)
-    }
-
-    pub fn record_delivery(
-        &self,
-        notifier: &str,
-        incident: &str,
-        phase: &str,
-        ok: bool,
-        attempts: u32,
-        last_error: &str,
-    ) -> Result<(), String> {
-        let conn = self.lock();
-        let status = if ok { "ok" } else { "failed" };
-        conn.execute(
-            "INSERT INTO deliveries(notifier, incident_id, phase, status, attempts, last_error, ts) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![notifier, incident, phase, status, attempts, last_error, tripvex_common::now() as i64],
-        )
-        .map_err(err)?;
-        Db::bump_tx(&conn, &["notifications", notifier, status])
-    }
-
-    pub fn list_incidents(
-        &self,
-        limit: u32,
-        agent: Option<&str>,
-        min: Option<Severity>,
-    ) -> Result<Vec<Value>, String> {
-        let conn = self.lock();
-        let mut st = conn
-            .prepare(
-                "SELECT incident_id, agent_id, hostname, first_ts, last_ts, severity, summary, response, dry_run, test, phases
-                 FROM incidents WHERE (?1 IS NULL OR agent_id = ?1) AND sev_rank >= ?2 ORDER BY first_ts DESC, rowid DESC LIMIT ?3",
-            )
-            .map_err(err)?;
-        let rows = st
-            .query_map(params![agent, min.map_or(0, sev_rank), limit], incident_row)
-            .map_err(err)?;
-        rows.map(|r| r.map_err(err)).collect()
-    }
-
-    pub fn get_incident(&self, id: &str) -> Result<Option<Value>, String> {
-        let conn = self.lock();
-        let inc = conn
-            .query_row(
-                "SELECT incident_id, agent_id, hostname, first_ts, last_ts, severity, summary, response, dry_run, test, phases
-                 FROM incidents WHERE incident_id = ?1",
-                params![id],
-                incident_row,
-            )
-            .optional()
-            .map_err(err)?;
-        let Some(inc) = inc else { return Ok(None) };
-        let mut st = conn
-            .prepare("SELECT seq, phase, ts, received_ts, body FROM events WHERE incident_id = ?1 ORDER BY seq")
-            .map_err(err)?;
-        let events: Vec<Value> = st
-            .query_map(params![id], |r| {
-                let body: String = r.get(4)?;
-                Ok(json!({
-                    "seq": r.get::<_, i64>(0)?,
-                    "phase": r.get::<_, String>(1)?,
-                    "ts": r.get::<_, i64>(2)?,
-                    "received_ts": r.get::<_, i64>(3)?,
-                    "envelope": serde_json::from_str::<Value>(&body).unwrap_or(Value::Null),
-                }))
-            })
-            .map_err(err)?
-            .collect::<Result<_, _>>()
-            .map_err(err)?;
-        let mut st = conn
-            .prepare("SELECT notifier, phase, status, attempts, last_error, ts FROM deliveries WHERE incident_id = ?1 ORDER BY id")
-            .map_err(err)?;
-        let deliveries: Vec<Value> = st
-            .query_map(params![id], |r| {
-                Ok(json!({
-                    "notifier": r.get::<_, String>(0)?,
-                    "phase": r.get::<_, String>(1)?,
-                    "status": r.get::<_, String>(2)?,
-                    "attempts": r.get::<_, i64>(3)?,
-                    "last_error": r.get::<_, String>(4)?,
-                    "ts": r.get::<_, i64>(5)?,
-                }))
-            })
-            .map_err(err)?
-            .collect::<Result<_, _>>()
-            .map_err(err)?;
-        Ok(Some(
-            json!({ "incident": inc, "events": events, "deliveries": deliveries }),
-        ))
-    }
-
-    pub fn list_agents(&self) -> Result<Vec<Value>, String> {
-        let conn = self.lock();
-        let mut st = conn
-            .prepare("SELECT id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status FROM agents ORDER BY hostname, id")
-            .map_err(err)?;
-        let rows = st
-            .query_map([], |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "hostname": r.get::<_, String>(1)?,
-                    "os": r.get::<_, String>(2)?,
-                    "os_version": r.get::<_, String>(3)?,
-                    "arch": r.get::<_, String>(4)?,
-                    "version": r.get::<_, String>(5)?,
-                    "first_seen": r.get::<_, i64>(6)?,
-                    "last_seen": r.get::<_, i64>(7)?,
-                    "response": r.get::<_, String>(8)?,
-                    "status": r.get::<_, String>(9)?,
-                }))
-            })
-            .map_err(err)?;
-        rows.map(|r| r.map_err(err)).collect()
-    }
-
-    pub fn metrics(&self) -> Result<MetricsSnapshot, String> {
-        let conn = self.lock();
-        let mut st = conn
-            .prepare("SELECT key, value FROM counters ORDER BY key")
-            .map_err(err)?;
-        let counters = st
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(err)?
-            .map(|r| {
-                r.map(|(k, v)| (k.split(SEP).map(String::from).collect(), v))
-                    .map_err(err)
-            })
-            .collect::<Result<_, _>>()?;
-        let mut st = conn
-            .prepare("SELECT id, status, last_seen FROM agents ORDER BY id")
-            .map_err(err)?;
-        let agents = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .map_err(err)?
-            .collect::<Result<_, _>>()
-            .map_err(err)?;
-        Ok(MetricsSnapshot { counters, agents })
-    }
-
-    /// Delete incidents (and their events/deliveries) older than `cutoff`.
-    pub fn prune(&self, cutoff: u64) -> Result<usize, String> {
-        let mut conn = self.lock();
-        let tx = conn.transaction().map_err(err)?;
-        let c = cutoff as i64;
-        tx.execute("DELETE FROM events WHERE incident_id IN (SELECT incident_id FROM incidents WHERE last_ts < ?1)", params![c])
-            .map_err(err)?;
-        tx.execute("DELETE FROM deliveries WHERE incident_id IN (SELECT incident_id FROM incidents WHERE last_ts < ?1)", params![c])
-            .map_err(err)?;
-        let n = tx
-            .execute("DELETE FROM incidents WHERE last_ts < ?1", params![c])
-            .map_err(err)?;
-        tx.commit().map_err(err)?;
-        Ok(n)
-    }
+    Ok(())
 }
 
-fn incident_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    Ok(json!({
-        "incident_id": r.get::<_, String>(0)?,
-        "agent_id": r.get::<_, String>(1)?,
-        "hostname": r.get::<_, String>(2)?,
-        "first_ts": r.get::<_, i64>(3)?,
-        "last_ts": r.get::<_, i64>(4)?,
-        "severity": r.get::<_, String>(5)?,
-        "summary": r.get::<_, String>(6)?,
-        "response": r.get::<_, String>(7)?,
-        "dry_run": r.get::<_, bool>(8)?,
-        "test": r.get::<_, bool>(9)?,
-        "phases": r.get::<_, String>(10)?.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
-    }))
+/// Flip every online agent that has been silent since `cutoff` to offline
+/// and return them. The update is atomic, so when several servers run this
+/// at once each agent is still returned exactly once.
+pub fn mark_offline(tx: &mut dyn Tx, cutoff: u64) -> Result<Vec<OfflineAgent>, String> {
+    let rows = tx.query(
+        "UPDATE agents SET status = 'offline' WHERE status = 'online' AND last_seen < $1
+         RETURNING id, hostname, os, os_version, arch, version, last_seen",
+        p![cutoff],
+    )?;
+    Ok(rows
+        .iter()
+        .map(|r| OfflineAgent {
+            info: AgentInfo {
+                id: r.text(0),
+                hostname: r.text(1),
+                os: r.text(2),
+                os_version: r.text(3),
+                arch: r.text(4),
+                version: r.text(5),
+            },
+            last_seen: r.uint(6),
+        })
+        .collect())
+}
+
+/// Outcome of storing one envelope.
+#[derive(Debug, Clone, Default)]
+pub struct Stored {
+    /// False when this (incident, seq) was already received (a retry).
+    pub fresh: bool,
+    /// True when this envelope created the incident.
+    pub new_incident: bool,
+    /// The incident's group ('' until grouped).
+    pub group_id: String,
+    /// Whether this incident is notified on its own (see correlate).
+    pub notify_self: bool,
+}
+
+/// Store one envelope and update its incident. `from_agent` is false for
+/// incidents the server raises itself (dead-man switch, decoy use).
+pub fn store_event(
+    tx: &mut dyn Tx,
+    env: &Envelope,
+    raw: &str,
+    now: u64,
+    from_agent: bool,
+) -> Result<Stored, String> {
+    let inserted = tx
+        .query(
+            "INSERT INTO events(incident_id, seq, phase, ts, received_ts, body) VALUES($1, $2, $3, $4, $5, $6)
+             ON CONFLICT(incident_id, seq) DO NOTHING RETURNING id",
+            p![&env.incident_id, env.seq as i64, env.phase.as_str(), env.ts, now, raw],
+        )?
+        .len();
+    if inserted == 0 {
+        return Ok(Stored::default());
+    }
+    let contained = env.action.as_ref().is_some_and(|a| {
+        env.phase == Phase::Action && a.response != ResponseKind::Alert && !a.dry_run && !env.test
+    });
+    if from_agent {
+        upsert_agent(
+            tx,
+            &env.agent,
+            now,
+            if contained { "contained" } else { "online" },
+            None,
+        )?;
+    }
+
+    let existing = tx.one(
+        "SELECT sev_rank, phases, group_id, notify_self FROM incidents WHERE incident_id = $1",
+        p![&env.incident_id],
+    )?;
+    let rank = sev_rank(env.severity);
+    let mut out = Stored {
+        fresh: true,
+        notify_self: true,
+        ..Stored::default()
+    };
+    match existing {
+        None => {
+            tx.exec(
+                "INSERT INTO incidents(incident_id, agent_id, hostname, first_ts, last_ts, severity, sev_rank, summary, test, phases, source)
+                 VALUES($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10)",
+                p![
+                    &env.incident_id,
+                    &env.agent.id,
+                    &env.agent.hostname,
+                    now,
+                    env.severity.as_str(),
+                    rank,
+                    &env.summary,
+                    env.test,
+                    env.phase.as_str(),
+                    if from_agent { "agent" } else { "server" }
+                ],
+            )?;
+            out.new_incident = true;
+            if !env.test {
+                bump(tx, &["incidents", env.severity.as_str()])?;
+            }
+        }
+        Some(row) => {
+            out.group_id = row.text(2);
+            out.notify_self = row.boolean(3);
+            let phases = format!("{},{}", row.text(1), env.phase.as_str());
+            tx.exec(
+                "UPDATE incidents SET last_ts = $2, phases = $3 WHERE incident_id = $1",
+                p![&env.incident_id, now, phases],
+            )?;
+            if rank > row.int(0) {
+                tx.exec(
+                    "UPDATE incidents SET severity = $2, sev_rank = $3 WHERE incident_id = $1",
+                    p![&env.incident_id, env.severity.as_str(), rank],
+                )?;
+            }
+            if env.phase == Phase::Detected && !env.summary.is_empty() {
+                tx.exec(
+                    "UPDATE incidents SET summary = $2 WHERE incident_id = $1",
+                    p![&env.incident_id, &env.summary],
+                )?;
+            }
+        }
+    }
+    if let (Phase::Action, Some(a)) = (env.phase, &env.action) {
+        tx.exec(
+            "UPDATE incidents SET response = $2, dry_run = $3 WHERE incident_id = $1",
+            p![&env.incident_id, a.response.as_str(), a.dry_run],
+        )?;
+    }
+    bump(tx, &["events"])?;
+    // Each incident's rules: every call repeats the findings, so the first
+    // call to arrive (whichever phase) records them.
+    for f in &env.findings {
+        tx.exec(
+            "INSERT INTO incident_rules(incident_id, rule, severity, ts) VALUES($1, $2, $3, $4)
+             ON CONFLICT(incident_id, rule) DO NOTHING",
+            p![&env.incident_id, &f.rule, f.severity.as_str(), now],
+        )?;
+    }
+    if env.phase == Phase::Detected && !env.test {
+        for f in &env.findings {
+            bump(tx, &["findings", &f.rule, f.severity.as_str()])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn set_notify_self(tx: &mut dyn Tx, incident_id: &str, on: bool) -> Result<(), String> {
+    tx.exec(
+        "UPDATE incidents SET notify_self = $2 WHERE incident_id = $1",
+        p![incident_id, on],
+    )?;
+    Ok(())
+}
+
+pub fn set_group(tx: &mut dyn Tx, incident_id: &str, group_id: &str) -> Result<(), String> {
+    tx.exec(
+        "UPDATE incidents SET group_id = $2 WHERE incident_id = $1",
+        p![incident_id, group_id],
+    )?;
+    Ok(())
+}
+
+pub fn record_delivery(
+    tx: &mut dyn Tx,
+    notifier: &str,
+    incident: &str,
+    phase: &str,
+    ok: bool,
+    attempts: u32,
+    last_error: &str,
+) -> Result<(), String> {
+    let status = if ok { "ok" } else { "failed" };
+    tx.exec(
+        "INSERT INTO deliveries(notifier, incident_id, phase, status, attempts, last_error, ts) VALUES($1, $2, $3, $4, $5, $6, $7)",
+        p![notifier, incident, phase, status, attempts, last_error, tripvex_common::now()],
+    )?;
+    bump(tx, &["notifications", notifier, status])
+}
+
+pub const INCIDENT_COLS: &str = "incident_id, agent_id, hostname, first_ts, last_ts, severity, summary, response, dry_run, test, phases, group_id, source, verdict, verdict_note, verdict_by, verdict_ts";
+
+pub fn incident_json(r: &Row) -> Value {
+    json!({
+        "incident_id": r.text(0),
+        "agent_id": r.text(1),
+        "hostname": r.text(2),
+        "first_ts": r.int(3),
+        "last_ts": r.int(4),
+        "severity": r.text(5),
+        "summary": r.text(6),
+        "response": r.text(7),
+        "dry_run": r.boolean(8),
+        "test": r.boolean(9),
+        "phases": r.text(10).split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
+        "group_id": r.text(11),
+        "source": r.text(12),
+        "verdict": r.text(13),
+        "verdict_note": r.text(14),
+        "verdict_by": r.text(15),
+        "verdict_ts": r.int(16),
+    })
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct IncidentFilter {
+    pub limit: u32,
+    pub agent: Option<String>,
+    pub min: Option<Severity>,
+    pub group: Option<String>,
+    /// `Some("")` selects incidents nobody has reviewed yet.
+    pub verdict: Option<String>,
+    /// Keyset cursor: only incidents older than (first_ts, incident_id).
+    pub before: Option<(u64, String)>,
+}
+
+/// Newest first. Returns the page and the cursor for the next one.
+pub fn list_incidents(
+    tx: &mut dyn Tx,
+    f: &IncidentFilter,
+) -> Result<(Vec<Value>, Option<String>), String> {
+    let (bts, bid) = match &f.before {
+        Some((ts, id)) => (Val::from(*ts), Val::from(id.as_str())),
+        None => (Val::Int(i64::MAX), Val::Text(String::new())),
+    };
+    let sql = format!(
+        "SELECT {} FROM incidents
+         WHERE ($1 IS NULL OR agent_id = $1) AND sev_rank >= $2 AND ($3 IS NULL OR group_id = $3)
+           AND ($4 IS NULL OR verdict = $4)
+           AND (first_ts < $5 OR (first_ts = $5 AND $6 <> '' AND incident_id < $6))
+         ORDER BY first_ts DESC, incident_id DESC LIMIT $7",
+        INCIDENT_COLS
+    );
+    let limit = f.limit.clamp(1, 1000);
+    let rows = tx.query(
+        &sql,
+        &[
+            Val::from(f.agent.clone()),
+            Val::from(f.min.map_or(0, sev_rank)),
+            Val::from(f.group.clone()),
+            Val::from(f.verdict.clone()),
+            bts,
+            bid,
+            Val::from(limit),
+        ],
+    )?;
+    let next = if rows.len() as u32 == limit {
+        rows.last().map(|r| format!("{}:{}", r.int(3), r.text(0)))
+    } else {
+        None
+    };
+    Ok((rows.iter().map(incident_json).collect(), next))
+}
+
+pub fn parse_cursor(c: &str) -> Option<(u64, String)> {
+    let (ts, id) = c.split_once(':')?;
+    Some((ts.parse().ok()?, id.to_string()))
+}
+
+pub fn get_incident(tx: &mut dyn Tx, id: &str) -> Result<Option<Value>, String> {
+    let Some(inc) = tx.one(
+        &format!(
+            "SELECT {} FROM incidents WHERE incident_id = $1",
+            INCIDENT_COLS
+        ),
+        p![id],
+    )?
+    else {
+        return Ok(None);
+    };
+    let inc = incident_json(&inc);
+    let events: Vec<Value> = tx
+        .query(
+            "SELECT seq, phase, ts, received_ts, body FROM events WHERE incident_id = $1 ORDER BY seq",
+            p![id],
+        )?
+        .iter()
+        .map(|r| {
+            json!({
+                "seq": r.int(0),
+                "phase": r.text(1),
+                "ts": r.int(2),
+                "received_ts": r.int(3),
+                "envelope": serde_json::from_str::<Value>(&r.text(4)).unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    let deliveries: Vec<Value> = tx
+        .query(
+            "SELECT notifier, phase, status, attempts, last_error, ts FROM deliveries WHERE incident_id = $1 ORDER BY id",
+            p![id],
+        )?
+        .iter()
+        .map(|r| {
+            json!({
+                "notifier": r.text(0),
+                "phase": r.text(1),
+                "status": r.text(2),
+                "attempts": r.int(3),
+                "last_error": r.text(4),
+                "ts": r.int(5),
+            })
+        })
+        .collect();
+    let directory = crate::directory::actions_for(tx, id)?;
+    let ai = crate::ai::reviews_for(tx, id)?;
+    let fleet = crate::commands::summary_for(tx, id)?;
+    let group = match inc["group_id"].as_str().filter(|g| !g.is_empty()) {
+        Some(g) => crate::correlate::get_group(tx, g)?,
+        None => None,
+    };
+    Ok(Some(json!({
+        "incident": inc,
+        "events": events,
+        "deliveries": deliveries,
+        "directory_actions": directory,
+        "ai_reviews": ai,
+        "fleet_commands": fleet,
+        "group": group,
+    })))
+}
+
+/// Record a responder's verdict. Returns false when the incident is unknown.
+pub fn set_verdict(
+    tx: &mut dyn Tx,
+    id: &str,
+    verdict: &str,
+    note: &str,
+    by: &str,
+    now: u64,
+) -> Result<bool, String> {
+    let n = tx.exec(
+        "UPDATE incidents SET verdict = $2, verdict_note = $3, verdict_by = $4, verdict_ts = $5 WHERE incident_id = $1",
+        p![id, verdict, note, by, now],
+    )?;
+    Ok(n > 0)
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct AgentFilter {
+    pub limit: u32,
+    pub status: Option<String>,
+    /// Keyset cursor: agents whose id sorts after this.
+    pub after: Option<String>,
+}
+
+pub fn list_agents(
+    tx: &mut dyn Tx,
+    f: &AgentFilter,
+) -> Result<(Vec<Value>, Option<String>), String> {
+    let limit = f.limit.clamp(1, 5000);
+    let rows = tx.query(
+        "SELECT id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status FROM agents
+         WHERE ($1 IS NULL OR status = $1) AND id > $2 ORDER BY id LIMIT $3",
+        p![f.status.clone(), f.after.clone().unwrap_or_default(), limit],
+    )?;
+    let next = if rows.len() as u32 == limit {
+        rows.last().map(|r| r.text(0))
+    } else {
+        None
+    };
+    let list = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.text(0),
+                "hostname": r.text(1),
+                "os": r.text(2),
+                "os_version": r.text(3),
+                "arch": r.text(4),
+                "version": r.text(5),
+                "first_seen": r.int(6),
+                "last_seen": r.int(7),
+                "response": r.text(8),
+                "status": r.text(9),
+            })
+        })
+        .collect();
+    Ok((list, next))
+}
+
+pub fn agent_counts(tx: &mut dyn Tx) -> Result<Vec<(String, i64)>, String> {
+    Ok(tx
+        .query(
+            "SELECT status, COUNT(*) FROM agents GROUP BY status ORDER BY status",
+            p![],
+        )?
+        .iter()
+        .map(|r| (r.text(0), r.int(1)))
+        .collect())
+}
+
+/// Snapshot for `/metrics`. Per-agent series are only included up to
+/// `per_agent_limit` agents, to keep the scrape small on large fleets.
+pub fn metrics(tx: &mut dyn Tx, per_agent_limit: u32) -> Result<MetricsSnapshot, String> {
+    let counters = tx
+        .query(
+            "SELECT key, CAST(SUM(value) AS BIGINT) FROM counters GROUP BY key ORDER BY key",
+            p![],
+        )?
+        .iter()
+        .map(|r| (r.text(0).split(SEP).map(String::from).collect(), r.int(1)))
+        .collect();
+    let agents_by_status = agent_counts(tx)?;
+    let total: i64 = agents_by_status.iter().map(|(_, n)| n).sum();
+    let agents = if per_agent_limit > 0 && total <= per_agent_limit as i64 {
+        tx.query("SELECT id, status, last_seen FROM agents ORDER BY id", p![])?
+            .iter()
+            .map(|r| (r.text(0), r.text(1), r.int(2)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let outbox_pending = tx
+        .one("SELECT COUNT(*) FROM outbox", p![])?
+        .map_or(0, |r| r.int(0));
+    let directory_pending = tx
+        .one(
+            "SELECT COUNT(*) FROM directory_actions WHERE status = 'pending'",
+            p![],
+        )?
+        .map_or(0, |r| r.int(0));
+    Ok(MetricsSnapshot {
+        counters,
+        agents_by_status,
+        agents,
+        outbox_pending,
+        directory_pending,
+    })
+}
+
+/// Delete incidents (and everything hanging off them) older than `cutoff`.
+pub fn prune(tx: &mut dyn Tx, cutoff: u64) -> Result<usize, String> {
+    let old = "SELECT incident_id FROM incidents WHERE last_ts < $1";
+    for table in [
+        "events",
+        "deliveries",
+        "incident_rules",
+        "directory_actions",
+        "outbox",
+        "ai_reviews",
+        "agent_commands",
+    ] {
+        tx.exec(
+            &format!("DELETE FROM {} WHERE incident_id IN ({})", table, old),
+            p![cutoff],
+        )?;
+    }
+    let n = tx.exec("DELETE FROM incidents WHERE last_ts < $1", p![cutoff])?;
+    tx.exec(
+        "DELETE FROM group_hosts WHERE group_id IN (SELECT group_id FROM incident_groups WHERE last_ts < $1)",
+        p![cutoff],
+    )?;
+    tx.exec("DELETE FROM incident_groups WHERE last_ts < $1", p![cutoff])?;
+    tx.exec("DELETE FROM group_keys WHERE last_ts < $1", p![cutoff])?;
+    Ok(n as usize)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::notify::tests::sample;
+    use crate::store::Store;
     use tripvex_common::Action;
+
+    fn ingest(s: &Store, env: &Envelope, now: u64) -> bool {
+        s.tx(|tx| store_event(tx, env, "{}", now, true))
+            .unwrap()
+            .fresh
+    }
 
     #[test]
     fn ingest_is_idempotent_and_tracks_state() {
-        let db = Db::open(":memory:").unwrap();
+        let s = Store::memory();
         let env = sample(Phase::Detected);
-        assert!(db.ingest_event(&env, "{}", 100, true).unwrap());
-        assert!(!db.ingest_event(&env, "{}", 101, true).unwrap());
+        assert!(ingest(&s, &env, 100));
+        assert!(!ingest(&s, &env, 101));
         let mut act = sample(Phase::Action);
         act.action = Some(Action {
             response: ResponseKind::Shutdown,
             mode: "poweroff".into(),
-            dry_run: false,
-            reason: "r".into(),
-            blocked: Vec::new(),
+            ..Action::default()
         });
-        assert!(db.ingest_event(&act, "{}", 102, true).unwrap());
+        assert!(ingest(&s, &act, 102));
 
-        let list = db.list_incidents(10, None, Some(Severity::High)).unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0]["response"], "shutdown");
-        assert_eq!(list[0]["phases"], json!(["detected", "action"]));
-        assert!(db
-            .list_incidents(10, Some("nobody"), None)
-            .unwrap()
-            .is_empty());
-        let agents = db.list_agents().unwrap();
-        assert_eq!(agents[0]["status"], "contained");
-        // A contained agent is expected to go quiet: no offline alert.
-        assert!(db.mark_offline(10_000).unwrap().is_empty());
+        s.tx(|tx| {
+            let f = IncidentFilter {
+                limit: 10,
+                min: Some(Severity::High),
+                ..Default::default()
+            };
+            let (list, next) = list_incidents(tx, &f)?;
+            assert_eq!(list.len(), 1);
+            assert!(next.is_none());
+            assert_eq!(list[0]["response"], "shutdown");
+            assert_eq!(list[0]["phases"], json!(["detected", "action"]));
+            assert_eq!(list[0]["verdict"], "");
+            let none = IncidentFilter {
+                limit: 10,
+                agent: Some("nobody".into()),
+                ..Default::default()
+            };
+            assert!(list_incidents(tx, &none)?.0.is_empty());
+            let (agents, _) = list_agents(
+                tx,
+                &AgentFilter {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(agents[0]["status"], "contained");
+            // A contained agent is expected to go quiet: no offline alert.
+            assert!(mark_offline(tx, 10_000)?.is_empty());
 
-        let detail = db.get_incident(&env.incident_id).unwrap().unwrap();
-        assert_eq!(detail["events"].as_array().unwrap().len(), 2);
-        assert!(db.get_incident("missing").unwrap().is_none());
+            let detail = get_incident(tx, &env.incident_id)?.unwrap();
+            assert_eq!(detail["events"].as_array().unwrap().len(), 2);
+            assert!(get_incident(tx, "missing")?.is_none());
 
-        let m = db.metrics().unwrap();
-        assert!(m.counters.contains(&(vec!["events".to_string()], 2)));
-        assert!(m
-            .counters
-            .contains(&(vec!["incidents".to_string(), "critical".to_string()], 1)));
+            let m = metrics(tx, 100)?;
+            assert!(m.counters.contains(&(vec!["events".to_string()], 2)));
+            assert!(m
+                .counters
+                .contains(&(vec!["incidents".to_string(), "critical".to_string()], 1)));
+            assert_eq!(m.agents.len(), 1);
+            assert!(metrics(tx, 0)?.agents.is_empty());
+            let rules = tx.query("SELECT rule FROM incident_rules", p![])?;
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].text(0), "proc.reverse_shell");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn pagination_is_stable() {
+        let s = Store::memory();
+        for i in 0..5 {
+            let mut e = sample(Phase::Detected);
+            e.incident_id = format!("inc-{}", i);
+            ingest(&s, &e, 100 + (i / 2) as u64);
+        }
+        s.tx(|tx| {
+            let mut seen = Vec::new();
+            let mut cursor = None;
+            loop {
+                let f = IncidentFilter {
+                    limit: 2,
+                    before: cursor.as_deref().and_then(parse_cursor),
+                    ..Default::default()
+                };
+                let (page, next) = list_incidents(tx, &f)?;
+                seen.extend(
+                    page.iter()
+                        .map(|v| v["incident_id"].as_str().unwrap().to_string()),
+                );
+                match next {
+                    Some(n) => cursor = Some(n),
+                    None => break,
+                }
+            }
+            assert_eq!(seen, ["inc-4", "inc-3", "inc-2", "inc-1", "inc-0"]);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
     fn deadman_fires_once_and_respects_clean_stop() {
-        let db = Db::open(":memory:").unwrap();
+        let s = Store::memory();
         let mut hb = Heartbeat {
             agent: sample(Phase::Detected).agent,
             ts: 100,
@@ -533,25 +666,47 @@ mod tests {
             alert_only_until: 0,
             stopping: false,
         };
-        db.heartbeat(&hb, 100).unwrap();
-        assert!(db.mark_offline(50).unwrap().is_empty());
-        assert_eq!(db.mark_offline(200).unwrap().len(), 1);
-        assert!(db.mark_offline(200).unwrap().is_empty());
-        db.heartbeat(&hb, 300).unwrap();
-        hb.stopping = true;
-        db.heartbeat(&hb, 301).unwrap();
-        assert!(db.mark_offline(1000).unwrap().is_empty());
-        assert_eq!(db.list_agents().unwrap()[0]["status"], "stopped");
-        assert_eq!(db.list_agents().unwrap()[0]["response"], "shutdown");
+        s.tx(|tx| {
+            heartbeats(tx, &[(hb.clone(), 100)])?;
+            assert!(mark_offline(tx, 50)?.is_empty());
+            assert_eq!(mark_offline(tx, 200)?.len(), 1);
+            assert!(mark_offline(tx, 200)?.is_empty());
+            heartbeats(tx, &[(hb.clone(), 300)])?;
+            hb.stopping = true;
+            heartbeats(tx, &[(hb.clone(), 301)])?;
+            assert!(mark_offline(tx, 1000)?.is_empty());
+            let (a, _) = list_agents(
+                tx,
+                &AgentFilter {
+                    limit: 5,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(a[0]["status"], "stopped");
+            assert_eq!(a[0]["response"], "shutdown");
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
     fn prune_removes_old_incidents() {
-        let db = Db::open(":memory:").unwrap();
-        db.ingest_event(&sample(Phase::Detected), "{}", 100, true)
-            .unwrap();
-        assert_eq!(db.prune(50).unwrap(), 0);
-        assert_eq!(db.prune(500).unwrap(), 1);
-        assert!(db.list_incidents(10, None, None).unwrap().is_empty());
+        let s = Store::memory();
+        ingest(&s, &sample(Phase::Detected), 100);
+        s.tx(|tx| {
+            assert_eq!(prune(tx, 50)?, 0);
+            assert_eq!(prune(tx, 500)?, 1);
+            assert!(list_incidents(
+                tx,
+                &IncidentFilter {
+                    limit: 10,
+                    ..Default::default()
+                }
+            )?
+            .0
+            .is_empty());
+            Ok(())
+        })
+        .unwrap();
     }
 }

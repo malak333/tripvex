@@ -75,6 +75,22 @@ pub struct ResponseCfg {
     pub cooldown_secs: u64,
     /// Extra IPs / CIDRs that stay reachable while isolated (e.g. a jump host).
     pub isolate_allow: Vec<String>,
+    /// Before isolating or shutting down, ask the server for its AI review
+    /// (a second opinion; the server's `[ai]` settings decide whether it can
+    /// hold the containment).
+    pub ai_review: bool,
+    /// How long to wait for that review.
+    pub review_timeout_secs: u64,
+    /// When the server cannot be asked: "proceed" (default) or "hold".
+    /// "hold" lets an attacker who blocks the server prevent containment,
+    /// so it is not recommended.
+    pub review_unreachable: String,
+    /// Carry out account lockouts the server sends for incidents on other
+    /// hosts (the same local account locked fleet-wide).
+    pub fleet_lockout: bool,
+    /// Local accounts never locked, whoever asks (root and uid 0 are
+    /// always protected).
+    pub never_lock: Vec<String>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -113,6 +129,9 @@ pub struct HoneyCfg {
     /// Directory to plant them in. Default: the superuser's home directory
     /// (`C:\Backup` on Windows).
     pub dir: Option<PathBuf>,
+    /// Also plant decoys that report their own use from anywhere (canary
+    /// hostnames, real permissionless AWS keys), when the server offers them.
+    pub canaries: bool,
 }
 
 impl Default for HoneyCfg {
@@ -120,6 +139,7 @@ impl Default for HoneyCfg {
         HoneyCfg {
             enabled: true,
             dir: None,
+            canaries: true,
         }
     }
 }
@@ -197,6 +217,11 @@ impl Default for ResponseCfg {
             shutdown_mode: "poweroff".to_string(),
             cooldown_secs: 900,
             isolate_allow: Vec::new(),
+            ai_review: true,
+            review_timeout_secs: 20,
+            review_unreachable: "proceed".to_string(),
+            fleet_lockout: true,
+            never_lock: Vec::new(),
         }
     }
 }
@@ -246,11 +271,27 @@ impl Config {
                 ))
             }
         }
+        cfg.response.review_timeout_secs = cfg.response.review_timeout_secs.clamp(1, 120);
+        if !matches!(cfg.response.review_unreachable.as_str(), "proceed" | "hold") {
+            return Err(format!(
+                "response.review_unreachable must be 'proceed' or 'hold', got '{}'",
+                cfg.response.review_unreachable
+            ));
+        }
         for a in &cfg.response.isolate_allow {
-            // These end up in firewall rules; accept only address characters.
-            let ok = !a.is_empty()
-                && a.chars()
-                    .all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/'));
+            // These end up in firewall rules: accept only real addresses or
+            // CIDRs (anything else would make isolation fail).
+            let (ip, bits) = match a.split_once('/') {
+                Some((ip, b)) => (ip, Some(b)),
+                None => (a.as_str(), None),
+            };
+            let ok = match ip.parse::<std::net::IpAddr>() {
+                Ok(addr) => bits.is_none_or(|b| {
+                    b.parse::<u8>()
+                        .is_ok_and(|n| n <= if addr.is_ipv4() { 32 } else { 128 })
+                }),
+                Err(_) => false,
+            };
             if !ok {
                 return Err(format!(
                     "response.isolate_allow: '{}' is not an IP address or CIDR",
@@ -388,5 +429,15 @@ mod tests {
         assert!(
             Config::parse("[response]\nisolate_allow = [\"10.0.0.0/24\", \"fd00::1\"]").is_ok()
         );
+        for bad in [
+            "deadbeef",
+            "10.0.0.0/33",
+            "fd00::/129",
+            "10.0.0.1/x",
+            "::1/",
+        ] {
+            let t = format!("[response]\nisolate_allow = [\"{}\"]", bad);
+            assert!(Config::parse(&t).is_err(), "{} must be refused", bad);
+        }
     }
 }

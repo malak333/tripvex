@@ -10,16 +10,45 @@
 ## Address and port to listen on.
 listen = "0.0.0.0:8443"
 
-## SQLite database file (created on first start, WAL mode).
+## ---------------------------------------------------------------------------
+## Storage
+##
+## SQLite (default) suits one server and up to a few thousand agents.
+## PostgreSQL suits large fleets and running several servers behind a load
+## balancer; all of them share the database and the work queues.
+## ---------------------------------------------------------------------------
+
+## SQLite database file (created on first start, WAL mode). Used when
+## database_url is not set.
 db_path = "/var/lib/tripvex-server/tripvex.db"
+
+## PostgreSQL instead (or "sqlite:///path/file.db"). TLS is used when the
+## server offers it; add sslmode=require to insist on it. Use "env:NAME" or
+## "file:/path" to keep the password out of this file.
+# database_url = "postgres://tripvex:CHANGE-ME@db.internal:5432/tripvex?sslmode=require"
+
+## PostgreSQL connections per server process.
+# db_pool_size = 16
+
+## Extra CA certificate (PEM) trusted for the PostgreSQL connection.
+# db_ca_file = "/etc/tripvex/tls/db-ca.pem"
+
+## ---------------------------------------------------------------------------
+## Secrets
+##
+## Every secret below may be given as "env:NAME" (an environment variable) or
+## "file:/path" (the file's contents), e.g. with systemd LoadCredential=.
+## ---------------------------------------------------------------------------
 
 ## Tokens agents may authenticate with (same value as `token` in the agent
 ## config). At least one, each at least 24 characters. List two while rotating.
 ## Generate with: tripvex-server gen-token
 agent_tokens = ["REPLACE-WITH-OUTPUT-OF-gen-token-0000000000"]
 
-## Token for the admin API and the dashboard. At least 24 characters and
-## different from every agent token.
+## Break-glass administrator token for the API and dashboard. Day-to-day
+## access should use named API keys with roles instead:
+##   tripvex-server api-key create --name alice --role responder
+## Every use of this token is audited. Set to "" to disable it.
 admin_token = "REPLACE-WITH-ANOTHER-gen-token-000000000000"
 
 ## Optional bearer token required to scrape /metrics. Unset = no auth.
@@ -27,8 +56,33 @@ admin_token = "REPLACE-WITH-ANOTHER-gen-token-000000000000"
 
 ## Built-in TLS (PEM files). Set both or neither. Without them the server
 ## speaks plain HTTP and must sit behind a TLS-terminating reverse proxy.
+## The certificate is re-read every hour, so renewals need no restart.
 # tls_cert = "/etc/tripvex/tls/fullchain.pem"
 # tls_key = "/etc/tripvex/tls/privkey.pem"
+
+## Reverse proxies / load balancers whose X-Forwarded-For header is trusted
+## for the client address (audit log, sign-in throttling, canary hits).
+# trusted_proxies = ["10.0.0.0/8", "127.0.0.1"]
+
+## ---------------------------------------------------------------------------
+## Audit log
+## ---------------------------------------------------------------------------
+
+## Key for the audit log's HMAC hash chain. Strongly recommended: without it
+## the chain uses plain SHA-256, which detects edits but can be recomputed by
+## someone with write access to the database. Keep it outside the database
+## (for example in a file only the service can read).
+# audit_key = "file:/etc/tripvex/audit.key"
+
+## Audit entries older than this are deleted. 0 keeps them forever.
+audit_retention_days = 400
+
+## Also record who viewed each incident's details (not only changes).
+# audit_reads = true
+
+## ---------------------------------------------------------------------------
+## Behaviour
+## ---------------------------------------------------------------------------
 
 ## Dead-man switch: an agent that sends no heartbeat for this many seconds,
 ## without having announced a shutdown / isolation or a clean stop, raises a
@@ -41,6 +95,105 @@ retention_days = 90
 
 ## External URL of this server, used for "Details" links in notifications.
 # public_url = "https://tripvex.example.com"
+
+## Serve the aggregate false-alarm rate (no host names) without
+## authentication at /api/v1/public/false-alarm-rate.
+# publish_false_alarm_rate = true
+
+## "text" or "json" (one JSON object per line, for log pipelines).
+# log_format = "json"
+
+## Limits.
+# request_timeout_secs = 30
+# max_concurrent_requests = 4096
+# delivery_concurrency = 32
+
+## Heartbeats are written in batches at most this often (milliseconds). 0
+## writes each one immediately.
+# heartbeat_flush_ms = 2000
+
+## Per-agent series in /metrics are left out above this many agents.
+# metrics_agent_series_limit = 1000
+
+## ---------------------------------------------------------------------------
+## Cross-host grouping
+##
+## Incidents on different hosts with the same rule and the same indicator
+## (source address, account, program, file) become one group. Responders are
+## paged for the first one; the rest are recorded and summarised when the
+## group reaches the host counts below.
+## ---------------------------------------------------------------------------
+[correlation]
+enabled = true
+## An incident joins a group whose latest incident is at most this old.
+window_secs = 1800
+notify_at_hosts = [2, 5, 10, 25, 50, 100, 250, 500, 1000]
+
+## ---------------------------------------------------------------------------
+## Decoys that report their own use from anywhere
+##
+## Agents always plant local decoys. With a canary domain they also plant
+## decoys pointing at <token>.<domain>: an attacker who steals one and uses
+## it makes their tools look that name up, which this server reports. See
+## docs/HONEYTOKENS.md for the DNS delegation and the AWS setup.
+## ---------------------------------------------------------------------------
+[canary]
+## A domain delegated (NS records) to this server, or with a wildcard record
+## pointing at it. Pick something that does not look like Tripvex.
+# domain = "cdn-assets.example.net"
+
+## Built-in authoritative DNS responder for that domain. Port 53 needs
+## CAP_NET_BIND_SERVICE (see the systemd unit).
+# dns_listen = "0.0.0.0:53"
+
+## IPv4 address returned for canary names, so the attacker's follow-up
+## HTTPS connection also reaches this server.
+# dns_answer_ip = "192.0.2.10"
+
+## Name server name for the zone's NS/SOA answers (default ns.<domain>).
+# dns_ns_name = "ns1.example.net"
+
+## Shared secret for CloudTrail events posted to /api/v1/canary/aws.
+# aws_ingest_token = "REPLACE-WITH-A-FOURTH-gen-token-0000000000"
+
+## Real access keys of an IAM user with no permissions, planted as decoys.
+## Any call made with one is in CloudTrail and is reported here.
+# [[canary.aws_key]]
+# access_key_id = "AKIAIOSFODNN7EXAMPLE"
+# secret_access_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+
+## ---------------------------------------------------------------------------
+## AI review (Claude)
+##
+## Sends each incident's findings and host snapshot to the Claude API for a
+## plain-language assessment, stored with the incident. Agents also ask for
+## it as a double-check just before they isolate or shut down a host.
+##   gate = "advise"  record the assessment, never stop containment (default)
+##   gate = "veto"    hold containment (alert only) when Claude judges the
+##                    activity benign with >= veto_confidence; never for the
+##                    rules in never_veto, never when the evidence looks like
+##                    it addresses the model
+##   gate = "off"     no double-check
+## When the API cannot be reached (outage, timeout, firewall, bad key),
+## on_unavailable decides: "proceed" (default) or "hold". After a failure
+## calls pause for breaker_secs, so a blocked API costs one timeout, not one
+## per incident. Use proxy or base_url where direct access is not allowed.
+## Data sent: rule names, evidence, host name and OS, sessions, processes and
+## listening ports of the incident. No credentials or decoy contents.
+## ---------------------------------------------------------------------------
+[ai]
+enabled = false
+# api_key = "env:ANTHROPIC_API_KEY"
+# model = "claude-sonnet-5-5"
+# base_url = "https://api.anthropic.com"
+# proxy = "http://proxy.internal:3128"
+# min_severity = "high"
+# gate = "advise"
+# veto_confidence = 0.9
+# never_veto = ["honeytoken.tripped", "honeytoken.used_elsewhere", "fim.canary"]
+# on_unavailable = "proceed"
+# gate_timeout_secs = 12
+# breaker_secs = 300
 
 ## ---------------------------------------------------------------------------
 ## Notifiers
@@ -132,3 +285,65 @@ retention_days = 90
 # secret = "shared-signing-secret"
 # min_severity = "low"
 # headers = { "X-Environment" = "production" }
+
+
+## ---------------------------------------------------------------------------
+## Identity providers
+##
+## When an agent contains a host and locks the account named in the finding,
+## the server can disable that account where it really lives, so the attacker
+## cannot sign in anywhere else. Only containment that really ran (not alert
+## only, dry run or tests) counts. Fields common to every type:
+##
+##   type          okta | entra | active_directory
+##   name          label in logs and the audit trail (default: type)
+##   min_severity  act only at or above this severity   (default: "critical")
+##   login_format  how a host account maps to a directory login: {user} is
+##                 the local name, e.g. "{user}@example.com" (default "{user}")
+##   protect       logins never disabled (break-glass and service accounts)
+##   max_per_hour  hard cap on disables per hour (default 5); extra ones are
+##                 recorded as skipped for a person to handle
+##   dry_run       record what would happen, call nothing (default false)
+##
+## Restore an incident's accounts with
+##   POST /api/v1/incidents/<id>/restore-accounts  (responder role).
+## Setup notes and the permissions each provider needs: docs/DIRECTORY.md
+## ---------------------------------------------------------------------------
+
+## Okta: suspends the user and revokes sessions and OAuth tokens.
+# [[directory]]
+# type = "okta"
+# url = "https://example.okta.com"
+# api_token = "env:TRIPVEX_OKTA_TOKEN"
+# login_format = "{user}@example.com"
+# protect = ["breakglass@example.com"]
+# max_per_hour = 5
+
+## Microsoft Entra ID: blocks sign-in and revokes sessions (Graph API).
+# [[directory]]
+# type = "entra"
+# tenant_id = "00000000-0000-0000-0000-000000000000"
+# client_id = "00000000-0000-0000-0000-000000000000"
+# client_secret = "file:/etc/tripvex/entra-secret"
+# login_format = "{user}@example.com"
+
+## Active Directory: disables the account over LDAPS.
+# [[directory]]
+# type = "active_directory"
+# url = "ldaps://dc01.example.com:636"
+# bind_dn = "CN=svc-tripvex,OU=Service Accounts,DC=example,DC=com"
+# bind_password = "file:/etc/tripvex/ad-password"
+# base_dn = "DC=example,DC=com"
+# login_format = "{user}"
+# ca_file = "/etc/tripvex/tls/ad-ca.pem"
+
+## Local accounts on every host: when an account is cut off on one host,
+## lock the same local account on all other hosts (for accounts that are in
+## no directory). Delivered to agents with their own key in their next
+## heartbeat; each host only locks accounts that exist there and never root
+## or its response.never_lock list.
+# [[directory]]
+# type = "fleet"
+# name = "all-hosts"
+# max_per_hour = 5
+# protect = ["deploy-ci"]

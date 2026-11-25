@@ -1,17 +1,39 @@
 [Unit]
-Description=Tripvex server (alert intake and notification fan-out)
+Description=Tripvex server (alert intake, grouping, notification and directory lockout)
+Documentation=https://github.com/malak333/excubitor
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
-ExecStart=/usr/local/bin/tripvex-server run --config ${CREDENTIALS_DIRECTORY}/server.toml
+# The server signals readiness only once its database answers, and keeps
+# pinging the watchdog while it does: systemd restarts it if it wedges.
+Type=notify
+NotifyAccess=main
+WatchdogSec=60
+ExecStartPre=/usr/bin/tripvex-server check-config --config /etc/tripvex/server.toml
+ExecStart=/usr/bin/tripvex-server run --config /etc/tripvex/server.toml
 Restart=always
 RestartSec=3
-# Dedicated unprivileged account; systemd creates /var/lib/tripvex-server.
-DynamicUser=yes
+TimeoutStopSec=30
+# Dedicated system account (created by the package). The config holds
+# tokens and credentials: owned root:tripvex, mode 0640, read-only here.
+# Works on every systemd from RHEL 8 (239) on.
+User=tripvex
+Group=tripvex
 StateDirectory=tripvex-server
-# The config holds tokens and notifier credentials: root-owned, mode 0600.
-LoadCredential=server.toml:/etc/tripvex/server.toml
+StateDirectoryMode=0700
+# On systemd 247+ secrets can also be passed as credentials and named
+# "file:/run/credentials/tripvex-server.service/<name>" in the config:
+# LoadCredential=audit.key:/etc/tripvex/audit.key
+LimitNOFILE=65536
+CapabilityBoundingSet=
+AmbientCapabilities=
+# The canary DNS responder on port 53 needs this one capability: uncomment
+# both lines (they must stay below the empty ones above) together with
+# canary.dns_listen.
+# CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
 # Sandboxing
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -20,14 +42,24 @@ PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+# AF_UNIX for the systemd notification socket.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
-CapabilityBoundingSet=
-AmbientCapabilities=
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

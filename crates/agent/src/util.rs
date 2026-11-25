@@ -262,3 +262,34 @@ mod tests {
         assert_eq!(clip("abcdef", 3), "abc...");
     }
 }
+
+/// `base` shifted by a random amount of up to `pct` percent either way.
+pub fn jitter(base: std::time::Duration, pct: u64) -> std::time::Duration {
+    let mut b = [0u8; 8];
+    if getrandom::getrandom(&mut b).is_err() {
+        return base;
+    }
+    let ms = base.as_millis() as u64;
+    let span = ms * pct / 100;
+    if span == 0 {
+        return base;
+    }
+    let r = u64::from_le_bytes(b) % (2 * span + 1);
+    std::time::Duration::from_millis(ms - span + r)
+}
+
+#[cfg(test)]
+mod jitter_tests {
+    #[test]
+    fn jitter_stays_in_range() {
+        let base = std::time::Duration::from_secs(60);
+        for _ in 0..100 {
+            let j = super::jitter(base, 10).as_millis();
+            assert!((54_000..=66_000).contains(&j), "{}", j);
+        }
+        assert_eq!(
+            super::jitter(std::time::Duration::from_millis(5), 10).as_millis(),
+            5
+        );
+    }
+}

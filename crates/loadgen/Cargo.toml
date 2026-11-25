@@ -1,0 +1,11 @@
+[package]
+name = "tripvex-loadgen"
+description = "Load generator for the Tripvex server (development tool, not shipped)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tripvex-common = { path = "../common" }
+serde_json = "1"

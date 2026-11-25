@@ -1,0 +1,596 @@
+//! Admin API. Every handler authenticates first (see `app::authorize`) and
+//! every change is written to the audit log in the same breath.
+
+use crate::app::{authorize, fail, internal, ApiResult, AppState, Caller};
+use crate::audit::{self, Entry};
+use crate::auth::{self, Perm, Role};
+use crate::{canary, correlate, db, directory, stats};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tripvex_common::Severity;
+
+fn body<T: for<'de> Deserialize<'de>>(b: &Bytes) -> Result<T, crate::app::ApiError> {
+    serde_json::from_slice(b).map_err(|e| {
+        fail(
+            StatusCode::BAD_REQUEST,
+            &format!("invalid request body: {}", e),
+        )
+    })
+}
+
+pub async fn whoami(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Read).await?;
+    Ok(Json(json!({
+        "actor": p.actor,
+        "role": p.role.as_str(),
+        "permissions": p.role.permissions(),
+        "key_id": p.key_id,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct IncidentQuery {
+    limit: Option<u32>,
+    agent: Option<String>,
+    min_severity: Option<String>,
+    group: Option<String>,
+    /// "unreviewed" or a verdict.
+    verdict: Option<String>,
+    before: Option<String>,
+}
+
+pub async fn list_incidents(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Query(q): Query<IncidentQuery>,
+) -> ApiResult {
+    authorize(&state, &headers, ip, Perm::Read).await?;
+    let min = match q.min_severity.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => Some(
+            s.parse::<Severity>()
+                .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid min_severity"))?,
+        ),
+        None => None,
+    };
+    let verdict = match q.verdict.as_deref().filter(|s| !s.is_empty()) {
+        Some("unreviewed") => Some(String::new()),
+        Some(v) if stats::VERDICTS.contains(&v) => Some(v.to_string()),
+        Some(_) => return Err(fail(StatusCode::BAD_REQUEST, "invalid verdict filter")),
+        None => None,
+    };
+    let before = match q.before.as_deref().filter(|s| !s.is_empty()) {
+        Some(c) => Some(
+            db::parse_cursor(c).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "invalid cursor"))?,
+        ),
+        None => None,
+    };
+    let f = db::IncidentFilter {
+        limit: q.limit.unwrap_or(100),
+        agent: q.agent.filter(|a| !a.is_empty()),
+        min,
+        group: q.group.filter(|g| !g.is_empty()),
+        verdict,
+        before,
+    };
+    let (rows, next) = state
+        .tx(move |tx| db::list_incidents(tx, &f))
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({ "incidents": rows, "next": next })).into_response())
+}
+
+pub async fn get_incident(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Read).await?;
+    let lookup = id.clone();
+    let found = state
+        .tx(move |tx| db::get_incident(tx, &lookup))
+        .await
+        .map_err(internal)?;
+    if state.cfg.server.audit_reads {
+        state.audit(Entry::by(&p, "incident.view", &id)).await;
+    }
+    match found {
+        Some(v) => Ok(Json(v).into_response()),
+        None => Err(fail(StatusCode::NOT_FOUND, "no such incident")),
+    }
+}
+
+#[derive(Deserialize)]
+struct VerdictBody {
+    verdict: String,
+    #[serde(default)]
+    note: String,
+    /// Apply the same verdict to every incident in this incident's group.
+    #[serde(default)]
+    apply_to_group: bool,
+}
+
+pub async fn set_verdict(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    raw: Bytes,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Respond).await?;
+    let b: VerdictBody = body(&raw)?;
+    if !stats::VERDICTS.contains(&b.verdict.as_str()) {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "verdict must be true_positive, benign, false_positive or undetermined",
+        ));
+    }
+    if b.note.len() > 2000 || b.note.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "note must be at most 2000 printable characters",
+        ));
+    }
+    let key = state.audit_key.clone();
+    let (actor, role, ipstr) = (p.actor.clone(), p.role, p.ip.clone());
+    let (iid, verdict, note, group) = (
+        id.clone(),
+        b.verdict.clone(),
+        b.note.clone(),
+        b.apply_to_group,
+    );
+    let changed = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            let mut ids = vec![iid.clone()];
+            if group {
+                if let Some(r) = tx.one(
+                    "SELECT group_id FROM incidents WHERE incident_id = $1",
+                    crate::p![&iid],
+                )? {
+                    let gid = r.text(0);
+                    if !gid.is_empty() {
+                        ids = tx
+                            .query(
+                                "SELECT incident_id FROM incidents WHERE group_id = $1",
+                                crate::p![&gid],
+                            )?
+                            .iter()
+                            .map(|r| r.text(0))
+                            .collect();
+                    }
+                }
+            }
+            let mut changed = Vec::new();
+            for i in &ids {
+                if db::set_verdict(tx, i, &verdict, &note, &actor, now)? {
+                    changed.push(i.clone());
+                }
+            }
+            if !changed.is_empty() {
+                let mut e = Entry::new(&actor, role.as_str(), "incident.verdict", &iid)
+                    .ip(&ipstr)
+                    .details(json!({ "verdict": verdict, "note": note, "incidents": changed }));
+                if changed.len() == 1 {
+                    e.details["incidents"] = json!(changed[0]);
+                }
+                audit::append(tx, key.as_deref(), &e, now)?;
+            }
+            Ok(changed)
+        })
+        .await
+        .map_err(internal)?;
+    if changed.is_empty() {
+        return Err(fail(StatusCode::NOT_FOUND, "no such incident"));
+    }
+    Ok(Json(json!({ "ok": true, "updated": changed })).into_response())
+}
+
+pub async fn restore_accounts(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Respond).await?;
+    let key = state.audit_key.clone();
+    let st = state.clone();
+    let (actor, role, ipstr, iid) = (p.actor.clone(), p.role, p.ip.clone(), id.clone());
+    let queued = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            if tx
+                .one(
+                    "SELECT 1 FROM incidents WHERE incident_id = $1",
+                    crate::p![&iid],
+                )?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            let q = directory::plan_restore(tx, &st.cfg, &iid, &actor, now)?;
+            audit::append(
+                tx,
+                key.as_deref(),
+                &Entry::new(&actor, role.as_str(), "directory.restore.requested", &iid)
+                    .ip(&ipstr)
+                    .details(json!({ "accounts": q })),
+                now,
+            )?;
+            Ok(Some(q))
+        })
+        .await
+        .map_err(internal)?;
+    let Some(queued) = queued else {
+        return Err(fail(StatusCode::NOT_FOUND, "no such incident"));
+    };
+    state.wake();
+    Ok(Json(json!({ "ok": true, "queued": queued })).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct GroupQuery {
+    min_hosts: Option<i64>,
+    limit: Option<u32>,
+}
+
+pub async fn list_groups(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Query(q): Query<GroupQuery>,
+) -> ApiResult {
+    authorize(&state, &headers, ip, Perm::Read).await?;
+    let (min, limit) = (q.min_hosts.unwrap_or(2).max(1), q.limit.unwrap_or(100));
+    let rows = state
+        .tx(move |tx| correlate::list_groups(tx, min, limit))
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({ "groups": rows })).into_response())
+}
+
+pub async fn get_group(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    authorize(&state, &headers, ip, Perm::Read).await?;
+    match state
+        .tx(move |tx| correlate::get_group(tx, &id))
+        .await
+        .map_err(internal)?
+    {
+        Some(g) => Ok(Json(g).into_response()),
+        None => Err(fail(StatusCode::NOT_FOUND, "no such group")),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AgentQuery {
+    limit: Option<u32>,
+    status: Option<String>,
+    after: Option<String>,
+}
+
+pub async fn list_agents(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Query(q): Query<AgentQuery>,
+) -> ApiResult {
+    authorize(&state, &headers, ip, Perm::Read).await?;
+    let f = db::AgentFilter {
+        limit: q.limit.unwrap_or(1000),
+        status: q.status.filter(|s| !s.is_empty()),
+        after: q.after.filter(|s| !s.is_empty()),
+    };
+    let (rows, next, counts) = state
+        .tx(move |tx| {
+            let (rows, next) = db::list_agents(tx, &f)?;
+            Ok((rows, next, db::agent_counts(tx)?))
+        })
+        .await
+        .map_err(internal)?;
+    let counts: serde_json::Map<String, Value> =
+        counts.into_iter().map(|(s, n)| (s, json!(n))).collect();
+    Ok(Json(json!({
+        "agents": rows,
+        "next": next,
+        "counts": counts,
+        "offline_after_secs": state.cfg.server.offline_after_secs,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct DecoyQuery {
+    agent: Option<String>,
+    limit: Option<u32>,
+}
+
+pub async fn list_decoys(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Query(q): Query<DecoyQuery>,
+) -> ApiResult {
+    authorize(&state, &headers, ip, Perm::Read).await?;
+    let (agent, limit) = (q.agent.filter(|a| !a.is_empty()), q.limit.unwrap_or(1000));
+    let rows = state
+        .tx(move |tx| canary::list(tx, agent.as_deref(), limit))
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({
+        "decoys": rows,
+        "canary_domain": state.cfg.canary.domain,
+        "aws_keys": state.cfg.canary.aws_keys.len(),
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct StatsQuery {
+    days: Option<u64>,
+}
+
+pub async fn false_alarms(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Query(q): Query<StatsQuery>,
+) -> ApiResult {
+    authorize(&state, &headers, ip, Perm::Read).await?;
+    let days = q.days.unwrap_or(90).clamp(1, 3650);
+    let v = state
+        .tx(move |tx| stats::report(tx, tripvex_common::now(), days))
+        .await
+        .map_err(internal)?;
+    Ok(Json(v).into_response())
+}
+
+/// The aggregate rate, without host names or incident details, for
+/// publishing (status page, trust page). Off unless enabled.
+pub async fn public_false_alarms(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<StatsQuery>,
+) -> ApiResult {
+    if !state.cfg.server.publish_false_alarm_rate {
+        return Err(fail(StatusCode::NOT_FOUND, "not published"));
+    }
+    let days = q.days.unwrap_or(90).clamp(7, 3650);
+    let v = state
+        .tx(move |tx| stats::report(tx, tripvex_common::now(), days))
+        .await
+        .map_err(internal)?;
+    Ok((
+        [(header::CACHE_CONTROL, "public, max-age=300")],
+        Json(json!({
+            "window_days": v["window_days"],
+            "generated_at": v["generated_at"],
+            "definition": v["definition"],
+            "overall": v["overall"],
+            "rules": v["rules"],
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    after: Option<i64>,
+    limit: Option<u32>,
+    since: Option<u64>,
+    action: Option<String>,
+    actor: Option<String>,
+    /// "json" (default) or "ndjson" for export.
+    format: Option<String>,
+}
+
+pub async fn audit_list(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Query(q): Query<AuditQuery>,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Audit).await?;
+    let f = audit::Filter {
+        after_seq: q.after.unwrap_or(0),
+        limit: q.limit.unwrap_or(500),
+        since_ts: q.since.unwrap_or(0),
+        action: q.action.clone().filter(|a| !a.is_empty()),
+        actor: q.actor.clone().filter(|a| !a.is_empty()),
+    };
+    let fc = f.clone();
+    let rows = state
+        .tx(move |tx| audit::list(tx, &fc))
+        .await
+        .map_err(internal)?;
+    // Reading the audit trail is itself audited.
+    state
+        .audit(Entry::by(&p, "audit.read", "").details(json!({
+            "after": f.after_seq, "count": rows.len(), "format": q.format.clone().unwrap_or_else(|| "json".into()),
+        })))
+        .await;
+    let next = rows.last().and_then(|r| r["seq"].as_i64());
+    if q.format.as_deref() == Some("ndjson") {
+        let mut text = String::new();
+        for r in &rows {
+            text.push_str(&r.to_string());
+            text.push('\n');
+        }
+        return Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], text).into_response());
+    }
+    Ok(Json(json!({ "entries": rows, "next_after": next })).into_response())
+}
+
+pub async fn audit_verify(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Audit).await?;
+    let key = state.audit_key.clone();
+    let v = state
+        .tx(move |tx| audit::verify(tx, key.as_deref()))
+        .await
+        .map_err(internal)?;
+    state
+        .audit(
+            Entry::by(&p, "audit.verify", "")
+                .outcome(if v.ok() { "ok" } else { "failed" })
+                .details(v.to_json()),
+        )
+        .await;
+    Ok(Json(v.to_json()).into_response())
+}
+
+pub async fn keys_list(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+) -> ApiResult {
+    authorize(&state, &headers, ip, Perm::Manage).await?;
+    let rows = state.tx(auth::list_keys).await.map_err(internal)?;
+    Ok(Json(json!({ "keys": rows })).into_response())
+}
+
+#[derive(Deserialize)]
+struct KeyBody {
+    name: String,
+    role: String,
+    /// 0 or absent = never expires.
+    #[serde(default)]
+    expires_days: u64,
+}
+
+pub async fn keys_create(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    raw: Bytes,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Manage).await?;
+    let b: KeyBody = body(&raw)?;
+    let role = Role::parse(&b.role).map_err(|e| fail(StatusCode::BAD_REQUEST, &e))?;
+    auth::validate_name(&b.name).map_err(|e| fail(StatusCode::BAD_REQUEST, &e))?;
+    let key = state.audit_key.clone();
+    let (actor, prole, ipstr) = (p.actor.clone(), p.role, p.ip.clone());
+    let (name, expires_days) = (b.name.clone(), b.expires_days);
+    let (id, token, expires) = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            let expires = if expires_days == 0 {
+                0
+            } else {
+                now + expires_days.min(3650) * 86_400
+            };
+            let (id, token) = auth::create_key(tx, &name, role, &actor, expires, now)?;
+            audit::append(
+                tx,
+                key.as_deref(),
+                &Entry::new(&actor, prole.as_str(), "apikey.create", &id)
+                    .ip(&ipstr)
+                    .details(json!({ "name": name, "role": role.as_str(), "expires_ts": expires })),
+                now,
+            )?;
+            Ok((id, token, expires))
+        })
+        .await
+        .map_err(internal)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": id,
+            "name": b.name,
+            "role": role.as_str(),
+            "expires_ts": expires,
+            "token": token,
+            "note": "store this token now: it is not shown again",
+        })),
+    )
+        .into_response())
+}
+
+pub async fn keys_revoke(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Manage).await?;
+    let key = state.audit_key.clone();
+    let (actor, role, ipstr) = (p.actor.clone(), p.role, p.ip.clone());
+    let kid = id.clone();
+    let revoked = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            let r = auth::revoke(tx, &kid, now)?;
+            if let Some(name) = &r {
+                audit::append(
+                    tx,
+                    key.as_deref(),
+                    &Entry::new(&actor, role.as_str(), "apikey.revoke", &kid)
+                        .ip(&ipstr)
+                        .details(json!({ "name": name })),
+                    now,
+                )?;
+            }
+            Ok(r)
+        })
+        .await
+        .map_err(internal)?;
+    match revoked {
+        Some(_) => Ok(Json(json!({ "ok": true, "revoked": id })).into_response()),
+        None => Err(fail(StatusCode::NOT_FOUND, "no such active key")),
+    }
+}
+
+/// Invalidate an agent's key and let it enroll again (a host was rebuilt,
+/// or its key may have leaked).
+pub async fn reset_agent_key(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Manage).await?;
+    let key = state.audit_key.clone();
+    let (actor, role, ipstr, aid) = (p.actor.clone(), p.role, p.ip.clone(), id.clone());
+    let found = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            let found = crate::agentkeys::reset(tx, &aid, now)?;
+            if found {
+                audit::append(
+                    tx,
+                    key.as_deref(),
+                    &Entry::new(&actor, role.as_str(), "agent.key_reset", &aid).ip(&ipstr),
+                    now,
+                )?;
+            }
+            Ok(found)
+        })
+        .await
+        .map_err(internal)?;
+    state.forget_agent_key(&id);
+    if !found {
+        return Err(fail(
+            StatusCode::NOT_FOUND,
+            "no enrolled agent with that id",
+        ));
+    }
+    Ok(Json(json!({ "ok": true, "agent_id": id, "note": "the old key no longer works; the agent re-enrolls with the shared token" })).into_response())
+}

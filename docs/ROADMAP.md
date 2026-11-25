@@ -8,24 +8,27 @@ Where the product plan stands against what is in this repository.
 |---|---|
 | Configurable response: network cut-off by default, shutdown as an option, alert-only for the first weeks | Built. `response.action`, `response.alert_only_days` (default 14) |
 | High-certainty detections only | Built as the default `detect.profile = "high_certainty"`; the wider rule set is opt-in |
-| Honeytokens planted automatically (fake AWS keys, SSH keys, database passwords) | Built for local detection (read / change / delete). Detecting use of a stolen key elsewhere needs the hosted service, below |
+| Honeytokens planted automatically | Built: local decoys (read / change / delete) |
+| Honeytokens that alert when used elsewhere | Built: canary hostnames (DNS and HTTPS callbacks) and real permissionless AWS keys reported through CloudTrail. [HONEYTOKENS.md](HONEYTOKENS.md) |
 | Steps in every alert: what happened, what was blocked, what to check | Built into every notifier |
-| Account cut-off on the machine | Built: the account named in the finding is locked and its sessions ended (`response.lock_account`) |
-| One command per machine | Built: `tripvex-agent install --server <url> --token <token>` |
-| Recovery: reconnect the machine, unlock the account | Built as a console command, `tripvex-agent release`, which logs what it restored |
+| Account cut-off | Built: on the host; in Okta, Entra ID and Active Directory; and the same local account on every other host (`fleet`), with protected accounts, an hourly cap and one-call restore. [DIRECTORY.md](DIRECTORY.md) |
+| One command per machine | Built: `tripvex-agent install --server <url> --token <token>`, plus `.deb` / `.rpm` packages |
+| Recovery | Built: `tripvex-agent release` on the host; `restore-accounts` for directories and the fleet |
+| Audit-ready server | Built: hash-chained (HMAC) audit log of every change, sign-in failure, recovery and automatic action; verification and export; retention; named API keys with four roles. [API.md](API.md) |
+| Published false-alarm rate | Built: verdicts per incident, per-rule rates with 95% Wilson intervals and review coverage, in the API, dashboard and Prometheus, and optionally public |
+| Scale beyond a few thousand agents | Built: PostgreSQL with any number of servers, durable notification queue, coalesced heartbeats. Measured 300,000 simulated agents on one server process. [OPERATIONS.md](OPERATIONS.md) |
+| Grouped incidents with duplicate removal | Built: one group per rule and indicator across hosts; one page, then summaries at 2, 5, 10, ... hosts |
+| Per-host credentials | Built: per-agent keys; one host cannot speak for another |
+| AI second opinion | Built: Claude review of incidents and an optional veto before containment, with proxy support and fail-open behaviour. [AI-REVIEW.md](AI-REVIEW.md) |
+| Linux production packaging | Built: static binaries, `.deb` / `.rpm`, hardened systemd units (notify + watchdog), container image |
 
 ## Not built yet
 
-These need a hosted service, third-party integrations, or data that does not
-exist yet. None of them is stubbed in the code.
-
 | Plan item | What it needs |
 |---|---|
-| Hosted server, five-minute onboarding | Multi-tenant hosting, sign-up, per-customer tokens. Today the server is self-hosted |
-| Audit-ready hosted server | Tamper-evident audit log of every admin and recovery action, retention controls, access roles, export |
-| Published false-alarm rate | Real deployments and a feedback loop: a way to mark an incident as a false alarm, and aggregate reporting |
-| Scale to 100,000+ agents | The server uses a single SQLite database, sized for hundreds to low thousands of agents. Needs a horizontally scalable store and ingest tier, and load testing |
-| Grouped incidents with duplicate removal | Server-side correlation so one attack across many machines becomes one page listing the hosts. Today each host opens its own incident (PagerDuty calls for one incident already share a dedup key) |
-| Honeytokens that alert when used elsewhere | Decoy keys registered with the hosted service so a login attempt with one is reported from outside the machine |
-| Identity-provider integration (Active Directory, Entra ID, Okta, Google Workspace) | Connectors on the server that suspend the account at the directory, so the cut-off applies everywhere, not just on one machine |
-| One-click recovery from the dashboard, with credential rotation | A signed server-to-agent command channel (agents only push today), directory connectors for unlock and rotation, and the audit log above |
+| Hosted, multi-tenant service with self-serve sign-up | Tenancy in the data model, sign-up, per-customer tokens and billing. Today each organisation runs its own server |
+| One-click recovery including credential rotation | Directory connectors that rotate passwords and keys, not only re-enable accounts |
+| A detection for decoy *database* passwords used elsewhere | A decoy database endpoint (the canary database URL catches the connection attempt by name lookup; the password itself is not checked) |
+| Approval of new agents before they may enroll | Today the first agent to claim an id gets its key (an admin can reset it) |
+| Single sign-on for the dashboard | OIDC / SAML sign-in mapped to the roles; today people use API keys |
+| Linux kernel-level telemetry (eBPF) | Process and file events without polling |

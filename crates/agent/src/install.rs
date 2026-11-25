@@ -148,14 +148,22 @@ fn start_hint() -> &'static str {
     }
 }
 
+/// The packaged unit (packaging/tripvex-agent.service), pointed at this
+/// install's binary and config.
+#[cfg(any(target_os = "linux", test))]
+fn systemd_unit(bin: &Path, cfg: &Path) -> String {
+    const UNIT: &str = include_str!("../../../packaging/tripvex-agent.service");
+    // A checkout with CRLF line endings must not leak CRs into the unit.
+    UNIT.replace("\r\n", "\n").replace(
+        "/usr/sbin/tripvex-agent run --config /etc/tripvex/agent.toml",
+        &format!("{} run --config {}", bin.display(), cfg.display()),
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
     if Path::new("/run/systemd/system").exists() {
-        let unit = format!(
-            "[Unit]\nDescription=Tripvex host intrusion detection agent\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={} run --config {}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n",
-            bin.display(),
-            cfg.display()
-        );
+        let unit = systemd_unit(bin, cfg);
         io(
             "writing the systemd unit",
             std::fs::write("/etc/systemd/system/tripvex-agent.service", unit),
@@ -371,4 +379,19 @@ pub fn uninstall() -> Result<(), String> {
         default_state_dir().display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    #[test]
+    fn unit_points_at_the_install() {
+        let u = super::systemd_unit(
+            std::path::Path::new("/usr/local/sbin/tripvex-agent"),
+            std::path::Path::new("/etc/tripvex/agent.toml"),
+        );
+        assert!(u.contains(
+            "ExecStart=/usr/local/sbin/tripvex-agent run --config /etc/tripvex/agent.toml\n"
+        ));
+        assert!(u.contains("Restart=always") && u.contains("OOMScoreAdjust=-900"));
+    }
 }

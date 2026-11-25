@@ -6,74 +6,141 @@
 <title>Tripvex</title>
 <style>
 :root { --bg:#f6f7f9; --panel:#fff; --text:#1c2330; --muted:#667085; --line:#dfe3ea; --accent:#2f5fd0;
-  --critical:#b42318; --high:#c4520a; --medium:#a87900; --low:#3b7a57; --info:#667085; }
+  --critical:#b42318; --high:#c4520a; --medium:#a87900; --low:#3b7a57; --info:#667085; --ok:#2e7d4f; }
 @media (prefers-color-scheme: dark) {
   :root { --bg:#12151b; --panel:#1b2029; --text:#e6e9ef; --muted:#98a2b3; --line:#2c3340; --accent:#7da2ff;
-    --critical:#ff7a6b; --high:#ffa25e; --medium:#f2c94c; --low:#7fd3a3; --info:#98a2b3; }
+    --critical:#ff7a6b; --high:#ffa25e; --medium:#f2c94c; --low:#7fd3a3; --info:#98a2b3; --ok:#7fd3a3; }
 }
 * { box-sizing: border-box; }
 body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; }
-header { display:flex; align-items:center; gap:12px; padding:12px 16px; border-bottom:1px solid var(--line); background:var(--panel); }
-header h1 { font-size:16px; margin:0; flex:1; }
-main { max-width:1100px; margin:0 auto; padding:16px; }
+header { display:flex; align-items:center; gap:12px; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
+header h1 { font-size:16px; margin:0; }
+nav { display:flex; gap:4px; flex:1; flex-wrap:wrap; }
+nav button { border:0; background:none; padding:6px 10px; border-radius:6px; }
+nav button.on { background:var(--bg); font-weight:600; }
+main { max-width:1200px; margin:0 auto; padding:16px; }
 h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:20px 0 8px; }
 .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; overflow-x:auto; }
+.tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px; }
+.tile { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 14px; }
+.tile .v { font-size:22px; font-weight:600; } .tile .k { color:var(--muted); font-size:12px; }
 table { width:100%; border-collapse:collapse; }
-th, td { text-align:left; padding:8px 12px; border-bottom:1px solid var(--line); white-space:nowrap; }
+th, td { text-align:left; padding:7px 12px; border-bottom:1px solid var(--line); white-space:nowrap; vertical-align:top; }
 td.wrap { white-space:normal; min-width:240px; }
 th { font-size:12px; color:var(--muted); font-weight:600; }
 tr:last-child td { border-bottom:0; }
-tbody tr.click { cursor:pointer; }
-tbody tr.click:hover { background:var(--bg); }
+tbody tr.click { cursor:pointer; } tbody tr.click:hover { background:var(--bg); }
 .sev { font-weight:600; }
 .sev-critical { color:var(--critical); } .sev-high { color:var(--high); } .sev-medium { color:var(--medium); }
-.sev-low { color:var(--low); } .sev-info { color:var(--info); }
+.sev-low { color:var(--low); } .sev-info { color:var(--info); } .good { color:var(--ok); }
 .muted { color:var(--muted); }
-button, input { font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:6px 10px; }
-button { cursor:pointer; }
+button, input, select, textarea { font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:5px 10px; }
+button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; }
 button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
-#login { max-width:420px; margin:80px auto; padding:20px; }
+#login { max-width:440px; margin:80px auto; padding:20px; }
 #login input { width:100%; margin:10px 0; }
-#error { color:var(--critical); min-height:1.4em; }
+#error, .err { color:var(--critical); min-height:1.4em; }
 pre { margin:0; padding:12px; white-space:pre-wrap; word-break:break-word; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; }
 .detail { padding:12px 16px; }
 .detail dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; margin:0 0 12px; }
-.detail dt { color:var(--muted); }
-.detail dd { margin:0; word-break:break-word; }
+.detail dt { color:var(--muted); } .detail dd { margin:0; word-break:break-word; }
 .finding { border-left:3px solid var(--line); padding:4px 0 4px 12px; margin:8px 0; }
+.row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:8px 0; }
+.badge { display:inline-block; padding:1px 8px; border-radius:10px; border:1px solid var(--line); font-size:12px; }
+.ai { border:1px solid var(--line); border-radius:8px; padding:8px 12px; margin:8px 0; }
 [hidden] { display:none !important; }
 </style>
 </head>
 <body>
 <header>
   <h1>Tripvex</h1>
+  <nav id="tabs" hidden>
+    <button data-tab="incidents" class="on">Incidents</button>
+    <button data-tab="groups">Grouped attacks</button>
+    <button data-tab="agents">Agents</button>
+    <button data-tab="quality">False alarms</button>
+    <button data-tab="audit" data-perm="audit">Audit log</button>
+    <button data-tab="keys" data-perm="manage">API keys</button>
+  </nav>
+  <span id="who" class="muted"></span>
   <span id="status" class="muted"></span>
   <button id="refresh" hidden>Refresh</button>
   <button id="logout" hidden>Sign out</button>
 </header>
 <main>
   <div id="login" class="panel" hidden>
-    <strong>Admin token</strong>
-    <input id="token" type="password" autocomplete="off" placeholder="server.admin_token">
+    <strong>Sign in</strong>
+    <div class="muted">Paste an API key (<code>tripvex-server api-key create</code>) or the break-glass admin token.</div>
+    <input id="token" type="password" autocomplete="off" placeholder="tvx_...">
     <div id="error"></div>
     <button id="signin" class="primary">Sign in</button>
   </div>
-  <div id="app" hidden>
-    <h2>Agents</h2>
+
+  <section id="tab-incidents" hidden>
+    <div class="row">
+      <select id="f-verdict"><option value="">All incidents</option><option value="unreviewed">Not reviewed yet</option>
+        <option value="true_positive">True positive</option><option value="benign">Benign</option>
+        <option value="false_positive">False positive</option><option value="undetermined">Undetermined</option></select>
+      <select id="f-sev"><option value="">Any severity</option><option>critical</option><option>high</option><option>medium</option><option>low</option></select>
+    </div>
     <div class="panel"><table>
-      <thead><tr><th>Host</th><th>Status</th><th>Armed response</th><th>OS</th><th>Agent</th><th>Last seen</th></tr></thead>
-      <tbody id="agents"></tbody>
-    </table></div>
-    <h2>Incidents</h2>
-    <div class="panel"><table>
-      <thead><tr><th>Time</th><th>Severity</th><th>Host</th><th>Summary</th><th>Response</th></tr></thead>
+      <thead><tr><th>Time</th><th>Severity</th><th>Host</th><th>Summary</th><th>Response</th><th>Verdict</th></tr></thead>
       <tbody id="incidents"></tbody>
     </table></div>
-    <div id="detailwrap" hidden>
-      <h2>Incident detail</h2>
-      <div class="panel detail" id="detail"></div>
+    <div class="row"><button id="more" hidden>Older incidents</button></div>
+    <div id="detailwrap" hidden><h2>Incident</h2><div class="panel detail" id="detail"></div></div>
+  </section>
+
+  <section id="tab-groups" hidden>
+    <div class="muted">One attack seen on several hosts. Responders are paged for the first host and when the group grows.</div>
+    <div class="panel"><table>
+      <thead><tr><th>Last seen</th><th>Severity</th><th>Hosts</th><th>Incidents</th><th>Rule</th><th>Shared indicator</th></tr></thead>
+      <tbody id="groups"></tbody>
+    </table></div>
+    <div id="groupwrap" hidden><h2>Group</h2><div class="panel detail" id="group"></div></div>
+  </section>
+
+  <section id="tab-agents" hidden>
+    <div class="tiles" id="agent-tiles"></div>
+    <h2>Agents</h2>
+    <div class="panel"><table>
+      <thead><tr><th>Host</th><th>Status</th><th>Armed response</th><th>OS</th><th>Agent</th><th>Last seen</th><th></th></tr></thead>
+      <tbody id="agents"></tbody>
+    </table></div>
+  </section>
+
+  <section id="tab-quality" hidden>
+    <div class="row"><select id="q-days"><option value="30">Last 30 days</option><option value="90" selected>Last 90 days</option><option value="365">Last year</option></select></div>
+    <div class="tiles" id="q-tiles"></div>
+    <h2>By rule</h2>
+    <div class="panel"><table>
+      <thead><tr><th>Rule</th><th>Incidents</th><th>Reviewed</th><th>False positives</th><th>Benign</th><th>False-alarm rate</th><th>95% interval</th></tr></thead>
+      <tbody id="q-rules"></tbody>
+    </table></div>
+    <p class="muted" id="q-def"></p>
+  </section>
+
+  <section id="tab-audit" hidden>
+    <div class="row"><button id="verify">Verify the hash chain</button><span id="verify-out"></span></div>
+    <div class="panel"><table>
+      <thead><tr><th>#</th><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Outcome</th><th>From</th><th>Details</th></tr></thead>
+      <tbody id="audit"></tbody>
+    </table></div>
+  </section>
+
+  <section id="tab-keys" hidden>
+    <div class="row">
+      <input id="k-name" placeholder="name (who or what uses it)">
+      <select id="k-role"><option>viewer</option><option>responder</option><option>auditor</option><option>admin</option></select>
+      <input id="k-days" type="number" min="0" placeholder="expires in days (0 = never)" style="width:220px">
+      <button id="k-create" class="primary">Create key</button>
     </div>
-  </div>
+    <div id="k-new" class="panel detail" hidden></div>
+    <div class="panel"><table>
+      <thead><tr><th>Name</th><th>Role</th><th>Created</th><th>By</th><th>Last used</th><th>Expires</th><th>State</th><th></th></tr></thead>
+      <tbody id="keys"></tbody>
+    </table></div>
+  </section>
 </main>
 <script>
 "use strict";
@@ -83,6 +150,9 @@ const $ = (id) => document.getElementById(id);
 const store = { get() { try { return sessionStorage.getItem("tripvex_token") || ""; } catch (e) { return ""; } },
                 set(v) { try { v ? sessionStorage.setItem("tripvex_token", v) : sessionStorage.removeItem("tripvex_token"); } catch (e) {} } };
 let token = store.get();
+let me = null;
+let tab = "incidents";
+let cursor = null;
 
 function el(tag, text, cls) {
   const e = document.createElement(tag);
@@ -90,61 +160,123 @@ function el(tag, text, cls) {
   if (cls) e.className = cls;
   return e;
 }
+function btn(text, onclick, cls) { const b = el("button", text, cls); b.addEventListener("click", onclick); return b; }
 function when(ts) { return ts ? new Date(ts * 1000).toLocaleString() : ""; }
 function sevClass(s) { return ["critical", "high", "medium", "low", "info"].includes(s) ? "sev sev-" + s : "sev"; }
+function pct(x) { return x === null || x === undefined ? "n/a" : (x * 100).toFixed(1) + "%"; }
+function can(p) { return !!(me && me.permissions.includes(p)); }
 function responseText(i) {
   if (!i.response) return "pending";
   const names = { alert: "alert only", isolate: "network isolated", shutdown: "shut down" };
   return (names[i.response] || i.response) + (i.dry_run ? " (dry run)" : "");
 }
-async function api(path) {
-  const r = await fetch(path, { headers: { Authorization: "Bearer " + token }, cache: "no-store" });
-  if (r.status === 401) { throw new Error("unauthorized"); }
-  if (!r.ok) throw new Error("request failed (" + r.status + ")");
-  return r.json();
+const verdictNames = { true_positive: "true positive", benign: "benign", false_positive: "false positive", undetermined: "undetermined" };
+function empty(tbody, cols, text) { const tr = el("tr"); const td = el("td", text, "muted"); td.colSpan = cols; tr.append(td); tbody.append(tr); }
+
+async function api(path, opts) {
+  const o = opts || {};
+  const r = await fetch(path, { method: o.method || "GET", cache: "no-store",
+    headers: Object.assign({ Authorization: "Bearer " + token }, o.body ? { "Content-Type": "application/json" } : {}),
+    body: o.body ? JSON.stringify(o.body) : undefined });
+  if (r.status === 401) throw new Error("unauthorized");
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ("request failed (" + r.status + ")"));
+  return data;
 }
 function show(loggedIn) {
-  $("login").hidden = loggedIn; $("app").hidden = !loggedIn;
+  $("login").hidden = loggedIn; $("tabs").hidden = !loggedIn;
   $("refresh").hidden = !loggedIn; $("logout").hidden = !loggedIn;
+  for (const s of document.querySelectorAll("main > section")) s.hidden = !loggedIn || s.id !== "tab-" + tab;
 }
+function problem(e) {
+  if (e.message === "unauthorized") { token = ""; store.set(""); me = null; show(false); $("error").textContent = "That key was not accepted (wrong, expired or revoked)."; }
+  else { $("status").textContent = e.message; }
+}
+
+async function signIn() {
+  try {
+    me = await api("/api/v1/whoami");
+    $("who").textContent = me.actor + " · " + me.role;
+    for (const b of document.querySelectorAll("nav button[data-perm]")) b.hidden = !can(b.dataset.perm);
+    show(true);
+    await load();
+  } catch (e) { problem(e); }
+}
+
 async function load() {
   try {
-    const [a, i] = await Promise.all([api("/api/v1/agents"), api("/api/v1/incidents?limit=200")]);
-    show(true);
-    const at = $("agents"); at.replaceChildren();
-    for (const g of a.agents) {
-      const tr = el("tr");
-      tr.append(el("td", g.hostname || g.id), el("td", g.status, g.status === "offline" ? "sev sev-critical" : ""),
-        el("td", g.response || "unknown"), el("td", [g.os, g.os_version, g.arch].filter(Boolean).join(" ")),
-        el("td", g.version), el("td", when(g.last_seen)));
-      at.append(tr);
-    }
-    if (!a.agents.length) { const tr = el("tr"); const td = el("td", "No agents have reported yet.", "muted"); td.colSpan = 6; tr.append(td); at.append(tr); }
-    const it = $("incidents"); it.replaceChildren();
-    for (const n of i.incidents) {
-      const tr = el("tr", undefined, "click");
-      tr.append(el("td", when(n.first_ts)), el("td", n.severity, sevClass(n.severity)), el("td", n.hostname || n.agent_id),
-        el("td", (n.test ? "[TEST] " : "") + n.summary, "wrap"), el("td", responseText(n)));
-      tr.addEventListener("click", () => detail(n.incident_id));
-      it.append(tr);
-    }
-    if (!i.incidents.length) { const tr = el("tr"); const td = el("td", "No incidents.", "muted"); td.colSpan = 5; tr.append(td); it.append(tr); }
+    if (tab === "incidents") await loadIncidents(false);
+    if (tab === "groups") await loadGroups();
+    if (tab === "agents") await loadAgents();
+    if (tab === "quality") await loadQuality();
+    if (tab === "audit") await loadAudit();
+    if (tab === "keys") await loadKeys();
     $("status").textContent = "Updated " + new Date().toLocaleTimeString();
-  } catch (e) {
-    if (e.message === "unauthorized") { token = ""; store.set(""); show(false); $("error").textContent = "That token was not accepted."; }
-    else { $("status").textContent = e.message; }
-  }
+  } catch (e) { problem(e); }
 }
+
+async function loadIncidents(more) {
+  const q = new URLSearchParams({ limit: "100" });
+  if ($("f-verdict").value) q.set("verdict", $("f-verdict").value);
+  if ($("f-sev").value) q.set("min_severity", $("f-sev").value);
+  if (more && cursor) q.set("before", cursor);
+  const d = await api("/api/v1/incidents?" + q);
+  const it = $("incidents");
+  if (!more) it.replaceChildren();
+  for (const n of d.incidents) {
+    const tr = el("tr", undefined, "click");
+    tr.append(el("td", when(n.first_ts)), el("td", n.severity, sevClass(n.severity)), el("td", n.hostname || n.agent_id),
+      el("td", (n.test ? "[TEST] " : "") + (n.group_id && n.group_id !== n.incident_id ? "[grouped] " : "") + n.summary, "wrap"),
+      el("td", responseText(n)), el("td", verdictNames[n.verdict] || "not reviewed", n.verdict ? "" : "muted"));
+    tr.addEventListener("click", () => detail(n.incident_id));
+    it.append(tr);
+  }
+  if (!more && !d.incidents.length) empty(it, 6, "No incidents.");
+  cursor = d.next; $("more").hidden = !cursor;
+}
+
 async function detail(id) {
   try {
     const d = await api("/api/v1/incidents/" + encodeURIComponent(id));
     const box = $("detail"); box.replaceChildren();
+    const i = d.incident;
     const dl = el("dl");
     const row = (k, v) => { dl.append(el("dt", k), el("dd", v)); };
-    row("Incident", d.incident.incident_id); row("Host", d.incident.hostname || d.incident.agent_id);
-    row("Severity", d.incident.severity); row("Summary", d.incident.summary);
-    row("Response", responseText(d.incident)); row("First seen", when(d.incident.first_ts));
+    row("Incident", i.incident_id); row("Host", i.hostname || i.agent_id); row("Severity", i.severity);
+    row("Summary", i.summary); row("Response", responseText(i)); row("First seen", when(i.first_ts));
+    row("Verdict", i.verdict ? verdictNames[i.verdict] + " by " + i.verdict_by + " (" + when(i.verdict_ts) + ")" + (i.verdict_note ? ": " + i.verdict_note : "") : "not reviewed");
+    if (d.group && d.group.host_count > 1) row("Group", "same activity on " + d.group.host_count + " hosts, " + d.group.incident_count + " incidents (" + d.group.rule + ")");
     box.append(dl);
+
+    if (can("respond")) {
+      const r = el("div", undefined, "row");
+      const note = el("input"); note.placeholder = "note (optional)"; note.style.minWidth = "240px";
+      const all = el("label"); const cb = el("input"); cb.type = "checkbox"; all.append(cb, el("span", " whole group"));
+      r.append(el("strong", "Verdict:"));
+      for (const [v, label] of Object.entries(verdictNames)) {
+        r.append(btn(label, async () => {
+          try { await api("/api/v1/incidents/" + encodeURIComponent(id) + "/verdict", { method: "POST", body: { verdict: v, note: note.value, apply_to_group: cb.checked } });
+            await detail(id); await loadIncidents(false); } catch (e) { problem(e); }
+        }));
+      }
+      r.append(note); if (d.group) r.append(all);
+      box.append(r);
+    }
+
+    for (const a of d.ai_reviews || []) {
+      const div = el("div", undefined, "ai");
+      const head = a.purpose === "gate" ? "AI double-check before containment" : "AI review";
+      if (a.status === "ok") {
+        div.append(el("strong", head + ": " + a.verdict.replace("_", " ") + " (" + Math.round(a.confidence * 100) + "% confident)"),
+          el("div", a.summary));
+        for (const s of (a.detail && a.detail.next_steps) || []) div.append(el("div", "• " + s, "muted"));
+        if (a.detail && a.detail.manipulation_suspected) div.append(el("div", "The evidence appears to contain instructions aimed at the reviewer: treated as hostile.", "sev sev-critical"));
+      } else if (a.status !== "pending") {
+        div.append(el("strong", head + ": " + a.status), el("div", a.error, "muted"));
+      } else { div.append(el("span", head + ": running…", "muted")); }
+      box.append(div);
+    }
+
     const first = d.events.find((e) => e.envelope && e.envelope.findings && e.envelope.findings.length);
     if (first) {
       box.append(el("strong", "Why it was flagged"));
@@ -153,28 +285,166 @@ async function detail(id) {
         div.append(el("div", "[" + f.severity + "] " + f.rule + ": " + f.title, sevClass(f.severity)));
         if (f.detail) div.append(el("div", f.detail));
         for (const [k, v] of Object.entries(f.evidence || {})) div.append(el("div", k + " = " + v, "muted"));
+        for (const s of f.next_steps || []) div.append(el("div", "→ " + s));
         box.append(div);
       }
     }
-    const act = d.events.find((e) => e.envelope && e.envelope.action);
-    if (act && act.envelope.action.reason) { box.append(el("strong", "Agent decision")); box.append(el("div", act.envelope.action.reason)); }
-    box.append(el("strong", "Notifications"));
-    if (!d.deliveries.length) box.append(el("div", "None sent.", "muted"));
-    for (const n of d.deliveries) {
-      box.append(el("div", n.notifier + " / " + n.phase + ": " + n.status + " after " + n.attempts + " attempt(s)" + (n.last_error ? " - " + n.last_error : ""), n.status === "ok" ? "" : "sev sev-critical"));
+    const act = d.events.find((e) => e.envelope && e.envelope.phase === "action" && e.envelope.action);
+    if (act) { box.append(el("strong", "Agent decision")); box.append(el("div", act.envelope.action.reason)); }
+
+    if ((d.directory_actions || []).length) {
+      box.append(el("strong", "Account lockouts"));
+      for (const a of d.directory_actions) box.append(el("div", a.directory + ": " + a.action + " " + a.login + " — " + a.status + (a.note ? " (" + a.note + ")" : ""), a.status === "failed" ? "sev sev-critical" : ""));
+      const f = d.fleet_commands || {};
+      const counts = Object.entries(f.counts || {}).map(([k, v]) => k + " " + v).join(", ");
+      if (counts) box.append(el("div", "Fleet: " + counts, "muted"));
+      if (can("respond")) box.append(el("div", undefined, "row"), btn("Restore these accounts", async () => {
+        if (!confirm("Re-enable every account this incident disabled?")) return;
+        try { const r = await api("/api/v1/incidents/" + encodeURIComponent(id) + "/restore-accounts", { method: "POST" });
+          $("status").textContent = "Queued: " + (r.queued.join(", ") || "nothing to restore"); await detail(id); } catch (e) { problem(e); }
+      }));
     }
+
+    box.append(el("strong", "Notifications"));
+    if (!d.deliveries.length) box.append(el("div", d.group && d.group.group_id !== i.incident_id ? "Folded into the group's alert." : "None sent.", "muted"));
+    for (const n of d.deliveries) box.append(el("div", n.notifier + " / " + n.phase + ": " + n.status + " after " + n.attempts + " attempt(s)" + (n.last_error ? " - " + n.last_error : ""), n.status === "ok" ? "" : "sev sev-critical"));
     box.append(el("strong", "Raw events"));
     box.append(el("pre", JSON.stringify(d.events, null, 2)));
     $("detailwrap").hidden = false;
     $("detailwrap").scrollIntoView({ behavior: "smooth" });
-  } catch (e) { $("status").textContent = e.message; }
+  } catch (e) { problem(e); }
 }
-$("signin").addEventListener("click", () => { token = $("token").value.trim(); store.set(token); $("token").value = ""; $("error").textContent = ""; load(); });
+
+async function loadGroups() {
+  const d = await api("/api/v1/groups");
+  const t = $("groups"); t.replaceChildren();
+  for (const g of d.groups) {
+    const tr = el("tr", undefined, "click");
+    tr.append(el("td", when(g.last_ts)), el("td", g.severity, sevClass(g.severity)), el("td", g.host_count), el("td", g.incident_count),
+      el("td", g.rule), el("td", g.indicator || "(same rule)", "wrap"));
+    tr.addEventListener("click", async () => {
+      try {
+        const x = await api("/api/v1/groups/" + encodeURIComponent(g.group_id));
+        const box = $("group"); box.replaceChildren();
+        box.append(el("div", x.title), el("div", x.host_count + " hosts since " + when(x.first_ts), "muted"));
+        const tbl = el("table"); const tb = el("tbody");
+        for (const i of x.incidents) {
+          const r = el("tr", undefined, "click");
+          r.append(el("td", when(i.first_ts)), el("td", i.hostname || i.agent_id), el("td", i.severity, sevClass(i.severity)),
+            el("td", responseText(i)), el("td", verdictNames[i.verdict] || "not reviewed"));
+          r.addEventListener("click", () => { switchTab("incidents"); detail(i.incident_id); });
+          tb.append(r);
+        }
+        tbl.append(tb); box.append(tbl); $("groupwrap").hidden = false;
+      } catch (e) { problem(e); }
+    });
+    t.append(tr);
+  }
+  if (!d.groups.length) empty(t, 6, "No attack has been seen on more than one host.");
+}
+
+async function loadAgents() {
+  const d = await api("/api/v1/agents?limit=1000");
+  const tiles = $("agent-tiles"); tiles.replaceChildren();
+  for (const s of ["online", "offline", "contained", "stopped"]) {
+    const t = el("div", undefined, "tile"); t.append(el("div", d.counts[s] || 0, "v" + (s === "offline" && d.counts[s] ? " sev-critical" : "")), el("div", s, "k")); tiles.append(t);
+  }
+  const at = $("agents"); at.replaceChildren();
+  for (const g of d.agents) {
+    const tr = el("tr");
+    const td = el("td");
+    if (can("manage")) td.append(btn("Reset key", async () => {
+      if (!confirm("Invalidate " + (g.hostname || g.id) + "'s key? It must enroll again.")) return;
+      try { await api("/api/v1/agents/" + encodeURIComponent(g.id) + "/reset-key", { method: "POST" }); $("status").textContent = "Key reset for " + g.id; } catch (e) { problem(e); }
+    }));
+    tr.append(el("td", g.hostname || g.id), el("td", g.status, g.status === "offline" ? "sev sev-critical" : ""),
+      el("td", g.response || "unknown"), el("td", [g.os, g.os_version, g.arch].filter(Boolean).join(" ")),
+      el("td", g.version), el("td", when(g.last_seen)), td);
+    at.append(tr);
+  }
+  if (!d.agents.length) empty(at, 7, "No agents have reported yet.");
+  if (d.next) empty(at, 7, "Showing the first 1000 agents.");
+}
+
+async function loadQuality() {
+  const d = await api("/api/v1/stats/false-alarms?days=" + $("q-days").value);
+  const o = d.overall;
+  const tiles = $("q-tiles"); tiles.replaceChildren();
+  for (const [k, v] of [["False-alarm rate", pct(o.false_alarm_rate)], ["95% interval", o.ci95 ? pct(o.ci95[0]) + " – " + pct(o.ci95[1]) : "n/a"],
+      ["Incidents", o.incidents], ["Reviewed", o.reviewed + " (" + pct(o.coverage) + ")"], ["True positives", o.true_positive], ["False positives", o.false_positive]]) {
+    const t = el("div", undefined, "tile"); t.append(el("div", v, "v"), el("div", k, "k")); tiles.append(t);
+  }
+  const t = $("q-rules"); t.replaceChildren();
+  for (const r of d.rules) {
+    const tr = el("tr");
+    tr.append(el("td", r.rule), el("td", r.incidents), el("td", r.reviewed + " (" + pct(r.coverage) + ")"), el("td", r.false_positive),
+      el("td", r.benign), el("td", pct(r.false_alarm_rate), r.false_alarm_rate > 0.2 ? "sev sev-high" : ""),
+      el("td", r.ci95 ? pct(r.ci95[0]) + " – " + pct(r.ci95[1]) : "n/a", "muted"));
+    t.append(tr);
+  }
+  if (!d.rules.length) empty(t, 7, "No incidents in this window.");
+  $("q-def").textContent = d.definition;
+}
+
+async function loadAudit() {
+  const d = await api("/api/v1/audit?limit=500&since=" + (Math.floor(Date.now() / 1000) - 30 * 86400));
+  const t = $("audit"); t.replaceChildren();
+  for (const e of d.entries.slice().reverse()) {
+    const tr = el("tr");
+    tr.append(el("td", e.seq), el("td", when(e.ts)), el("td", e.actor), el("td", e.action), el("td", e.target), el("td", e.outcome, e.outcome === "ok" ? "" : "sev sev-high"),
+      el("td", e.source_ip), el("td", JSON.stringify(e.details), "wrap muted"));
+    t.append(tr);
+  }
+  if (!d.entries.length) empty(t, 8, "No entries in the last 30 days.");
+}
+
+async function loadKeys() {
+  const d = await api("/api/v1/keys");
+  const t = $("keys"); t.replaceChildren();
+  for (const k of d.keys) {
+    const tr = el("tr"); const td = el("td");
+    if (k.active) td.append(btn("Revoke", async () => {
+      if (!confirm("Revoke " + k.name + "? Anything using it stops working at once.")) return;
+      try { await api("/api/v1/keys/" + encodeURIComponent(k.id), { method: "DELETE" }); await loadKeys(); } catch (e) { problem(e); }
+    }));
+    tr.append(el("td", k.name), el("td", k.role), el("td", when(k.created_ts)), el("td", k.created_by), el("td", when(k.last_used_ts) || "never"),
+      el("td", k.expires_ts ? when(k.expires_ts) : "never"), el("td", k.active ? "active" : "revoked", k.active ? "good" : "muted"), td);
+    t.append(tr);
+  }
+  if (!d.keys.length) empty(t, 8, "No API keys yet.");
+}
+
+function switchTab(name) {
+  tab = name;
+  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.tab === name);
+  show(true); load();
+}
+for (const b of document.querySelectorAll("nav button")) b.addEventListener("click", () => switchTab(b.dataset.tab));
+$("signin").addEventListener("click", () => { token = $("token").value.trim(); store.set(token); $("token").value = ""; $("error").textContent = ""; signIn(); });
 $("token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("signin").click(); });
-$("logout").addEventListener("click", () => { token = ""; store.set(""); $("detailwrap").hidden = true; show(false); });
+$("logout").addEventListener("click", () => { token = ""; me = null; store.set(""); $("detailwrap").hidden = true; $("who").textContent = ""; show(false); });
 $("refresh").addEventListener("click", load);
-if (token) load(); else show(false);
-setInterval(() => { if (token && !document.hidden) load(); }, 30000);
+$("more").addEventListener("click", () => loadIncidents(true).catch(problem));
+$("f-verdict").addEventListener("change", load);
+$("f-sev").addEventListener("change", load);
+$("q-days").addEventListener("change", load);
+$("verify").addEventListener("click", async () => {
+  try { const v = await api("/api/v1/audit/verify");
+    const out = $("verify-out"); out.className = v.ok ? "good" : "sev sev-critical";
+    out.textContent = v.ok ? "Chain intact: " + v.entries + " entries, head " + v.head.slice(0, 16) + "…" + (v.pruned_before ? " (entries before #" + v.pruned_before + " pruned)" : "")
+                           : "BROKEN at entry " + v.broken_at + ": " + v.reason;
+  } catch (e) { problem(e); }
+});
+$("k-create").addEventListener("click", async () => {
+  try {
+    const k = await api("/api/v1/keys", { method: "POST", body: { name: $("k-name").value.trim(), role: $("k-role").value, expires_days: Number($("k-days").value || 0) } });
+    const box = $("k-new"); box.replaceChildren();
+    box.append(el("strong", "New key for " + k.name + " (" + k.role + "). Copy it now: it is not shown again."), el("pre", k.token));
+    box.hidden = false; $("k-name").value = ""; await loadKeys();
+  } catch (e) { problem(e); }
+});
+if (token) signIn(); else show(false);
+setInterval(() => { if (token && me && !document.hidden && (tab === "incidents" || tab === "agents" || tab === "groups")) load(); }, 30000);
 const m = /incident=([^&]+)/.exec(location.hash);
 if (m && token) detail(decodeURIComponent(m[1]));
 </script>

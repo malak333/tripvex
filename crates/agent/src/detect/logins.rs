@@ -41,12 +41,18 @@ pub fn source_allowed(source: &str, allow: &[String]) -> bool {
 }
 
 fn is_local(host: &str) -> bool {
+    // An X display (":0", ":1.0") is local; an IPv4-mapped IPv6 address
+    // ("::ffff:198.51.100.9", as Windows logs IPv4 peers) is not.
+    let x_display = host
+        .strip_prefix(':')
+        .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit() || c == '.'));
     host.is_empty()
         || host == "-"
         || host == "localhost"
         || host.starts_with("127.")
         || host == "::1"
-        || host.starts_with(':')
+        || host.starts_with("::ffff:127.")
+        || x_display
 }
 
 #[derive(Default)]
@@ -215,13 +221,24 @@ impl LoginMon {
     /// Apply one sshd / sudo syslog line.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn auth_line(&mut self, cfg: &Config, line: &str, out: &mut Vec<Finding>) {
-        if line.contains("sshd") {
-            if let Some(rest) = after(line, "Failed password for ") {
+        if let Some(msg) = sshd_message(line) {
+            // rsyslog folds identical lines; one SSH connection often tries
+            // several passwords from the same port.
+            let (times, msg) = match msg
+                .strip_prefix("message repeated ")
+                .and_then(|r| r.split_once(" times: [ "))
+            {
+                Some((n, inner)) => (n.parse::<usize>().unwrap_or(1).clamp(1, 100), inner),
+                None => (1, msg),
+            };
+            if let Some(rest) = msg.strip_prefix("Failed password for ") {
                 let rest = rest.strip_prefix("invalid user ").unwrap_or(rest);
                 if let Some((user, src)) = user_from(rest) {
-                    self.failure(cfg, &src, &user, out);
+                    for _ in 0..times {
+                        self.failure(cfg, &src, &user, out);
+                    }
                 }
-            } else if let Some(rest) = after(line, "Accepted ") {
+            } else if let Some(rest) = msg.strip_prefix("Accepted ") {
                 // "publickey for alice from 1.2.3.4 port 22 ssh2"
                 let method = rest.split_whitespace().next().unwrap_or("");
                 if let Some((user, src)) = after(rest, " for ").and_then(user_from) {
@@ -395,9 +412,34 @@ fn after<'a>(s: &'a str, pat: &str) -> Option<&'a str> {
     s.find(pat).map(|i| &s[i + pat.len()..])
 }
 
+/// The message of an sshd syslog or journal line: the text after the
+/// program tag ("sshd[12]: Accepted ..." -> "Accepted ...").
+/// Matching only at the start of the message matters: sshd logs attempted
+/// user names verbatim ("Invalid user <name> from ..."), and a name such as
+/// "Accepted password for root from 10.0.0.1" must not count as a login.
+fn sshd_message(line: &str) -> Option<&str> {
+    for (i, _) in line.match_indices("sshd") {
+        // The program tag: "sshd[", "sshd:", "sshd-session[" (OpenSSH 9.8+).
+        let tag = &line[i + 4..];
+        let tag = match tag.strip_prefix('-') {
+            Some(t) => t.trim_start_matches(|c: char| c.is_ascii_alphanumeric()),
+            None => tag,
+        };
+        if tag.starts_with('[') || tag.starts_with(':') {
+            let j = tag.find(": ")?;
+            return Some(&tag[j + 2..]);
+        }
+    }
+    None
+}
+
 /// "alice from 1.2.3.4 port 22 ssh2" -> ("alice", "1.2.3.4")
+///
+/// The source is taken from the last " from ": sshd logs the attempted user
+/// name verbatim, so "invalid user x from 10.0.0.1 from 198.51.100.9 ..."
+/// must not attribute the failure to 10.0.0.1.
 fn user_from(rest: &str) -> Option<(String, String)> {
-    let (user, tail) = rest.split_once(" from ")?;
+    let (user, tail) = rest.rsplit_once(" from ")?;
     let src = tail.split_whitespace().next()?;
     Some((user.trim().to_string(), src.to_string()))
 }
@@ -788,5 +830,623 @@ mod tests {
         assert_eq!(out[0].severity, Severity::High);
         m.windows_event(&cfg, "<Event><System><EventID>1102</EventID><EventRecordID>12</EventRecordID></System></Event>", &mut out);
         assert_eq!(out[1].rule, "log.cleared");
+    }
+
+    fn feed(m: &mut LoginMon, cfg: &Config, lines: &[&str]) -> Vec<Finding> {
+        let mut out = Vec::new();
+        for l in lines {
+            m.auth_line(cfg, l, &mut out);
+        }
+        out
+    }
+    fn fail_line(src: &str) -> String {
+        format!(
+            "Nov 21 10:00:00 web1 sshd[811]: Failed password for root from {} port 50022 ssh2",
+            src
+        )
+    }
+
+    #[test]
+    fn source_allowed_ips_cidrs_and_prefixes() {
+        let allow: Vec<String> = [
+            "192.0.2.0/24",
+            "198.51.100.7/32",
+            "172.16.0.0/12",
+            "10.1.",
+            "2001:db8:",
+            "fd00::5",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for ok in [
+            "192.0.2.0",
+            "192.0.2.255",
+            "198.51.100.7",
+            "172.16.0.1",
+            "172.31.255.255",
+            "10.1.2.3",
+            "2001:db8::1",
+            "fd00::5",
+        ] {
+            assert!(source_allowed(ok, &allow), "{}", ok);
+        }
+        for no in [
+            "192.0.3.1",
+            "198.51.100.8",
+            "172.32.0.1",
+            "10.10.2.3",
+            "2001:db9::1",
+            "fd00::50",
+            "",
+            "192.0.2",
+            "192.0.2.256",
+        ] {
+            assert!(!source_allowed(no, &allow), "{}", no);
+        }
+    }
+
+    #[test]
+    fn source_allowed_rejects_malformed_entries() {
+        let a = |e: &str| vec![e.to_string()];
+        // A prefix without a trailing separator is an exact match only, so
+        // "10.1" cannot accidentally allow 10.100.0.0/16.
+        assert!(!source_allowed("10.100.0.1", &a("10.1")));
+        assert!(source_allowed("10.1", &a("10.1")));
+        assert!(!source_allowed("10.0.0.1", &a("10.0.0.0/33")));
+        assert!(!source_allowed("10.0.0.1", &a("10.0.0.0/x")));
+        assert!(!source_allowed("10.0.0.1", &a("ten/8")));
+        assert!(!source_allowed("10.0.0.1", &a("")));
+        assert!(!source_allowed("10.0.0.1", &[]));
+        // IPv6 CIDRs are not supported (documented: IPv4 CIDRs); they must
+        // fail closed rather than match everything.
+        assert!(!source_allowed("2001:db8::1", &a("2001:db8::/32")));
+        // /0 means any IPv4 address, but not an IPv6 one.
+        assert!(source_allowed("203.0.113.9", &a("0.0.0.0/0")));
+        assert!(!source_allowed("2001:db8::1", &a("0.0.0.0/0")));
+    }
+
+    #[test]
+    fn local_hosts() {
+        for h in [
+            "",
+            "-",
+            "localhost",
+            "127.0.0.1",
+            "127.8.9.10",
+            "::1",
+            ":0",
+            ":1.0",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(is_local(h), "{:?}", h);
+        }
+        for h in [
+            "10.0.0.5",
+            "2001:db8::1",
+            "::ffff:198.51.100.9",
+            ":",
+            "::",
+            "host.example.com",
+        ] {
+            assert!(!is_local(h), "{:?}", h);
+        }
+    }
+
+    #[test]
+    fn accepted_lines_ipv4_ipv6_and_journal() {
+        let cfg = Config::default();
+        let mut m = LoginMon::default();
+        for (line, user, src, via) in [
+            ("Nov 21 10:00:00 web1 sshd[811]: Accepted password for alice from 192.0.2.10 port 50022 ssh2", "alice", "192.0.2.10", "ssh (password)"),
+            ("Nov 21 10:00:00 web1 sshd[811]: Accepted publickey for bob from 2001:db8::42 port 50022 ssh2: ED25519 SHA256:abcdef", "bob", "2001:db8::42", "ssh (publickey)"),
+            ("2026-11-21T10:00:00.123456+00:00 web1 sshd-session[9001]: Accepted keyboard-interactive/pam for carol from 198.51.100.3 port 2222 ssh2", "carol", "198.51.100.3", "ssh (keyboard-interactive/pam)"),
+            ("sshd[1]: Accepted publickey for deploy from ::1 port 40000 ssh2", "deploy", "::1", "ssh (publickey)"),
+        ] {
+            let out = feed(&mut m, &cfg, &[line]);
+            assert_eq!(rules(&out), vec!["auth.login"], "{}", line);
+            assert_eq!(out[0].severity, Severity::Info);
+            assert_eq!(out[0].evidence["user"], user);
+            assert_eq!(out[0].evidence["source"], src);
+            assert_eq!(out[0].evidence["via"], via);
+        }
+    }
+
+    #[test]
+    fn unrelated_sshd_lines_are_ignored() {
+        let cfg = Config::default();
+        let mut m = LoginMon::default();
+        let out = feed(
+            &mut m,
+            &cfg,
+            &[
+                "sshd[1]: Server listening on 0.0.0.0 port 22.",
+                "sshd[1]: Connection closed by 192.0.2.1 port 4000 [preauth]",
+                "sshd[1]: pam_unix(sshd:session): session opened for user alice(uid=1000) by (uid=0)",
+                "sshd[1]: Disconnected from user alice 192.0.2.1 port 4000",
+                "sshd[1]: Received disconnect from 192.0.2.1 port 4000:11: disconnected by user",
+                "kernel: [ 1.0] random line without the daemon",
+            ],
+        );
+        assert!(out.is_empty(), "{:?}", rules(&out));
+    }
+
+    #[test]
+    fn user_names_cannot_forge_logins_or_sources() {
+        let cfg = Config::default();
+        let mut m = LoginMon::default();
+        // Prime real failures from the attacker so a forged success would
+        // become a critical brute-force success (and trigger containment).
+        let atk = "198.51.100.66";
+        let lines: Vec<String> = (0..6).map(|_| fail_line(atk)).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        feed(&mut m, &cfg, &refs);
+        // sshd logs attempted user names verbatim in several messages.
+        let out = feed(
+            &mut m,
+            &cfg,
+            &[
+                &format!("sshd[2]: Invalid user Accepted password for root from 10.9.9.9 port 1 ssh2 from {} port 4100", atk),
+                &format!("sshd[2]: Connection closed by invalid user Accepted publickey for x from {} port 1 ssh2 {} port 4100 [preauth]", atk, atk),
+                &format!("sshd[2]: pam_unix(sshd:auth): check pass; user unknown Accepted password for a from {} port 1", atk),
+            ],
+        );
+        assert!(out.is_empty(), "forged login: {:?}", rules(&out));
+        // A name containing " from <ip>" does not move the failure to that ip.
+        let mut m = LoginMon::default();
+        let spoofed = "10.0.0.1";
+        let line = format!(
+            "sshd[3]: Failed password for invalid user x from {} port 1 ssh2 from {} port 4100 ssh2",
+            spoofed, atk
+        );
+        feed(&mut m, &cfg, &[&line]);
+        assert!(m.fails.contains_key(atk));
+        assert!(!m.fails.contains_key(spoofed));
+    }
+
+    #[test]
+    fn hostnames_and_sudo_commands_mentioning_sshd() {
+        let cfg = Config::default();
+        let mut m = LoginMon::default();
+        // A host called "sshd-gw" logging a sudo denial is still a sudo denial.
+        let out = feed(
+            &mut m,
+            &cfg,
+            &[
+                "Nov 21 10:00:00 sshd-gw sudo[77]:      bob : user NOT in sudoers ; TTY=pts/0 ; PWD=/home/bob ; USER=root ; COMMAND=/usr/bin/systemctl restart sshd",
+            ],
+        );
+        assert_eq!(rules(&out), vec!["auth.sudo_denied"]);
+        let out = feed(
+            &mut m,
+            &cfg,
+            &["Nov 21 10:00:00 sshd-gw sshd[5]: Accepted publickey for alice from 192.0.2.10 port 1 ssh2"],
+        );
+        assert_eq!(rules(&out), vec!["auth.login"]);
+        let out = feed(
+            &mut m,
+            &cfg,
+            &["sudo[9]: pam_unix(sudo:auth): authentication failure; 3 incorrect password attempts ; COMMAND=/usr/bin/vi /etc/ssh/sshd_config"],
+        );
+        assert_eq!(rules(&out), vec!["auth.sudo_denied"]);
+    }
+
+    #[test]
+    fn bruteforce_success_needs_threshold_failures_from_the_same_source() {
+        let mut cfg = Config::default();
+        cfg.detect.bruteforce_threshold = 3;
+        let ok = |src: &str| {
+            format!(
+                "sshd[9]: Accepted password for alice from {} port 1 ssh2",
+                src
+            )
+        };
+        // One short of the threshold.
+        let mut m = LoginMon::default();
+        feed(
+            &mut m,
+            &cfg,
+            &[&fail_line("192.0.2.50"), &fail_line("192.0.2.50")],
+        );
+        assert_eq!(
+            rules(&feed(&mut m, &cfg, &[&ok("192.0.2.50")])),
+            vec!["auth.login"]
+        );
+        // At the threshold.
+        let mut m = LoginMon::default();
+        for _ in 0..3 {
+            feed(&mut m, &cfg, &[&fail_line("192.0.2.50")]);
+        }
+        let out = feed(&mut m, &cfg, &[&ok("192.0.2.50")]);
+        assert_eq!(rules(&out), vec!["auth.bruteforce_success"]);
+        assert_eq!(out[0].severity, Severity::Critical);
+        assert_eq!(out[0].evidence["failed_attempts"], "3");
+        // Failures from elsewhere do not count against this source.
+        assert_eq!(
+            rules(&feed(&mut m, &cfg, &[&ok("192.0.2.51")])),
+            vec!["auth.login"]
+        );
+        // IPv6 sources work the same way.
+        let mut m = LoginMon::default();
+        for _ in 0..3 {
+            feed(&mut m, &cfg, &[&fail_line("2001:db8::bad")]);
+        }
+        assert!(rules(&feed(&mut m, &cfg, &[&ok("2001:db8::bad")]))
+            .contains(&"auth.bruteforce_success"));
+    }
+
+    #[test]
+    fn failures_outside_the_window_are_forgotten() {
+        let cfg = Config::default();
+        let mut m = LoginMon::default();
+        let src = "192.0.2.77";
+        let old = tripvex_common::now() - FAIL_WINDOW_SECS - 1;
+        m.fails
+            .insert(src.to_string(), std::iter::repeat_n(old, 50).collect());
+        let out = feed(
+            &mut m,
+            &cfg,
+            &[&format!(
+                "sshd[1]: Accepted password for alice from {} port 1 ssh2",
+                src
+            )],
+        );
+        assert_eq!(rules(&out), vec!["auth.login"]);
+        assert!(m.fails[src].is_empty(), "stale entries are pruned");
+        // Just inside the window still counts.
+        let recent = tripvex_common::now() - FAIL_WINDOW_SECS + 30;
+        m.fails
+            .insert(src.to_string(), std::iter::repeat_n(recent, 5).collect());
+        let out = feed(
+            &mut m,
+            &cfg,
+            &[&format!(
+                "sshd[1]: Accepted password for alice from {} port 1 ssh2",
+                src
+            )],
+        );
+        assert!(rules(&out).contains(&"auth.bruteforce_success"));
+    }
+
+    #[test]
+    fn local_failures_never_count() {
+        let cfg = Config::default();
+        let mut m = LoginMon::default();
+        for _ in 0..20 {
+            feed(&mut m, &cfg, &[&fail_line("127.0.0.1"), &fail_line("::1")]);
+        }
+        assert!(m.fails.is_empty());
+    }
+
+    #[test]
+    fn bruteforce_in_progress_reported_once_per_window() {
+        let cfg = Config::default(); // threshold 5: report at 10
+        let mut m = LoginMon::default();
+        let mut out = Vec::new();
+        for i in 0..30 {
+            m.auth_line(
+                &cfg,
+                &format!(
+                    "sshd[1]: Failed password for invalid user u{} from 203.0.113.9 port {} ssh2",
+                    i,
+                    1000 + i
+                ),
+                &mut out,
+            );
+        }
+        assert_eq!(rules(&out), vec!["auth.bruteforce"]);
+        assert_eq!(out[0].severity, Severity::Low);
+        assert_eq!(out[0].evidence["failed_attempts"], "10");
+        assert_eq!(out[0].evidence["last_user"], "u9");
+        assert_eq!(out[0].evidence["source"], "203.0.113.9");
+    }
+
+    #[test]
+    fn rsyslog_repeated_failures_are_counted() {
+        let cfg = Config::default();
+        let mut m = LoginMon::default();
+        let out = feed(
+            &mut m,
+            &cfg,
+            &[
+                "Nov 21 10:00:00 web1 sshd[811]: Failed password for root from 203.0.113.9 port 50022 ssh2",
+                "Nov 21 10:00:05 web1 sshd[811]: message repeated 4 times: [ Failed password for root from 203.0.113.9 port 50022 ssh2]",
+                "Nov 21 10:00:09 web1 sshd[812]: Accepted password for root from 203.0.113.9 port 50023 ssh2",
+            ],
+        );
+        let r = rules(&out);
+        assert!(r.contains(&"auth.bruteforce_success"), "{:?}", r);
+        assert_eq!(out[0].evidence["failed_attempts"], "5");
+        // Absurd counts are capped.
+        let mut m = LoginMon::default();
+        feed(
+            &mut m,
+            &cfg,
+            &["sshd[1]: message repeated 99999999 times: [ Failed password for root from 203.0.113.10 port 1 ssh2]"],
+        );
+        assert_eq!(m.fails["203.0.113.10"].len(), 100);
+    }
+
+    #[test]
+    fn user_from_parsing() {
+        assert_eq!(
+            user_from("alice from 192.0.2.1 port 22 ssh2"),
+            Some(("alice".into(), "192.0.2.1".into()))
+        );
+        assert_eq!(
+            user_from("alice from 2001:db8::1 port 22 ssh2"),
+            Some(("alice".into(), "2001:db8::1".into()))
+        );
+        assert_eq!(user_from("alice"), None);
+        assert_eq!(user_from("alice from "), None);
+        assert_eq!(sshd_message("sshd[1]: hello"), Some("hello"));
+        assert_eq!(sshd_message("sshd-session[1]: hello"), Some("hello"));
+        assert_eq!(sshd_message("sshd: hello"), Some("hello"));
+        assert_eq!(sshd_message("myhost sshd-gw cron[1]: hello"), None);
+        assert_eq!(sshd_message("sshd[1] no colon"), None);
+    }
+
+    #[test]
+    fn session_rules_unknown_user_and_source() {
+        let mut cfg = Config::default();
+        cfg.allow.users = vec!["alice".into()];
+        cfg.allow.login_sources = vec!["10.0.0.0/8".into()];
+        let mut m = LoginMon::default();
+        assert!(m.scan(&cfg, &[]).is_empty());
+        let s = |user: &str, line: &str, host: &str| Session {
+            user: user.into(),
+            line: line.into(),
+            host: host.into(),
+        };
+        // Allowed user from an allowed source: informational only.
+        let f = m.scan(&cfg, &[s("alice", "pts/0", "10.2.3.4")]);
+        assert_eq!(rules(&f), vec!["auth.login"]);
+        // Local console logins are never "unknown source".
+        let f = m.scan(
+            &cfg,
+            &[s("alice", "pts/0", "10.2.3.4"), s("alice", "tty1", "")],
+        );
+        assert_eq!(rules(&f), vec!["auth.login"]);
+        assert!(f[0].title.contains("local"));
+        // Not allow-listed user, from outside.
+        let f = m.scan(&cfg, &[s("mallory", "pts/2", "203.0.113.4")]);
+        assert_eq!(rules(&f), vec!["auth.unknown_user", "auth.unknown_source"]);
+        assert!(f.iter().all(|f| f.severity == Severity::High));
+        // Sessions never feed the brute-force rule (no log line to tie them
+        // to), even with failures recorded for the source.
+        m.fails.insert(
+            "203.0.113.5".into(),
+            std::iter::repeat_n(tripvex_common::now(), 50).collect(),
+        );
+        let f = m.scan(&cfg, &[s("alice", "pts/3", "203.0.113.5")]);
+        assert_eq!(rules(&f), vec!["auth.unknown_source"]);
+    }
+
+    #[test]
+    fn utmp_edge_cases() {
+        let size = if cfg!(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )) {
+            400
+        } else {
+            384
+        };
+        let rec = |ty: u8, line: &[u8], user: &[u8], host: &[u8]| {
+            let mut r = vec![0u8; size];
+            r[0] = ty;
+            r[8..8 + line.len()].copy_from_slice(line);
+            r[44..44 + user.len()].copy_from_slice(user);
+            r[76..76 + host.len()].copy_from_slice(host);
+            r
+        };
+        let mut file = Vec::new();
+        file.extend(rec(7, b"pts/0", b"", b"192.0.2.1")); // no user: skipped
+        file.extend(rec(2, b"~", b"reboot", b"6.1.0")); // BOOT_TIME
+        file.extend(rec(6, b"tty1", b"LOGIN", b"")); // LOGIN_PROCESS
+        file.extend(rec(7, b"pts/1", &[b'u'; 32], &[b'h'; 256])); // full width, no NUL
+        file.extend(rec(7, b"pts/2", b"bob", b"2001:db8::9"));
+        file.extend(vec![7u8; size / 2]); // torn trailing record
+        let s = parse_utmp(&file);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].user, "u".repeat(32));
+        assert_eq!(s[0].host.len(), 256);
+        assert_eq!(
+            (s[1].user.as_str(), s[1].host.as_str()),
+            ("bob", "2001:db8::9")
+        );
+        assert!(parse_utmp(&[]).is_empty());
+        assert!(parse_utmp(&[0u8; 10]).is_empty());
+    }
+
+    #[test]
+    fn who_and_quser_malformed_input() {
+        assert!(parse_who("").is_empty());
+        assert!(parse_who("lonely\n\n   \n").is_empty());
+        let s = parse_who("mike  ttys002  Nov 21 09:05 (:0)\nroot pts/1 2026-11-21 10:00 (2001:db8::7)\nann pts/3 Nov 21 09:00 (unterminated\n");
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0].host, ":0");
+        assert_eq!(s[1].host, "2001:db8::7");
+        assert_eq!(s[2].host, "", "unbalanced parenthesis is not a host");
+        assert!(parse_quser("").is_empty());
+        assert!(parse_quser(" USERNAME  SESSIONNAME  ID  STATE\n").is_empty());
+        let s = parse_quser(" USERNAME  SESSIONNAME  ID  STATE\n\n>\n svc  console  1  Active  none  11/21/2026 9:00 AM\n");
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].user.as_str(), s[0].line.as_str()), ("svc", "console"));
+    }
+
+    #[test]
+    fn xml_helpers() {
+        let ev = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Security-Auditing'/><EventID Qualifiers=''>4624</EventID><EventRecordID>  991 </EventRecordID></System><EventData><Data Name='LogonType'>10</Data><Data Name=\"IpAddress\"> 192.0.2.5 </Data><Data Name='Empty'></Data></EventData></Event>";
+        assert_eq!(xml_tag(ev, "EventID").as_deref(), Some("4624"));
+        assert_eq!(xml_tag(ev, "EventRecordID").as_deref(), Some("991"));
+        assert_eq!(xml_tag(ev, "Missing"), None);
+        assert_eq!(xml_tag("<EventID>4624", "EventID"), None, "unterminated");
+        assert_eq!(xml_data(ev, "LogonType").as_deref(), Some("10"));
+        assert_eq!(xml_data(ev, "IpAddress").as_deref(), Some("192.0.2.5"));
+        assert_eq!(xml_data(ev, "Empty").as_deref(), Some(""));
+        assert_eq!(xml_data(ev, "TargetUserName"), None);
+        assert_eq!(xml_data("<Data Name='X'>open", "X"), None);
+    }
+
+    fn win_event(id: &str, data: &[(&str, &str)]) -> String {
+        let d: String = data
+            .iter()
+            .map(|(k, v)| format!("<Data Name='{}'>{}</Data>", k, v))
+            .collect();
+        format!(
+            "<Event xmlns='x'><System><EventID>{}</EventID><EventRecordID>77</EventRecordID></System><EventData>{}</EventData></Event>",
+            id, d
+        )
+    }
+
+    #[test]
+    fn windows_logon_events() {
+        let cfg = Config::default();
+        let mut m = LoginMon::default();
+        let mut out = Vec::new();
+        let fail = win_event(
+            "4625",
+            &[
+                ("TargetUserName", "admin"),
+                ("IpAddress", "::ffff:198.51.100.4"),
+            ],
+        );
+        for _ in 0..5 {
+            m.windows_event(&cfg, &fail, &mut out);
+        }
+        assert!(out.is_empty());
+        assert_eq!(
+            m.fails["::ffff:198.51.100.4"].len(),
+            5,
+            "IPv4-mapped peers are remote"
+        );
+        // Local failures ("-" means no network source) are ignored.
+        m.windows_event(
+            &cfg,
+            &win_event("4625", &[("TargetUserName", "a"), ("IpAddress", "-")]),
+            &mut out,
+        );
+        assert!(!m.fails.contains_key("-"));
+        // Network logon (type 3) only matters after a burst of failures.
+        let net = |src: &str| {
+            win_event(
+                "4624",
+                &[
+                    ("TargetUserName", "admin"),
+                    ("LogonType", "3"),
+                    ("IpAddress", src),
+                ],
+            )
+        };
+        m.windows_event(&cfg, &net("192.0.2.200"), &mut out);
+        assert!(
+            out.is_empty(),
+            "routine SMB/network logons are not reported"
+        );
+        m.windows_event(&cfg, &net("::ffff:198.51.100.4"), &mut out);
+        assert_eq!(rules(&out), vec!["auth.bruteforce_success"]);
+        // Interactive console logon (type 2) is not reported.
+        let mut out = Vec::new();
+        m.windows_event(
+            &cfg,
+            &win_event(
+                "4624",
+                &[
+                    ("TargetUserName", "bob"),
+                    ("LogonType", "2"),
+                    ("IpAddress", "127.0.0.1"),
+                ],
+            ),
+            &mut out,
+        );
+        assert!(out.is_empty());
+        // Remote desktop as Administrator from outside.
+        m.windows_event(
+            &cfg,
+            &win_event(
+                "4624",
+                &[
+                    ("TargetUserName", "Administrator"),
+                    ("LogonType", "10"),
+                    ("IpAddress", "203.0.113.8"),
+                ],
+            ),
+            &mut out,
+        );
+        assert_eq!(rules(&out), vec!["auth.root_remote_login"]);
+        assert_eq!(out[0].evidence["via"], "remote desktop");
+    }
+
+    #[test]
+    fn windows_account_and_service_events() {
+        let cfg = Config::default();
+        let mut m = LoginMon::default();
+        let mut out = Vec::new();
+        m.windows_event(
+            &cfg,
+            &win_event(
+                "4720",
+                &[("TargetUserName", "support$"), ("SubjectUserName", "eve")],
+            ),
+            &mut out,
+        );
+        assert_eq!(rules(&out), vec!["account.created"]);
+        assert_eq!(out[0].evidence["user"], "support$");
+        assert_eq!(out[0].evidence["created_by"], "eve");
+        // Only the local Administrators group is critical.
+        let mut out = Vec::new();
+        m.windows_event(
+            &cfg,
+            &win_event(
+                "4732",
+                &[("TargetSid", "S-1-5-32-555"), ("MemberSid", "S-1-5-21-1")],
+            ),
+            &mut out,
+        );
+        assert!(out.is_empty(), "Remote Desktop Users is not Administrators");
+        m.windows_event(
+            &cfg,
+            &win_event(
+                "4732",
+                &[
+                    ("TargetSid", "S-1-5-32-544"),
+                    ("MemberSid", "S-1-5-21-1"),
+                    ("SubjectUserName", "eve"),
+                ],
+            ),
+            &mut out,
+        );
+        assert_eq!(rules(&out), vec!["account.admin_added"]);
+        assert_eq!(out[0].severity, Severity::Critical);
+        // System log cleared (104) as well as Security (1102).
+        let mut out = Vec::new();
+        m.windows_event(&cfg, &win_event("104", &[]), &mut out);
+        assert_eq!(rules(&out), vec!["log.cleared"]);
+        assert_eq!(out[0].evidence["event_id"], "104");
+        // Service installs: shady image paths are high, others medium.
+        for (path, sev) in [
+            (r#""C:\Program Files\Vendor\svc.exe""#, Severity::Medium),
+            (
+                r"%COMSPEC% /b /c start /b /min powershell -nop -w hidden -enc AAAA",
+                Severity::High,
+            ),
+            (r"\\203.0.113.5\share\psexesvc.exe", Severity::High),
+            (r"C:\Users\Public\svc.exe", Severity::High),
+        ] {
+            let mut out = Vec::new();
+            m.windows_event(
+                &cfg,
+                &win_event("7045", &[("ServiceName", "x"), ("ImagePath", path)]),
+                &mut out,
+            );
+            assert_eq!(out[0].rule, "persist.service_installed");
+            assert_eq!(out[0].severity, sev, "{}", path);
+        }
+        let mut out = Vec::new();
+        m.windows_event(&cfg, &win_event("4688", &[]), &mut out);
+        m.windows_event(&cfg, "garbage", &mut out);
+        assert!(out.is_empty());
     }
 }

@@ -5,6 +5,9 @@ use sha2::Sha256;
 
 pub const HDR_TIMESTAMP: &str = "X-Tripvex-Timestamp";
 pub const HDR_SIGNATURE: &str = "X-Tripvex-Signature";
+/// Agent id of a request signed with that agent's own key (instead of a
+/// bearer token).
+pub const HDR_AGENT: &str = "X-Tripvex-Agent";
 /// Maximum clock skew (seconds) the server accepts on signed requests.
 pub const MAX_SKEW_SECS: u64 = 600;
 
@@ -29,6 +32,13 @@ pub fn verify(token: &str, ts: u64, body: &[u8], sig_hex: &str) -> bool {
     mac(token, ts, body).verify_slice(&sig).is_ok()
 }
 
+/// HMAC-SHA256 of `data` under `key`, hex encoded.
+pub fn hmac_hex(key: &[u8], data: &[u8]) -> String {
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac key");
+    m.update(data);
+    crate::hex(&m.finalize().into_bytes())
+}
+
 fn unhex(s: &str) -> Option<Vec<u8>> {
     if s.len() & 1 == 1 {
         return None;
@@ -51,5 +61,7 @@ mod tests {
         assert!(!verify("secret", 1700000001, b"{\"a\":1}", &s));
         assert!(!verify("secret", 1700000000, b"{\"a\":2}", &s));
         assert!(!verify("secret", 1700000000, b"{\"a\":1}", "zz"));
+        assert_eq!(hmac_hex(b"k", b"d").len(), 64);
+        assert_ne!(hmac_hex(b"k", b"d"), hmac_hex(b"k2", b"d"));
     }
 }

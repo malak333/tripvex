@@ -1,0 +1,448 @@
+//! Versioned schema migrations, applied in order at start-up.
+//!
+//! Migration 1 is the original schema written with `IF NOT EXISTS`, so a
+//! database created by an earlier release is adopted as it is. Each migration
+//! runs in its own transaction; on PostgreSQL an advisory lock makes servers
+//! that start at the same moment apply it exactly once. A database whose
+//! schema is newer than this binary is refused rather than misread.
+
+use crate::p;
+use crate::store::{locks, Dialect, Store};
+
+/// Schema text with dialect tokens: {int} {serial} {bool} {false}.
+const V1: &str = "
+CREATE TABLE IF NOT EXISTS agents (
+  id TEXT PRIMARY KEY,
+  hostname TEXT NOT NULL DEFAULT '',
+  os TEXT NOT NULL DEFAULT '',
+  os_version TEXT NOT NULL DEFAULT '',
+  arch TEXT NOT NULL DEFAULT '',
+  version TEXT NOT NULL DEFAULT '',
+  first_seen {int} NOT NULL,
+  last_seen {int} NOT NULL,
+  response TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'online'
+);
+CREATE TABLE IF NOT EXISTS incidents (
+  incident_id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  hostname TEXT NOT NULL DEFAULT '',
+  first_ts {int} NOT NULL,
+  last_ts {int} NOT NULL,
+  severity TEXT NOT NULL,
+  sev_rank {int} NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  response TEXT NOT NULL DEFAULT '',
+  dry_run {bool} NOT NULL DEFAULT {false},
+  test {bool} NOT NULL DEFAULT {false},
+  phases TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS incidents_ts ON incidents(first_ts);
+CREATE INDEX IF NOT EXISTS incidents_agent ON incidents(agent_id);
+CREATE TABLE IF NOT EXISTS events (
+  id {serial},
+  incident_id TEXT NOT NULL,
+  seq {int} NOT NULL,
+  phase TEXT NOT NULL,
+  ts {int} NOT NULL,
+  received_ts {int} NOT NULL,
+  body TEXT NOT NULL,
+  UNIQUE(incident_id, seq)
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+  id {serial},
+  notifier TEXT NOT NULL,
+  incident_id TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempts {int} NOT NULL,
+  last_error TEXT NOT NULL DEFAULT '',
+  ts {int} NOT NULL
+);
+CREATE INDEX IF NOT EXISTS deliveries_incident ON deliveries(incident_id);
+CREATE TABLE IF NOT EXISTS counters (
+  key TEXT PRIMARY KEY,
+  value {int} NOT NULL
+);
+";
+
+const V2: &str = "
+ALTER TABLE incidents ADD COLUMN group_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE incidents ADD COLUMN source TEXT NOT NULL DEFAULT 'agent';
+ALTER TABLE incidents ADD COLUMN verdict TEXT NOT NULL DEFAULT '';
+ALTER TABLE incidents ADD COLUMN verdict_note TEXT NOT NULL DEFAULT '';
+ALTER TABLE incidents ADD COLUMN verdict_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE incidents ADD COLUMN verdict_ts {int} NOT NULL DEFAULT 0;
+CREATE INDEX incidents_group ON incidents(group_id);
+CREATE INDEX incidents_last ON incidents(last_ts);
+CREATE INDEX events_incident ON events(incident_id);
+CREATE INDEX agents_status ON agents(status, last_seen);
+
+-- Rules that fired in each incident: the basis of per-rule false-alarm rates.
+CREATE TABLE incident_rules (
+  incident_id TEXT NOT NULL,
+  rule TEXT NOT NULL,
+  severity TEXT NOT NULL,
+  ts {int} NOT NULL,
+  PRIMARY KEY (incident_id, rule)
+);
+CREATE INDEX incident_rules_rule ON incident_rules(rule, ts);
+
+-- Counters are sharded so concurrent writers do not queue on one hot row.
+CREATE TABLE counters_v2 (
+  key TEXT NOT NULL,
+  shard {int} NOT NULL,
+  value {int} NOT NULL,
+  PRIMARY KEY (key, shard)
+);
+INSERT INTO counters_v2(key, shard, value) SELECT key, 0, value FROM counters;
+DROP TABLE counters;
+ALTER TABLE counters_v2 RENAME TO counters;
+
+-- Durable notification queue (transactional outbox).
+CREATE TABLE outbox (
+  id {serial},
+  notifier TEXT NOT NULL,
+  incident_id TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  attempts {int} NOT NULL DEFAULT 0,
+  next_ms {int} NOT NULL,
+  lease_ms {int} NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_ts {int} NOT NULL
+);
+CREATE INDEX outbox_due ON outbox(next_ms);
+
+-- Cross-host incident grouping.
+CREATE TABLE incident_groups (
+  group_id TEXT PRIMARY KEY,
+  gkey TEXT NOT NULL,
+  rule TEXT NOT NULL,
+  indicator TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  first_ts {int} NOT NULL,
+  last_ts {int} NOT NULL,
+  severity TEXT NOT NULL,
+  sev_rank {int} NOT NULL,
+  host_count {int} NOT NULL DEFAULT 1,
+  incident_count {int} NOT NULL DEFAULT 1,
+  notified_hosts {int} NOT NULL DEFAULT 1
+);
+CREATE INDEX incident_groups_ts ON incident_groups(last_ts);
+CREATE TABLE group_keys (
+  gkey TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  last_ts {int} NOT NULL
+);
+CREATE TABLE group_hosts (
+  group_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  hostname TEXT NOT NULL DEFAULT '',
+  first_ts {int} NOT NULL,
+  PRIMARY KEY (group_id, agent_id)
+);
+
+-- Access control.
+CREATE TABLE api_keys (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL,
+  secret_hash TEXT NOT NULL,
+  created_ts {int} NOT NULL,
+  created_by TEXT NOT NULL DEFAULT '',
+  expires_ts {int} NOT NULL DEFAULT 0,
+  revoked_ts {int} NOT NULL DEFAULT 0,
+  last_used_ts {int} NOT NULL DEFAULT 0
+);
+
+-- Tamper-evident audit trail: each entry hashes the one before it.
+CREATE TABLE audit_log (
+  seq {int} PRIMARY KEY,
+  ts {int} NOT NULL,
+  actor TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT '',
+  source_ip TEXT NOT NULL DEFAULT '',
+  outcome TEXT NOT NULL DEFAULT 'ok',
+  details TEXT NOT NULL DEFAULT '{}',
+  prev_hash TEXT NOT NULL,
+  hash TEXT NOT NULL
+);
+CREATE INDEX audit_log_ts ON audit_log(ts);
+
+-- Decoy credentials whose use is reported from outside the host.
+CREATE TABLE decoys (
+  token TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  hostname TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',
+  created_ts {int} NOT NULL,
+  hits {int} NOT NULL DEFAULT 0,
+  last_hit_ts {int} NOT NULL DEFAULT 0,
+  PRIMARY KEY (token, agent_id)
+);
+CREATE INDEX decoys_agent ON decoys(agent_id);
+
+-- Account lockouts in identity providers.
+CREATE TABLE directory_actions (
+  id {serial},
+  incident_id TEXT NOT NULL,
+  directory TEXT NOT NULL,
+  account TEXT NOT NULL,
+  login TEXT NOT NULL,
+  action TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempts {int} NOT NULL DEFAULT 0,
+  next_ms {int} NOT NULL DEFAULT 0,
+  lease_ms {int} NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  actor TEXT NOT NULL DEFAULT 'system',
+  created_ts {int} NOT NULL,
+  updated_ts {int} NOT NULL
+);
+CREATE INDEX directory_actions_incident ON directory_actions(incident_id);
+CREATE INDEX directory_actions_due ON directory_actions(status, next_ms);
+";
+
+/// Extra statements that only one engine needs.
+const V2_SQLITE: &str = "
+-- Backfill the rules of incidents stored before this migration.
+INSERT OR IGNORE INTO incident_rules(incident_id, rule, severity, ts)
+  SELECT e.incident_id, json_extract(f.value, '$.rule'), json_extract(f.value, '$.severity'), e.received_ts
+  FROM events e, json_each(e.body, '$.findings') f
+  WHERE e.phase = 'detected' AND json_valid(e.body) AND json_extract(f.value, '$.rule') IS NOT NULL;
+";
+
+const V3: &str = "
+-- Per-agent credentials. The key itself is derived from a server secret and
+-- never stored; `generation` changes when an admin resets it.
+CREATE TABLE agent_keys (
+  agent_id TEXT PRIMARY KEY,
+  generation {int} NOT NULL DEFAULT 1,
+  enroll_open {bool} NOT NULL DEFAULT {false},
+  enrolled_ts {int} NOT NULL DEFAULT 0,
+  enrolled_ip TEXT NOT NULL DEFAULT '',
+  reset_ts {int} NOT NULL DEFAULT 0
+);
+CREATE TABLE settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+-- AI review of incidents (advisory, and the containment double-check).
+CREATE TABLE ai_reviews (
+  incident_id TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  status TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  verdict TEXT NOT NULL DEFAULT '',
+  confidence {int} NOT NULL DEFAULT 0,
+  contain {bool} NOT NULL DEFAULT {false},
+  summary TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '{}',
+  error TEXT NOT NULL DEFAULT '',
+  latency_ms {int} NOT NULL DEFAULT 0,
+  created_ts {int} NOT NULL,
+  PRIMARY KEY (incident_id, purpose)
+);
+
+-- Commands for agents, delivered in heartbeat answers (fleet-wide local
+-- account lockout and restore).
+CREATE TABLE agent_commands (
+  id {serial},
+  agent_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  arg TEXT NOT NULL,
+  incident_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  result TEXT NOT NULL DEFAULT '',
+  created_ts {int} NOT NULL,
+  sent_ts {int} NOT NULL DEFAULT 0,
+  done_ts {int} NOT NULL DEFAULT 0
+);
+CREATE INDEX agent_commands_agent ON agent_commands(agent_id, status);
+CREATE INDEX agent_commands_incident ON agent_commands(incident_id);
+";
+
+/// Whether an incident is notified on its own (false once it is folded into
+/// a cross-host group's summaries).
+const V4: &str = "
+ALTER TABLE incidents ADD COLUMN notify_self {bool} NOT NULL DEFAULT {true};
+-- When the newest settings changed (agent command fan-out, ...).
+INSERT INTO settings(key, value) VALUES('commands_version', '0') ON CONFLICT(key) DO NOTHING;
+";
+
+pub const LATEST: i64 = 4;
+
+fn render(sql: &str, d: Dialect) -> String {
+    let (int, serial, boolean, f, t) = match d {
+        Dialect::Sqlite => (
+            "INTEGER",
+            "INTEGER PRIMARY KEY AUTOINCREMENT",
+            "INTEGER",
+            "0",
+            "1",
+        ),
+        Dialect::Postgres => (
+            "BIGINT",
+            "BIGSERIAL PRIMARY KEY",
+            "BOOLEAN",
+            "FALSE",
+            "TRUE",
+        ),
+    };
+    sql.replace("{int}", int)
+        .replace("{serial}", serial)
+        .replace("{bool}", boolean)
+        .replace("{false}", f)
+        .replace("{true}", t)
+}
+
+fn script(version: i64, d: Dialect) -> String {
+    match (version, d) {
+        (1, _) => render(V1, d),
+        (2, Dialect::Sqlite) => format!("{}{}", render(V2, d), V2_SQLITE),
+        (2, Dialect::Postgres) => render(V2, d),
+        (3, _) => render(V3, d),
+        (4, _) => render(V4, d),
+        _ => String::new(),
+    }
+}
+
+pub fn run(store: &Store) -> Result<(), String> {
+    let d = store.dialect();
+    store.tx(|tx| {
+        tx.lock(locks::MIGRATE)?;
+        tx.batch(&render(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (version {int} PRIMARY KEY, applied_ts {int} NOT NULL);",
+            d,
+        ))
+    })?;
+    let current = version(store)?;
+    if current > LATEST {
+        return Err(format!(
+            "the database schema is version {} but this tripvex-server only knows up to {}: upgrade the server binary",
+            current, LATEST
+        ));
+    }
+    for v in 1..=LATEST {
+        store.tx(|tx| {
+            tx.lock(locks::MIGRATE)?;
+            if tx
+                .one(
+                    "SELECT version FROM schema_migrations WHERE version = $1",
+                    p![v],
+                )?
+                .is_some()
+            {
+                return Ok(());
+            }
+            tx.batch(&script(v, d))
+                .map_err(|e| format!("schema migration {}: {}", v, e))?;
+            tx.exec(
+                "INSERT INTO schema_migrations(version, applied_ts) VALUES($1, $2)",
+                p![v, tripvex_common::now()],
+            )?;
+            crate::info!("database schema migrated to version {}", v);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+pub fn version(store: &Store) -> Result<i64, String> {
+    store.tx(|tx| {
+        Ok(tx
+            .one(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                p![],
+            )?
+            .map_or(0, |r| r.int(0)))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Location, Options};
+
+    #[test]
+    fn fresh_database_reaches_latest() {
+        let s = Store::memory();
+        assert_eq!(version(&s).unwrap(), LATEST);
+        // Running again is a no-op.
+        run(&s).unwrap();
+        assert_eq!(version(&s).unwrap(), LATEST);
+    }
+
+    #[test]
+    fn adopts_a_database_from_the_first_release() {
+        let dir = std::env::temp_dir().join(format!("tripvex-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        {
+            // The schema exactly as release 0.1 created it, with some data.
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch(&render(V1, Dialect::Sqlite)).unwrap();
+            c.execute_batch(
+                "INSERT INTO counters(key, value) VALUES('events', 7);
+                 INSERT INTO incidents(incident_id, agent_id, first_ts, last_ts, severity, sev_rank) VALUES('i1', 'a1', 1, 1, 'critical', 4);
+                 INSERT INTO events(incident_id, seq, phase, ts, received_ts, body)
+                   VALUES('i1', 1, 'detected', 1, 1, '{\"findings\":[{\"rule\":\"proc.reverse_shell\",\"severity\":\"critical\"}]}');",
+            )
+            .unwrap();
+        }
+        let s = Store::open(
+            &Location::Sqlite(path.to_string_lossy().into()),
+            &Options {
+                pool_size: 1,
+                ca_file: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(version(&s).unwrap(), LATEST);
+        let (events, rules) = s
+            .tx(|tx| {
+                let e = tx
+                    .one(
+                        "SELECT CAST(SUM(value) AS BIGINT) FROM counters WHERE key = 'events'",
+                        p![],
+                    )?
+                    .unwrap()
+                    .int(0);
+                let r = tx
+                    .one(
+                        "SELECT rule FROM incident_rules WHERE incident_id = 'i1'",
+                        p![],
+                    )?
+                    .unwrap()
+                    .text(0);
+                Ok((e, r))
+            })
+            .unwrap();
+        assert_eq!(events, 7, "counters survive the re-shard");
+        assert_eq!(rules, "proc.reverse_shell", "old incidents are backfilled");
+        drop(s);
+
+        // A schema from the future is refused.
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute("INSERT INTO schema_migrations VALUES(99, 0)", [])
+            .unwrap();
+        drop(c);
+        let err = Store::open(
+            &Location::Sqlite(path.to_string_lossy().into()),
+            &Options {
+                pool_size: 1,
+                ca_file: None,
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("upgrade the server"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

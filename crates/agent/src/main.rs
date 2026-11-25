@@ -3,6 +3,7 @@
 //! network isolation, or shutdown).
 
 mod alert;
+mod commands;
 mod config;
 mod detect;
 mod install;
@@ -221,6 +222,8 @@ fn handle_incident(
         Vec::new()
     };
     action.blocked = respond::describe_blocked(&action, &keep, &lock);
+    // The server can extend the lockout to the organisation's directories.
+    action.accounts = lock.clone();
     let mut findings = findings;
     if acting && !action.dry_run {
         if let Some(first) = findings.first_mut() {
@@ -250,6 +253,28 @@ fn handle_incident(
     let mut evidence = envelope(Phase::Evidence, 2);
     evidence.context = Some(engine.context());
     disp.send_envelope(&evidence);
+    // Second opinion before containment: the server may hold it (AI review).
+    if acting && !action.dry_run && cfg.response.ai_review {
+        let decision = disp.review(
+            &incident_id,
+            &action,
+            Duration::from_secs(cfg.response.review_timeout_secs),
+        );
+        apply_review(cfg, &mut action, decision);
+    }
+    let envelope = |phase: Phase, seq: u8| Envelope {
+        incident_id: incident_id.clone(),
+        phase,
+        seq,
+        ts: tripvex_common::now(),
+        agent: disp.agent.clone(),
+        severity,
+        summary: summary.clone(),
+        findings: findings.clone(),
+        context: None,
+        action: Some(action.clone()),
+        test,
+    };
     // Call 3: the response, sent just before it is carried out.
     disp.send_envelope(&envelope(Phase::Action, 3));
 
@@ -259,7 +284,57 @@ fn handle_incident(
         action.response,
         action.reason
     );
+    let lock = if action.response == ResponseKind::Alert {
+        Vec::new()
+    } else {
+        lock
+    };
     respond::execute(cfg, &mut engine.state, &action, &keep, &lock);
+}
+
+/// Fold the server's review into the action. Holding turns containment into
+/// alert-only; an unreachable server follows `response.review_unreachable`.
+fn apply_review(
+    cfg: &Config,
+    action: &mut Action,
+    decision: Result<tripvex_common::ReviewDecision, String>,
+) {
+    match decision {
+        Ok(d) if d.proceed => {
+            if !d.reason.is_empty() {
+                action.reason = format!("{}. {}", action.reason, d.reason);
+            }
+        }
+        Ok(d) => {
+            crate::warn!("containment HELD by the server's review: {}", d.reason);
+            hold(action, &format!("held after review: {}", d.reason));
+        }
+        Err(e) if cfg.response.review_unreachable == "hold" => {
+            crate::warn!(
+                "review unreachable ({}); response.review_unreachable = hold",
+                e
+            );
+            hold(
+                action,
+                &format!("the server could not be asked for its review ({}); response.review_unreachable = hold", e),
+            );
+        }
+        Err(e) => {
+            crate::warn!("review unreachable ({}); proceeding with containment", e);
+            action.reason = format!(
+                "{}. Review unavailable (server unreachable: {}); proceeding as configured",
+                action.reason, e
+            );
+        }
+    }
+}
+
+fn hold(action: &mut Action, why: &str) {
+    action.reason = format!("{} - {}; alerting only", action.reason, why);
+    action.response = ResponseKind::Alert;
+    action.mode.clear();
+    action.blocked.clear();
+    action.accounts.clear();
 }
 
 fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
@@ -329,13 +404,19 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             findings_total: total.load(Ordering::Relaxed),
             stopping,
         };
+    // Commands from heartbeat answers are carried out by the main loop,
+    // which owns the agent's state.
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<tripvex_common::Command>();
     {
         let (d, total, cfg) = (disp.clone(), findings_total.clone(), cfg.clone());
         std::thread::spawn(move || {
             let mut healthy = true;
             loop {
                 match d.heartbeat(&heartbeat(false, &d, &total, &cfg)) {
-                    Ok(()) => {
+                    Ok(cmds) => {
+                        for c in cmds {
+                            let _ = cmd_tx.send(c);
+                        }
                         if !healthy {
                             crate::info!("server reachable again");
                         }
@@ -348,8 +429,12 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
                         healthy = false;
                     }
                 }
+                // +/-10% jitter: a fleet restarted together (or a server
+                // that comes back) is not hit by every agent at once.
+                let base = Duration::from_secs(cfg.server.heartbeat_secs);
+                let wait_for = util::jitter(base, 10);
                 let wait = Instant::now();
-                while wait.elapsed() < Duration::from_secs(cfg.server.heartbeat_secs) {
+                while wait.elapsed() < wait_for {
                     if STOP.load(Ordering::SeqCst) {
                         return;
                     }
@@ -359,7 +444,21 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         });
     }
 
+    // Trade the shared token for this agent's own key (once).
+    let mut enrolled = match disp.enroll() {
+        Ok(true) => true,
+        Ok(false) => {
+            crate::warn!("the server does not issue per-agent keys: using the shared token");
+            true
+        }
+        Err(e) => {
+            crate::warn!("enrollment deferred: {}", e);
+            false
+        }
+    };
     disp.flush_spool();
+    let mut canaries_done = detect::honeytokens::sync_canaries(&cfg, &disp, &mut engine.state);
+    let mut last_canary_try = Instant::now();
     let mut recent: HashMap<String, u64> = HashMap::new();
     let mut startup = true;
     let mut last_flush = Instant::now();
@@ -384,10 +483,29 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         if !alertable.is_empty() {
             handle_incident(&cfg, &disp, &mut engine, alertable, startup, false);
         }
+        while let Ok(c) = cmd_rx.try_recv() {
+            let (status, result) = commands::run(&cfg, &mut engine.state, &c);
+            if let Err(e) = disp.command_result(c.id, status, &result) {
+                crate::warn!("could not report command {} result: {}", c.id, e);
+            }
+        }
         startup = false;
         if last_flush.elapsed() >= Duration::from_secs(60) {
             last_flush = Instant::now();
+            if !enrolled {
+                enrolled = match disp.enroll() {
+                    Ok(_) => true,
+                    Err(e) => {
+                        crate::warn!("enrollment deferred: {}", e);
+                        false
+                    }
+                };
+            }
             disp.flush_spool();
+        }
+        if !canaries_done && last_canary_try.elapsed() >= Duration::from_secs(600) {
+            last_canary_try = Instant::now();
+            canaries_done = detect::honeytokens::sync_canaries(&cfg, &disp, &mut engine.state);
         }
         let wait = Instant::now();
         while wait.elapsed() < Duration::from_secs(cfg.agent.interval_secs)
@@ -504,6 +622,9 @@ fn cmd_test_alert(cfg_path: &std::path::Path) -> Result<(), String> {
     cfg.validate_for_run()?;
     prepare_state_dir(&cfg)?;
     let disp = Dispatcher::new(&cfg)?;
+    if let Err(e) = disp.enroll() {
+        eprintln!("warning: enrollment failed, using the shared token: {}", e);
+    }
     let mut engine = Engine::new(cfg.clone(), State::default());
     engine.tick();
     let f = Finding::new("test.alert", Severity::High, "Tripvex test alert")
@@ -553,4 +674,55 @@ fn cmd_release(cfg_path: &std::path::Path) -> Result<(), String> {
     }
     println!("release finished. Investigate the incident before reconnecting this host.");
     Ok(())
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    fn containing() -> Action {
+        Action {
+            response: ResponseKind::Isolate,
+            reason: "severity critical reached response.min_severity critical".into(),
+            blocked: vec!["All network traffic".into()],
+            accounts: vec!["mallory".into()],
+            ..Action::default()
+        }
+    }
+
+    #[test]
+    fn review_outcomes() {
+        let cfg = Config::default();
+        let mut a = containing();
+        let ok = tripvex_common::ReviewDecision {
+            proceed: true,
+            reason: "AI review: malicious (97% confident)".into(),
+            ..Default::default()
+        };
+        apply_review(&cfg, &mut a, Ok(ok));
+        assert_eq!(a.response, ResponseKind::Isolate);
+        assert!(a.reason.contains("97% confident"));
+
+        let mut a = containing();
+        let held = tripvex_common::ReviewDecision {
+            proceed: false,
+            reason: "judged benign".into(),
+            ..Default::default()
+        };
+        apply_review(&cfg, &mut a, Ok(held));
+        assert_eq!(a.response, ResponseKind::Alert);
+        assert!(a.blocked.is_empty() && a.accounts.is_empty());
+
+        // Server unreachable (outage, firewall): proceed by default...
+        let mut a = containing();
+        apply_review(&cfg, &mut a, Err("connect: timed out".into()));
+        assert_eq!(a.response, ResponseKind::Isolate);
+        assert!(a.reason.contains("unreachable"));
+        // ...or hold when configured.
+        let mut strict = Config::default();
+        strict.response.review_unreachable = "hold".into();
+        let mut a = containing();
+        apply_review(&strict, &mut a, Err("connect: timed out".into()));
+        assert_eq!(a.response, ResponseKind::Alert);
+    }
 }

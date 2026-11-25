@@ -186,7 +186,161 @@ pub fn remove_all(state: &mut State) {
     for path in std::mem::take(&mut state.honeytokens).into_keys() {
         let _ = std::fs::remove_file(path);
     }
+    state.decoys.clear();
+    state.decoys_registered = false;
     state.touch();
+}
+
+/// A canary hostname label: 20 random lowercase base32 characters.
+fn canary_token() -> Option<String> {
+    let mut b = [0u8; 20];
+    getrandom::getrandom(&mut b).ok()?;
+    let alphabet = b"abcdefghijklmnopqrstuvwxyz234567";
+    Some(
+        b.iter()
+            .map(|x| alphabet[(*x as usize) % 32] as char)
+            .collect(),
+    )
+}
+
+/// (relative path, contents, decoy) for every canary the server's
+/// configuration allows. Each points at something that only resolves or
+/// works through Tripvex, so using it from anywhere reports itself.
+fn canary_files(
+    seed: &str,
+    dc: &tripvex_common::DecoyConfig,
+) -> Option<Vec<(PathBuf, String, tripvex_common::Decoy)>> {
+    use tripvex_common::Decoy;
+    let mut out = Vec::new();
+    let win = cfg!(windows);
+    let name = |unix: &str, windows: &str| PathBuf::from(if win { windows } else { unix });
+    if !dc.domain.is_empty() {
+        let (t1, t2, t3) = (canary_token()?, canary_token()?, canary_token()?);
+        let d = &dc.domain;
+        let ssh = format!(
+            "# jump host for the production database network\nHost bastion-prod\n    HostName {}.{}\n    User deploy\n    IdentityFile ~/.ssh/id_rsa.bak\n    StrictHostKeyChecking accept-new\n",
+            t1, d
+        );
+        let git = format!(
+            "https://deploy-bot:{}@{}.{}\n",
+            pseudo(&format!("{}git", seed), 40, PASS.split_at(57).0),
+            t2,
+            d
+        );
+        let db = format!(
+            "# production replica (read/write) - rotate quarterly\nDATABASE_URL=postgres://app_admin:{}@{}.{}:5432/production\n",
+            pseudo(&format!("{}dburl", seed), 24, PASS.split_at(57).0),
+            t3,
+            d
+        );
+        for (rel, content, token) in [
+            (name(".ssh/config.bak", "ssh_config_backup.txt"), ssh, t1),
+            (name(".git-credentials.bak", "git-credentials.txt"), git, t2),
+            (name(".config/prod-db.env.bak", "prod-db.env.txt"), db, t3),
+        ] {
+            out.push((
+                rel,
+                content,
+                Decoy {
+                    token,
+                    kind: "dns".into(),
+                    path: String::new(),
+                },
+            ));
+        }
+    }
+    if let Some(k) = &dc.aws {
+        let aws = format!(
+            "[prod-admin]\naws_access_key_id = {}\naws_secret_access_key = {}\nregion = us-east-1\n",
+            k.access_key_id, k.secret_access_key
+        );
+        out.push((
+            name(".aws/credentials.old", "aws_credentials_prod.txt"),
+            aws,
+            Decoy {
+                token: k.access_key_id.clone(),
+                kind: "aws".into(),
+                path: String::new(),
+            },
+        ));
+    }
+    Some(out)
+}
+
+/// Plant the canaries the server offers (once) and return how many are new.
+/// They are watched like every other honeytoken, so a local read is caught
+/// too. Files that already exist are never overwritten.
+pub fn plant_canaries(cfg: &Config, state: &mut State, dc: &tripvex_common::DecoyConfig) -> usize {
+    if !cfg.honeytokens.enabled || !cfg.honeytokens.canaries || !state.decoys.is_empty() {
+        return 0;
+    }
+    let dir = base_dir(cfg);
+    let seed = format!(
+        "{}|{}|{}",
+        crate::util::hostname(),
+        state.first_seen_ts,
+        dir.display()
+    );
+    let Some(files) = canary_files(&seed, dc) else {
+        crate::warn!("no OS random source: canary decoys not planted");
+        return 0;
+    };
+    let mut planted = 0;
+    for (rel, content, mut decoy) in files {
+        let path = dir.join(rel);
+        let key = path.to_string_lossy().to_string();
+        if path.exists() || state.honeytokens.contains_key(&key) {
+            continue;
+        }
+        match write_decoy(&path, &content) {
+            Some(meta) => {
+                state.honeytokens.insert(key.clone(), meta);
+                decoy.path = key;
+                state.decoys.push(decoy);
+                planted += 1;
+            }
+            None => crate::warn!("could not plant canary {}", path.display()),
+        }
+    }
+    if planted > 0 {
+        state.decoys_registered = false;
+        state.touch();
+        crate::info!(
+            "planted {} canary decoy(s) under {}",
+            planted,
+            dir.display()
+        );
+    }
+    planted
+}
+
+/// Make sure the server knows this host's canaries: ask what it supports,
+/// plant, register. Returns true once registered (nothing left to do).
+pub fn sync_canaries(cfg: &Config, disp: &crate::alert::Dispatcher, state: &mut State) -> bool {
+    if !cfg.honeytokens.enabled || !cfg.honeytokens.canaries {
+        return true;
+    }
+    if state.decoys_registered {
+        return true;
+    }
+    let dc = match disp.register_decoys(&state.decoys) {
+        Ok(dc) => dc,
+        Err(e) => {
+            crate::warn!("canary registration deferred: {}", e);
+            return false;
+        }
+    };
+    if plant_canaries(cfg, state, &dc) > 0 {
+        if let Err(e) = disp.register_decoys(&state.decoys) {
+            crate::warn!("canary registration deferred: {}", e);
+            state.save();
+            return false;
+        }
+    }
+    state.decoys_registered = true;
+    state.touch();
+    state.save();
+    true
 }
 
 fn tripped(path: &str, how: &str, detail: &str) -> Finding {
@@ -302,6 +456,50 @@ mod tests {
             assert_eq!(f[0].evidence["event"], "read");
             assert!(scan(&cfg, &mut st).is_empty());
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn canaries_follow_the_server_offer() {
+        let (cfg, mut st, d) = setup("canary");
+        let none = tripvex_common::DecoyConfig::default();
+        assert_eq!(plant_canaries(&cfg, &mut st, &none), 0);
+        let offer = tripvex_common::DecoyConfig {
+            domain: "cdn-assets.example.net".into(),
+            aws: Some(tripvex_common::AwsDecoyKey {
+                access_key_id: "AKIAABCDEFGHIJKLMNOP".into(),
+                secret_access_key: "s".repeat(40),
+            }),
+        };
+        assert_eq!(plant_canaries(&cfg, &mut st, &offer), 4);
+        assert_eq!(st.decoys.len(), 4);
+        assert!(!st.decoys_registered);
+        // Canaries are watched like every other decoy: quiet until touched.
+        assert!(scan(&cfg, &mut st).is_empty());
+        let dns: Vec<_> = st.decoys.iter().filter(|x| x.kind == "dns").collect();
+        assert_eq!(dns.len(), 3);
+        for x in &dns {
+            assert_eq!(x.token.len(), 20);
+            let body = std::fs::read_to_string(&x.path).unwrap();
+            assert!(
+                body.contains(&format!("{}.cdn-assets.example.net", x.token)),
+                "{}",
+                body
+            );
+        }
+        let aws = st.decoys.iter().find(|x| x.kind == "aws").unwrap();
+        assert!(std::fs::read_to_string(&aws.path)
+            .unwrap()
+            .contains("AKIAABCDEFGHIJKLMNOP"));
+        assert!(st.honeytokens.contains_key(&aws.path));
+        // Reading them (as this test just did) trips them locally too.
+        if reads_are_visible(&d) {
+            assert_eq!(scan(&cfg, &mut st).len(), 4);
+        }
+        // Planted once only.
+        assert_eq!(plant_canaries(&cfg, &mut st, &offer), 0);
+        remove_all(&mut st);
+        assert!(st.decoys.is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 

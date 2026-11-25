@@ -83,6 +83,58 @@ pub struct HttpClient {
     timeout: Duration,
     #[cfg(feature = "tls")]
     tls: std::sync::Arc<rustls::ClientConfig>,
+    proxy: Option<Proxy>,
+}
+
+/// An HTTP proxy: HTTPS goes through it with CONNECT (end-to-end TLS, the
+/// proxy sees only the host name), plain HTTP as absolute-URI requests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proxy {
+    pub host: String,
+    pub port: u16,
+    /// Value for Proxy-Authorization, from user:password in the URL.
+    pub auth: Option<String>,
+}
+
+impl Proxy {
+    pub fn parse(u: &str) -> Result<Proxy, String> {
+        let rest = u
+            .strip_prefix("http://")
+            .ok_or("proxy url must start with http://")?;
+        let authority = rest.split('/').next().unwrap_or("");
+        let (creds, hostport) = match authority.rsplit_once('@') {
+            Some((c, h)) => (Some(c), h),
+            None => (None, authority),
+        };
+        let p = parse_url(&format!("http://{}/", hostport))?;
+        Ok(Proxy {
+            host: p.host,
+            port: p.port,
+            auth: creds.map(|c| format!("Basic {}", base64(c.as_bytes()))),
+        })
+    }
+}
+
+/// Standard base64 (for Proxy-Authorization).
+pub fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 impl HttpClient {
@@ -94,13 +146,29 @@ impl HttpClient {
             Ok(HttpClient {
                 timeout,
                 tls: tls_config(ca_file)?,
+                proxy: None,
             })
         }
         #[cfg(not(feature = "tls"))]
         {
             let _ = ca_file;
-            Ok(HttpClient { timeout })
+            Ok(HttpClient {
+                timeout,
+                proxy: None,
+            })
         }
+    }
+
+    /// The same client with another per-request timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> HttpClient {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Send every request through an HTTP proxy ("http://[user:pass@]host:port").
+    pub fn with_proxy(mut self, proxy: &str) -> Result<HttpClient, String> {
+        self.proxy = Some(Proxy::parse(proxy)?);
+        Ok(self)
     }
 
     pub fn post_json(
@@ -123,7 +191,14 @@ impl HttpClient {
     ) -> Result<Response, String> {
         let u = parse_url(url)?;
         let deadline = Instant::now() + self.timeout;
-        let tcp = connect(&u.host, u.port, self.timeout)?;
+        let mut tcp = match &self.proxy {
+            Some(p) => connect(&p.host, p.port, self.timeout)
+                .map_err(|e| format!("proxy {}:{}: {}", p.host, p.port, e))?,
+            None => connect(&u.host, u.port, self.timeout)?,
+        };
+        if let (Some(p), true) = (&self.proxy, u.https) {
+            tunnel(&mut tcp, p, &u.host, u.port, deadline)?;
+        }
         let host_hdr = if (u.https && u.port == 443) || (!u.https && u.port == 80) {
             u.host.clone()
         } else if u.host.contains(':') {
@@ -131,10 +206,15 @@ impl HttpClient {
         } else {
             format!("{}:{}", u.host, u.port)
         };
+        // Through a proxy, plain HTTP uses the absolute URI.
+        let target = match (&self.proxy, u.https) {
+            (Some(_), false) => format!("http://{}{}", host_hdr, u.path),
+            _ => u.path.clone(),
+        };
         let mut req = format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: tripvex/{}\r\nAccept: */*\r\nConnection: close\r\nContent-Length: {}\r\n",
             method,
-            u.path,
+            target,
             host_hdr,
             env!("CARGO_PKG_VERSION"),
             body.len()
@@ -144,6 +224,11 @@ impl HttpClient {
                 return Err("header contains a line break".into());
             }
             req.push_str(&format!("{}: {}\r\n", k, v));
+        }
+        if let (Some(p), false) = (&self.proxy, u.https) {
+            if let Some(a) = &p.auth {
+                req.push_str(&format!("Proxy-Authorization: {}\r\n", a));
+            }
         }
         req.push_str("\r\n");
         let mut bytes = req.into_bytes();
@@ -162,7 +247,6 @@ impl HttpClient {
             #[cfg(not(feature = "tls"))]
             return Err("this build has no TLS support".into());
         }
-        let mut tcp = tcp;
         exchange(&mut tcp, &bytes, deadline)
     }
 }
@@ -209,6 +293,52 @@ fn connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String
         }
     }
     Err(last)
+}
+
+/// Open a CONNECT tunnel to host:port through the proxy.
+fn tunnel(
+    tcp: &mut TcpStream,
+    p: &Proxy,
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<(), String> {
+    let authority = if host.contains(':') {
+        format!("[{}]:{}", host, port)
+    } else {
+        format!("{}:{}", host, port)
+    };
+    let mut req = format!("CONNECT {a} HTTP/1.1\r\nHost: {a}\r\n", a = authority);
+    if let Some(a) = &p.auth {
+        req.push_str(&format!("Proxy-Authorization: {}\r\n", a));
+    }
+    req.push_str("\r\n");
+    tcp.write_all(req.as_bytes())
+        .map_err(|e| format!("proxy write: {}", e))?;
+    // Read the proxy's answer byte by byte: nothing past its header may be
+    // consumed, the TLS handshake follows directly.
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if Instant::now() > deadline || head.len() > 8192 {
+            return Err("proxy did not answer the CONNECT".into());
+        }
+        match tcp.read(&mut b) {
+            Ok(0) => return Err("proxy closed the connection".into()),
+            Ok(_) => head.push(b[0]),
+            Err(e) => return Err(format!("proxy read: {}", e)),
+        }
+    }
+    let line = String::from_utf8_lossy(&head);
+    let status = line.split_whitespace().nth(1).unwrap_or("");
+    if status != "200" {
+        return Err(format!(
+            "proxy refused the tunnel to {} (HTTP {})",
+            authority,
+            if status.is_empty() { "?" } else { status }
+        ));
+    }
+    Ok(())
 }
 
 fn exchange<S: Read + Write>(s: &mut S, req: &[u8], deadline: Instant) -> Result<Response, String> {
@@ -350,6 +480,18 @@ fn tls_config(ca_file: Option<&Path>) -> Result<std::sync::Arc<rustls::ClientCon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxies() {
+        let p = Proxy::parse("http://user:p%40ss@proxy.internal:3128").unwrap();
+        assert_eq!((p.host.as_str(), p.port), ("proxy.internal", 3128));
+        assert_eq!(p.auth.as_deref(), Some("Basic dXNlcjpwJTQwc3M="));
+        assert!(Proxy::parse("http://proxy:8080").unwrap().auth.is_none());
+        assert!(Proxy::parse("socks5://proxy:1080").is_err());
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+    }
 
     #[test]
     fn urls() {
