@@ -1,0 +1,16 @@
+#cloud-config
+# NOTE: deliberately NO network-config / netplan here. On arm64 `virt`, a
+# cloud-init netplan that matches by MAC + set-name breaks the primary NIC and
+# SSH never comes up. We let DHCP configure the mgmt NIC, and a tiny systemd
+# oneshot (installed by provision/common.sh) assigns the static segment IP.
+hostname: __NAME__
+preserve_hostname: false
+users:
+  - name: lab
+    groups: [sudo]
+    sudo: 'ALL=(ALL) NOPASSWD:ALL'
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - __PUBKEY__
+ssh_pwauth: false

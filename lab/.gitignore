@@ -1,0 +1,10 @@
+# Operational artifacts live in the work dir ($TVX_LAB_WORK), never in the repo.
+# This guard only matters if someone points the work dir at the repo.
+work/
+*.qcow2
+*.img
+*.fd
+*.iso
+*.pid
+*-console.log
+bin/

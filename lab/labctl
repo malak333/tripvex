@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# labctl — build and drive the Tripvex breach-response test lab.
+#
+#   ./labctl all                 full run: build, provision, boot air-gapped, run every scenario
+#   ./labctl build               keys, base image, aarch64 binaries, per-VM overlays+seeds
+#   ./labctl up [provision|test] boot all VMs (default: test / air-gapped)
+#   ./labctl provision           install+configure every VM (needs `up provision`), then powers off
+#   ./labctl deploy              start monitor server + target agents (needs `up`), verify enrollment
+#   ./labctl run <name|all>      run scenario(s) and assert incidents/responses
+#   ./labctl status              VM reachability, enrolled agents, incident count
+#   ./labctl ssh <vm> [cmd...]   operator shell into a VM
+#   ./labctl api <path>          GET the monitor admin API
+#   ./labctl down                power off / kill all VMs
+#   ./labctl clean               down + delete overlays/seeds (keeps base image + binaries)
+#   ./labctl distclean           clean + delete base image + binaries + keys
+#
+# Convenience: `setup` = build + up provision + provision + down ; `start` = up + deploy.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+source "$HERE/lib.sh"
+PROV="$LAB_DIR/provision"
+SCN="$LAB_DIR/scenarios"
+
+die(){ echo "labctl: $*" >&2; exit 1; }
+log(){ echo ">> $*"; }
+
+hub_first(){ echo "$SEG_HUB"; for n in $(lab_names); do [ "$n" = "$SEG_HUB" ] || echo "$n"; done; }
+
+# --------------------------------------------------------------------------- build
+gen_keys(){
+  mkdir -p "$WORK"
+  for k in vmkey atk deploy; do
+    [ -f "$WORK/$k" ] || ssh-keygen -t ed25519 -N '' -q -f "$WORK/$k" -C "tvx-lab-$k"
+  done
+}
+fetch_base(){
+  if [ ! -f "$WORK/base.img" ]; then
+    log "downloading Ubuntu cloud image (~600MB, one time) ..."
+    curl -fL --retry 3 -o "$WORK/base.img.part" "$BASE_IMG_URL" || die "image download failed"
+    mv "$WORK/base.img.part" "$WORK/base.img"
+  fi
+}
+build_bins(){
+  if [ -x "$WORK/bin/tripvex-server" ] && [ -x "$WORK/bin/tripvex-agent" ]; then
+    log "binaries present"; return
+  fi
+  mkdir -p "$WORK/bin"
+  log "building aarch64 linux binaries in an arm64 container ..."
+  docker rm -f tvxbuild >/dev/null 2>&1
+  docker run -d --name tvxbuild --platform linux/arm64 rust:1-bookworm sleep infinity >/dev/null \
+    || die "could not start build container"
+  docker exec tvxbuild mkdir -p /src/crates
+  docker cp "$REPO_DIR/Cargo.toml" tvxbuild:/src/Cargo.toml
+  [ -f "$REPO_DIR/Cargo.lock" ] && docker cp "$REPO_DIR/Cargo.lock" tvxbuild:/src/Cargo.lock
+  [ -f "$REPO_DIR/rust-toolchain.toml" ] && docker cp "$REPO_DIR/rust-toolchain.toml" tvxbuild:/src/
+  docker cp "$REPO_DIR/crates/." tvxbuild:/src/crates/
+  # files referenced via include_str! from outside the crates (e.g. packaging/)
+  [ -d "$REPO_DIR/packaging" ] && docker cp "$REPO_DIR/packaging" tvxbuild:/src/
+  docker exec tvxbuild bash -c 'cd /src && cargo build --release -p tripvex-server -p tripvex-agent' \
+    || { docker rm -f tvxbuild >/dev/null 2>&1; die "cargo build failed"; }
+  docker cp tvxbuild:/src/target/release/tripvex-server "$WORK/bin/tripvex-server"
+  docker cp tvxbuild:/src/target/release/tripvex-agent  "$WORK/bin/tripvex-agent"
+  docker rm -f tvxbuild >/dev/null 2>&1
+  log "binaries -> $WORK/bin"
+}
+make_disks(){
+  local pub; pub="$(cat "$WORK/vmkey.pub")"
+  for n in $(lab_names); do
+    qemu-img create -q -f qcow2 -F qcow2 -b "$WORK/base.img" "$WORK/$n.qcow2" 20G
+    cp "$FW_VARS" "$WORK/$n-vars.fd"
+    local sd="$WORK/seed/$n"; mkdir -p "$sd"
+    sed -e "s/__NAME__/$n/g" -e "s#__PUBKEY__#$pub#" "$LAB_DIR/vm/seed/user-data.tmpl" > "$sd/user-data"
+    sed -e "s/__NAME__/$n/g" "$LAB_DIR/vm/seed/meta-data.tmpl" > "$sd/meta-data"
+    rm -f "$WORK/$n-seed.iso"
+    # Pure ISO9660 (NO -hfs: the HFS/Apple partition map hides the iso9660
+    # 'CIDATA' label from the guest's cloud-init ds-identify -> DataSourceNone).
+    hdiutil makehybrid -quiet -o "$WORK/$n-seed.iso" -joliet -iso -default-volume-name CIDATA "$sd"
+  done
+  log "overlays, varstores and seed ISOs built for: $(lab_names | tr '\n' ' ')"
+}
+cmd_build(){ gen_keys; fetch_base; build_bins; make_disks; log "build complete (work dir: $WORK)"; }
+
+# --------------------------------------------------------------------------- lifecycle
+cmd_up(){
+  local mode="${1:-test}"
+  [ -f "$WORK/monitor.qcow2" ] || die "no disks — run ./labctl build first"
+  start_switch || die "could not start the vde_switch segment hub"
+  log "booting lab ($mode) ..."
+  for n in $(hub_first); do
+    boot_vm "$n" "$mode"
+    [ "$n" = "$SEG_HUB" ] && sleep 2   # let the socket hub come up before clients connect
+  done
+  for n in $(lab_names); do
+    printf '   waiting for ssh on %-9s' "$n"
+    if wait_ssh "$n"; then echo "ok"; else echo "TIMEOUT"; die "$n did not come up (see $WORK/$n-console.log)"; fi
+  done
+}
+shutdown_all(){
+  for n in $(lab_names); do op_ssh "$n" "sudo systemctl poweroff" >/dev/null 2>&1 || true; done
+  for n in $(lab_names); do
+    local pf="$WORK/$n.pid" i
+    [ -f "$pf" ] || continue
+    for i in $(seq 1 40); do kill -0 "$(cat "$pf")" 2>/dev/null || break; sleep 1; done
+    kill_vm "$n"
+  done
+}
+cmd_down(){ log "powering off lab ..."; shutdown_all; stop_switch; log "down"; }
+
+cmd_provision(){
+  log "provisioning (segment IPs) ..."
+  for n in $(lab_names); do op_ssh "$n" "bash -s $(seg_ip "$n")" < "$PROV/common.sh" || die "common.sh failed on $n"; done
+
+  log "provisioning monitor ..."
+  op_scp "$WORK/bin/tripvex-server" monitor /tmp/tripvex-server
+  op_ssh monitor "bash -s $MON_API" < "$PROV/monitor.sh" || die "monitor.sh failed"
+  op_ssh monitor "cat /opt/tvx/admin.token" > "$WORK/admin.token"
+  op_ssh monitor "cat /opt/tvx/agent.token" > "$WORK/agent.token"
+  local tok; tok="$(cat "$WORK/agent.token")"
+
+  for n in $(lab_names); do
+    case "$(lab_role "$n")" in
+      target)
+        log "provisioning target $n ..."
+        op_scp "$WORK/bin/tripvex-agent" "$n" /tmp/tripvex-agent
+        op_scp "$WORK/atk.pub" "$n" /tmp/atk.pub
+        [ "$n" = web1 ] && op_scp "$WORK/deploy"     "$n" /tmp/deploy
+        [ "$n" = app1 ] && op_scp "$WORK/deploy.pub" "$n" /tmp/deploy.pub
+        op_ssh "$n" "bash -s $n $MONIP $MON_API $tok" < "$PROV/target.sh" || die "target.sh failed on $n"
+        ;;
+      attacker)
+        log "provisioning attacker ..."
+        op_scp "$WORK/atk" attacker /tmp/atk
+        op_ssh attacker "bash -s" < "$PROV/attacker.sh" || die "attacker.sh failed"
+        ;;
+    esac
+  done
+  log "provision done; powering off so the test boot starts air-gapped"
+  shutdown_all
+}
+
+cmd_deploy(){
+  log "starting monitor server ..."
+  op_ssh monitor "sudo bash -c 'setsid /opt/tvx/tripvex-server run --config /opt/tvx/server.toml >/opt/tvx/server.log 2>&1 </dev/null &'"
+  local i
+  for i in $(seq 1 60); do curl -fsS "http://127.0.0.1:$MON_API/readyz" >/dev/null 2>&1 && break; sleep 0.5; done
+  curl -fsS "http://127.0.0.1:$MON_API/readyz" >/dev/null 2>&1 || die "monitor API not ready"
+  log "monitor API ready on 127.0.0.1:$MON_API"
+
+  for n in $(lab_names); do
+    [ "$(lab_role "$n")" = target ] || continue
+    log "starting agent on $n ..."
+    op_ssh "$n" "sudo bash -c 'setsid /opt/tvx/tripvex-agent run --config /opt/tvx/agent.toml >/opt/tvx/agent.log 2>&1 </dev/null &'"
+  done
+  for n in $(lab_names); do
+    [ "$(lab_role "$n")" = target ] || continue
+    printf '   waiting for %-9s to enroll + plant decoys' "$n"
+    for i in $(seq 1 40); do op_ssh "$n" "sudo test -s /var/lib/tripvex/agent.key" 2>/dev/null && break; sleep 0.5; done
+    echo " ok"
+  done
+  sleep 3
+  log "enrolled agents:"
+  api /api/v1/agents | python3 -c 'import json,sys
+for a in json.load(sys.stdin).get("agents",[]): print("   -",a.get("id"),a.get("status"))' 2>/dev/null || true
+}
+
+# --------------------------------------------------------------------------- run
+cmd_run(){
+  local which="${1:-all}" rc=0 pass=0 fail=0
+  local files=()
+  if [ "$which" = all ]; then
+    while IFS= read -r f; do files+=("$f"); done < <(ls "$SCN"/[0-9]*.sh | sort)
+  else
+    local m; m="$(ls "$SCN"/*"$which"*.sh 2>/dev/null | head -1)"; [ -n "$m" ] || die "no scenario matching '$which'"
+    files=("$m")
+  fi
+  echo "============================================================"
+  for f in "${files[@]}"; do
+    if bash "$f"; then pass=$((pass+1)); else fail=$((fail+1)); rc=1; fi
+    echo "------------------------------------------------------------"
+  done
+  echo "RESULT: $pass passed, $fail failed"
+  return $rc
+}
+
+cmd_status(){
+  echo "work dir: $WORK"
+  for n in $(lab_names); do
+    printf '  %-9s role=%-8s seg=%-11s mgmt=:%s  ' "$n" "$(lab_role "$n")" "$(seg_ip "$n")" "$(mgmt_port "$n")"
+    if op_ssh "$n" true 2>/dev/null; then echo "UP"; else echo "down"; fi
+  done
+  if curl -fsS "http://127.0.0.1:$MON_API/readyz" >/dev/null 2>&1; then
+    echo "  monitor API: ready"
+    api /api/v1/agents 2>/dev/null | python3 -c 'import json,sys
+for a in json.load(sys.stdin).get("agents",[]): print("   agent",a.get("id"),a.get("status"))' 2>/dev/null
+    local ninc; ninc="$(snapshot_incidents | wc -w | tr -d ' ')"
+    echo "  incidents on record: $ninc"
+  else
+    echo "  monitor API: not reachable"
+  fi
+}
+
+# --------------------------------------------------------------------------- cleaning
+cmd_clean(){ cmd_down; log "removing overlays/seeds/vars ..."
+  for n in $(lab_names); do rm -f "$WORK/$n.qcow2" "$WORK/$n-vars.fd" "$WORK/$n-seed.iso" "$WORK/$n-console.log" "$WORK/$n.pid"; done
+  rm -rf "$WORK/seed" "$WORK/admin.token" "$WORK/agent.token"; log "clean"; }
+cmd_distclean(){ cmd_clean; rm -f "$WORK/base.img" "$WORK/vmkey"* "$WORK/atk"* "$WORK/deploy"*; rm -rf "$WORK/bin"; log "distclean"; }
+
+# --------------------------------------------------------------------------- dispatch
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  build)     cmd_build ;;
+  up)        cmd_up "${1:-test}" ;;
+  provision) cmd_provision ;;
+  deploy)    cmd_deploy ;;
+  run)       cmd_run "${1:-all}" ;;
+  status)    cmd_status ;;
+  ssh)       n="$1"; shift; op_ssh "$n" "$@" ;;
+  api)       api "$1" | python3 -m json.tool 2>/dev/null || api "$1" ;;
+  down)      cmd_down ;;
+  clean)     cmd_clean ;;
+  distclean) cmd_distclean ;;
+  setup)     cmd_build; cmd_up provision; cmd_provision ;;
+  start)     cmd_up test; cmd_deploy ;;
+  all)       cmd_build; cmd_up provision; cmd_provision; cmd_up test; cmd_deploy; cmd_run all ;;
+  *) grep -E '^#( |$)' "$0" | sed -E 's/^# ?//'; exit 1 ;;
+esac
