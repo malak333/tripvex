@@ -66,17 +66,53 @@ Operational artifacts (disk overlays, seeds, keys, tokens, console logs) live in
 
 ## Scenarios
 
-| # | Scenario | Attack | Rule(s) | Host | Response |
-|---|----------|--------|---------|------|----------|
-| 01 | Webserver compromised via CVE | command-injection endpoint; php-fpm spawns a shell | `proc.service_shell` (+`proc.reverse_shell`) | web1 | isolate |
-| 02 | API tokens compromised & used | privesc, read AWS/DB credential decoys | `honeytoken.tripped` | web1 | isolate |
-| 03 | Keys compromised & used | read SSH key decoy, backdoor root `authorized_keys` | `honeytoken.tripped` (+`fim.authorized_keys`) | app1 | isolate |
-| 04 | Traversal to another server | pivot web1→app1 with a discovered deploy key, backdoor admin | `account.admin_added` | app1 | isolate |
+The targets run the `extended` detection profile (every rule active), alert
+from `low`, and contain from `high`, so the full rule catalogue is exercised —
+`fim_interval_secs = 3` keeps file/account scans inside a scenario's assert
+window. Each scenario reproduces the **post-exploitation signal** a real
+compromise produces; it does not run an actual exploit or any autonomous/LLM
+pentest framework. That is deliberate — Tripvex detects the signal, and the
+signal is what must be validated.
 
-Each scenario reproduces the **post-exploitation signal** a real compromise
-produces; it does not run an actual exploit or any autonomous/LLM pentest
-framework. That is deliberate — Tripvex detects the signal, and the signal is
-what must be validated.
+**Initial access / lateral movement (01–04):**
+
+| # | Scenario | Rule(s) | Host |
+|---|----------|---------|------|
+| 01 | Webserver compromised via CVE (php-fpm spawns a shell) | `proc.service_shell` + `proc.reverse_shell` | web1 |
+| 02 | API tokens compromised & used (read AWS/DB decoys) | `honeytoken.tripped` | web1 |
+| 03 | Keys compromised & used (SSH decoy + root `authorized_keys`) | `honeytoken.tripped` + `fim.authorized_keys` | app1 |
+| 04 | Traversal to another server (pivot web1→app1, backdoor admin) | `account.admin_added` + `correlation.multi_host` | app1 |
+
+**Tier 1 — on-host post-exploitation (05–14):**
+
+| # | Scenario | Rule(s) |
+|---|----------|---------|
+| 05 | Suspicious execution | `proc.suspicious_path`, `proc.deleted_exe`, `proc.fileless` |
+| 06 | LOLBin fetch + miner | `proc.lolbin`, `proc.attack_tool` |
+| 07 | Backdoor listener | `net.backdoor_port`, `net.new_listener` |
+| 08 | Config-file persistence | `fim.sudoers`, `fim.pam`, `fim.sshd_config` |
+| 09 | Scheduled/boot persistence | `fim.cron`, `fim.systemd_unit`, `fim.init`, `fim.shell_profile` |
+| 10 | Rootkit | `fim.ld_preload`, `kernel.module_loaded`, `fim.system_binary` |
+| 11 | Shadow admin | `account.uid0`, `account.root_group_added` |
+| 12 | Anti-forensics (auth-log wipe) | `log.truncated` |
+| 13 | Tripwires | `canary.tripped`, `fim.watched` |
+| 14 | Blind the agent | `agent.offline` (dead-man), `agent.stopped` |
+
+**Tier 2 — networked / policy / response (15–18):**
+
+| # | Scenario | Rule(s) |
+|---|----------|---------|
+| 15 | SSH brute-force → success | `auth.bruteforce_success` |
+| 16 | Policy-violating logins | `auth.root_remote_login`, `auth.unknown_user`, `auth.unknown_source` |
+| 17 | Same indicator on two hosts | `correlation.multi_host` (via `/api/v1/groups`) |
+| 18 | Response modes | `dry_run` (no enforce) + `action=shutdown` decision |
+
+**Cross-cutting (90–91):**
+
+| # | Scenario | Checks |
+|---|----------|--------|
+| 90 | Benign activity | **no** new incident (false-positive gate) |
+| 91 | Threat present at agent start | alerts but does **not** isolate (startup suppression) |
 
 ## Extending the lab
 
@@ -84,13 +120,18 @@ what must be validated.
   IP, two MACs, a mgmt port) and give it a `role`. `target` hosts get an agent
   automatically; add role-specific setup in `provision/target.sh` if needed.
 - **Add a scenario:** drop a `scenarios/NN-name.sh` that sources `../lib.sh`,
-  snapshots incidents, performs the attack over the segment, and calls
-  `assert_rule <label> <rule> <want_response> "$EX"`. It is picked up by
-  `labctl run all` automatically and is runnable on its own.
-- **Future detections worth wiring in:** `honeytoken.used_elsewhere` (decoy key
-  used off-box via the canary DNS/HTTPS callback), `auth.bruteforce_success`
-  (needs the `extended` profile and rsyslog line-dedup disabled),
-  `correlation.multi_host` (same indicator across hosts).
+  snapshots incidents (`EX="$(snapshot_incidents)"`), performs the attack, and
+  asserts — `assert_rule` (rule + response), `assert_fired` (rule opened an
+  incident), `assert_summary`/`group_hosts` (server-raised findings/groups). Use
+  a **unique id each run** (name, port, file) so a repeat is a genuinely new
+  signal, and `agent_rebaseline <host>` after config/OS setup that would
+  otherwise be the signal itself. It is picked up by `labctl run all` and is
+  runnable on its own.
+- **`honeytoken.used_elsewhere` (not yet wired):** this needs the canary DNS/HTTP
+  sink — set `[canary] domain` + `dns_listen` in the monitor's `server.toml` (the
+  server runs a built-in DNS responder), point the targets' resolver for that
+  domain at the monitor, then have the attacker *use* a planted canary decoy
+  (e.g. `ssh bastion-prod`). A worthwhile next addition.
 
 ## Known limitations
 

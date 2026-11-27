@@ -163,6 +163,118 @@ assert_rule() {
          "$label" "$rule" "$resp" "$want" "$iid"; return 1
 }
 
+# assert_fired <label> <rule> <exclude_ids> [tries]
+# Passes if an incident opened for <rule> (any response) — detection check for
+# rules whose severity is below the response threshold.
+assert_fired() {
+  local label="$1" rule="$2" ex="$3" tries="${4:-60}" hit i
+  for i in $(seq 1 "$tries"); do
+    hit="$(find_inc "$rule" "$ex")"; [ -n "$hit" ] && break; sleep 1
+  done
+  if [ -n "$hit" ]; then
+    local iid resp dry host; read -r iid resp dry host <<<"$hit"
+    printf '  [PASS] %-26s rule=%s inc=%s response=%s host=%s\n' "$label" "$rule" "$iid" "$resp" "$host"
+    return 0
+  fi
+  printf '  [FAIL] %-26s no incident for rule %s\n' "$label" "$rule"; return 1
+}
+
+# find_summary <substr> <exclude_ids> -> "<id> <response> <dry_run> <host>" for
+# the first incident NOT excluded whose summary contains <substr>. Used for
+# server-raised incidents (e.g. agent.offline) that carry no agent findings.
+find_summary() {
+  python3 - "$1" "$2" "$WORK" "$MON_API" <<'PY'
+import sys, urllib.request, json
+sub, ex, work, port = sys.argv[1].lower(), set(sys.argv[2].split()), sys.argv[3], sys.argv[4]
+tok = open(work + "/admin.token").read().strip()
+def get(p):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{p}", headers={"Authorization": "Bearer " + tok})
+    return json.load(urllib.request.urlopen(r, timeout=5))
+try:
+    incs = get("/api/v1/incidents").get("incidents", [])
+except Exception:
+    incs = []
+for it in incs:
+    if it["incident_id"] in ex:
+        continue
+    if sub in str(it.get("summary", "")).lower():
+        print(it["incident_id"], it.get("response"), it.get("dry_run"), it.get("hostname") or it.get("agent_id") or "-")
+        sys.exit()
+PY
+}
+
+assert_summary() { # <label> <substr> <exclude_ids> [tries]
+  local label="$1" sub="$2" ex="$3" tries="${4:-60}" hit i
+  for i in $(seq 1 "$tries"); do
+    hit="$(find_summary "$sub" "$ex")"; [ -n "$hit" ] && break; sleep 1
+  done
+  if [ -n "$hit" ]; then
+    local iid resp dry host; read -r iid resp dry host <<<"$hit"
+    printf '  [PASS] %-26s match="%s" inc=%s response=%s host=%s\n' "$label" "$sub" "$iid" "$resp" "$host"
+    return 0
+  fi
+  printf '  [FAIL] %-26s no incident with summary ~ "%s"\n' "$label" "$sub"; return 1
+}
+
+# offline_lastts <host> -> newest last_ts of an "agent.offline" incident for the
+# host (0 if none). The offline incident has a stable id and is reused, so the
+# agent.offline test compares last_ts rather than excluding by snapshot.
+offline_lastts() {
+  python3 - "$1" "$WORK" "$MON_API" <<'PY'
+import sys, urllib.request, json
+host, work, port = sys.argv[1], sys.argv[2], sys.argv[3]
+tok = open(work + "/admin.token").read().strip()
+mx = 0
+try:
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/incidents", headers={"Authorization": "Bearer " + tok})
+    for it in json.load(urllib.request.urlopen(r, timeout=5)).get("incidents", []):
+        if "stopped reporting" in str(it.get("summary", "")).lower() and (it.get("hostname") == host or it.get("agent_id") == host):
+            mx = max(mx, int(it.get("last_ts") or 0))
+except Exception:
+    pass
+print(mx)
+PY
+}
+
+agent_status() { # <agent_id> -> server-side status ("online"/"offline"/...)
+  api /api/v1/agents 2>/dev/null | python3 -c '
+import json, sys
+want = sys.argv[1]
+for a in json.load(sys.stdin).get("agents", []):
+    if a.get("id") == want:
+        print(a.get("status")); break' "$1" 2>/dev/null
+}
+
+agent_restart() { # restart the agent on a target (re-baseline after a kill)
+  op_ssh "$1" "sudo bash -c 'setsid /opt/tvx/tripvex-agent run --config /opt/tvx/agent.toml >>/opt/tvx/agent.log 2>&1 </dev/null &'"
+  sleep 3
+}
+
+# group_hosts <indicator_substr> -> max host_count among correlation groups whose
+# indicator matches (0 if none). correlation.multi_host is delivered to notifiers
+# rather than stored as an incident, so this is how the test observes it.
+group_hosts() {
+  api /api/v1/groups 2>/dev/null | python3 -c '
+import json, sys
+sub = sys.argv[1]; mx = 0
+try:
+    for g in json.load(sys.stdin).get("groups", []):
+        if sub in str(g.get("indicator", "")):
+            mx = max(mx, int(g.get("host_count") or 0))
+except Exception:
+    pass
+print(mx)' "$1" 2>/dev/null
+}
+
+agent_rebaseline() { # drop learned state and restart so current state becomes
+  # the baseline (used after a scenario changes config/OS setup that would
+  # otherwise be flagged as the signal itself). Clears isolation too.
+  lab_release "$1" >/dev/null 2>&1
+  op_ssh "$1" 'sudo pkill -KILL -x tripvex-agent 2>/dev/null; sleep 1; sudo rm -f /var/lib/tripvex/state.json'
+  agent_restart "$1"
+  local i; for i in $(seq 1 20); do [ "$(agent_status "$1")" = online ] && break; sleep 2; done
+}
+
 lab_release() { # undo isolation on a target between scenarios
   local n="$1"
   op_sudo "$n" "/opt/tvx/tripvex-agent release --config /opt/tvx/agent.toml" >/dev/null 2>&1 || true

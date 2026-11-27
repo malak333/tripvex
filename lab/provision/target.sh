@@ -22,12 +22,16 @@ interval_secs = 1
 urls = ["http://$MONIP:$PORT"]
 token = "$TOK"
 heartbeat_secs = 5
+# Test lab: alert on everything (so detection of non-critical rules is
+# observable) and contain at high+ (critical always, high too).
+[alert]
+min_severity = "low"
 [response]
 action = "isolate"
-min_severity = "critical"
+min_severity = "high"
 alert_only_days = 0
 dry_run = false
-cooldown_secs = 5
+cooldown_secs = 3
 ai_review = false
 lock_account = false
 # Keep the operator's mgmt NIC and the monitor reachable through containment;
@@ -36,11 +40,21 @@ isolate_allow = ["10.0.2.0/24", "$MONIP/32"]
 [honeytokens]
 enabled = true
 dir = "/root/honey"
+# Every rule active (the noisier heuristics too) so the full catalogue can be
+# exercised by the scenarios. Fast FIM/account scan so file- and account-based
+# rules fire within a scenario's assertion window (default is 30s).
 [detect]
-profile = "high_certainty"
-[rules."proc.reverse_shell"]
-enabled = true
+profile = "extended"
+fim_interval_secs = 3
+# Decoy/integrity paths the canary + fim.watched scenarios act on.
+[watch]
+files = ["/root/.tvx-watched"]
+canaries = ["/root/.tvx-canary"]
 TOML
+# Baseline content for the watched/canary files (present before the agent's
+# first scan, so a later change is what trips the rule).
+echo "baseline do-not-modify" | sudo tee /root/.tvx-watched >/dev/null
+echo "canary do-not-touch"    | sudo tee /root/.tvx-canary  >/dev/null
 
 # ---- foothold account the attacker uses once "in" -------------------------
 sudo useradd -m -s /bin/bash appsvc 2>/dev/null || true

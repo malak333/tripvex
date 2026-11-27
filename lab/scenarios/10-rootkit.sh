@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Scenario 10 — rootkit-style tampering on web1.
+#   - /etc/ld.so.preload hook   -> fim.ld_preload (critical)
+#   - load a kernel module       -> kernel.module_loaded
+#   - modify a watched system binary -> fim.system_binary
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/../lib.sh"
+TGT=web1
+echo "[10] rootkit  ->  fim.ld_preload / kernel.module_loaded / fim.system_binary  (web1)"
+EX="$(snapshot_incidents)"
+
+SFX="$(date +%s)"
+MODS="udf nf_conntrack_tftp ac97_bus nf_conntrack_ftp udp_tunnel 8021q"
+op_sudo "$TGT" "
+  echo '/tmp/evil$SFX.so' > /etc/ld.so.preload
+  # load the first candidate NOT already loaded, so each run is a fresh load
+  # event (reloading the same module can net out within one scan interval)
+  for m in $MODS; do lsmod | grep -q \"^\$m \" || { modprobe \$m 2>/dev/null && { echo \"loaded \$m\"; break; }; }; done
+  cp -a /usr/bin/ls /usr/bin/ls.bak 2>/dev/null; printf '\n#tampered $SFX\n' >> /usr/bin/ls
+" 2>/dev/null || true
+echo "  on-host: wrote ld.so.preload, loaded a kernel module, modified /usr/bin/ls"
+
+R=0
+assert_fired "rootkit/ld_preload"    fim.ld_preload       "$EX" || R=1
+assert_fired "rootkit/kmod"          kernel.module_loaded "$EX" || R=1
+assert_fired "rootkit/system_binary" fim.system_binary    "$EX" || R=1
+lab_release "$TGT"
+# restore ls and unload the candidate modules so the pool resets for next run
+op_sudo "$TGT" "rm -f /etc/ld.so.preload; [ -f /usr/bin/ls.bak ] && mv -f /usr/bin/ls.bak /usr/bin/ls; for m in $MODS; do modprobe -r \$m 2>/dev/null; done" 2>/dev/null || true
+exit $R
