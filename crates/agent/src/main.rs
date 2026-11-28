@@ -475,6 +475,9 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     let learning = state.baseline_ts == 0;
     let mut engine = Engine::new(cfg.clone(), state);
     detect::honeytokens::plant(&cfg, &mut engine.state);
+    for line in detect::kevents::start(&cfg) {
+        crate::info!("{}", line);
+    }
     let alert_only_until = respond::alert_only_until(&cfg, engine.state.first_seen_ts);
     install_signal_handlers();
     crate::info!(
@@ -674,6 +677,11 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             && !STOP.load(Ordering::SeqCst)
             && !release_request(&cfg).exists()
         {
+            // The kernel reported something worth a pass now (a suspicious
+            // process start, a watched file or decoy touched).
+            if wait.elapsed() >= Duration::from_secs(1) && detect::kevents::take_wake() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
     }
@@ -756,6 +764,9 @@ fn cmd_check(cfg_path: &std::path::Path, explicit: bool) -> Result<(), String> {
                 println!("      {} = {}", k, v);
             }
         }
+    }
+    for line in detect::kevents::probe() {
+        println!("{}", line);
     }
     println!(
         "response configured: {} at severity >= {}",

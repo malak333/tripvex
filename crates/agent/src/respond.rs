@@ -575,6 +575,12 @@ fn family(allow: &[String], v6: bool) -> Vec<String> {
 /// every allowed address in both directions, then drop everything else.
 /// There is deliberately no ESTABLISHED/RELATED rule: open sessions to any
 /// other host (an attacker's shell included) are cut at once.
+///
+/// One chain serves INPUT, OUTPUT and FORWARD, so each allow rule names its
+/// direction: from an allowed address to this host, from this host to an
+/// allowed address. A bare "-s <allowed>" would also match every packet the
+/// host sends whenever its own address is inside an allowed network (a
+/// management range such as 10.0.0.0/8), and isolation would cut nothing.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn iptables_chain_rules(allow: &[String]) -> Vec<Vec<String>> {
     let mut v = vec![
@@ -582,11 +588,44 @@ fn iptables_chain_rules(allow: &[String]) -> Vec<Vec<String>> {
         strings(&["-A", IPT_CHAIN, "-o", "lo", "-j", "ACCEPT"]),
     ];
     for a in allow {
-        v.push(strings(&["-A", IPT_CHAIN, "-s", a, "-j", "ACCEPT"]));
-        v.push(strings(&["-A", IPT_CHAIN, "-d", a, "-j", "ACCEPT"]));
+        v.push(strings(&[
+            "-A",
+            IPT_CHAIN,
+            "-s",
+            a,
+            "-m",
+            "addrtype",
+            "--dst-type",
+            "LOCAL",
+            "-j",
+            "ACCEPT",
+        ]));
+        v.push(strings(&[
+            "-A",
+            IPT_CHAIN,
+            "-d",
+            a,
+            "-m",
+            "addrtype",
+            "--src-type",
+            "LOCAL",
+            "-j",
+            "ACCEPT",
+        ]));
     }
     v.push(strings(&["-A", IPT_CHAIN, "-j", "DROP"]));
     v
+}
+
+/// The same rule without its direction check, for an ip6tables whose kernel
+/// has no IPv6 `addrtype` (before Linux 2.6.39: CentOS 5 and 6).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn without_addrtype(rule: &[String]) -> Option<Vec<String>> {
+    let i = rule.iter().position(|a| a == "addrtype")?;
+    let mut r = rule.to_vec();
+    // "-m addrtype --src-type LOCAL"
+    r.drain(i - 1..i + 3);
+    Some(r)
 }
 
 /// IPv6 neighbour and router discovery (ICMPv6 133-136). Without it a host
@@ -1014,7 +1053,21 @@ fn iptables_isolate(bin: &str, allow: &[String], dhcp: &[String]) -> bool {
     let v6 = bin.ends_with("ip6tables");
     let mut rules = iptables_family_rules(allow, v6);
     let drop = rules.pop();
-    let mut ok = rules.iter().all(|r| run(r));
+    let mut ok = rules.iter().all(|r| {
+        if run(r) {
+            return true;
+        }
+        let Some(plain) = without_addrtype(r) else {
+            return false;
+        };
+        let addr = r.get(3).map(|s| s.as_str()).unwrap_or("?");
+        crate::warn!(
+            "{} has no address-type match: allowing {} in both directions",
+            bin,
+            addr
+        );
+        run(&plain)
+    });
     // Not worth failing for: `addrtype` may be missing.
     for r in iptables_dhcp_rules(v6, dhcp) {
         let _ = run(&r);
@@ -1831,13 +1884,27 @@ mod tests {
             vec![
                 "-A TRIPVEX_ISOLATE -i lo -j ACCEPT",
                 "-A TRIPVEX_ISOLATE -o lo -j ACCEPT",
-                "-A TRIPVEX_ISOLATE -s 198.51.100.10 -j ACCEPT",
-                "-A TRIPVEX_ISOLATE -d 198.51.100.10 -j ACCEPT",
-                "-A TRIPVEX_ISOLATE -s 10.20.0.0/16 -j ACCEPT",
-                "-A TRIPVEX_ISOLATE -d 10.20.0.0/16 -j ACCEPT",
+                "-A TRIPVEX_ISOLATE -s 198.51.100.10 -m addrtype --dst-type LOCAL -j ACCEPT",
+                "-A TRIPVEX_ISOLATE -d 198.51.100.10 -m addrtype --src-type LOCAL -j ACCEPT",
+                "-A TRIPVEX_ISOLATE -s 10.20.0.0/16 -m addrtype --dst-type LOCAL -j ACCEPT",
+                "-A TRIPVEX_ISOLATE -d 10.20.0.0/16 -m addrtype --src-type LOCAL -j ACCEPT",
                 "-A TRIPVEX_ISOLATE -j DROP",
             ]
         );
+        // Without the direction check, a host inside 10.20.0.0/16 would pass
+        // everything it sends ("-s 10.20.0.0/16") and everything sent to it.
+        for r in &rules {
+            if r.contains(" -s ") || r.contains(" -d ") {
+                assert!(r.contains(" -m addrtype "), "{}", r);
+            }
+        }
+        // For an ip6tables without addrtype: the plain rule.
+        let plain = without_addrtype(&iptables_chain_rules(&v4)[2]).unwrap();
+        assert_eq!(
+            plain.join(" "),
+            "-A TRIPVEX_ISOLATE -s 198.51.100.10 -j ACCEPT"
+        );
+        assert!(without_addrtype(&iptables_chain_rules(&v4)[0]).is_none());
         // Every address passed in is allowed in both directions, as a single
         // argument (no shell, so no splitting or injection).
         for cmd in iptables_chain_rules(&v4) {
@@ -1887,10 +1954,11 @@ mod tests {
         assert!(v4.iter().all(|r| !r.contains(':')), "{:?}", v4);
         assert!(v6
             .iter()
-            .any(|r| r == "-A TRIPVEX_ISOLATE -s 2001:db8::10 -j ACCEPT"));
-        assert!(v6
-            .iter()
-            .any(|r| r == "-A TRIPVEX_ISOLATE -d fd00:1::/64 -j ACCEPT"));
+            .any(|r| r
+                == "-A TRIPVEX_ISOLATE -s 2001:db8::10 -m addrtype --dst-type LOCAL -j ACCEPT"));
+        assert!(v6.iter().any(
+            |r| r == "-A TRIPVEX_ISOLATE -d fd00:1::/64 -m addrtype --src-type LOCAL -j ACCEPT"
+        ));
         assert!(v6.iter().all(|r| !r.contains("198.51.100.10")));
         assert_eq!(v6.last().unwrap(), "-A TRIPVEX_ISOLATE -j DROP");
     }

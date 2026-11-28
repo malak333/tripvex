@@ -32,7 +32,7 @@ Be clear-eyed about this table before relying on a platform.
 |---|---|---|
 | macOS (Apple silicon) | Live agent and server on a real machine: detection, honeytoken read detection, three-call delivery, notifications, dead-man switch, clean-stop alert. Response in dry-run | Real isolation (`pf`) and real shutdown; `install` as a launch daemon |
 | Ubuntu 24.04 LTS (arm64 container) | One-command `install`, SysV service start, single-instance lock, honeytokens, high-certainty filtering, admin-group detection, **real** network isolation (iptables), account lock, `release`, and a **real** shutdown that powered the container off | systemd unit start (no systemd in the container); nftables-only path; a real VM or bare-metal host |
-| CentOS 5.11 userland, glibc 2.5 (x86_64 container) | Both the x86_64 and i686 static binaries: start-up, detection, file integrity, TLS to a public HTTPS site, alert-only logic | **A real 2.6.18 kernel.** The container ran on a modern kernel. The binaries avoid newer syscalls by design (static musl falls back for `socket`/`pipe2`/`accept4` flags; shutdown uses the `reboot` syscall directly), but this is unverified until run on a real CentOS 5 machine or VM |
+| CentOS 5.11 userland, glibc 2.5 (x86_64 container) | Both the x86_64 and i686 static binaries: start-up, detection, file integrity, TLS to a public HTTPS site, alert-only logic | A real 2.6.18 kernel: since done in VMs, see "Added after 0.2.0" |
 | Windows 10+ (`x86_64-pc-windows-msvc`) | Built, unit-tested and linted on Windows in CI; the binary ran `version` and a full `check` pass (process snapshot, listeners, sessions) on a Windows Server runner | Event-log rules against real events, `install` (scheduled task), isolation (Windows Firewall), shutdown, account lock |
 | Windows 7 (`*-win7-windows-msvc`) | Built in CI; both binaries ran `version` and `check` on a modern Windows runner | Anything on an actual Windows 7 machine |
 
@@ -48,13 +48,44 @@ Be clear-eyed about this table before relying on a platform.
 | Fleet lockout (`scripts/fleet-e2e.sh`) | Three containers, real Linux accounts: a user given sudo on host A, host A really isolated, the user locked on A and on B (password and expiry), an unrelated user untouched, restore through the API, `release` on A. Also in CI |
 | Active Directory (`scripts/ad-e2e.sh`) | Samba AD domain controller, LDAPS with a certificate from a private CA: account disabled (`userAccountControl` 512 to 514) and refused at sign-in, protected account untouched, unknown account failed without retries, restore re-enabled it. Also in CI |
 
+## Added after 0.2.0: real old kernels, journald, kernel events
+
+Run in QEMU virtual machines with their own kernels (not containers), each
+agent installed with `tripvex-agent install` as a boot service and reporting
+to a server. The x86 machines were emulated (TCG) on Apple silicon: real
+kernels, emulated CPUs.
+
+| Machine | Kernel | What was run |
+|---|---|---|
+| CentOS 5.11 x86_64 | 2.6.18-398 | Init-script install (`chkconfig`); process-events connector (exec events), inotify; decoys planted (**failed in 0.2.0**: `futimens` needs 2.6.22, now falls back to `utimes`); a sub-millisecond program from `/dev/shm` caught; a `/dev/tcp` reverse shell caught through its sockets (`/proc/net/tcp`, no per-process view on 2.6.18); sysklogd's "last message repeated 5 times" counted as 5 more failures; a real sshd brute force; **real** isolation with iptables 1.3.5 (internet cut, server and SSH kept), `release` |
+| CentOS 5.11 i686 (32-bit) | 2.6.18-398 | The i686 binary: all of the above but brute force, plus a decoy read on `noatime` (inotify), a watched file change seen in about a second, and a **real** `shutdown` response that powered the kernel off, reported first (agent `contained`) |
+| CentOS 6.10 x86_64 | 2.6.32-754 | Init-script install; connector and inotify (no fanotify in this kernel: inotify fallback for decoys); brute force through rsyslog 5; reverse shell; short-lived program; decoy read on `noatime`; watched file change seen at once; **real** isolation, internet cut and restored |
+| Ubuntu 24.04 in WSL2 on an AMD Ryzen 9 7900X3D (real x86_64 hardware, Windows 11) | 5.15 (Microsoft) | The x86_64 binary as a systemd service: 20 of 20 sub-millisecond programs caught (fanotify exec events; WSL runs each distribution in its own PID namespace, which the agent detects and works around: before that, 0 of 20); brute force through Ubuntu's rsyslog with repeat folding on; `/dev/tcp` reverse shell reported once (its `.bashrc` helper shells, which inherit the connection, are not reported again); fanotify decoy read on `noatime` naming `cat`; isolation without iptables or nft (default route removed, interfaces down), `release` restored the route and the internet |
+| Debian 12 arm64 (hvf) | 6.1 | No syslog daemon, no auth log: logins from the journal (brute force with 6 failures caught; `logger -t sshd` forgeries ignored); journal wipe (`--rotate --vacuum-time=1s`) caught, while rotations, journald restarts, flushes and size vacuums stayed quiet; fanotify decoy read on `noatime` naming `cat`; reverse shell with nothing in any command line caught and the host isolated; watched file change seen in 0.1 s |
+
+Defects that surfaced and are fixed:
+
+- **Isolation with iptables let traffic through when the host's own address
+  was inside an `isolate_allow` network** (for example `10.0.0.0/8` as a
+  management range): the allow rules matched on source or destination in a
+  chain shared by input and output, so every packet the host sent matched
+  "source allowed". The rules now also require the packet to be addressed
+  to, or sent from, this host (`-m addrtype`). nftables was not affected.
+  On kernels before 2.6.39, ip6tables has no IPv6 `addrtype`; IPv6 allow
+  entries then fall back to the old rule, with a warning in the log.
+- **Decoys were never planted on 2.6.18** (see the table).
+- **Under a PID namespace the process-events connector's ids are not the
+  agent's** (WSL, containers without the host's PID namespace): process
+  starts were looked up under the wrong ids. The agent now checks this at
+  start and falls back to fanotify.
+
 Not yet exercised: Okta and Microsoft Entra ID against real tenants (tested
 against mocks of their APIs; needs test tenants and credentials), the Claude
 API itself (tested against a mock, a failing and an unreachable endpoint;
 needs an API key), and a real Windows Active Directory domain controller
 (Samba implements the same LDAP and `userAccountControl` semantics).
 
-Before production use on Windows or on a real CentOS 5 kernel, run
+Before production use on Windows, run
 `tripvex-agent check`, `test-alert`, and a `dry_run = true` rehearsal there.
 
 ## Platform notes

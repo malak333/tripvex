@@ -21,6 +21,7 @@ Where the product plan stands against what is in this repository.
 | Per-host credentials | Built: per-agent keys; one host cannot speak for another |
 | AI second opinion | Built: Claude review of incidents and an optional veto before containment, with proxy support and fail-open behaviour. [AI-REVIEW.md](AI-REVIEW.md) |
 | Linux production packaging | Built: static binaries, `.deb` / `.rpm`, hardened systemd units (notify + watchdog), container image |
+| Logins on hosts without syslog | Built: the systemd journal is read when no syslog daemon writes an auth log (Debian 12+, Fedora, Arch), and journal wipes are detected. [RULES.md](RULES.md) |
 
 ## Not built yet
 
@@ -31,4 +32,4 @@ Where the product plan stands against what is in this repository.
 | A detection for decoy *database* passwords used elsewhere | A decoy database endpoint (the canary database URL catches the connection attempt by name lookup; the password itself is not checked) |
 | Approval of new agents before they may enroll | Today the first agent to claim an id gets its key (an admin can reset it) |
 | Single sign-on for the dashboard | OIDC / SAML sign-in mapped to the roles; today people use API keys |
-| Linux kernel-level telemetry (eBPF) | Process and file events without polling |
+| Linux kernel-level telemetry beyond process starts and file events | Process starts (process-events connector), watched-file changes (inotify) and decoy opens (fanotify) are built and work back to 2.6.18. Network connections and syscall-level events still come from polling; eBPF would add them on kernels 4.x+, but not on the CentOS 5/6 targets |

@@ -20,6 +20,11 @@ fn steps(rule: &str) -> &'static [&'static str] {
             "Treat everything before the clearing as unknown: check for new accounts, services and scheduled tasks.",
             "Pull the logs your central log system already holds for this host.",
         ],
+        "proc.socket_shell" => &[
+            "Treat the host as compromised: the remote address in the evidence is controlling a shell on it.",
+            "Block the remote address at the perimeter and look for it in other hosts' connections and logs.",
+            "Find how the shell was started from its parent process and user in the evidence.",
+        ],
         "proc.service_shell" => &[
             "Read the shell's command line in the evidence, and the service's access log around the alert time, to find the request that caused it.",
             "Look for recently changed files in the web root and upload directories (web shells).",
@@ -70,6 +75,7 @@ mod tests {
             "honeytoken.tripped",
             "fim.sudoers",
             "proc.service_shell",
+            "proc.socket_shell",
             "something.unknown",
         ] {
             let mut f = Finding::new(rule, Severity::High, "x");

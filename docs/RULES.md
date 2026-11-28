@@ -39,6 +39,7 @@ enabled = true   # add one extended rule to the high-certainty profile
 | Rule | Default | Fires when | Platforms |
 |---|---|---|---|
 | `proc.reverse_shell` | critical | A command line matches a reverse-shell pattern: shell redirected to `/dev/tcp`, `nc -e`, `mkfifo` + netcat, `socat exec:`, python/perl/php/ruby socket one-liners, PowerShell `TCPClient` | all |
+| `proc.socket_shell` **HC** | critical | A shell (`sh`, `bash`, `dash`, ...) has a TCP connection it made to another machine as its standard input, output or error. Catches reverse shells however they were started, including `bash -i >& /dev/tcp/...` (whose redirection never appears in a command line), `nc -e`, and python/perl/php one-liners that hand a socket to `/bin/sh`. Connections accepted on a port this host listens on (inetd, socket-activated services) and connections to the host itself are not counted | Linux |
 | `proc.service_shell` **HC** | critical (web tier), high (databases and other daemons) | A shell is started by a network service (nginx, apache, php-fpm, IIS `w3wp`, tomcat, ... or mysqld, postgres, redis, ...). Extend with `detect.service_names` | all |
 | `proc.attack_tool` | critical (miners, mimikatz, implants), high (other offensive tools) | Process name matches a known tool, or the command line contains a `stratum+tcp://` mining URL. Extend with `detect.bad_process_names` | all |
 | `proc.ransomware_prep` | critical | Shadow copies or the backup catalog are being deleted, or Windows recovery is being disabled | Windows |
@@ -102,7 +103,7 @@ from every process rule.
 | Rule | Default | Fires when |
 |---|---|---|
 | `log.cleared` **HC** | critical | A Windows event log is cleared (events 1102 / 104, or `wevtutil cl`) |
-| `log.truncated` **HC** | high | The auth log shrinks without being rotated (Linux) |
+| `log.truncated` **HC** | high | The auth log shrinks without being rotated, or systemd journal files are deleted or emptied in a way journald itself never does: the file being written disappears, a recent archive is deleted while older ones are kept, or a file is truncated (Linux) |
 | `kernel.module_loaded` | low | A kernel module is loaded after the agent started (Linux) |
 | `agent.stopped` **HC** | medium | The agent received a termination signal (sent by the agent on its way out) |
 | `agent.offline` | high | Raised by the **server** when an agent stops sending heartbeats without a clean stop or an announced containment |
@@ -125,10 +126,15 @@ with real AWS, SSH or database clients, and existing files are never
 overwritten. `uninstall` removes them.
 
 - **Changes and deletions** are detected on every platform.
-- **Reads** are detected through the file's access time. That requires a
-  filesystem that records access times: it does not work on mounts using
-  `noatime`, or on Windows unless last-access updates are enabled. The agent
-  logs a warning at start when reads cannot be seen.
+- **Reads** are detected two ways. On Linux the kernel reports every open
+  of a decoy as it happens, whatever the mount options (`noatime`
+  included): through fanotify, which also names the process and user, or,
+  on kernels without it (CentOS 5 and 6, some containers), through inotify,
+  which names the process only if it still has the file open. Everywhere,
+  the agent also checks the file's access time, which needs a filesystem
+  that records it (not `noatime`; on Windows, last-access updates
+  enabled). Allow-listed processes (`allow.process_names`,
+  `allow.process_paths`) do not trip a decoy by opening it.
 - The keys are fake and are not registered with AWS, so use of a stolen key
   elsewhere is not detected. See the roadmap.
 - Anything that reads every file as root (some backup or antivirus scanners)
@@ -137,11 +143,45 @@ overwritten. `uninstall` removes them.
 
 ## How detection works, and its limits
 
-Tripvex polls (default every 5 seconds) instead of hooking the kernel. That is
-what lets one static binary run from a 2.6.18 kernel to current systems with
-no drivers, but it has consequences you should know:
+Tripvex runs a pass every 5 seconds (`agent.interval_secs`). On Linux it
+also listens to the kernel, with interfaces that exist from 2.6.13 to
+current kernels and need no drivers, eBPF or kernel headers:
 
-- A process that starts and exits between two passes is not seen.
+- **Process starts** come from the kernel's process-events connector
+  (netlink). Each new program is captured the moment it starts, with its
+  parents, so one that exits before the next pass is still judged by every
+  process rule. A start that looks suspicious brings the next pass forward.
+  On Linux 5.0 and later, fanotify also reports every file opened to be
+  executed; it holds on to the file, so even a program that exits within a
+  millisecond is known by its path. The connector names processes as the
+  initial PID namespace sees them: an agent in another one (a WSL
+  distribution, a container) checks this at start and, if so, captures
+  starts from fanotify alone.
+- **Changes to watched files** (inotify) bring the integrity and account
+  checks forward instead of waiting `detect.fim_interval_secs`.
+- **Opens of the decoys** (fanotify or inotify), see Honeytokens.
+- **Logins** are read from `/var/log/auth.log` or `/var/log/secure` while a
+  syslog daemon writes them, and otherwise from the systemd journal (Debian
+  12 and later, Fedora and Arch log only there). From the journal only
+  entries that journald attributes to `sshd` or `sudo` themselves count, so
+  a local user cannot forge them with `logger`. Repeated lines folded by
+  syslog ("message repeated N times", "last message repeated N times") are
+  counted N times, and failed `keyboard-interactive` logins count like
+  failed passwords.
+
+`tripvex-agent check` prints which of these the host allows; the agent logs
+it at start. Where one is refused (a container without `CAP_NET_ADMIN`, an
+old kernel without fanotify), the agent falls back to polling for it. What
+remains true:
+
+- Without the process-events connector, a process that starts and exits
+  between two passes is not seen. With the connector but without fanotify
+  exec events (kernels before 5.0, such as CentOS 5 to 7), one that exits
+  within about a millisecond can still be missed: 14 of 20 were caught on
+  CentOS 5 in a test, 20 of 20 on kernels with fanotify.
+- A reverse shell that never gives the shell the socket as its standard
+  input or output (a loop reading from a separate descriptor, or a pty
+  spawned by a script) is found only by its command line.
 - On Windows, command lines are fetched only for the interpreters and system
   tools the rules care about.
 - An attacker who already has root/SYSTEM can stop or blind any host agent.

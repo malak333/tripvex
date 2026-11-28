@@ -554,6 +554,44 @@ impl Fim {
         Fim { watches, canaries }
     }
 
+    /// Directories for the kernel to report changes in, each with the
+    /// entry names that matter (None: all of them). A file is watched
+    /// through its directory, which also sees it replaced or created; one
+    /// not there yet, through the nearest directory that is.
+    pub fn watch_dirs(&self) -> Vec<(PathBuf, Option<Vec<String>>)> {
+        use std::collections::BTreeMap;
+        let mut m: BTreeMap<PathBuf, Option<BTreeSet<String>>> = BTreeMap::new();
+        for wt in self.watches.iter().chain(&self.canaries) {
+            if !wt.path.starts_with('/') && !wt.path.starts_with("~*/") {
+                continue;
+            }
+            for p in expand(&wt.path) {
+                if p.is_dir() {
+                    m.insert(p, None);
+                    continue;
+                }
+                let mut at = p.as_path();
+                let found = loop {
+                    let (Some(dir), Some(name)) = (at.parent(), at.file_name()) else {
+                        break None;
+                    };
+                    if dir.is_dir() {
+                        break Some((dir.to_path_buf(), name.to_string_lossy().into_owned()));
+                    }
+                    at = dir;
+                };
+                if let Some((dir, name)) = found {
+                    if let Some(set) = m.entry(dir).or_insert_with(|| Some(BTreeSet::new())) {
+                        set.insert(name);
+                    }
+                }
+            }
+        }
+        m.into_iter()
+            .map(|(d, n)| (d, n.map(|s| s.into_iter().collect())))
+            .collect()
+    }
+
     /// Canaries are cheap and checked on every pass.
     pub fn scan_canaries(&self, state: &mut State) -> Vec<Finding> {
         let mut out = Vec::new();
@@ -1559,6 +1597,45 @@ mod tests {
             let got = rx.recv_timeout(std::time::Duration::from_secs(3));
             assert!(got.is_ok(), "scan hung on {}", f.display());
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+// The kernel watches are a Linux feature; Windows paths are not considered.
+#[cfg(all(test, unix))]
+mod watch_dir_tests {
+    use super::*;
+
+    #[test]
+    fn files_are_watched_through_their_nearest_directory() {
+        let d = std::env::temp_dir().join(format!("tripvex-wd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("conf.d")).unwrap();
+        std::fs::write(d.join("a.conf"), "x").unwrap();
+        let watch = |p: &Path| Watch {
+            path: p.to_string_lossy().into_owned(),
+            rule: "fim.watched",
+            severity: Severity::High,
+            what: "t",
+        };
+        let fim = Fim {
+            watches: vec![
+                watch(&d.join("a.conf")),
+                watch(&d.join("b.conf")),
+                watch(&d.join("conf.d")),
+                watch(&d.join("missing").join("deeper").join("key")),
+            ],
+            canaries: vec![],
+        };
+        let got = fim.watch_dirs();
+        let dir = got.iter().find(|(p, _)| p == &d).expect("parent watched");
+        assert_eq!(
+            dir.1.as_deref(),
+            Some(&["a.conf".to_string(), "b.conf".into(), "missing".into()][..])
+        );
+        assert!(got
+            .iter()
+            .any(|(p, n)| p == &d.join("conf.d") && n.is_none()));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

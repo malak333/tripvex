@@ -2,8 +2,10 @@
 //! ever reads them, so any access, change or deletion means someone is
 //! hunting for secrets.
 //!
-//! Reads are detected through the file's access time, which the agent pins
-//! to an old value and re-checks every pass. That needs a filesystem that
+//! Reads are detected two ways. On Linux the kernel reports every open of a
+//! decoy (fanotify, which names the process, or inotify), whatever the mount
+//! options. Everywhere, the agent also pins each decoy's access time to an
+//! old value and re-checks it every pass; that needs a filesystem that
 //! records access times (not mounted `noatime`; on Windows, last-access
 //! updates enabled). Changes and deletions are detected everywhere.
 
@@ -102,14 +104,38 @@ fn decoys(seed: &str) -> Vec<(PathBuf, String)> {
 /// filesystems (including Linux `relatime`).
 fn pin_times(path: &Path, mtime: u64) -> Option<(u64, u64)> {
     let atime = mtime.saturating_sub(DAY);
+    // This open is the agent's own, not an intruder's.
+    super::kevents::self_touch(&path.to_string_lossy());
     let f = std::fs::OpenOptions::new().write(true).open(path).ok()?;
     let times = FileTimes::new()
         .set_modified(UNIX_EPOCH + Duration::from_secs(mtime))
         .set_accessed(UNIX_EPOCH + Duration::from_secs(atime));
-    f.set_times(times).ok()?;
-    drop(f);
+    if f.set_times(times).is_err() {
+        drop(f);
+        utimes(path, atime, mtime)?;
+    }
     let m = std::fs::metadata(path).ok()?;
     Some((secs(m.modified()), secs(m.accessed())))
+}
+
+/// Set the times by path. `set_times` works on the open file (futimens),
+/// which Linux has only since 2.6.22; CentOS 5 runs 2.6.18.
+#[cfg(unix)]
+fn utimes(path: &Path, atime: u64, mtime: u64) -> Option<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let tv = |s: u64| libc::timeval {
+        tv_sec: s as _,
+        tv_usec: 0,
+    };
+    let times = [tv(atime), tv(mtime)];
+    // SAFETY: a NUL-terminated path and two timevals, as utimes(2) expects.
+    (unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) } == 0).then_some(())
+}
+
+#[cfg(not(unix))]
+fn utimes(_path: &Path, _atime: u64, _mtime: u64) -> Option<()> {
+    None
 }
 
 fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -385,7 +411,59 @@ pub fn scan(cfg: &Config, state: &mut State) -> Vec<Finding> {
         return out;
     }
     let keys: Vec<String> = state.honeytokens.keys().cloned().collect();
+    super::kevents::watch_decoys(&keys);
+    let mut reported = std::collections::HashSet::new();
+    for open in super::kevents::take_decoy_opens() {
+        let Some(&(mtime, _, size)) = state.honeytokens.get(&open.path) else {
+            continue;
+        };
+        let allowed = open.proc.as_ref().is_some_and(|p| {
+            cfg.allow.process_names.iter().any(|n| n == &p.name)
+                || cfg
+                    .allow
+                    .process_paths
+                    .iter()
+                    .any(|pre| !p.exe.is_empty() && p.exe.starts_with(pre.as_str()))
+        });
+        let path = Path::new(&open.path);
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue; // deleted: reported below
+        };
+        let changed = secs(meta.modified()) != mtime || meta.len() != size;
+        if !allowed && !reported.contains(&open.path) {
+            let mut f = tripped(
+                &open.path,
+                "read",
+                "The decoy was opened; the kernel reported it as it happened.",
+            )
+            .ev("detected_by", open.source);
+            if let Some(p) = &open.proc {
+                f = f
+                    .ev("pid", p.pid)
+                    .ev("process", &p.name)
+                    .ev("exe", &p.exe)
+                    .ev("cmdline", crate::util::clip(&p.cmdline, 500))
+                    .ev("user", &p.user);
+            }
+            out.push(f);
+        }
+        if changed {
+            continue; // reported as a change below, which re-arms it
+        }
+        // The access time moved too; re-arm it so the same read is not
+        // reported again below.
+        reported.insert(open.path.clone());
+        if let Some((m, a)) = pin_times(path, mtime) {
+            state
+                .honeytokens
+                .insert(open.path.clone(), (m, a, meta.len()));
+            state.touch();
+        }
+    }
     for key in keys {
+        if reported.contains(&key) {
+            continue;
+        }
         let (mtime, atime, size) = state.honeytokens[&key];
         let path = Path::new(&key);
         let meta = std::fs::metadata(path);

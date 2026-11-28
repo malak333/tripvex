@@ -63,19 +63,42 @@ pub struct LoginMon {
     brute_reported: HashMap<String, u64>,
     #[cfg(target_os = "linux")]
     tails: Vec<Tail>,
+    /// Read the systemd journal instead of the syslog files.
+    #[cfg(target_os = "linux")]
+    journal: Option<Journal>,
+    #[cfg(target_os = "linux")]
+    journal_files: JournalFiles,
+    #[cfg(target_os = "linux")]
+    using_journal: bool,
+    /// A syslog daemon is running, so the auth log files are current.
+    pub syslog_running: bool,
     #[cfg(windows)]
     bookmarks: HashMap<&'static str, u64>,
+}
+
+/// Programs that write `/var/log/auth.log` or `/var/log/secure`.
+pub fn syslog_daemon(procs: &[ProcInfo]) -> bool {
+    procs.iter().any(|p| {
+        matches!(
+            p.name.as_str(),
+            "rsyslogd" | "syslog-ng" | "syslogd" | "sysklogd" | "metalog" | "socklog"
+        ) || (p.name.starts_with("rs:") && p.cmdline.contains("rsyslogd"))
+    })
 }
 
 impl LoginMon {
     pub fn new() -> LoginMon {
         #[allow(unused_mut)]
-        let mut m = LoginMon::default();
+        let mut m = LoginMon {
+            syslog_running: true,
+            ..Default::default()
+        };
         #[cfg(target_os = "linux")]
         {
             for p in ["/var/log/auth.log", "/var/log/secure"] {
                 m.tails.push(Tail::new(p));
             }
+            m.journal = Journal::available().then(Journal::default);
         }
         m
     }
@@ -233,7 +256,13 @@ impl LoginMon {
                 Some((n, inner)) => (n.parse::<usize>().unwrap_or(1).clamp(1, 100), inner),
                 None => (1, msg),
             };
-            if let Some(rest) = msg.strip_prefix("Failed password for ") {
+            // "Failed password for", and "Failed keyboard-interactive/pam
+            // for" where passwords go through PAM's conversation.
+            let failed = msg.strip_prefix("Failed ").and_then(|r| {
+                let (method, rest) = r.split_once(" for ")?;
+                (method == "password" || method.starts_with("keyboard-interactive")).then_some(rest)
+            });
+            if let Some(rest) = failed {
                 let rest = rest.strip_prefix("invalid user ").unwrap_or(rest);
                 if let Some((user, src)) = user_from(rest) {
                     for _ in 0..times {
@@ -262,22 +291,74 @@ impl LoginMon {
 
     #[cfg(target_os = "linux")]
     fn scan_logs(&mut self, cfg: &Config, out: &mut Vec<Finding>) {
-        let mut tails = std::mem::take(&mut self.tails);
-        for t in &mut tails {
-            let (lines, truncated) = t.read_new();
-            if truncated {
-                out.push(
-                    Finding::new("log.truncated", Severity::High, format!("Authentication log {} was truncated", t.path))
-                        .key(&t.path)
-                        .detail("The log shrank without being rotated. Intruders truncate logs to erase their tracks.")
-                        .ev("path", &t.path),
-                );
+        // Without a syslog daemon (Debian 12 and later, Fedora, Arch by
+        // default) logins are only in the journal.
+        let files = self
+            .tails
+            .iter()
+            .any(|t| std::path::Path::new(&t.path).exists());
+        let journal = self.journal.is_some() && (!files || !self.syslog_running);
+        if journal != self.using_journal {
+            // Each source starts at its present end: what was read from the
+            // other must not be counted twice.
+            self.using_journal = journal;
+            if let Some(j) = &mut self.journal {
+                *j = Journal::default();
             }
+            for t in &mut self.tails {
+                t.primed = false;
+            }
+            crate::info!(
+                "reading logins from {}",
+                if journal {
+                    "the systemd journal"
+                } else {
+                    "the syslog auth log"
+                }
+            );
+        }
+        if journal {
+            let lines = self
+                .journal
+                .as_mut()
+                .map(|j| j.read_new())
+                .unwrap_or_default();
             for l in lines {
                 self.auth_line(cfg, &l, out);
             }
+        } else {
+            let mut tails = std::mem::take(&mut self.tails);
+            for t in &mut tails {
+                let (lines, truncated) = t.read_new();
+                if truncated {
+                    out.push(
+                        Finding::new("log.truncated", Severity::High, format!("Authentication log {} was truncated", t.path))
+                            .key(&t.path)
+                            .detail("The log shrank without being rotated. Intruders truncate logs to erase their tracks.")
+                            .ev("path", &t.path),
+                    );
+                }
+                for l in lines {
+                    // sysklogd and older rsyslog: "last message repeated 4
+                    // times" stands for the line before it.
+                    match last_repeated(&l) {
+                        Some(n) => {
+                            if let Some(prev) = t.last.clone() {
+                                for _ in 0..n {
+                                    self.auth_line(cfg, &prev, out);
+                                }
+                            }
+                        }
+                        None => {
+                            self.auth_line(cfg, &l, out);
+                            t.last = Some(l);
+                        }
+                    }
+                }
+            }
+            self.tails = tails;
         }
-        self.tails = tails;
+        out.extend(self.journal_files.scan());
     }
 
     #[cfg(windows)]
@@ -475,6 +556,8 @@ pub struct Tail {
     offset: u64,
     inode: u64,
     primed: bool,
+    /// The last line read, for "last message repeated N times".
+    last: Option<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -485,6 +568,7 @@ impl Tail {
             offset: 0,
             inode: 0,
             primed: false,
+            last: None,
         }
     }
 
@@ -531,6 +615,290 @@ impl Tail {
             .map(|l| l.to_string())
             .collect();
         (lines, truncated)
+    }
+}
+
+/// "last message repeated 4 times" (sysklogd, older rsyslog): how many
+/// more times the previous line of that file was logged.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn last_repeated(line: &str) -> Option<usize> {
+    let rest = after(line, "last message repeated ")?;
+    let n = rest.split_whitespace().next()?.parse::<usize>().ok()?;
+    rest.contains(" time").then_some(n.clamp(1, 100))
+}
+
+// ------------------------------------------------------------- the journal
+
+/// sshd and sudo entries from the systemd journal, read after a cursor.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Journal {
+    cursor: Option<String>,
+    since: u64,
+    primed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Journal {
+    fn available() -> bool {
+        JOURNAL_DIRS
+            .iter()
+            .any(|d| std::path::Path::new(d).is_dir())
+            && crate::util::cmd_ok("journalctl", &["--version"])
+    }
+
+    fn query(args: &[&str]) -> Option<String> {
+        let mut a = vec!["-q", "--no-pager", "-o", "json"];
+        a.extend_from_slice(args);
+        crate::util::run_cmd("journalctl", &a, std::time::Duration::from_secs(15))
+            .filter(|o| o.ok)
+            .map(|o| o.stdout)
+    }
+
+    fn read_new(&mut self) -> Vec<String> {
+        if !self.primed {
+            // Start at the present end; history is not replayed.
+            self.primed = true;
+            self.since = tripvex_common::now();
+            self.cursor = Self::query(&["-n", "1"])
+                .and_then(|o| o.lines().last().and_then(journal_entry))
+                .map(|(c, _)| c);
+            return Vec::new();
+        }
+        let started = tripvex_common::now();
+        let from = match &self.cursor {
+            Some(c) => format!("--after-cursor={}", c),
+            None => format!("--since=@{}", self.since),
+        };
+        // _COMM is set by journald from the sending process, so another
+        // program cannot log lines that pass for sshd's ("logger -t sshd"
+        // can in a syslog file).
+        let Some(o) = Self::query(&[
+            &from,
+            "_COMM=sshd",
+            "_COMM=sshd-session",
+            "_COMM=sshd-auth",
+            "_COMM=sudo",
+        ]) else {
+            // A cursor journalctl no longer accepts: go on from the time of
+            // the last good read instead.
+            self.cursor = None;
+            return Vec::new();
+        };
+        self.since = started.saturating_sub(1);
+        let mut out = Vec::new();
+        for l in o.lines() {
+            if let Some((c, line)) = journal_entry(l) {
+                self.cursor = Some(c);
+                out.extend(line);
+            }
+        }
+        out
+    }
+}
+
+/// (cursor, "sshd[12]: message") from one line of `journalctl -o json`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_entry(json: &str) -> Option<(String, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let cursor = v.get("__CURSOR")?.as_str()?.to_string();
+    // Fields that are not valid UTF-8 come as arrays of bytes.
+    let text = |k: &str| -> Option<String> {
+        match v.get(k)? {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Array(a) => Some(
+                String::from_utf8_lossy(
+                    &a.iter()
+                        .filter_map(|b| b.as_u64().map(|b| b as u8))
+                        .collect::<Vec<u8>>(),
+                )
+                .into_owned(),
+            ),
+            _ => None,
+        }
+    };
+    let ident = text("_COMM")
+        .or_else(|| text("SYSLOG_IDENTIFIER"))
+        .unwrap_or_default();
+    let pid = text("_PID").unwrap_or_default();
+    let line = text("MESSAGE").map(|m| format!("{}[{}]: {}", ident, pid, m.replace('\n', " ")));
+    Some((cursor, line))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const JOURNAL_DIRS: [&str; 2] = ["/var/log/journal", "/run/log/journal"];
+
+/// One journal file as last seen.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct JFile {
+    path: String,
+    size: u64,
+    mtime: u64,
+    /// Entries in the file, from its header; u64::MAX when unreadable.
+    entries: u64,
+}
+
+/// The entry count in a journal file header ("LPKSHHRH", n_entries at 152).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_entries(header: &[u8]) -> u64 {
+    if header.len() < 160 || &header[..8] != b"LPKSHHRH" {
+        return u64::MAX;
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&header[152..160]);
+    u64::from_le_bytes(b)
+}
+
+/// The file journald is writing now ("system.journal", "user-1000.journal"),
+/// as opposed to an archived one ("system@...journal").
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_active(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".journal") && !name.contains('@')
+}
+
+/// When an archived journal file begins: its name ends in the realtime of
+/// its first entry ("system@<id>-<seqnum>-<realtime>.journal").
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_head(f: &JFile) -> u64 {
+    let name = f.path.rsplit('/').next().unwrap_or(&f.path);
+    let stem = name.trim_end_matches('~').trim_end_matches(".journal");
+    stem.split_once('@')
+        .and_then(|(_, rest)| {
+            let parts: Vec<&str> = rest.split('-').collect();
+            let hex = if parts.len() >= 3 { parts[2] } else { parts[0] };
+            u64::from_str_radix(hex, 16).ok()
+        })
+        .map(|us| us / 1_000_000)
+        .unwrap_or(f.mtime)
+}
+
+/// Journal files deleted or emptied in a way journald itself never does.
+/// journald rotates (renames) the file it writes and, when space runs out,
+/// deletes its oldest archives. An intruder wiping tracks deletes the file
+/// being written, or recent archives, or empties them.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_wipes(
+    prev: &HashMap<u64, JFile>,
+    now: &HashMap<u64, JFile>,
+    ts: u64,
+) -> Vec<(String, &'static str)> {
+    let dir = |p: &str| {
+        p.rsplit_once('/')
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_default()
+    };
+    // At boot, journald moves the runtime journal into /var/log/journal and
+    // deletes it (also `journalctl --flush`).
+    let persistent = now
+        .values()
+        .any(|f| f.path.starts_with("/var/log/journal/") && journal_active(&f.path));
+    let mut out = Vec::new();
+    for (ino, old) in prev {
+        match now.get(ino) {
+            Some(new) => {
+                let both_active = journal_active(&old.path) && journal_active(&new.path);
+                if new.size < old.size && (both_active || new.size < 4096) {
+                    out.push((new.path.clone(), "truncated"));
+                }
+            }
+            None => {
+                // journald deletes, rather than archives, a file it rotates
+                // with nothing in it (a user's journal, typically).
+                if old.entries == 0 {
+                    continue;
+                }
+                if old.path.starts_with("/run/log/journal/") && persistent {
+                    continue;
+                }
+                let suspicious = journal_active(&old.path) || {
+                    let d = dir(&old.path);
+                    let older_kept = prev.iter().any(|(i, f)| {
+                        now.contains_key(i)
+                            && !journal_active(&f.path)
+                            && dir(&f.path) == d
+                            && journal_head(f) < journal_head(old)
+                    });
+                    older_kept || ts.saturating_sub(old.mtime) < 3600
+                };
+                if suspicious {
+                    out.push((old.path.clone(), "deleted"));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct JournalFiles {
+    known: Option<HashMap<u64, JFile>>,
+}
+
+#[cfg(target_os = "linux")]
+impl JournalFiles {
+    fn list() -> HashMap<u64, JFile> {
+        use std::os::unix::fs::MetadataExt;
+        let mut out = HashMap::new();
+        for d in JOURNAL_DIRS {
+            let Ok(subs) = std::fs::read_dir(d) else {
+                continue;
+            };
+            for sub in subs.flatten().take(64) {
+                let Ok(files) = std::fs::read_dir(sub.path()) else {
+                    continue;
+                };
+                for f in files.flatten().take(4096) {
+                    let path = f.path().to_string_lossy().into_owned();
+                    if !(path.ends_with(".journal") || path.ends_with(".journal~")) {
+                        continue;
+                    }
+                    if let Ok(m) = std::fs::symlink_metadata(f.path()) {
+                        let entries = crate::util::read_capped(f.path(), 160)
+                            .map(|h| journal_entries(&h))
+                            .unwrap_or(u64::MAX);
+                        out.insert(
+                            m.ino(),
+                            JFile {
+                                path,
+                                size: m.len(),
+                                mtime: m.mtime().max(0) as u64,
+                                entries,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn scan(&mut self) -> Vec<Finding> {
+        let now = Self::list();
+        let Some(prev) = self.known.replace(now.clone()) else {
+            return Vec::new();
+        };
+        let wipes = journal_wipes(&prev, &now, tripvex_common::now());
+        if wipes.is_empty() {
+            return Vec::new();
+        }
+        let files: Vec<String> = wipes
+            .iter()
+            .map(|(p, w)| format!("{} ({})", p, w))
+            .collect();
+        let (path, what) = &wipes[0];
+        vec![Finding::new(
+            "log.truncated",
+            Severity::High,
+            format!("System journal {} was {}", path, what),
+        )
+        .key(format!("journal|{}|{}", path, what))
+        .detail("Journal files were deleted or emptied in a way journald itself never does (it renames the file it writes and removes only its oldest archives). Intruders do this to erase their tracks.")
+        .ev("path", path)
+        .ev("files", crate::util::clip(&files.join(", "), 1500))]
     }
 }
 
@@ -1450,5 +1818,229 @@ mod tests {
         m.windows_event(&cfg, &win_event("4688", &[]), &mut out);
         m.windows_event(&cfg, "garbage", &mut out);
         assert!(out.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    fn feed(m: &mut LoginMon, cfg: &Config, lines: &[&str]) -> Vec<Finding> {
+        let mut out = Vec::new();
+        for l in lines {
+            m.auth_line(cfg, l, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn journal_lines_become_auth_lines() {
+        let j = r#"{"__CURSOR":"s=ab;i=1f","_COMM":"sshd","SYSLOG_IDENTIFIER":"sshd","_PID":"812","MESSAGE":"Failed password for root from 203.0.113.9 port 50022 ssh2"}"#;
+        let (c, l) = journal_entry(j).unwrap();
+        assert_eq!(c, "s=ab;i=1f");
+        assert_eq!(
+            l.as_deref(),
+            Some("sshd[812]: Failed password for root from 203.0.113.9 port 50022 ssh2")
+        );
+        // Not valid UTF-8: journald writes the bytes as an array.
+        let b = r#"{"__CURSOR":"x","_COMM":"sshd","_PID":"1","MESSAGE":[65,99,99,101,112,116,101,100,255]}"#;
+        assert!(journal_entry(b)
+            .unwrap()
+            .1
+            .unwrap()
+            .starts_with("sshd[1]: Accepted"));
+        assert_eq!(journal_entry(r#"{"__CURSOR":"y"}"#).unwrap().1, None);
+        assert!(journal_entry("not json").is_none());
+    }
+
+    /// Brute force seen through the journal, as on Debian 12.
+    #[test]
+    fn brute_force_through_the_journal() {
+        let cfg = Config::default();
+        let mut m = LoginMon::new();
+        let mut lines: Vec<String> = (0..cfg.detect.bruteforce_threshold)
+            .map(|i| {
+                let j = format!(
+                    r#"{{"__CURSOR":"c{i}","_COMM":"sshd","_PID":"9","MESSAGE":"Failed password for root from 203.0.113.9 port {} ssh2"}}"#,
+                    40000 + i
+                );
+                journal_entry(&j).unwrap().1.unwrap()
+            })
+            .collect();
+        lines.push(
+            journal_entry(r#"{"__CURSOR":"z","_COMM":"sshd","_PID":"9","MESSAGE":"Accepted password for root from 203.0.113.9 port 41000 ssh2"}"#)
+                .unwrap()
+                .1
+                .unwrap(),
+        );
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        let f = feed(&mut m, &cfg, &refs);
+        assert!(
+            f.iter().any(|f| f.rule == "auth.bruteforce_success"),
+            "{:?}",
+            f
+        );
+        assert!(f.iter().any(|f| f.rule == "auth.root_remote_login"));
+    }
+
+    #[test]
+    fn keyboard_interactive_failures_count() {
+        let cfg = Config::default();
+        let mut m = LoginMon::new();
+        let mut lines: Vec<String> = (0..cfg.detect.bruteforce_threshold)
+            .map(|i| format!("sshd[1]: Failed keyboard-interactive/pam for invalid user u{} from 198.51.100.4 port {} ssh2", i, 1000 + i))
+            .collect();
+        lines.push(
+            "sshd[1]: Accepted keyboard-interactive/pam for bob from 198.51.100.4 port 2000 ssh2"
+                .into(),
+        );
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        assert!(feed(&mut m, &cfg, &refs)
+            .iter()
+            .any(|f| f.rule == "auth.bruteforce_success"));
+        // A failed public key is not a guessed password.
+        let mut m = LoginMon::new();
+        let mut lines: Vec<String> = (0..10)
+            .map(|i| {
+                format!(
+                    "sshd[1]: Failed publickey for bob from 198.51.100.5 port {} ssh2",
+                    i
+                )
+            })
+            .collect();
+        lines.push("sshd[1]: Accepted password for bob from 198.51.100.5 port 9 ssh2".into());
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        assert!(!feed(&mut m, &cfg, &refs)
+            .iter()
+            .any(|f| f.rule == "auth.bruteforce_success"));
+    }
+
+    #[test]
+    fn sysklogd_repeat_lines() {
+        assert_eq!(
+            last_repeated("Nov 27 10:00:05 c5 last message repeated 4 times"),
+            Some(4)
+        );
+        assert_eq!(
+            last_repeated("Nov 27 10:00:05 c5 last message repeated 1 time"),
+            Some(1)
+        );
+        assert_eq!(
+            last_repeated("Nov 27 10:00:05 c5 last message repeated 999999 times"),
+            Some(100)
+        );
+        assert_eq!(
+            last_repeated("sshd[1]: Failed password for root from 1.2.3.4 port 1 ssh2"),
+            None
+        );
+    }
+
+    fn jf(path: &str, size: u64, mtime: u64) -> JFile {
+        JFile {
+            path: path.into(),
+            size,
+            mtime,
+            entries: 10,
+        }
+    }
+
+    const D: &str = "/var/log/journal/0123abcd";
+    const NOW: u64 = 1_800_000_000;
+
+    fn arch(head: u64) -> String {
+        format!(
+            "{}/system@0f0e0d0c0b0a09080706050403020100-0000000000000001-{:016x}.journal",
+            D,
+            head * 1_000_000
+        )
+    }
+
+    #[test]
+    fn journald_housekeeping_is_quiet() {
+        let prev = HashMap::from([
+            (1, jf(&format!("{}/system.journal", D), 8 << 20, NOW - 5)),
+            (2, jf(&arch(NOW - 90 * 86_400), 64 << 20, NOW - 60 * 86_400)),
+            (3, jf(&arch(NOW - 60 * 86_400), 64 << 20, NOW - 30 * 86_400)),
+        ]);
+        // Rotation: the file being written is renamed, a new one started.
+        let mut now = prev.clone();
+        now.insert(1, jf(&arch(NOW - 30 * 86_400), 8 << 20, NOW - 1));
+        now.insert(4, jf(&format!("{}/system.journal", D), 1 << 20, NOW));
+        assert!(journal_wipes(&prev, &now, NOW).is_empty());
+        // Vacuum: the oldest archive goes.
+        let mut later = now.clone();
+        later.remove(&2);
+        assert!(journal_wipes(&now, &later, NOW).is_empty());
+        // Rotation of a user journal with nothing in it deletes it.
+        let empty = HashMap::from([(
+            7,
+            JFile {
+                entries: 0,
+                ..jf(&format!("{}/user-1001.journal", D), 8 << 20, NOW)
+            },
+        )]);
+        assert!(journal_wipes(&empty, &HashMap::new(), NOW).is_empty());
+        let mut h = b"LPKSHHRH".to_vec();
+        h.resize(160, 0);
+        h[152] = 3;
+        assert_eq!(journal_entries(&h), 3);
+        assert_eq!(journal_entries(b"short"), u64::MAX);
+        // Boot: the runtime journal is flushed to /var/log/journal.
+        let run = HashMap::from([(
+            9,
+            jf("/run/log/journal/0123abcd/system.journal", 1 << 20, NOW),
+        )]);
+        let after = HashMap::from([(10, jf(&format!("{}/system.journal", D), 2 << 20, NOW))]);
+        assert!(journal_wipes(&run, &after, NOW).is_empty());
+    }
+
+    #[test]
+    fn wiping_the_journal_is_seen() {
+        let active = format!("{}/system.journal", D);
+        let prev = HashMap::from([
+            (1, jf(&active, 8 << 20, NOW - 5)),
+            (2, jf(&arch(NOW - 90 * 86_400), 64 << 20, NOW - 60 * 86_400)),
+            (3, jf(&arch(NOW - 60 * 86_400), 64 << 20, NOW - 30 * 86_400)),
+        ]);
+        // rm -rf /var/log/journal/*, or --rotate --vacuum-time=1s.
+        let w = journal_wipes(&prev, &HashMap::new(), NOW);
+        assert!(w.contains(&(active.clone(), "deleted")), "{:?}", w);
+        // truncate -s0 system.journal
+        let mut now = prev.clone();
+        now.insert(1, jf(&active, 0, NOW));
+        assert_eq!(
+            journal_wipes(&prev, &now, NOW),
+            vec![(active.clone(), "truncated")]
+        );
+        // The newest archive deleted while an older one is kept.
+        let mut now = prev.clone();
+        now.remove(&3);
+        assert_eq!(
+            journal_wipes(&prev, &now, NOW),
+            vec![(arch(NOW - 60 * 86_400), "deleted")]
+        );
+        // A volatile-only host has no persistent journal to flush to.
+        let run = "/run/log/journal/0123abcd/system.journal";
+        let p = HashMap::from([(9, jf(run, 1 << 20, NOW))]);
+        assert_eq!(
+            journal_wipes(&p, &HashMap::new(), NOW),
+            vec![(run.to_string(), "deleted")]
+        );
+    }
+
+    #[test]
+    fn syslog_daemons_are_recognised() {
+        let p = |name: &str, cmd: &str| ProcInfo {
+            name: name.into(),
+            cmdline: cmd.into(),
+            ..Default::default()
+        };
+        assert!(syslog_daemon(&[p("rsyslogd", "/usr/sbin/rsyslogd -n")]));
+        assert!(syslog_daemon(&[p("syslogd", "syslogd -m 0")]));
+        assert!(!syslog_daemon(&[p(
+            "systemd-journal",
+            "/lib/systemd/systemd-journald"
+        )]));
+        assert!(!syslog_daemon(&[]));
     }
 }

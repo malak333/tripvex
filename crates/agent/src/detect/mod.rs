@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod fim;
 pub mod honeytokens;
+pub mod kevents;
 pub mod logins;
 pub mod net;
 pub mod playbook;
@@ -55,25 +56,35 @@ impl Engine {
         let mut out = Vec::new();
         fix_first_seen(&mut self.state, tripvex_common::now());
 
+        // Started since the last pass, captured as they started.
+        let started = kevents::take_execs();
         let mut plist = procs::list();
-        out.extend(self.procs.scan(&self.cfg, &mut plist));
+        out.extend(self.procs.scan(&self.cfg, &mut plist, started));
 
         let listeners = net::list(&plist);
         out.extend(net::scan(&self.cfg, &mut self.state, &listeners));
 
         let sessions = logins::sessions(&plist);
+        self.logins.syslog_running = logins::syslog_daemon(&plist);
         out.extend(self.logins.scan(&self.cfg, &sessions));
 
         out.extend(self.fim.scan_canaries(&mut self.state));
         out.extend(honeytokens::scan(&self.cfg, &mut self.state));
 
+        // Every fim_interval_secs, or as soon as the kernel reports that a
+        // watched file changed (at most once a second).
         let slow_due = self
             .last_slow
-            .map(|t| t.elapsed() >= Duration::from_secs(self.cfg.detect.fim_interval_secs))
+            .map(|t| {
+                t.elapsed() >= Duration::from_secs(self.cfg.detect.fim_interval_secs)
+                    || (kevents::fim_dirty() && t.elapsed() >= Duration::from_secs(1))
+            })
             .unwrap_or(true);
         if slow_due {
             self.last_slow = Some(Instant::now());
+            kevents::clear_fim_dirty();
             out.extend(self.fim.scan(&mut self.state));
+            kevents::watch_dirs(&self.fim.watch_dirs());
             if let Some(users) = accounts::current() {
                 out.extend(accounts::scan(&mut self.state, &users));
             }
@@ -238,6 +249,7 @@ pub const HIGH_CERTAINTY: &[&str] = &[
     "log.cleared",
     "log.truncated",
     "proc.service_shell",
+    "proc.socket_shell",
     "fim.sudoers",
     "fim.authorized_keys",
     "agent.stopped",

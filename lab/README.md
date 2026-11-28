@@ -137,7 +137,7 @@ signal is what must be validated.
 
 - `proc.reverse_shell` only matches when the reverse-shell indicator is in the
   process *argv*. A pure `bash -i >& /dev/tcp/...` redirection hides it from
-  argv; scenario 01 uses a compound command so the indicator is visible, and in
-  any case `proc.service_shell` is the reliable primary signal for web RCE.
-- Honeytoken *read* detection relies on access-time updates; it needs a
-  filesystem that records atime (the default ext4 cloud image does).
+  argv; `proc.socket_shell` (a shell whose stdio is an outgoing TCP
+  connection) catches that form regardless.
+- Honeytoken *read* detection also works on `noatime` mounts on Linux: the
+  kernel reports the open (fanotify or inotify).

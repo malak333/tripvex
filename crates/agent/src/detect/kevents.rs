@@ -1,0 +1,1000 @@
+//! Kernel event sources on Linux, so that what happens between two passes
+//! is not missed:
+//!
+//! - **Process starts**, from the kernel's process-events connector (a
+//!   netlink socket, Linux 2.6.15 and later; no eBPF, no kernel headers, so
+//!   it also works on CentOS 5 and 6). Every new program is captured the
+//!   moment it starts, before a short-lived one can exit unseen.
+//! - **Changes to the files the integrity monitor watches** (inotify), which
+//!   bring its next pass forward instead of waiting `fim_interval_secs`.
+//! - **Opens of the decoy credential files** (fanotify, which also names the
+//!   process; otherwise inotify), which work where the filesystem does not
+//!   record access times (`noatime`).
+//!
+//! Every source is optional: where the kernel, a container or a security
+//! policy refuses one, the agent polls as before, and `check` says which
+//! sources are in use.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static WAKE: AtomicBool = AtomicBool::new(false);
+static FIM_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// Something happened that the next pass should not wait for.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn wake() {
+    WAKE.store(true, Ordering::SeqCst);
+}
+
+/// Was a pass asked for since the last call?
+pub fn take_wake() -> bool {
+    WAKE.swap(false, Ordering::SeqCst)
+}
+
+/// A watched file changed since the integrity monitor last ran.
+pub fn fim_dirty() -> bool {
+    FIM_DIRTY.load(Ordering::SeqCst)
+}
+
+pub fn clear_fim_dirty() {
+    FIM_DIRTY.store(false, Ordering::SeqCst);
+}
+
+/// One open of a decoy, as the kernel reported it.
+#[derive(Clone, Debug, Default)]
+pub struct DecoyOpen {
+    pub path: String,
+    /// Who opened it: known with fanotify; with inotify only if the file is
+    /// still open when the agent looks.
+    pub proc: Option<tripvex_common::ProcInfo>,
+    /// "fanotify" or "inotify".
+    pub source: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::*;
+
+#[cfg(not(target_os = "linux"))]
+mod other {
+    use super::DecoyOpen;
+    use crate::config::Config;
+
+    pub fn start(_cfg: &Config) -> Vec<String> {
+        Vec::new()
+    }
+    pub fn probe() -> Vec<String> {
+        Vec::new()
+    }
+    pub fn take_execs() -> Vec<crate::detect::procs::Captured> {
+        Vec::new()
+    }
+    pub fn watch_dirs(_dirs: &[(std::path::PathBuf, Option<Vec<String>>)]) {}
+    pub fn watch_decoys(_paths: &[String]) {}
+    pub fn take_decoy_opens() -> Vec<DecoyOpen> {
+        Vec::new()
+    }
+    pub fn self_touch(_path: &str) {}
+}
+
+#[cfg(not(target_os = "linux"))]
+pub use other::*;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{wake, DecoyOpen, FIM_DIRTY};
+    use crate::config::Config;
+    use crate::detect::procs::{self, Captured};
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::ffi::CString;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// Captured process starts not yet looked at by a pass. Bounded: a fork
+    /// storm must not exhaust memory; what does not fit is still seen by the
+    /// next poll if it lives that long.
+    const MAX_EXECS: usize = 4096;
+    static EXECS: Mutex<VecDeque<Captured>> = Mutex::new(VecDeque::new());
+    static EXECS_DROPPED: AtomicU64 = AtomicU64::new(0);
+    static EXEC_RUNNING: AtomicBool = AtomicBool::new(false);
+    /// The connector reports process ids as the initial PID namespace sees
+    /// them. An agent in another one (a WSL distribution, a container)
+    /// would look up unrelated processes by them, so they are trusted only
+    /// once a child of the agent has been seen under its own id.
+    static CONNECTOR_TRUSTED: AtomicBool = AtomicBool::new(false);
+    static CONNECTOR_SEEN: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::new());
+
+    /// Start a short-lived child and watch for its exec event.
+    fn connector_pids_are_ours() -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let Ok(mut child) = std::process::Command::new(exe)
+            .arg("version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let pid = child.id();
+        let _ = child.wait();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(1500) {
+            if CONNECTOR_SEEN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&pid)
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    pub fn take_execs() -> Vec<Captured> {
+        let drained: Vec<Captured> = {
+            let mut q = EXECS.lock().unwrap_or_else(|e| e.into_inner());
+            q.drain(..).collect()
+        };
+        drained
+            .into_iter()
+            .filter_map(|mut c| {
+                if c.p.exe.is_empty() {
+                    c.p.exe = exec_path(c.p.pid).unwrap_or_default();
+                }
+                if c.p.name.is_empty() {
+                    c.p.name = crate::util::basename(&c.p.exe).to_string();
+                }
+                // Captured as its program was opened, before the command line
+                // changed: take it now if the process still runs.
+                if c.p.cmdline.is_empty() {
+                    if let Some(now) = procs::read_proc(c.p.pid, &HashMap::new()) {
+                        if now.start == c.p.start && now.exe == c.p.exe {
+                            c.p.cmdline = now.cmdline;
+                        }
+                    }
+                }
+                (!c.p.name.is_empty()).then_some(c)
+            })
+            .collect()
+    }
+
+    // ------------------------------------------------- executed files (5.0+)
+
+    /// The files processes executed, by pid, as fanotify reported them. The
+    /// process-events connector says only that a process started a program;
+    /// one that exits within a millisecond is gone before /proc can say
+    /// which. fanotify hands over the file itself, which outlives it.
+    static EXEC_PATHS: Mutex<VecDeque<(u32, String, Instant)>> = Mutex::new(VecDeque::new());
+    const MAX_EXEC_PATHS: usize = 8192;
+
+    /// The program this process started most recently (last 30 seconds).
+    pub(crate) fn exec_path(pid: u32) -> Option<String> {
+        let q = EXEC_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+        q.iter()
+            .rev()
+            .find(|(p, _, at)| *p == pid && at.elapsed() < Duration::from_secs(30))
+            .map(|(_, path, _)| path.clone())
+    }
+
+    /// The dynamic loader is opened for execution too; it is not the program.
+    pub(crate) fn is_loader(path: &str) -> bool {
+        let name = crate::util::basename(path);
+        (name.starts_with("ld-") || name.starts_with("ld.so")) && name.contains(".so")
+    }
+
+    const PSEUDO_FS: &[&str] = &[
+        "proc",
+        "sysfs",
+        "cgroup",
+        "cgroup2",
+        "devpts",
+        "mqueue",
+        "debugfs",
+        "tracefs",
+        "securityfs",
+        "pstore",
+        "bpf",
+        "configfs",
+        "fusectl",
+        "binfmt_misc",
+        "autofs",
+        "hugetlbfs",
+        "efivarfs",
+        "rpc_pipefs",
+        "nsfs",
+    ];
+
+    /// A fanotify descriptor reporting every file opened for execution on
+    /// every real mount.
+    fn exec_fanotify() -> Result<(i32, usize), String> {
+        let fd = fanotify()?;
+        let mounts = crate::util::read_lossy("/proc/self/mounts").unwrap_or_default();
+        let mut marked = 0;
+        let mut err = String::new();
+        let mut seen = HashSet::new();
+        for l in mounts.lines() {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let (Some(dir), Some(ty)) = (f.get(1), f.get(2)) else {
+                continue;
+            };
+            if PSEUDO_FS.contains(ty) || !seen.insert(dir.to_string()) {
+                continue;
+            }
+            let dir = dir.replace("\\040", " ");
+            let Ok(c) = CString::new(dir.as_bytes()) else {
+                continue;
+            };
+            // SAFETY: a NUL-terminated path on a descriptor owned here.
+            let rc = unsafe {
+                libc::fanotify_mark(
+                    fd,
+                    libc::FAN_MARK_ADD | libc::FAN_MARK_MOUNT,
+                    libc::FAN_OPEN_EXEC,
+                    libc::AT_FDCWD,
+                    c.as_ptr(),
+                )
+            };
+            if rc == 0 {
+                marked += 1;
+            } else if err.is_empty() {
+                err = std::io::Error::last_os_error().to_string();
+            }
+        }
+        if marked == 0 {
+            // SAFETY: closing the descriptor opened above.
+            unsafe { libc::close(fd) };
+            return Err(if err.is_empty() {
+                "no mounts".into()
+            } else {
+                err
+            });
+        }
+        Ok((fd, marked))
+    }
+
+    fn exec_fanotify_thread(fd: i32, cfg: Config) {
+        let me = std::process::id() as i32;
+        let mut users = crate::detect::accounts::uid_names();
+        let mut users_at = Instant::now();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            // SAFETY: reading into a buffer of the given length.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                crate::warn!(
+                    "fanotify exec events stopped: {}",
+                    std::io::Error::last_os_error()
+                );
+                return;
+            }
+            let n = n as usize;
+            let meta = std::mem::size_of::<libc::fanotify_event_metadata>();
+            let mut off = 0;
+            while off + meta <= n {
+                // SAFETY: the kernel wrote whole event records; read one
+                // unaligned.
+                let ev: libc::fanotify_event_metadata = unsafe {
+                    std::ptr::read_unaligned(
+                        buf.as_ptr().add(off) as *const libc::fanotify_event_metadata
+                    )
+                };
+                let len = ev.event_len as usize;
+                if len < meta {
+                    break;
+                }
+                off += len;
+                if ev.fd < 0 {
+                    continue;
+                }
+                let path = std::fs::read_link(format!("/proc/self/fd/{}", ev.fd))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                // SAFETY: the kernel handed us this descriptor to close.
+                unsafe { libc::close(ev.fd) };
+                if ev.pid == me || ev.pid <= 0 || path.is_empty() || is_loader(&path) {
+                    continue;
+                }
+                if !CONNECTOR_TRUSTED.load(Ordering::Relaxed) {
+                    // The process starts are captured from here instead.
+                    if users_at.elapsed() > Duration::from_secs(60) {
+                        users = crate::detect::accounts::uid_names();
+                        users_at = Instant::now();
+                    }
+                    if let Some(c) = procs::capture_opened(ev.pid as u32, &path, &users, me as u32)
+                    {
+                        queue(c, &cfg);
+                    }
+                    continue;
+                }
+                let mut q = EXEC_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+                if q.len() >= MAX_EXEC_PATHS {
+                    q.pop_front();
+                }
+                q.push_back((ev.pid as u32, path, Instant::now()));
+            }
+        }
+    }
+
+    fn queue(c: Captured, cfg: &Config) {
+        if c.socket.is_some() || !procs::evaluate_captured(&c, cfg).is_empty() {
+            wake();
+        }
+        let mut q = EXECS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= MAX_EXECS {
+            q.pop_front();
+            EXECS_DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+        q.push_back(c);
+    }
+
+    // ------------------------------------------------ process-events connector
+
+    const NETLINK_CONNECTOR: i32 = 11;
+    const CN_IDX_PROC: u32 = 1;
+    const CN_VAL_PROC: u32 = 1;
+    const PROC_CN_MCAST_LISTEN: u32 = 1;
+    const PROC_EVENT_EXEC: u32 = 0x2;
+    const NLMSG_HDR: usize = 16;
+    const CN_MSG: usize = 20;
+
+    #[repr(C)]
+    struct SockaddrNl {
+        nl_family: u16,
+        nl_pad: u16,
+        nl_pid: u32,
+        nl_groups: u32,
+    }
+
+    fn proc_connector() -> Result<i32, String> {
+        // SAFETY: plain system calls on a socket this function owns; every
+        // pointer passed points to a live, correctly sized local.
+        unsafe {
+            let fd = libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                NETLINK_CONNECTOR,
+            );
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let addr = SockaddrNl {
+                nl_family: libc::AF_NETLINK as u16,
+                nl_pad: 0,
+                nl_pid: 0,
+                nl_groups: CN_IDX_PROC,
+            };
+            if libc::bind(
+                fd,
+                &addr as *const SockaddrNl as *const libc::sockaddr,
+                std::mem::size_of::<SockaddrNl>() as libc::socklen_t,
+            ) != 0
+            {
+                let e = std::io::Error::last_os_error().to_string();
+                libc::close(fd);
+                return Err(e);
+            }
+            let rcvbuf: libc::c_int = 4 << 20;
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &rcvbuf as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let msg = listen_message(libc::getpid() as u32);
+            if libc::send(fd, msg.as_ptr() as *const libc::c_void, msg.len(), 0) < 0 {
+                let e = std::io::Error::last_os_error().to_string();
+                libc::close(fd);
+                return Err(e);
+            }
+            Ok(fd)
+        }
+    }
+
+    /// nlmsghdr + cn_msg + PROC_CN_MCAST_LISTEN.
+    fn listen_message(pid: u32) -> Vec<u8> {
+        let total = NLMSG_HDR + CN_MSG + 4;
+        let mut m = Vec::with_capacity(total);
+        m.extend_from_slice(&(total as u32).to_ne_bytes());
+        m.extend_from_slice(&(libc::NLMSG_DONE as u16).to_ne_bytes());
+        m.extend_from_slice(&0u16.to_ne_bytes());
+        m.extend_from_slice(&0u32.to_ne_bytes());
+        m.extend_from_slice(&pid.to_ne_bytes());
+        m.extend_from_slice(&CN_IDX_PROC.to_ne_bytes());
+        m.extend_from_slice(&CN_VAL_PROC.to_ne_bytes());
+        m.extend_from_slice(&0u32.to_ne_bytes()); // seq
+        m.extend_from_slice(&0u32.to_ne_bytes()); // ack
+        m.extend_from_slice(&4u16.to_ne_bytes()); // len
+        m.extend_from_slice(&0u16.to_ne_bytes()); // flags
+        m.extend_from_slice(&PROC_CN_MCAST_LISTEN.to_ne_bytes());
+        m
+    }
+
+    fn u32_at(b: &[u8], i: usize) -> Option<u32> {
+        b.get(i..i + 4)
+            .map(|s| u32::from_ne_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    /// The process ids of the exec events in one datagram.
+    pub(crate) fn exec_pids(buf: &[u8]) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut off = 0;
+        while off + NLMSG_HDR <= buf.len() {
+            let Some(len) = u32_at(buf, off).map(|l| l as usize) else {
+                break;
+            };
+            if len < NLMSG_HDR || off + len > buf.len() {
+                break;
+            }
+            let msg = &buf[off + NLMSG_HDR..off + len];
+            if msg.len() >= CN_MSG
+                && u32_at(msg, 0) == Some(CN_IDX_PROC)
+                && u32_at(msg, 4) == Some(CN_VAL_PROC)
+            {
+                let ev = &msg[CN_MSG..];
+                if u32_at(ev, 0) == Some(PROC_EVENT_EXEC) {
+                    // what, cpu, timestamp (u64) and then the event. Kernels
+                    // from before 2.6.19 had a struct timespec there, which
+                    // is 16 bytes on 64-bit: an exec'd process is its own
+                    // thread-group leader (pid == tgid), which tells them
+                    // apart.
+                    for at in [16, 24] {
+                        if let (Some(pid), Some(tgid)) = (u32_at(ev, at), u32_at(ev, at + 4)) {
+                            if pid != 0 && pid == tgid {
+                                out.push(tgid);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            off += (len + 3) & !3;
+        }
+        out
+    }
+
+    fn exec_thread(fd: i32, cfg: Config) {
+        let me = std::process::id();
+        let mut users = crate::detect::accounts::uid_names();
+        let mut users_at = Instant::now();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            // SAFETY: reading into a buffer of the given length.
+            let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+            if n < 0 {
+                match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    // The socket buffer overflowed: some starts were lost.
+                    // The next poll still sees whatever is running.
+                    Some(libc::ENOBUFS) => {
+                        EXECS_DROPPED.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    _ => {
+                        crate::warn!(
+                            "process events stopped: {}",
+                            std::io::Error::last_os_error()
+                        );
+                        EXEC_RUNNING.store(false, Ordering::SeqCst);
+                        // SAFETY: closing the socket this thread owns.
+                        unsafe { libc::close(fd) };
+                        return;
+                    }
+                }
+            }
+            if users_at.elapsed() > Duration::from_secs(60) {
+                users = crate::detect::accounts::uid_names();
+                users_at = Instant::now();
+            }
+            for pid in exec_pids(&buf[..n as usize]) {
+                if !CONNECTOR_TRUSTED.load(Ordering::Relaxed) {
+                    let mut seen = CONNECTOR_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    if seen.len() >= 256 {
+                        seen.pop_front();
+                    }
+                    seen.push_back(pid);
+                    continue;
+                }
+                if pid == me {
+                    continue;
+                }
+                if let Some(c) = procs::capture(pid, &users, me) {
+                    queue(c, &cfg);
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- inotify
+
+    const FIM_MASK: u32 = libc::IN_MODIFY
+        | libc::IN_ATTRIB
+        | libc::IN_CLOSE_WRITE
+        | libc::IN_MOVED_FROM
+        | libc::IN_MOVED_TO
+        | libc::IN_CREATE
+        | libc::IN_DELETE
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
+
+    /// What one watch is for: the path, and the names of interest in it
+    /// (None: all).
+    type WatchFor = (PathBuf, Option<HashSet<String>>);
+
+    /// One inotify instance and what each of its watches is for.
+    struct Inotify {
+        fd: i32,
+        wds: Mutex<HashMap<i32, WatchFor>>,
+    }
+
+    impl Inotify {
+        fn new() -> Result<Inotify, String> {
+            // inotify_init (2.6.13), not inotify_init1 (2.6.27).
+            // SAFETY: no arguments; the descriptor is owned here.
+            let fd = unsafe { libc::inotify_init() };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            // SAFETY: setting a flag on a descriptor this function owns.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            Ok(Inotify {
+                fd,
+                wds: Mutex::new(HashMap::new()),
+            })
+        }
+
+        fn add(&self, path: &std::path::Path, mask: u32, names: Option<HashSet<String>>) {
+            let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+                return;
+            };
+            // SAFETY: a NUL-terminated path.
+            let wd = unsafe { libc::inotify_add_watch(self.fd, c.as_ptr(), mask) };
+            if wd >= 0 {
+                let mut w = self.wds.lock().unwrap_or_else(|e| e.into_inner());
+                w.insert(wd, (path.to_path_buf(), names));
+            }
+        }
+
+        /// Read events forever, calling `f(watched path, name, mask)`.
+        fn run(&self, f: impl Fn(&std::path::Path, &str, u32)) {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                // SAFETY: reading into a buffer of the given length.
+                let n = unsafe {
+                    libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                };
+                if n < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    crate::warn!("inotify stopped: {}", std::io::Error::last_os_error());
+                    return;
+                }
+                let n = n as usize;
+                let mut off = 0;
+                while off + 16 <= n {
+                    let wd = u32_at(&buf, off).unwrap_or(0) as i32;
+                    let mask = u32_at(&buf, off + 4).unwrap_or(0);
+                    let len = u32_at(&buf, off + 12).unwrap_or(0) as usize;
+                    let name_end = (off + 16 + len).min(n);
+                    let raw = &buf[off + 16..name_end];
+                    let name =
+                        String::from_utf8_lossy(raw.split(|b| *b == 0).next().unwrap_or(&[]))
+                            .into_owned();
+                    off += 16 + len;
+                    if mask & libc::IN_Q_OVERFLOW != 0 {
+                        f(std::path::Path::new(""), "", mask);
+                        continue;
+                    }
+                    let entry = {
+                        let mut w = self.wds.lock().unwrap_or_else(|e| e.into_inner());
+                        if mask & libc::IN_IGNORED != 0 {
+                            w.remove(&wd)
+                        } else {
+                            w.get(&wd).cloned()
+                        }
+                    };
+                    let Some((path, names)) = entry else {
+                        continue;
+                    };
+                    if name.is_empty() || names.as_ref().is_none_or(|s| s.contains(&name)) {
+                        f(&path, &name, mask);
+                    }
+                }
+            }
+        }
+    }
+
+    static FIM: OnceLock<Inotify> = OnceLock::new();
+
+    /// Watch these directories, each for all entries or for some names only.
+    /// Idempotent; called after every integrity pass so that directories
+    /// created since are added.
+    pub fn watch_dirs(dirs: &[(PathBuf, Option<Vec<String>>)]) {
+        let Some(ino) = FIM.get() else {
+            return;
+        };
+        for (dir, names) in dirs {
+            if dir.is_dir() {
+                ino.add(
+                    dir,
+                    FIM_MASK,
+                    names.as_ref().map(|v| v.iter().cloned().collect()),
+                );
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- decoy opens
+
+    static OPENS: Mutex<Vec<DecoyOpen>> = Mutex::new(Vec::new());
+    static DECOYS: OnceLock<DecoyWatch> = OnceLock::new();
+    /// Decoys the agent itself is about to open (re-pinning their times),
+    /// for inotify, which cannot say who opened a file.
+    static SELF_TOUCH: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+    enum DecoyWatch {
+        Fanotify(AtomicI32, Mutex<HashSet<String>>),
+        Inotify(Inotify, Mutex<HashSet<String>>),
+    }
+
+    pub fn self_touch(path: &str) {
+        let mut t = SELF_TOUCH.lock().unwrap_or_else(|e| e.into_inner());
+        t.retain(|(_, at)| at.elapsed() < Duration::from_secs(5));
+        t.push((path.to_string(), Instant::now()));
+    }
+
+    fn touched_by_self(path: &str) -> bool {
+        let t = SELF_TOUCH.lock().unwrap_or_else(|e| e.into_inner());
+        t.iter()
+            .any(|(p, at)| p == path && at.elapsed() < Duration::from_secs(3))
+    }
+
+    pub fn take_decoy_opens() -> Vec<DecoyOpen> {
+        std::mem::take(&mut *OPENS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Watch these decoy files for opens. Idempotent.
+    pub fn watch_decoys(paths: &[String]) {
+        let Some(w) = DECOYS.get() else {
+            return;
+        };
+        match w {
+            DecoyWatch::Fanotify(fd, done) => {
+                let mut done = done.lock().unwrap_or_else(|e| e.into_inner());
+                for p in paths {
+                    if done.contains(p) {
+                        continue;
+                    }
+                    let Ok(c) = CString::new(p.as_bytes()) else {
+                        continue;
+                    };
+                    // SAFETY: a NUL-terminated path; the mark follows the
+                    // file, which stays marked until it is deleted.
+                    let rc = unsafe {
+                        libc::fanotify_mark(
+                            fd.load(Ordering::SeqCst),
+                            libc::FAN_MARK_ADD,
+                            libc::FAN_OPEN,
+                            libc::AT_FDCWD,
+                            c.as_ptr(),
+                        )
+                    };
+                    if rc == 0 {
+                        done.insert(p.clone());
+                    }
+                }
+                // A decoy deleted and planted again is a new file to mark.
+                done.retain(|p| std::path::Path::new(p).exists());
+            }
+            DecoyWatch::Inotify(ino, done) => {
+                let mut done = done.lock().unwrap_or_else(|e| e.into_inner());
+                let live: HashSet<String> = {
+                    let w = ino.wds.lock().unwrap_or_else(|e| e.into_inner());
+                    w.values()
+                        .map(|(p, _)| p.to_string_lossy().into_owned())
+                        .collect()
+                };
+                done.retain(|p| live.contains(p));
+                for p in paths {
+                    if !done.contains(p) && std::path::Path::new(p).exists() {
+                        ino.add(std::path::Path::new(p), libc::IN_OPEN, None);
+                        done.insert(p.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// One report per decoy per pass: a loop opening a decoy must not
+    /// grow memory or keep the agent busy.
+    fn push_open(o: DecoyOpen) {
+        let mut q = OPENS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 64 && !q.iter().any(|x| x.path == o.path) {
+            q.push(o);
+        }
+        drop(q);
+        wake();
+    }
+
+    fn already_pending(path: &str) -> bool {
+        let q = OPENS.lock().unwrap_or_else(|e| e.into_inner());
+        q.iter().any(|x| x.path == path)
+    }
+
+    fn fanotify() -> Result<i32, String> {
+        // SAFETY: plain system call; the descriptor is owned by the caller.
+        let fd = unsafe {
+            libc::fanotify_init(
+                libc::FAN_CLASS_NOTIF | libc::FAN_CLOEXEC,
+                (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC) as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(fd)
+    }
+
+    fn fanotify_thread(fd: i32) {
+        let me = std::process::id() as i32;
+        let users = crate::detect::accounts::uid_names();
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            // SAFETY: reading into a buffer of the given length.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                crate::warn!("fanotify stopped: {}", std::io::Error::last_os_error());
+                return;
+            }
+            let n = n as usize;
+            let meta = std::mem::size_of::<libc::fanotify_event_metadata>();
+            let mut off = 0;
+            while off + meta <= n {
+                // SAFETY: the kernel wrote whole event records; read one
+                // unaligned.
+                let ev: libc::fanotify_event_metadata = unsafe {
+                    std::ptr::read_unaligned(
+                        buf.as_ptr().add(off) as *const libc::fanotify_event_metadata
+                    )
+                };
+                let len = ev.event_len as usize;
+                if len < meta {
+                    break;
+                }
+                off += len;
+                if ev.fd < 0 {
+                    continue;
+                }
+                let path = std::fs::read_link(format!("/proc/self/fd/{}", ev.fd))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                // SAFETY: the kernel handed us this descriptor to close.
+                unsafe { libc::close(ev.fd) };
+                if ev.pid == me || path.is_empty() || already_pending(&path) {
+                    continue;
+                }
+                push_open(DecoyOpen {
+                    path,
+                    proc: procs::read_proc(ev.pid as u32, &users),
+                    source: "fanotify",
+                });
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- status
+
+    /// Start every source the kernel allows; one line per source for the log.
+    pub fn start(cfg: &Config) -> Vec<String> {
+        let mut status = Vec::new();
+        match proc_connector() {
+            Ok(fd) => {
+                EXEC_RUNNING.store(true, Ordering::SeqCst);
+                // Started first, so the file is known by the time the start is.
+                let files = exec_fanotify();
+                if let Ok((efd, _)) = files {
+                    let c = cfg.clone();
+                    std::thread::spawn(move || exec_fanotify_thread(efd, c));
+                }
+                let c = cfg.clone();
+                std::thread::spawn(move || exec_thread(fd, c));
+                let ours = connector_pids_are_ours();
+                CONNECTOR_TRUSTED.store(ours, Ordering::SeqCst);
+                status.push(match (ours, files) {
+                    (true, Ok((_, n))) => format!(
+                        "process starts: kernel events (process-events connector; program files on {} mounts via fanotify)",
+                        n
+                    ),
+                    (true, Err(e)) => format!(
+                        "process starts: kernel events (process-events connector; fanotify exec events unavailable: {})",
+                        e
+                    ),
+                    (false, Ok((_, n))) => format!(
+                        "process starts: kernel events (fanotify, {} mounts; the process-events connector reports another PID namespace's ids)",
+                        n
+                    ),
+                    (false, Err(e)) => format!(
+                        "process starts: polling every {}s (the process-events connector reports another PID namespace's ids; fanotify exec events unavailable: {})",
+                        cfg.agent.interval_secs, e
+                    ),
+                });
+            }
+            Err(e) => status.push(format!(
+                "process starts: polling every {}s (process-events connector unavailable: {})",
+                cfg.agent.interval_secs, e
+            )),
+        }
+        match Inotify::new() {
+            Ok(ino) => {
+                let ino = FIM.get_or_init(|| ino);
+                std::thread::spawn(move || {
+                    ino.run(|_, _, _| {
+                        FIM_DIRTY.store(true, Ordering::SeqCst);
+                        wake();
+                    })
+                });
+                status.push("watched files: kernel events (inotify)".to_string());
+            }
+            Err(e) => status.push(format!(
+                "watched files: every {}s (inotify unavailable: {})",
+                cfg.detect.fim_interval_secs, e
+            )),
+        }
+        if cfg.honeytokens.enabled {
+            match fanotify() {
+                Ok(fd) => {
+                    let w = DECOYS.get_or_init(|| {
+                        DecoyWatch::Fanotify(AtomicI32::new(fd), Mutex::new(HashSet::new()))
+                    });
+                    if let DecoyWatch::Fanotify(fd, _) = w {
+                        let fd = fd.load(Ordering::SeqCst);
+                        std::thread::spawn(move || fanotify_thread(fd));
+                    }
+                    status.push("decoy reads: kernel events (fanotify)".to_string());
+                }
+                Err(fe) => match Inotify::new() {
+                    Ok(ino) => {
+                        let w = DECOYS
+                            .get_or_init(|| DecoyWatch::Inotify(ino, Mutex::new(HashSet::new())));
+                        if let DecoyWatch::Inotify(ino, _) = w {
+                            std::thread::spawn(move || {
+                                let users = crate::detect::accounts::uid_names();
+                                let last_walk: Mutex<Option<Instant>> = Mutex::new(None);
+                                ino.run(|path, _, mask| {
+                                    if mask & libc::IN_OPEN == 0 {
+                                        return;
+                                    }
+                                    let p = path.to_string_lossy().into_owned();
+                                    if touched_by_self(&p) || already_pending(&p) {
+                                        return;
+                                    }
+                                    // Who has it open: a walk of /proc, so at
+                                    // most once a second.
+                                    let proc = {
+                                        let mut last =
+                                            last_walk.lock().unwrap_or_else(|e| e.into_inner());
+                                        if last.is_none_or(|t: Instant| {
+                                            t.elapsed() >= Duration::from_secs(1)
+                                        }) {
+                                            *last = Some(Instant::now());
+                                            procs::holder_of(path)
+                                                .and_then(|pid| procs::read_proc(pid, &users))
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    push_open(DecoyOpen {
+                                        path: p,
+                                        proc,
+                                        source: "inotify",
+                                    });
+                                })
+                            });
+                        }
+                        status.push(format!(
+                            "decoy reads: kernel events (inotify; fanotify unavailable: {})",
+                            fe
+                        ));
+                    }
+                    Err(e) => status.push(format!(
+                        "decoy reads: access times only (fanotify: {}; inotify: {})",
+                        fe, e
+                    )),
+                },
+            }
+        }
+        status
+    }
+
+    /// What `start` would get, without starting anything.
+    pub fn probe() -> Vec<String> {
+        let mut out = Vec::new();
+        out.push(match proc_connector() {
+            Ok(fd) => {
+                // SAFETY: closing the probe socket.
+                unsafe { libc::close(fd) };
+                "process starts: kernel events available".to_string()
+            }
+            Err(e) => format!("process starts: polling only ({})", e),
+        });
+        out.push(match fanotify() {
+            Ok(fd) => {
+                // SAFETY: closing the probe descriptor.
+                unsafe { libc::close(fd) };
+                "decoy reads: fanotify available".to_string()
+            }
+            Err(e) => format!("decoy reads: inotify fallback (fanotify: {})", e),
+        });
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn exec_datagram(pid: u32, at: usize) -> Vec<u8> {
+            let mut ev = vec![0u8; at + 8];
+            ev[0..4].copy_from_slice(&PROC_EVENT_EXEC.to_ne_bytes());
+            ev[at..at + 4].copy_from_slice(&pid.to_ne_bytes());
+            ev[at + 4..at + 8].copy_from_slice(&pid.to_ne_bytes());
+            let total = NLMSG_HDR + CN_MSG + ev.len();
+            let mut m = Vec::new();
+            m.extend_from_slice(&(total as u32).to_ne_bytes());
+            m.extend_from_slice(&[0u8; 12]);
+            m.extend_from_slice(&CN_IDX_PROC.to_ne_bytes());
+            m.extend_from_slice(&CN_VAL_PROC.to_ne_bytes());
+            m.extend_from_slice(&[0u8; 8]);
+            m.extend_from_slice(&(ev.len() as u16).to_ne_bytes());
+            m.extend_from_slice(&[0u8; 2]);
+            m.extend_from_slice(&ev);
+            m
+        }
+
+        #[test]
+        fn exec_events_old_and_new_layouts() {
+            assert_eq!(exec_pids(&exec_datagram(4242, 16)), vec![4242]);
+            assert_eq!(
+                exec_pids(&exec_datagram(4243, 24)),
+                vec![4243],
+                "pre-2.6.19 timespec"
+            );
+            let mut two = exec_datagram(7, 16);
+            two.extend(exec_datagram(8, 16));
+            assert_eq!(exec_pids(&two), vec![7, 8]);
+            assert!(exec_pids(&[1, 2, 3]).is_empty());
+            let mut fork = exec_datagram(9, 16);
+            fork[NLMSG_HDR + CN_MSG] = 1; // PROC_EVENT_FORK
+            assert!(exec_pids(&fork).is_empty());
+        }
+
+        #[test]
+        fn the_loader_is_not_the_program() {
+            assert!(is_loader("/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"));
+            assert!(is_loader("/lib/ld-musl-x86_64.so.1"));
+            assert!(is_loader("/lib/ld.so.1"));
+            assert!(!is_loader("/dev/shm/ld-helper"));
+            assert!(!is_loader("/usr/bin/bash"));
+        }
+
+        #[test]
+        fn listen_message_layout() {
+            let m = listen_message(1);
+            assert_eq!(m.len(), 40);
+            assert_eq!(u32_at(&m, 0), Some(40));
+            assert_eq!(u32_at(&m, 16), Some(CN_IDX_PROC));
+            assert_eq!(u32_at(&m, 36), Some(PROC_CN_MCAST_LISTEN));
+        }
+    }
+}
