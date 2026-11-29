@@ -1254,14 +1254,29 @@ const IPV6_OPEN: &str = "ipv6-open";
 
 /// Applying isolation again finds what it changed the first time already
 /// changed (IPv6 off, links down): `release` must still undo that.
-fn carry_over(before: &[String], mut now: Vec<String>) -> Vec<String> {
+fn carry_over(before: &[String], now: Vec<String>) -> Vec<String> {
+    carry_over_with(before, now, |dev| {
+        std::path::Path::new(&format!("/sys/class/net/{}/device", dev)).exists()
+    })
+}
+
+/// `carry_over`, with how to tell a hardware interface (`physical`).
+fn carry_over_with(
+    before: &[String],
+    mut now: Vec<String>,
+    physical: impl Fn(&str) -> bool,
+) -> Vec<String> {
     // The routes as they were at first: later ones may be anyone's.
     if before.iter().any(|m| m.starts_with("route:")) {
         now.retain(|m| !m.starts_with("route:"));
     }
-    // Containers keep making interfaces; the first ones are the host's own.
+    // Containers keep making interfaces; the first ones are the host's own,
+    // and so is hardware, whenever it comes up.
     if before.len() >= MAX_UNDO {
-        now.retain(|m| !m.starts_with("link-down:") || before.contains(m));
+        now.retain(|m| match m.strip_prefix("link-down:") {
+            Some(dev) => before.contains(m) || physical(dev),
+            None => true,
+        });
     }
     for m in before {
         let undo = m == "ipv6-disabled" || m.starts_with("link-down:") || m.starts_with("route:");
@@ -2267,6 +2282,12 @@ mod tests {
             kept.iter().any(|m| m == "link-down:eth0"),
             "the first stays"
         );
+        // A network card that comes up late is brought back by release too.
+        let hw = |dev: &str| dev.starts_with("eth");
+        let now = vec!["link-down:eth1".into(), "link-down:vethx".into()];
+        let late = carry_over_with(&kept, now, hw);
+        assert!(late.iter().any(|m| m == "link-down:eth1"));
+        assert!(!late.iter().any(|m| m == "link-down:vethx"));
     }
 
     #[test]

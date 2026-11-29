@@ -2141,6 +2141,72 @@ async fn a_late_answer_is_not_announced() {
     }
 }
 
+/// The DNS decoy listener itself, over UDP: a lookup of a planted name raises
+/// the alarm and is answered; anything else is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decoy_name_looked_up_raises_the_alarm() {
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (hook_url, got) = spawn_receiver().await;
+    let extra = format!(
+        "{}[canary]\ndomain = \"canary.example.net\"\ndns_listen = \"127.0.0.1:{}\"\ndns_answer_ip = \"192.0.2.10\"\n",
+        hook(&hook_url),
+        port
+    );
+    let (base, state) = spawn_server(&extra).await;
+    tokio::spawn(crate::canary::serve_dns(state.clone()));
+    let agent = sample(Phase::Detected).agent;
+    let token = "zxcvbnmasdfghjkl2345";
+    let reg = json!({"agent": agent, "decoys": [{"token": token, "kind": "dns", "path": "/root/.ssh/config.bak"}]});
+    let r = post_signed(&base, API_DECOYS, AGENT_TOKEN, reg.to_string().into_bytes()).await;
+    assert_eq!(json_of(&r)["registered"], 1, "{}", r.body);
+    // A query as a resolver sends it: (rcode, answers, last 4 bytes).
+    let ask = move |name: String| {
+        tokio::task::spawn_blocking(move || {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+            for l in name.split('.') {
+                q.push(l.len() as u8);
+                q.extend_from_slice(l.as_bytes());
+            }
+            q.extend_from_slice(&[0, 0, 1, 0, 1]);
+            let mut b = [0u8; 512];
+            for _ in 0..20 {
+                s.send_to(&q, ("127.0.0.1", port)).unwrap();
+                if let Ok(n) = s.recv(&mut b) {
+                    assert_eq!(&b[..2], &[0x12, 0x34], "same id");
+                    let an = u16::from_be_bytes([b[6], b[7]]);
+                    return (b[3] & 0x0f, an, b[n - 4..n].to_vec());
+                }
+            }
+            panic!("no answer from the DNS listener");
+        })
+    };
+    let hit = ask(format!("bastion.{}.canary.example.net", token))
+        .await
+        .unwrap();
+    assert_eq!(hit, (0, 1, vec![192, 0, 2, 10]), "answered with the server");
+    let (rcode, an, _) = ask("aaaaaaaaaaaaaaaa2345.canary.example.net".into())
+        .await
+        .unwrap();
+    assert_eq!((rcode, an), (3, 0), "a name nobody planted: no such name");
+    let (rcode, _, _) = ask("example.org".into()).await.unwrap();
+    assert_eq!(rcode, 5, "not our zone: refused");
+    wait_for(&got, 1).await;
+    let n = got.lock().unwrap()[0].clone();
+    let f = &n["envelope"]["findings"][0];
+    assert_eq!(f["rule"], "honeytoken.used_elsewhere");
+    assert_eq!(f["evidence"]["via"], "dns");
+    assert_eq!(f["evidence"]["decoy_path"], "/root/.ssh/config.bak");
+    let q = f["evidence"]["dns_query"].as_str().unwrap();
+    assert!(!q.contains(token), "the token is not shown: {}", q);
+    assert_eq!(got.lock().unwrap().len(), 1, "only the planted name");
+}
+
 /// A lockout that failed for good is paged, not only recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_lockout_pages() {
