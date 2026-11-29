@@ -1331,9 +1331,12 @@ mod tests {
         let f = ptrace_finding(&tool, &app, "process_vm_writev", true, &cfg).unwrap();
         assert_eq!(f.severity, Severity::High);
         assert!(f.title.contains("wrote into the memory of myapp"));
-        let dropped = pinfo(1003, 500, "x", "/tmp/x", "alice");
-        let f = ptrace_finding(&dropped, &app, "process_vm_readv", false, &cfg).unwrap();
-        assert_eq!(f.severity, Severity::High);
+        // (suspicious_path judges Windows paths on Windows; ptrace is Linux-only.)
+        if cfg!(unix) {
+            let dropped = pinfo(1003, 500, "x", "/tmp/x", "alice");
+            let f = ptrace_finding(&dropped, &app, "process_vm_readv", false, &cfg).unwrap();
+            assert_eq!(f.severity, Severity::High);
+        }
         // Its own child, and pid 1.
         let child = pinfo(1100, 1002, "sleep", "/usr/bin/sleep", "alice");
         assert!(ptrace_finding(&tool, &child, "seize", false, &cfg).is_none());
