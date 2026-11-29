@@ -1,6 +1,7 @@
 //! Detection engine: runs every detector once per pass and returns findings.
 
 pub mod accounts;
+pub mod audit;
 pub mod fim;
 pub mod honeytokens;
 pub mod kevents;
@@ -25,6 +26,10 @@ pub struct Engine {
     logins: logins::LoginMon,
     last_slow: Option<Instant>,
     modules: Option<BTreeSet<String>>,
+    /// Module lists held against the loads audit reports.
+    ledger: audit::ModuleLedger,
+    /// Recent process starts: pid -> (parent, when seen).
+    parents: std::collections::HashMap<u32, (u32, Instant)>,
     context: Context,
     /// The next pass is the first of this run.
     first: bool,
@@ -41,6 +46,8 @@ impl Engine {
             logins: logins::LoginMon::new(),
             last_slow: None,
             modules: None,
+            ledger: audit::ModuleLedger::default(),
+            parents: std::collections::HashMap::new(),
             context: Context::default(),
             first: true,
         }
@@ -58,11 +65,37 @@ impl Engine {
 
         // Started since the last pass, captured as they started.
         let started = kevents::take_execs();
+        // Listeners, module loads and ptrace, as the kernel's audit
+        // subsystem reported them.
+        let heard = audit::take_events();
+        let reliable = audit::events_reliable();
+        audit::maintain();
+        // Parents of processes that may be gone by now, for ptrace targets:
+        // an event can be read a pass after the start it follows.
+        let now = Instant::now();
+        self.parents
+            .retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(30));
+        if self.parents.len() > 8192 {
+            self.parents.clear();
+        }
+        for c in &started {
+            self.parents.insert(c.p.pid, (c.p.ppid, now));
+        }
+        let parents: std::collections::HashMap<u32, u32> =
+            self.parents.iter().map(|(p, (pp, _))| (*p, *pp)).collect();
         let mut plist = procs::list();
         out.extend(self.procs.scan(&self.cfg, &mut plist, started));
+        out.extend(procs::scan_ptrace(&self.cfg, &heard, &parents));
 
         let listeners = net::list(&plist);
-        out.extend(net::scan(&self.cfg, &mut self.state, &listeners));
+        // Those audit reported first: they name the process, even if the
+        // listener closed again within the pass.
+        let mut opened = net::heard(&heard);
+        opened.extend(listeners.iter().cloned());
+        out.extend(net::scan(&self.cfg, &mut self.state, &opened));
+        if audit::active() {
+            out.extend(self.audited_modules(&heard, reliable));
+        }
 
         let sessions = logins::sessions(&plist);
         self.logins.syslog_running = logins::syslog_daemon(&plist);
@@ -94,7 +127,18 @@ impl Engine {
             if let Some(members) = accounts::current_root_groups() {
                 out.extend(accounts::scan_root_groups(&mut self.state, &members));
             }
-            out.extend(self.kernel_modules());
+            out.extend(self.kernel_modules(&[]));
+        }
+        if self.cfg.detect.audit_connect {
+            for f in &mut out {
+                let Some(pid) = f.evidence.get("pid").and_then(|p| p.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let seen = audit::connections_of(pid);
+                if !seen.is_empty() {
+                    f.evidence.insert("connections".into(), seen.join(", "));
+                }
+            }
         }
 
         if self.state.baseline_ts == 0 {
@@ -167,32 +211,177 @@ impl Engine {
             .partition(|f| !startup && now.saturating_sub(f.ts) <= LEFTOVER_SECS)
     }
 
-    fn kernel_modules(&mut self) -> Vec<Finding> {
+    /// New entries in /proc/modules since the last look, with the process
+    /// that loaded each where audit reported it.
+    fn kernel_modules(&mut self, loads: &[&audit::Event]) -> Vec<Finding> {
         let mut out = Vec::new();
         if !cfg!(target_os = "linux") {
             return out;
         }
-        let Ok(text) = std::fs::read_to_string("/proc/modules") else {
+        let Some(now) =
+            crate::util::read_lossy("/proc/modules").map(|t| audit::parse_proc_modules(&t))
+        else {
             return out;
         };
-        let now: BTreeSet<String> = text
-            .lines()
-            .filter_map(|l| l.split_whitespace().next())
-            .map(|s| s.to_string())
-            .collect();
         if let Some(prev) = &self.modules {
             for m in now.difference(prev) {
-                out.push(
-                    Finding::new("kernel.module_loaded", Severity::Low, format!("Kernel module loaded: {}", m))
-                        .key(m)
-                        .detail("A kernel module was loaded after the agent started. Usually hardware or filesystem support; rarely a rootkit.")
-                        .ev("module", m),
-                );
+                let mut f = Finding::new("kernel.module_loaded", Severity::Low, format!("Kernel module loaded: {}", m))
+                    .key(m)
+                    .detail("A kernel module was loaded after the agent started. Usually hardware or filesystem support; rarely a rootkit.")
+                    .ev("module", m);
+                if let Some(e) = loader_of(m, loads) {
+                    f = loader_evidence(f, e);
+                }
+                out.push(f);
             }
         }
         self.modules = Some(now);
         out
     }
+
+    /// Module loads as audit reports them: judged at once, and held
+    /// against /proc/modules and /sys/module for a module that hides.
+    fn audited_modules(&mut self, heard: &[audit::Event], reliable: bool) -> Vec<Finding> {
+        let mut out = Vec::new();
+        let Some(procfs) =
+            crate::util::read_lossy("/proc/modules").map(|t| audit::parse_proc_modules(&t))
+        else {
+            return out;
+        };
+        let sysfs = std::fs::read_dir("/sys/module")
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect::<BTreeSet<String>>()
+            })
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| procfs.clone());
+        let loads: Vec<&audit::Event> = heard
+            .iter()
+            .filter(|e| matches!(e.kind, audit::Kind::ModuleLoad { .. }))
+            .collect();
+        if !loads.is_empty() {
+            let listed = self.kernel_modules(&loads);
+            // Loaded and unloaded again before the list was read: still a
+            // load, where audit names the module.
+            let current = self.modules.clone().unwrap_or_default();
+            let mut told: BTreeSet<String> = listed
+                .iter()
+                .filter_map(|f| f.evidence.get("module").cloned())
+                .collect();
+            for e in &loads {
+                let audit::Kind::ModuleLoad { name, file } = &e.kind else {
+                    continue;
+                };
+                let Some(m) = name
+                    .clone()
+                    .or_else(|| file.as_deref().map(audit::module_name_of))
+                else {
+                    continue;
+                };
+                if current.contains(&m) || !told.insert(m.clone()) {
+                    continue;
+                }
+                let f = Finding::new("kernel.module_loaded", Severity::Low, format!("Kernel module loaded and unloaded again: {}", m))
+                    .key(format!("{}|{}", m, e.proc.pid))
+                    .detail("A kernel module was loaded after the agent started and was gone again before the module list was read. Usually a probe by modprobe or a test; a module that does its work and leaves is also a way to run code in the kernel unseen.")
+                    .ev("module", &m);
+                out.push(loader_evidence(f, e));
+            }
+            out.extend(listed);
+        }
+        let alarms = self
+            .ledger
+            .tick(Instant::now(), heard, procfs, sysfs, reliable);
+        for h in alarms.hidden_loads {
+            let name = h
+                .name
+                .clone()
+                .or_else(|| h.file.as_deref().map(audit::module_name_of));
+            let shown = name.clone().unwrap_or_else(|| "name unknown".into());
+            let lists = h.missing_from.join(" and ");
+            let f = Finding::new(
+                "kernel.module_hidden",
+                Severity::Critical,
+                format!("Kernel module hidden after loading ({}) by {} (pid {})", shown, h.loader.name, h.loader.pid),
+            )
+            .key(format!("{}|{}|{}", h.loader.pid, h.loader.start, shown))
+            .detail(format!(
+                "The kernel reported that {} (pid {}) loaded a kernel module, but {} never listed it. A module that takes itself off the module list is how kernel rootkits hide: treat the kernel as compromised and rebuild the host from known-good media.",
+                h.loader.name, h.loader.pid, lists
+            ))
+            .ev("module", name.unwrap_or_default())
+            .ev("missing_from", &lists);
+            let e = audit::Event {
+                kind: audit::Kind::ModuleLoad {
+                    name: h.name,
+                    file: h.file,
+                },
+                proc: h.loader,
+                parent: h.parent,
+                auid: None,
+            };
+            out.push(loader_evidence(f, &e));
+        }
+        for (m, list) in alarms.vanished {
+            out.push(
+                Finding::new("kernel.module_hidden", Severity::Critical, format!("Kernel module disappeared without being unloaded: {}", m))
+                    .key(format!("gone|{}|{}", m, list))
+                    .detail(format!(
+                        "The module '{}' left {} but no unload (delete_module) was made. Rootkits take themselves off the module list this way after loading: treat the kernel as compromised and rebuild the host from known-good media.",
+                        m, list
+                    ))
+                    .ev("module", &m)
+                    .ev("missing_from", list),
+            );
+        }
+        out
+    }
+}
+
+/// The load audit reported for a module: by name, else the only loader.
+fn loader_of<'a>(m: &str, loads: &[&'a audit::Event]) -> Option<&'a audit::Event> {
+    let named = loads.iter().find(|e| match &e.kind {
+        audit::Kind::ModuleLoad { name, file } => {
+            name.as_deref() == Some(m)
+                || file.as_deref().map(audit::module_name_of).as_deref() == Some(m)
+        }
+        _ => false,
+    });
+    // Else the one process that made every load: modprobe loading a
+    // module and the modules it needs.
+    let one = || {
+        let first = loads.first()?;
+        loads
+            .iter()
+            .all(|e| e.proc.pid == first.proc.pid)
+            .then_some(first)
+    };
+    named.or_else(one).copied()
+}
+
+fn loader_evidence(f: Finding, e: &audit::Event) -> Finding {
+    let file = match &e.kind {
+        audit::Kind::ModuleLoad { file, .. } => file.clone().unwrap_or_default(),
+        _ => String::new(),
+    };
+    let parent = e
+        .parent
+        .as_ref()
+        .map(|p| format!("{} (pid {})", p.name, p.pid))
+        .unwrap_or_default();
+    f.ev("loader", &e.proc.name)
+        .ev("loader_pid", e.proc.pid)
+        .ev("loader_exe", &e.proc.exe)
+        .ev("loader_cmdline", crate::util::clip(&e.proc.cmdline, 300))
+        .ev("loader_user", &e.proc.user)
+        .ev("loader_parent", parent)
+        .ev(
+            "login_uid",
+            e.auid.map(|a| a.to_string()).unwrap_or_default(),
+        )
+        .ev("module_file", file)
 }
 
 /// How old a finding left over from the previous run may be to act on it.

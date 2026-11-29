@@ -10,6 +10,8 @@
 //! - **Opens of the decoy credential files** (fanotify, which also names the
 //!   process; otherwise inotify), which work where the filesystem does not
 //!   record access times (`noatime`).
+//! - **New listeners, kernel module loads and ptrace**, from the kernel's
+//!   audit subsystem (see `audit.rs`).
 //!
 //! Every source is optional: where the kernel, a container or a security
 //! policy refuses one, the agent polls as before, and `check` says which
@@ -915,6 +917,7 @@ mod linux {
                 },
             }
         }
+        status.extend(crate::detect::audit::start(cfg));
         status
     }
 
@@ -937,6 +940,7 @@ mod linux {
             }
             Err(e) => format!("decoy reads: inotify fallback (fanotify: {})", e),
         });
+        out.extend(crate::detect::audit::probe());
         out
     }
 

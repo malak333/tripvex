@@ -67,6 +67,23 @@ pub fn scan(cfg: &Config, state: &mut State, listeners: &[Listener]) -> Vec<Find
     out
 }
 
+/// TCP listeners the kernel reported as they opened (audit).
+pub fn heard(events: &[super::audit::Event]) -> Vec<Listener> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            super::audit::Kind::Listen { addr, port } => Some(Listener {
+                proto: "tcp".into(),
+                addr: addr.clone(),
+                port: *port,
+                pid: e.proc.pid,
+                process: e.proc.name.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 pub fn list(procs: &[ProcInfo]) -> Vec<Listener> {
     let mut out = Vec::new();

@@ -169,6 +169,23 @@ pub struct DetectCfg {
     pub bad_process_names: Vec<String>,
     /// Also report listeners bound only to loopback.
     pub include_loopback: bool,
+    /// Linux: listeners, module loads and ptrace from the kernel's audit
+    /// subsystem as they happen.
+    pub kernel_audit: AuditMode,
+    /// Linux, with `kernel_audit`: also record outbound connections as
+    /// evidence for findings about the processes that made them.
+    pub audit_connect: bool,
+}
+
+/// Whether the agent uses the kernel audit subsystem.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditMode {
+    /// Use it where the kernel allows (default).
+    #[default]
+    Auto,
+    /// Never touch it: poll instead.
+    Off,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -234,6 +251,8 @@ impl Default for DetectCfg {
             service_names: Vec::new(),
             bad_process_names: Vec::new(),
             include_loopback: false,
+            kernel_audit: AuditMode::Auto,
+            audit_connect: false,
         }
     }
 }

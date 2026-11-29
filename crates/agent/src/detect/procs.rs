@@ -764,6 +764,131 @@ fn allowed(p: &ProcInfo, cfg: &Config) -> bool {
                 .any(|pre| p.exe.starts_with(pre.as_str())))
 }
 
+/// Processes holding credentials or running as the system: a tracer
+/// attaching to one of them is after keys or passwords, or persistence.
+const PTRACE_SENSITIVE: &[&str] = &[
+    "sshd",
+    "sudo",
+    "su",
+    "login",
+    "passwd",
+    "ssh-agent",
+    "gpg-agent",
+    "gnome-keyring-daemon",
+    "polkitd",
+    "systemd",
+    "init",
+];
+
+/// Debuggers and profilers, which attach to their user's own processes.
+const DEBUGGERS: &[&str] = &[
+    "gdb",
+    "gdbserver",
+    "strace",
+    "ltrace",
+    "lldb",
+    "lldb-server",
+    "py-spy",
+    "rbspy",
+    "perf",
+    "gcore",
+    "pstack",
+    "eu-stack",
+    "valgrind",
+    "rr",
+    "criu",
+];
+
+/// Attaching to another process (ptrace) or reading or writing its memory
+/// directly, as audit reported it.
+pub fn scan_ptrace(
+    cfg: &Config,
+    events: &[super::audit::Event],
+    parents: &HashMap<u32, u32>,
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for e in events {
+        let super::audit::Kind::Ptrace { op, write, target } = &e.kind else {
+            continue;
+        };
+        if !seen.insert((e.proc.pid, target.pid, *write)) {
+            continue;
+        }
+        // A target that exited before the event was read: its parent as
+        // it started.
+        let mut target = target.clone();
+        if target.ppid == 0 {
+            target.ppid = parents.get(&target.pid).copied().unwrap_or(0);
+        }
+        if let Some(f) = ptrace_finding(&e.proc, &target, op, *write, cfg) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// Pure, so it is testable.
+pub fn ptrace_finding(
+    tracer: &ProcInfo,
+    target: &ProcInfo,
+    op: &str,
+    write: bool,
+    cfg: &Config,
+) -> Option<Finding> {
+    if allowed(tracer, cfg) || target.pid == tracer.pid {
+        return None;
+    }
+    // Its own child: debuggers, strace -f, crash handlers.
+    if target.ppid == tracer.pid && target.ppid != 0 {
+        return None;
+    }
+    let tname = norm_name(&target.name);
+    let sensitive = target.pid == 1 || PTRACE_SENSITIVE.contains(&tname.as_str());
+    let same_user = !tracer.user.is_empty() && tracer.user == target.user;
+    if DEBUGGERS.contains(&norm_name(&tracer.name).as_str()) && same_user && !sensitive {
+        return None;
+    }
+    let shady = suspicious_path(&tracer.exe).is_some()
+        || tracer.exe.starts_with("/memfd:")
+        || tracer.exe.ends_with(" (deleted)");
+    let sev = if sensitive || write || shady {
+        Severity::High
+    } else {
+        Severity::Medium
+    };
+    let who = if target.name.is_empty() {
+        format!("pid {}", target.pid)
+    } else {
+        format!("{} (pid {})", target.name, target.pid)
+    };
+    let title = match op {
+        "process_vm_writev" => format!("{} wrote into the memory of {}", tracer.name, who),
+        "process_vm_readv" => format!("{} read the memory of {}", tracer.name, who),
+        _ => format!("{} attached to {} with ptrace", tracer.name, who),
+    };
+    let why = if sensitive {
+        " It holds credentials or runs the system: reading its memory yields passwords and keys, writing it plants code there."
+    } else if write {
+        " Writing another process's memory is how code is injected into it."
+    } else {
+        ""
+    };
+    Some(
+        base("proc.ptrace_attach", sev, title, tracer)
+            .key(format!("{}|{}|{}|{}", tracer.pid, tracer.start, target.pid, write))
+            .detail(format!(
+                "The process '{}' (pid {}, user '{}') used {} on '{}' (pid {}, user '{}'), outside a debugger's ordinary use on its own user's processes.{}",
+                tracer.name, tracer.pid, tracer.user, op, target.name, target.pid, target.user, why
+            ))
+            .ev("operation", op)
+            .ev("target_pid", target.pid)
+            .ev("target_process", &target.name)
+            .ev("target_exe", &target.exe)
+            .ev("target_user", &target.user),
+    )
+}
+
 fn socket_shell(p: &ProcInfo, remote: &str) -> Finding {
     base(
         "proc.socket_shell",
@@ -1171,6 +1296,55 @@ mod tests {
     }
     fn rules(f: &[Finding]) -> Vec<&str> {
         f.iter().map(|f| f.rule.as_str()).collect()
+    }
+
+    fn pinfo(pid: u32, ppid: u32, name: &str, exe: &str, user: &str) -> ProcInfo {
+        ProcInfo {
+            pid,
+            ppid,
+            name: name.into(),
+            exe: exe.into(),
+            user: user.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ptrace_severity() {
+        let cfg = Config::default();
+        let sshd = pinfo(800, 1, "sshd", "/usr/sbin/sshd", "root");
+        let app = pinfo(900, 1, "myapp", "/usr/bin/myapp", "alice");
+        // A debugger on its own user's process: ordinary.
+        let gdb = pinfo(1000, 500, "gdb", "/usr/bin/gdb", "alice");
+        assert!(ptrace_finding(&gdb, &app, "attach", false, &cfg).is_none());
+        // ... but not on sshd, even as root.
+        let rgdb = pinfo(1001, 500, "gdb", "/usr/bin/gdb", "root");
+        let f = ptrace_finding(&rgdb, &sshd, "attach", false, &cfg).unwrap();
+        assert_eq!(f.rule, "proc.ptrace_attach");
+        assert_eq!(f.severity, Severity::High);
+        assert_eq!(f.evidence["target_process"], "sshd");
+        // Root's debugger on another user's process: worth a look.
+        let f = ptrace_finding(&rgdb, &app, "seize", false, &cfg).unwrap();
+        assert_eq!(f.severity, Severity::Medium);
+        // Writing another process's memory, or from /tmp: high.
+        let tool = pinfo(1002, 500, "inject", "/usr/local/bin/inject", "alice");
+        let f = ptrace_finding(&tool, &app, "process_vm_writev", true, &cfg).unwrap();
+        assert_eq!(f.severity, Severity::High);
+        assert!(f.title.contains("wrote into the memory of myapp"));
+        let dropped = pinfo(1003, 500, "x", "/tmp/x", "alice");
+        let f = ptrace_finding(&dropped, &app, "process_vm_readv", false, &cfg).unwrap();
+        assert_eq!(f.severity, Severity::High);
+        // Its own child, and pid 1.
+        let child = pinfo(1100, 1002, "sleep", "/usr/bin/sleep", "alice");
+        assert!(ptrace_finding(&tool, &child, "seize", false, &cfg).is_none());
+        let init = pinfo(1, 0, "systemd", "/usr/lib/systemd/systemd", "root");
+        let f = ptrace_finding(&tool, &init, "attach", false, &cfg).unwrap();
+        assert_eq!(f.severity, Severity::High);
+        // Allow-listed tracers are not reported.
+        let mut cfg = Config::default();
+        cfg.allow.process_names = vec!["criu".into()];
+        let criu = pinfo(1200, 1, "criu", "/usr/sbin/criu", "root");
+        assert!(ptrace_finding(&criu, &sshd, "seize", false, &cfg).is_none());
     }
 
     /// Forking early and calling exec only after the next pass must not hide

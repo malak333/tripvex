@@ -79,6 +79,41 @@ Defects that surfaced and are fixed:
   starts were looked up under the wrong ids. The agent now checks this at
   start and falls back to fanotify.
 
+## Added after 0.2.0: kernel audit events
+
+The x86_64 machines ran under KVM on real x86_64 hardware (an AMD Ryzen 9
+7900X3D, in QEMU inside WSL2 on Windows 11), from the distributions' own cloud
+images; CentOS 5 and Debian 12 arm64 in QEMU on Apple silicon. On every
+machine: a listener on a backdoor port and one on a random port, each open
+for 300 ms, reported with the program that opened them (a 64-bit and a 32-bit
+one on x86_64); `modprobe` of a module reported as it loaded, naming
+`modprobe` and its parent; `ptrace` attach to `sshd` reported (high), while
+attaching to the tracer's own child stayed quiet; 50 load and unload cycles
+(10 on the emulated machines), some in parallel, gave no `kernel.module_hidden`.
+
+| Machine | Kernel | Mode | Also run |
+|---|---|---|---|
+| CentOS 5.11 x86_64 and i686 | 2.6.18 | as the audit daemon | i686: `socketcall` (no direct `bind` on 2.6.18 i386) |
+| CentOS 6.10 | 2.6.32 | auditd's log | 32-bit listener through `socketcall`; `service auditd restart` deleted the agent's 12 rules, put back within 40 s with no alert |
+| CentOS 7.9 | 3.10 | auditd's log | auditd restart as on CentOS 6; `audit_connect` |
+| Ubuntu 14.04 | 3.13 | as the audit daemon (no auditd) | audit switched on by the agent; `kill -9` of the agent: only its own records reached the kernel log (11 lines for 3 listeners), and a restart took over again |
+| Rocky Linux 9 | 5.14 | multicast, beside auditd | clean stop left no rules; `audit_connect`: a program from `/tmp` reported with the address it connected to; 2,000 connections in 0.37 s against 0.23 s without, nothing lost |
+| Ubuntu 24.04 | 6.8 | multicast (no auditd) | two test modules that unlink themselves at load: from `/proc/modules` only, and from both lists, each reported as `kernel.module_hidden` naming `insmod`; clean stop switched audit back off |
+| Debian 12 arm64 | 6.1 | multicast | the aarch64 call table; a module loaded and unloaded before the list was read still reported |
+| Ubuntu 24.04 in WSL2 | 5.15 | none: refused outside the initial PID namespace | falls back to polling |
+
+Defects that surfaced and are fixed (none shipped):
+
+- Where audit was off, the agent's own test call never arrived: the kernel
+  audits only processes started after audit is switched on. The test call is
+  now made by a newly started copy of the agent.
+- A module loaded and unloaded between two looks at the module lists was
+  reported as hidden (74 false alarms in 50 cycles). Loads and unloads are
+  now paired first.
+- In auditd's log mode, a ptrace on a child that had already exited was
+  reported (the parent could not be read): the parents of recent process
+  starts are kept for this.
+
 Not yet exercised: Okta and Microsoft Entra ID against real tenants (tested
 against mocks of their APIs; needs test tenants and credentials), the Claude
 API itself (tested against a mock, a failing and an unreachable endpoint;
@@ -102,6 +137,10 @@ Before production use on Windows, run
 - **Windows event-log rules** need the default Security auditing of logon
   events. Account lock on Windows disables the account but does not log off
   an existing session; isolation cuts its network path.
-- **Honeytoken read detection** needs access times: not available on
-  `noatime` mounts or, by default, on Windows.
+- **Honeytoken read detection** on Linux comes from the kernel (fanotify,
+  or inotify before 2.6.37) and works on `noatime` mounts. On macOS and
+  Windows it needs access times: not available on `noatime` mounts or, by
+  default, on Windows.
+- **Kernel audit** (listeners, module loads, ptrace) needs the initial PID
+  namespace: in a WSL distribution or a container the agent polls instead.
 - **The server** is supported on Linux and macOS.

@@ -2,6 +2,7 @@
 # Scenario 07 — a backdoor bind-shell listener appears on web1.
 #   - listener on a bind-shell port  -> net.backdoor_port
 #   - any new non-loopback listener   -> net.new_listener
+#   - a listener open for 0.5 s       -> net.backdoor_port (kernel audit)
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/../lib.sh"
 TGT=web1
@@ -24,6 +25,19 @@ echo "  on-host: opened listeners on tcp/$BP (backdoor) and tcp/$NP (new)"
 R=0
 assert_fired "listener/backdoor_port" net.backdoor_port "$EX" || R=1
 assert_fired "listener/new_listener"  net.new_listener  "$EX" || R=1
+
+# A listener open for half a second, between two passes: only kernel audit
+# (Linux) sees it, as it opens.
+EX="$(snapshot_incidents)"
+SP=$BP; while [ "$SP" = "$BP" ]; do SP=${BDP[$((RANDOM % ${#BDP[@]}))]}; done
+op_ssh "$TGT" 'cat > /tmp/blink.py' <<'PY'
+import socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("", int(sys.argv[1]))); s.listen(); time.sleep(0.5); s.close()
+PY
+op_sudo "$TGT" "python3 /tmp/blink.py $SP" 2>/dev/null || true
+echo "  on-host: tcp/$SP listened on for 0.5 s"
+assert_fired "listener/short_lived"   net.backdoor_port "$EX" || R=1
 lab_release "$TGT"
 op_sudo "$TGT" "fuser -k $BP/tcp $NP/tcp" 2>/dev/null || true
 exit $R

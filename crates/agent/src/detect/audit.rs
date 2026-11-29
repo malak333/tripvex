@@ -1,0 +1,2598 @@
+//! Kernel audit events on Linux: new listeners, kernel module loads and
+//! unloads, and one process attaching to or reading another's memory, as
+//! they happen and with the process that did it.
+//!
+//! The audit subsystem is the one kernel interface that reports individual
+//! system calls from 2.6.18 (CentOS 5) to current kernels with no eBPF,
+//! kernel headers or loader. The agent adds a few rules for rare calls, all
+//! keyed `tripvex`, and reads the records one of three ways:
+//!
+//! - **multicast** (3.16 and later): read-only, beside auditd and journald;
+//! - **auditd's log**, where auditd runs on an older kernel;
+//! - **as the audit daemon**, where nothing else is. Records that are not
+//!   the agent's (SELinux denials, PAM logins) then go to syslog, as the
+//!   kernel would have printed them.
+//!
+//! It never changes or removes anyone else's rules. Where audit is refused
+//! (a container or WSL distribution outside the initial PID namespace, a
+//! locked configuration, another audit daemon on an old kernel), listeners
+//! and modules are polled as before.
+//!
+//! The parser, the rule encoding and the bookkeeping below are plain code
+//! built on every platform, so that they are tested everywhere.
+
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+use tripvex_common::ProcInfo;
+
+/// The filter key on every rule the agent adds.
+pub const KEY: &str = "tripvex";
+
+// Record types (linux/audit.h).
+const T_SYSCALL: u16 = 1300;
+const T_PATH: u16 = 1302;
+const T_SOCKETCALL: u16 = 1304;
+const T_CONFIG_CHANGE: u16 = 1305;
+const T_SOCKADDR: u16 = 1306;
+const T_OBJ_PID: u16 = 1318;
+const T_EOE: u16 = 1320;
+const T_PROCTITLE: u16 = 1327;
+const T_KERN_MODULE: u16 = 1330;
+
+fn type_number(name: &str) -> Option<u16> {
+    Some(match name {
+        "SYSCALL" => T_SYSCALL,
+        "PATH" => T_PATH,
+        "SOCKETCALL" => T_SOCKETCALL,
+        "CONFIG_CHANGE" => T_CONFIG_CHANGE,
+        "SOCKADDR" => T_SOCKADDR,
+        "OBJ_PID" => T_OBJ_PID,
+        "EOE" => T_EOE,
+        "PROCTITLE" => T_PROCTITLE,
+        "KERN_MODULE" => T_KERN_MODULE,
+        // auditd names types it does not know `UNKNOWN[1330]`.
+        _ => {
+            return name
+                .strip_prefix("UNKNOWN[")?
+                .strip_suffix(']')?
+                .parse()
+                .ok()
+        }
+    })
+}
+
+// ------------------------------------------------------------------ records
+
+/// One audit record: its type, the serial number of the event it belongs
+/// to, and its `key=value` fields as written.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Record {
+    pub rtype: u16,
+    pub serial: u64,
+    fields: Vec<(String, String)>,
+}
+
+impl Record {
+    fn raw(&self, k: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(a, _)| a == k)
+            .map(|(_, v)| v.as_str())
+    }
+    fn num(&self, k: &str) -> Option<u64> {
+        self.raw(k)?.parse().ok()
+    }
+    fn hex(&self, k: &str) -> Option<u64> {
+        u64::from_str_radix(self.raw(k)?, 16).ok()
+    }
+    /// A string field: quoted as it is, or hex-encoded when it holds spaces,
+    /// quotes or control characters.
+    fn text(&self, k: &str) -> Option<String> {
+        let v = self.raw(k)?;
+        if let Some(q) = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+            return Some(q.to_string());
+        }
+        if v == "(null)" || v == "?" {
+            return None;
+        }
+        unhex(v).map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() || !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// `key=value key="quoted value" ...`
+fn fields(body: &str) -> Vec<(String, String)> {
+    let b = body.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        while i < b.len() && b[i] == b' ' {
+            i += 1;
+        }
+        let ks = i;
+        while i < b.len() && b[i] != b'=' && b[i] != b' ' {
+            i += 1;
+        }
+        if i >= b.len() || b[i] != b'=' {
+            continue;
+        }
+        let key = &body[ks..i];
+        i += 1;
+        let vs = i;
+        if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+            let q = b[i];
+            i += 1;
+            while i < b.len() && b[i] != q {
+                i += 1;
+            }
+            i = (i + 1).min(b.len());
+        } else {
+            while i < b.len() && b[i] != b' ' {
+                i += 1;
+            }
+        }
+        out.push((key.to_string(), body[vs..i].to_string()));
+    }
+    out
+}
+
+/// The serial number and the field text of `audit(1700000000.123:456): ...`.
+fn header(text: &str) -> Option<(u64, &str)> {
+    let rest = &text[text.find("audit(")? + 6..];
+    let close = rest.find("):")?;
+    let serial = rest[..close].rsplit_once(':')?.1.parse().ok()?;
+    Some((serial, rest[close + 2..].trim()))
+}
+
+/// One record as the kernel sends it over netlink.
+pub fn parse_body(rtype: u16, text: &str) -> Option<Record> {
+    // auditd's ENRICHED format adds interpreted fields after a 0x1d.
+    let text = text.split('\u{1d}').next()?;
+    let (serial, body) = header(text)?;
+    Some(Record {
+        rtype,
+        serial,
+        fields: fields(body),
+    })
+}
+
+/// The type of one line of auditd's log: `[node=... ]type=SYSCALL msg=...`.
+fn log_type(line: &str) -> Option<u16> {
+    let t = line.find("type=")?;
+    let name = line[t + 5..].split(' ').next()?;
+    type_number(name)
+}
+
+/// One line of auditd's log.
+#[cfg(test)]
+pub fn parse_log_line(line: &str) -> Option<Record> {
+    parse_body(log_type(line)?, line)
+}
+
+/// Records of one event, until its end-of-event record or, on kernels and
+/// in logs without one, a moment of quiet.
+#[derive(Default)]
+pub struct Assembler {
+    open: Vec<(u64, Vec<Record>, Instant)>,
+}
+
+impl Assembler {
+    pub fn push(&mut self, r: Record, now: Instant) -> Vec<Vec<Record>> {
+        let mut done = Vec::new();
+        let at = self.open.iter().position(|(s, _, _)| *s == r.serial);
+        if r.rtype == T_EOE {
+            if let Some(i) = at {
+                done.push(self.open.remove(i).1);
+            }
+            return done;
+        }
+        match at {
+            Some(i) => {
+                self.open[i].1.push(r);
+                self.open[i].2 = now;
+            }
+            None => {
+                if self.open.len() >= 256 {
+                    done.push(self.open.remove(0).1);
+                }
+                self.open.push((r.serial, vec![r], now));
+            }
+        }
+        done
+    }
+
+    pub fn flush(&mut self, now: Instant, quiet: Duration) -> Vec<Vec<Record>> {
+        let mut done = Vec::new();
+        let mut i = 0;
+        while i < self.open.len() {
+            if now.duration_since(self.open[i].2) >= quiet {
+                done.push(self.open.remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        done
+    }
+}
+
+// -------------------------------------------------------------- system calls
+
+/// System call numbers, per architecture, of the calls the agent audits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arch {
+    pub id: u32,
+    bind: u32,
+    listen: u32,
+    connect: u32,
+    /// i386 multiplexes socket calls through socketcall(2).
+    socketcall: Option<u32>,
+    ptrace: u32,
+    init_module: u32,
+    finit_module: u32,
+    delete_module: u32,
+    vm_readv: u32,
+    vm_writev: u32,
+}
+
+pub const X86_64: Arch = Arch {
+    id: 0xC000_003E,
+    bind: 49,
+    listen: 50,
+    connect: 42,
+    socketcall: None,
+    ptrace: 101,
+    init_module: 175,
+    finit_module: 313,
+    delete_module: 176,
+    vm_readv: 310,
+    vm_writev: 311,
+};
+
+pub const I386: Arch = Arch {
+    id: 0x4000_0003,
+    bind: 361,
+    listen: 363,
+    connect: 362,
+    socketcall: Some(102),
+    ptrace: 26,
+    init_module: 128,
+    finit_module: 350,
+    delete_module: 129,
+    vm_readv: 347,
+    vm_writev: 348,
+};
+
+pub const AARCH64: Arch = Arch {
+    id: 0xC000_00B7,
+    bind: 200,
+    listen: 201,
+    connect: 203,
+    socketcall: None,
+    ptrace: 117,
+    init_module: 105,
+    finit_module: 273,
+    delete_module: 106,
+    vm_readv: 270,
+    vm_writev: 271,
+};
+
+/// The architectures whose calls a kernel on this machine can make: a
+/// 64-bit x86 kernel also runs 32-bit programs, and an intruder who wants
+/// to slip past 64-bit rules builds one.
+pub fn arches_for(machine: &str) -> Vec<Arch> {
+    match machine {
+        "x86_64" => vec![X86_64, I386],
+        "i386" | "i486" | "i586" | "i686" => vec![I386],
+        "aarch64" | "arm64" => vec![AARCH64],
+        _ => Vec::new(),
+    }
+}
+
+fn arch_by_id(id: u32) -> Option<Arch> {
+    [X86_64, I386, AARCH64].into_iter().find(|a| a.id == id)
+}
+
+const SYS_BIND: u64 = 2;
+const SYS_CONNECT: u64 = 3;
+const SYS_LISTEN: u64 = 4;
+const PTRACE_ATTACH: u32 = 16;
+const PTRACE_SEIZE: u32 = 0x4206;
+const EINPROGRESS: i32 = 115;
+
+// Rule fields and operators (linux/audit.h).
+const F_ARCH: u32 = 11;
+const F_EXIT: u32 = 103;
+const F_SUCCESS: u32 = 104;
+const F_ARG0: u32 = 200;
+const F_FILTERKEY: u32 = 210;
+const OP_EQUAL: u32 = 0x4000_0000;
+const FILTER_EXIT: u32 = 0x04;
+const ACTION_ALWAYS: u32 = 2;
+
+/// One audit rule: the calls, on one architecture, that match every field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub arch: u32,
+    pub syscalls: Vec<u32>,
+    /// (field, value), each compared for equality.
+    pub fields: Vec<(u32, u32)>,
+    /// Records outbound connections (dropped first under load).
+    pub connect: bool,
+}
+
+/// Every rule the agent adds. All are calls a server makes rarely: binding
+/// and listening (a few times per service start), module loads, attaching
+/// to another process and reading or writing its memory. Outbound
+/// connections only when asked for.
+pub fn rules(arches: &[Arch], connect: bool) -> Vec<Rule> {
+    let ok = (F_SUCCESS, 1);
+    let mut out = Vec::new();
+    for a in arches {
+        let rule = |syscalls: Vec<u32>, fields: Vec<(u32, u32)>, connect: bool| Rule {
+            arch: a.id,
+            syscalls,
+            fields,
+            connect,
+        };
+        out.push(rule(vec![a.bind, a.listen], vec![ok], false));
+        if let Some(sc) = a.socketcall {
+            out.push(rule(vec![sc], vec![(F_ARG0, SYS_BIND as u32), ok], false));
+            out.push(rule(vec![sc], vec![(F_ARG0, SYS_LISTEN as u32), ok], false));
+        }
+        out.push(rule(
+            vec![a.init_module, a.finit_module, a.delete_module],
+            vec![ok],
+            false,
+        ));
+        // Injection into another process starts with attaching to it: the
+        // pokes that follow need not be audited one by one.
+        out.push(rule(
+            vec![a.ptrace],
+            vec![(F_ARG0, PTRACE_ATTACH), ok],
+            false,
+        ));
+        out.push(rule(
+            vec![a.ptrace],
+            vec![(F_ARG0, PTRACE_SEIZE), ok],
+            false,
+        ));
+        out.push(rule(vec![a.vm_readv, a.vm_writev], vec![ok], false));
+        if connect {
+            // A non-blocking connect reports EINPROGRESS, not success.
+            let pending = (F_EXIT, (-EINPROGRESS) as u32);
+            out.push(rule(vec![a.connect], vec![ok], true));
+            out.push(rule(vec![a.connect], vec![pending], true));
+            if let Some(sc) = a.socketcall {
+                out.push(rule(vec![sc], vec![(F_ARG0, SYS_CONNECT as u32), ok], true));
+                out.push(rule(
+                    vec![sc],
+                    vec![(F_ARG0, SYS_CONNECT as u32), pending],
+                    true,
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// `struct audit_rule_data`, as AUDIT_ADD_RULE and AUDIT_DEL_RULE take it.
+pub fn encode_rule(r: &Rule) -> Vec<u8> {
+    let mut mask = [0u32; 64];
+    for &s in &r.syscalls {
+        if (s as usize) < 64 * 32 {
+            mask[s as usize / 32] |= 1 << (s % 32);
+        }
+    }
+    let mut fields = vec![(F_ARCH, r.arch)];
+    fields.extend(r.fields.iter().copied());
+    fields.push((F_FILTERKEY, KEY.len() as u32));
+    let mut out = Vec::with_capacity(1040 + KEY.len());
+    for v in [FILTER_EXIT, ACTION_ALWAYS, fields.len() as u32] {
+        out.extend(v.to_ne_bytes());
+    }
+    for m in mask {
+        out.extend(m.to_ne_bytes());
+    }
+    for i in 0..64 {
+        out.extend(fields.get(i).map_or(0, |f| f.0).to_ne_bytes());
+    }
+    for i in 0..64 {
+        out.extend(fields.get(i).map_or(0, |f| f.1).to_ne_bytes());
+    }
+    for i in 0..64 {
+        let op = if i < fields.len() { OP_EQUAL } else { 0 };
+        out.extend(op.to_ne_bytes());
+    }
+    out.extend((KEY.len() as u32).to_ne_bytes());
+    out.extend(KEY.as_bytes());
+    out
+}
+
+/// The filter key of a rule as the kernel lists it, if it has one.
+pub fn rule_key(data: &[u8]) -> Option<String> {
+    let u = |i: usize| -> Option<u32> {
+        Some(u32::from_ne_bytes(data.get(i..i + 4)?.try_into().ok()?))
+    };
+    let count = (u(8)? as usize).min(64);
+    let fields_at = 12 + 64 * 4;
+    let values_at = fields_at + 64 * 4;
+    let buf_at = values_at + 64 * 4 * 2 + 4;
+    // Fields whose value is the length of a string in the buffer.
+    let is_string = |f: u32| matches!(f, 13..=17 | 19..=23 | 105 | 107 | 112 | 210);
+    let mut off = 0usize;
+    for i in 0..count {
+        let f = u(fields_at + 4 * i)?;
+        let v = u(values_at + 4 * i)? as usize;
+        if f == F_FILTERKEY {
+            let s = data.get(buf_at + off..buf_at + off + v)?;
+            return Some(String::from_utf8_lossy(s).into_owned());
+        }
+        if is_string(f) {
+            off += v;
+        }
+    }
+    None
+}
+
+/// IPv4 or IPv6 address and port from a `SOCKADDR` record's `saddr`.
+pub fn sockaddr(hex: &str) -> Option<(String, u16)> {
+    let b = unhex(hex)?;
+    if b.len() < 4 {
+        return None;
+    }
+    let family = u16::from_ne_bytes([b[0], b[1]]);
+    let port = u16::from_be_bytes([b[2], b[3]]);
+    match family {
+        2 if b.len() >= 8 => Some((
+            std::net::Ipv4Addr::new(b[4], b[5], b[6], b[7]).to_string(),
+            port,
+        )),
+        10 if b.len() >= 24 => {
+            let a: [u8; 16] = b[8..24].try_into().ok()?;
+            let ip = std::net::Ipv6Addr::from(a);
+            let shown = match ip.to_ipv4_mapped() {
+                Some(v4) => v4.to_string(),
+                None => ip.to_string(),
+            };
+            Some((shown, port))
+        }
+        _ => None,
+    }
+}
+
+fn is_loopback(addr: &str) -> bool {
+    addr.starts_with("127.") || addr == "::1"
+}
+
+/// The process that made the call, as the audit record names it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Who {
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    /// The login uid: who logged in, whatever they became since.
+    pub auid: Option<u32>,
+    pub comm: String,
+    pub exe: String,
+}
+
+/// What one audited call did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Call {
+    Bind {
+        fd: u64,
+        addr: String,
+        port: u16,
+    },
+    Listen {
+        fd: u64,
+    },
+    Connect {
+        addr: String,
+        port: u16,
+    },
+    ModuleLoad {
+        fd: Option<u64>,
+        name: Option<String>,
+    },
+    ModuleUnload {
+        name: Option<String>,
+    },
+    Ptrace {
+        request: u32,
+        target: u32,
+        target_comm: Option<String>,
+    },
+    VmAccess {
+        write: bool,
+        target: u32,
+        target_comm: Option<String>,
+    },
+}
+
+/// Is this event one of the agent's own rules?
+fn ours(sys: &Record) -> bool {
+    sys.text("key")
+        .is_some_and(|k| k.split('\u{1}').any(|k| k == KEY))
+}
+
+/// The call an event's records describe, if it is one of the agent's.
+pub fn interpret(group: &[Record]) -> Option<(Who, Call)> {
+    let sys = group.iter().find(|r| r.rtype == T_SYSCALL)?;
+    if !ours(sys) {
+        return None;
+    }
+    let pending = sys.raw("exit") == Some("-115");
+    if sys.raw("success") != Some("yes") && !pending {
+        return None;
+    }
+    let arch = arch_by_id(sys.hex("arch")? as u32)?;
+    let nr = sys.num("syscall")? as u32;
+    let mut a0 = sys.hex("a0").unwrap_or(0);
+    let mut a1 = sys.hex("a1").unwrap_or(0);
+    let mut nr_eff = nr;
+    if Some(nr) == arch.socketcall {
+        // The real arguments are in the SOCKETCALL record.
+        let sc = group.iter().find(|r| r.rtype == T_SOCKETCALL);
+        nr_eff = match a0 {
+            SYS_BIND => arch.bind,
+            SYS_LISTEN => arch.listen,
+            SYS_CONNECT => arch.connect,
+            _ => return None,
+        };
+        a0 = sc.and_then(|r| r.hex("a0")).unwrap_or(u64::MAX);
+        a1 = sc.and_then(|r| r.hex("a1")).unwrap_or(0);
+    }
+    let addr = || {
+        group
+            .iter()
+            .find(|r| r.rtype == T_SOCKADDR)
+            .and_then(|r| r.raw("saddr"))
+            .and_then(sockaddr)
+    };
+    let module = || {
+        group
+            .iter()
+            .find(|r| r.rtype == T_KERN_MODULE)
+            .and_then(|r| r.text("name"))
+    };
+    let obj = || {
+        group
+            .iter()
+            .find(|r| r.rtype == T_OBJ_PID)
+            .and_then(|r| r.text("ocomm"))
+    };
+    let call = if nr_eff == arch.bind {
+        let (addr, port) = addr()?;
+        Call::Bind { fd: a0, addr, port }
+    } else if nr_eff == arch.listen {
+        Call::Listen { fd: a0 }
+    } else if nr_eff == arch.connect {
+        let (addr, port) = addr()?;
+        Call::Connect { addr, port }
+    } else if nr_eff == arch.init_module {
+        Call::ModuleLoad {
+            fd: None,
+            name: module(),
+        }
+    } else if nr_eff == arch.finit_module {
+        Call::ModuleLoad {
+            fd: Some(a0),
+            name: module(),
+        }
+    } else if nr_eff == arch.delete_module {
+        Call::ModuleUnload { name: module() }
+    } else if nr_eff == arch.ptrace {
+        Call::Ptrace {
+            request: a0 as u32,
+            target: a1 as u32,
+            target_comm: obj(),
+        }
+    } else if nr_eff == arch.vm_readv || nr_eff == arch.vm_writev {
+        Call::VmAccess {
+            write: nr_eff == arch.vm_writev,
+            target: a0 as u32,
+            target_comm: obj(),
+        }
+    } else {
+        return None;
+    };
+    let who = Who {
+        pid: sys.num("pid")? as u32,
+        ppid: sys.num("ppid").unwrap_or(0) as u32,
+        uid: sys.num("uid").unwrap_or(u32::MAX as u64) as u32,
+        auid: sys
+            .num("auid")
+            .filter(|a| *a != u32::MAX as u64)
+            .map(|a| a as u32),
+        comm: sys.text("comm").unwrap_or_default(),
+        exe: sys.text("exe").unwrap_or_default(),
+    };
+    Some((who, call))
+}
+
+/// Binds waiting for the listen on the same socket that makes them a
+/// listener. A port bound and listened on, then closed within a pass, is
+/// still a listener that existed.
+#[derive(Default)]
+pub struct Pairer {
+    binds: HashMap<(u32, u64), (String, u16, Instant)>,
+}
+
+impl Pairer {
+    pub fn bind(&mut self, pid: u32, fd: u64, addr: String, port: u16, now: Instant) {
+        if port == 0 {
+            // A client socket, or a port the kernel picks: not a fixed
+            // listener. It also replaces whatever that descriptor was.
+            self.binds.remove(&(pid, fd));
+            return;
+        }
+        if self.binds.len() >= 4096 {
+            self.binds
+                .retain(|_, v| now.duration_since(v.2) < Duration::from_secs(120));
+            if self.binds.len() >= 4096 {
+                self.binds.clear();
+            }
+        }
+        self.binds.insert((pid, fd), (addr, port, now));
+    }
+
+    pub fn listen(&mut self, pid: u32, fd: u64) -> Option<(String, u16)> {
+        self.binds.remove(&(pid, fd)).map(|(a, p, _)| (a, p))
+    }
+}
+
+// ------------------------------------------------------------------- events
+
+/// What the agent learned from the kernel, for the next pass.
+#[derive(Clone, Debug)]
+pub enum Kind {
+    /// A TCP socket started listening.
+    Listen {
+        addr: String,
+        port: u16,
+    },
+    ModuleLoad {
+        /// From the kernel (4.11 and later).
+        name: Option<String>,
+        /// The module file, for finit_module while the loader still ran.
+        file: Option<String>,
+    },
+    ModuleUnload {
+        name: Option<String>,
+    },
+    /// Attached to another process (`op` "attach" / "seize"), or read or
+    /// wrote its memory directly ("process_vm_readv" / "process_vm_writev").
+    Ptrace {
+        op: &'static str,
+        write: bool,
+        target: ProcInfo,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub kind: Kind,
+    /// The process that made the call, filled in from /proc at once where
+    /// its ids are this namespace's, else from the record.
+    pub proc: ProcInfo,
+    pub parent: Option<ProcInfo>,
+    pub auid: Option<u32>,
+}
+
+/// The module name a file holds, as the kernel lists it.
+pub fn module_name_of(file: &str) -> String {
+    let base = file.rsplit('/').next().unwrap_or(file);
+    let stem = base.split(".ko").next().unwrap_or(base);
+    stem.replace('-', "_")
+}
+
+// ------------------------------------------------------------ module ledger
+
+/// A load that no module list shows: the module unlinked itself.
+#[derive(Clone, Debug)]
+pub struct HiddenLoad {
+    pub name: Option<String>,
+    pub file: Option<String>,
+    pub loader: ProcInfo,
+    pub parent: Option<ProcInfo>,
+    /// Which list does not show it.
+    pub missing_from: Vec<&'static str>,
+}
+
+/// What the module lists did that audit cannot account for.
+#[derive(Clone, Debug, Default)]
+pub struct ModuleAlarms {
+    pub hidden_loads: Vec<HiddenLoad>,
+    /// Modules that disappeared from a list without being unloaded:
+    /// (module, list).
+    pub vanished: Vec<(String, &'static str)>,
+}
+
+#[derive(Clone, Debug)]
+struct Load {
+    id: u64,
+    name: Option<String>,
+    file: Option<String>,
+    loader: ProcInfo,
+    parent: Option<ProcInfo>,
+    tick: u64,
+    at: Instant,
+}
+
+/// One module list (/proc/modules or /sys/module) held against the loads
+/// and unloads audit reported.
+#[derive(Default)]
+struct View {
+    prev: Option<BTreeSet<String>>,
+    /// Loads whose module has not appeared yet.
+    waiting: Vec<Load>,
+    /// Modules that appeared before their load was read: (name, tick).
+    credit: Vec<(String, u64)>,
+    /// Modules gone with no unload to explain it yet: (name, tick).
+    gone: Vec<(String, u64)>,
+    /// Recent unloads: (name, tick).
+    unloads: Vec<(Option<String>, u64)>,
+}
+
+impl View {
+    fn reset(&mut self, now: BTreeSet<String>) {
+        *self = View {
+            prev: Some(now),
+            ..View::default()
+        };
+    }
+
+    /// Returns the loads hidden from this list and the modules that left
+    /// it unexplained.
+    fn tick(
+        &mut self,
+        tick: u64,
+        now_at: Instant,
+        cur: BTreeSet<String>,
+        loads: &[Load],
+        unloads: &[Option<String>],
+    ) -> (Vec<Load>, Vec<String>) {
+        let Some(prev) = self.prev.take() else {
+            self.prev = Some(cur);
+            return (Vec::new(), Vec::new());
+        };
+        let appeared: Vec<String> = cur.difference(&prev).cloned().collect();
+        let vanished: Vec<String> = prev.difference(&cur).cloned().collect();
+        self.waiting.extend(loads.iter().cloned());
+        self.unloads
+            .extend(unloads.iter().map(|n| (n.clone(), tick)));
+
+        // Each load brings exactly one module into the list.
+        for a in appeared {
+            self.gone.retain(|(n, _)| *n != a);
+            let named = self.waiting.iter().position(|w| {
+                w.name.as_deref() == Some(a.as_str())
+                    || w.file.as_deref().map(module_name_of).as_deref() == Some(a.as_str())
+            });
+            let any = || {
+                self.waiting
+                    .iter()
+                    .position(|w| w.name.is_none() && w.file.is_none())
+            };
+            match named.or_else(any) {
+                Some(i) => {
+                    self.waiting.remove(i);
+                }
+                None => self.credit.push((a, tick)),
+            }
+        }
+        // A load read after its module appeared uses up that credit.
+        let mut i = 0;
+        while i < self.waiting.len() {
+            let w = &self.waiting[i];
+            let wanted = w
+                .name
+                .clone()
+                .or_else(|| w.file.as_deref().map(module_name_of));
+            let c = match &wanted {
+                Some(n) => self.credit.iter().position(|(c, _)| c == n),
+                None => (!self.credit.is_empty()).then_some(0),
+            };
+            match c {
+                Some(c) => {
+                    self.credit.remove(c);
+                    self.waiting.remove(i);
+                }
+                None => i += 1,
+            }
+        }
+        // Each unload takes exactly one module out.
+        for v in vanished {
+            let named = self
+                .unloads
+                .iter()
+                .position(|(n, _)| n.as_deref() == Some(v.as_str()));
+            let any = || self.unloads.iter().position(|(n, _)| n.is_none());
+            match named.or_else(any) {
+                Some(i) => {
+                    self.unloads.remove(i);
+                }
+                None => self.gone.push((v, tick)),
+            }
+        }
+        // An unload read a pass after its module left explains it then.
+        let mut i = 0;
+        while i < self.gone.len() {
+            let n = self.gone[i].0.clone();
+            let u = self
+                .unloads
+                .iter()
+                .position(|(u, _)| u.as_deref() == Some(n.as_str()))
+                .or_else(|| self.unloads.iter().position(|(u, _)| u.is_none()));
+            match u {
+                Some(u) => {
+                    self.unloads.remove(u);
+                    self.gone.remove(i);
+                }
+                None => i += 1,
+            }
+        }
+
+        // Loaded and unloaded again between two looks at the list: in
+        // neither. Only unloads of this pass and the last, so that a stray
+        // one cannot excuse a later load.
+        let mut i = 0;
+        while i < self.waiting.len() {
+            let w = &self.waiting[i];
+            let wanted = w
+                .name
+                .clone()
+                .or_else(|| w.file.as_deref().map(module_name_of));
+            let recent = |t: u64| tick - t <= 1;
+            let by_name = wanted.as_deref().and_then(|n| {
+                self.unloads
+                    .iter()
+                    .position(|(u, t)| u.as_deref() == Some(n) && recent(*t))
+            });
+            let any = || {
+                self.unloads
+                    .iter()
+                    .position(|(u, t)| (u.is_none() || wanted.is_none()) && recent(*t))
+            };
+            match by_name.or_else(any) {
+                Some(u) => {
+                    self.unloads.remove(u);
+                    self.waiting.remove(i);
+                }
+                None => i += 1,
+            }
+        }
+
+        // Settled: a pass has gone by, so every record of it has been read.
+        let settled = |t: u64| t < tick;
+        let mut hidden = Vec::new();
+        let mut i = 0;
+        while i < self.waiting.len() {
+            let w = &self.waiting[i];
+            if settled(w.tick) && now_at.duration_since(w.at) >= Duration::from_secs(3) {
+                hidden.push(self.waiting.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        let mut left = Vec::new();
+        self.gone.retain(|(n, t)| {
+            if settled(*t) {
+                left.push(n.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.credit.retain(|(_, t)| tick - t < 6);
+        self.unloads.retain(|(_, t)| tick - t < 6);
+        self.prev = Some(cur);
+        (hidden, left)
+    }
+}
+
+/// Holds /proc/modules and /sys/module against the module loads and
+/// unloads audit reports. A rootkit that unlinks itself after loading
+/// (or later) leaves a load no list shows, or a module that leaves a list
+/// with no unload.
+#[derive(Default)]
+pub struct ModuleLedger {
+    tick: u64,
+    next_id: u64,
+    procfs: View,
+    sysfs: View,
+}
+
+impl ModuleLedger {
+    /// One pass. `reliable` is false when audit or the agent dropped
+    /// events since the last pass: the books are then reset, not judged.
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        events: &[Event],
+        procfs: BTreeSet<String>,
+        sysfs: BTreeSet<String>,
+        reliable: bool,
+    ) -> ModuleAlarms {
+        self.tick += 1;
+        if !reliable {
+            self.procfs.reset(procfs);
+            self.sysfs.reset(sysfs);
+            return ModuleAlarms::default();
+        }
+        let mut loads = Vec::new();
+        let mut unloads = Vec::new();
+        for e in events {
+            match &e.kind {
+                Kind::ModuleLoad { name, file } => {
+                    self.next_id += 1;
+                    loads.push(Load {
+                        id: self.next_id,
+                        name: name.clone(),
+                        file: file.clone(),
+                        loader: e.proc.clone(),
+                        parent: e.parent.clone(),
+                        tick: self.tick,
+                        at: now,
+                    });
+                }
+                Kind::ModuleUnload { name } => unloads.push(name.clone()),
+                _ => {}
+            }
+        }
+        let (hp, lp) = self.procfs.tick(self.tick, now, procfs, &loads, &unloads);
+        let (hs, ls) = self.sysfs.tick(self.tick, now, sysfs, &loads, &unloads);
+        let mut out = ModuleAlarms::default();
+        let mut by_id: Vec<(u64, HiddenLoad)> = Vec::new();
+        for (l, list) in hp
+            .into_iter()
+            .map(|l| (l, "/proc/modules"))
+            .chain(hs.into_iter().map(|l| (l, "/sys/module")))
+        {
+            match by_id.iter_mut().find(|(id, _)| *id == l.id) {
+                Some((_, h)) => h.missing_from.push(list),
+                None => by_id.push((
+                    l.id,
+                    HiddenLoad {
+                        name: l.name,
+                        file: l.file,
+                        loader: l.loader,
+                        parent: l.parent,
+                        missing_from: vec![list],
+                    },
+                )),
+            }
+        }
+        out.hidden_loads = by_id.into_iter().map(|(_, h)| h).collect();
+        out.vanished = lp
+            .into_iter()
+            .map(|n| (n, "/proc/modules"))
+            .chain(ls.into_iter().map(|n| (n, "/sys/module")))
+            .collect();
+        out
+    }
+}
+
+/// The names in /proc/modules.
+pub fn parse_proc_modules(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+// ------------------------------------------------------------------- Linux
+
+#[cfg(target_os = "linux")]
+pub use linux::*;
+
+#[cfg(not(target_os = "linux"))]
+mod other {
+    use super::Event;
+    use crate::config::Config;
+
+    pub fn start(_cfg: &Config) -> Vec<String> {
+        Vec::new()
+    }
+    pub fn probe() -> Vec<String> {
+        Vec::new()
+    }
+    pub fn stop() {}
+    pub fn remove_rules() {}
+    pub fn active() -> bool {
+        false
+    }
+    pub fn maintain() {}
+    pub fn take_events() -> Vec<Event> {
+        Vec::new()
+    }
+    pub fn events_reliable() -> bool {
+        true
+    }
+    pub fn connections_of(_pid: u32) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub use other::*;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use crate::config::{AuditMode, Config};
+    use crate::detect::procs;
+    use std::collections::VecDeque;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    const NETLINK_AUDIT: i32 = 9;
+    const AUDIT_GET: u16 = 1000;
+    const AUDIT_SET: u16 = 1001;
+    const AUDIT_ADD_RULE: u16 = 1011;
+    const AUDIT_DEL_RULE: u16 = 1012;
+    const AUDIT_LIST_RULES: u16 = 1013;
+    const NLMSG_ERROR: u16 = 2;
+    const NLMSG_DONE: u16 = 3;
+    const NLM_F_REQUEST: u16 = 1;
+    const NLM_F_ACK: u16 = 4;
+    const STATUS_ENABLED: u32 = 1;
+    const STATUS_PID: u32 = 4;
+    /// Read-only multicast group (3.16 and later).
+    const NLGRP_READLOG: u32 = 1;
+
+    const OFF: u8 = 0;
+    const MULTICAST: u8 = 1;
+    const AUDITD_LOG: u8 = 2;
+    const DAEMON: u8 = 3;
+
+    static MODE: AtomicU8 = AtomicU8::new(OFF);
+    /// Bumped to stop the reader thread of a mode given up.
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    static RULES: Mutex<Vec<Rule>> = Mutex::new(Vec::new());
+    static ENABLED_BY_US: AtomicBool = AtomicBool::new(false);
+    /// Audit reports ids as the initial PID namespace sees them; they are
+    /// looked up in /proc only once the agent's own call came back under
+    /// its own id.
+    static TRUSTED: AtomicBool = AtomicBool::new(false);
+    static SELF_SEEN: Mutex<Option<u32>> = Mutex::new(None);
+    const MAX_EVENTS: usize = 4096;
+    static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+    /// Dropped events or kernel losses since the last pass asked.
+    static UNRELIABLE: AtomicBool = AtomicBool::new(false);
+    static LOST: AtomicU32 = AtomicU32::new(0);
+    static LAST_MAINTAIN: Mutex<Option<Instant>> = Mutex::new(None);
+    static CONNECTS: Mutex<Option<HashMap<u32, VecDeque<String>>>> = Mutex::new(None);
+    static SEQ: AtomicU32 = AtomicU32::new(1);
+
+    fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn errno() -> i32 {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    }
+
+    fn err_text(e: i32) -> String {
+        std::io::Error::from_raw_os_error(e).to_string()
+    }
+
+    fn self_exe() -> &'static str {
+        static EXE: OnceLock<String> = OnceLock::new();
+        EXE.get_or_init(|| {
+            std::fs::read_link("/proc/self/exe")
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+    }
+
+    // ------------------------------------------------------------ netlink
+
+    struct Sock(i32);
+
+    impl Drop for Sock {
+        fn drop(&mut self) {
+            // SAFETY: closing a descriptor this value owns.
+            unsafe { libc::close(self.0) };
+        }
+    }
+
+    fn open(groups: u32) -> Result<Sock, i32> {
+        // SAFETY: plain system calls; every pointer is to a live local of
+        // the size passed.
+        unsafe {
+            let mut fd = libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                NETLINK_AUDIT,
+            );
+            if fd < 0 && errno() == libc::EINVAL {
+                // Kernels before 2.6.27 know no SOCK_CLOEXEC.
+                fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, NETLINK_AUDIT);
+                if fd >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+            if fd < 0 {
+                return Err(errno());
+            }
+            let s = Sock(fd);
+            let mut addr: libc::sockaddr_nl = std::mem::zeroed();
+            addr.nl_family = libc::AF_NETLINK as u16;
+            addr.nl_groups = groups;
+            if libc::bind(
+                fd,
+                &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            ) != 0
+            {
+                return Err(errno());
+            }
+            Ok(s)
+        }
+    }
+
+    fn set_timeout(s: &Sock, d: Duration) {
+        // SAFETY: a zeroed timeval is valid; then setting an option from a
+        // live local of the size passed.
+        unsafe {
+            let mut tv: libc::timeval = std::mem::zeroed();
+            tv.tv_sec = d.as_secs() as _;
+            tv.tv_usec = d.subsec_micros() as _;
+            libc::setsockopt(
+                s.0,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &tv as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+    }
+
+    fn send(s: &Sock, typ: u16, payload: &[u8]) -> Result<u32, i32> {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let msg = nlmsg(typ, NLM_F_REQUEST | NLM_F_ACK, seq, payload);
+        // SAFETY: sending a buffer of the given length to the kernel.
+        unsafe {
+            let mut dst: libc::sockaddr_nl = std::mem::zeroed();
+            dst.nl_family = libc::AF_NETLINK as u16;
+            if libc::sendto(
+                s.0,
+                msg.as_ptr() as *const libc::c_void,
+                msg.len(),
+                0,
+                &dst as *const libc::sockaddr_nl as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            ) < 0
+            {
+                return Err(errno());
+            }
+        }
+        Ok(seq)
+    }
+
+    /// One datagram: (type, payload). The kernel sends one message per
+    /// datagram, and its audit records have long carried a length that
+    /// leaves out the header, so the datagram's own length is used.
+    fn recv(s: &Sock, buf: &mut [u8]) -> Result<Option<(u16, usize)>, i32> {
+        // SAFETY: reading into a buffer of the given length.
+        let n = unsafe { libc::recv(s.0, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+        if n < 0 {
+            let e = errno();
+            return match e {
+                libc::EAGAIN | libc::EINTR => Ok(None),
+                _ => Err(e),
+            };
+        }
+        let n = n as usize;
+        if n < 16 {
+            return Ok(None);
+        }
+        Ok(Some((u16::from_ne_bytes([buf[4], buf[5]]), n)))
+    }
+
+    /// Send a request and collect its replies: until the acknowledgement
+    /// for most, until NLMSG_DONE for a rule listing, until the status for
+    /// AUDIT_GET (newer kernels answer from a thread, after the ack).
+    fn transact(s: &Sock, typ: u16, payload: &[u8]) -> Result<Vec<Vec<u8>>, i32> {
+        set_timeout(s, Duration::from_millis(1000));
+        let seq = send(s, typ, payload)?;
+        let mut buf = vec![0u8; 16 + 9000];
+        let mut out = Vec::new();
+        let mut acked = false;
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(2) {
+            let Some((rt, n)) = recv(s, &mut buf)? else {
+                continue;
+            };
+            let rseq = u32::from_ne_bytes([buf[8], buf[9], buf[10], buf[11]]);
+            let body = &buf[16..n];
+            match rt {
+                NLMSG_ERROR => {
+                    if rseq != seq || body.len() < 4 {
+                        continue;
+                    }
+                    let e = i32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
+                    if e != 0 {
+                        return Err(-e);
+                    }
+                    acked = true;
+                }
+                NLMSG_DONE => return Ok(out),
+                x if x == typ => out.push(body.to_vec()),
+                _ => continue,
+            }
+            let done = match typ {
+                AUDIT_GET => acked && !out.is_empty(),
+                AUDIT_LIST_RULES => false,
+                _ => acked,
+            };
+            if done {
+                return Ok(out);
+            }
+        }
+        if acked && typ != AUDIT_GET {
+            return Ok(out);
+        }
+        Err(libc::ETIMEDOUT)
+    }
+
+    fn control(typ: u16, payload: &[u8]) -> Result<Vec<Vec<u8>>, i32> {
+        let s = open(0)?;
+        transact(&s, typ, payload)
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Status {
+        pub enabled: u32,
+        pub pid: u32,
+        pub lost: u32,
+        pub backlog: u32,
+    }
+
+    fn get_status() -> Result<Status, i32> {
+        let r = control(AUDIT_GET, &[])?;
+        let b = r.first().ok_or(libc::EPROTO)?;
+        let u = |i: usize| -> u32 {
+            b.get(i * 4..i * 4 + 4)
+                .map(|s| u32::from_ne_bytes([s[0], s[1], s[2], s[3]]))
+                .unwrap_or(0)
+        };
+        Ok(Status {
+            enabled: u(1),
+            pid: u(3),
+            lost: u(6),
+            backlog: u(7),
+        })
+    }
+
+    /// `struct audit_status` with only `mask` and the masked fields set:
+    /// the 32 bytes every kernel since 2.6.x accepts.
+    fn status_payload(mask: u32, enabled: u32, pid: u32) -> Vec<u8> {
+        let mut v = Vec::with_capacity(32);
+        for x in [mask, enabled, 0, pid, 0, 0, 0, 0] {
+            v.extend(x.to_ne_bytes());
+        }
+        v
+    }
+
+    fn set_enabled(on: bool) -> Result<(), i32> {
+        control(AUDIT_SET, &status_payload(STATUS_ENABLED, on as u32, 0)).map(|_| ())
+    }
+
+    fn add_rule(r: &Rule) -> Result<(), i32> {
+        match control(AUDIT_ADD_RULE, &encode_rule(r)) {
+            Ok(_) => Ok(()),
+            Err(libc::EEXIST) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The agent's rules as the kernel lists them.
+    fn list_ours() -> Result<Vec<Vec<u8>>, i32> {
+        Ok(control(AUDIT_LIST_RULES, &[])?
+            .into_iter()
+            .filter(|d| rule_key(d).as_deref() == Some(KEY))
+            .collect())
+    }
+
+    fn delete_ours() {
+        if let Ok(rules) = list_ours() {
+            for r in rules {
+                let _ = control(AUDIT_DEL_RULE, &r);
+            }
+        }
+    }
+
+    fn machine() -> String {
+        // SAFETY: uname fills a zeroed struct of its own type.
+        unsafe {
+            let mut u: libc::utsname = std::mem::zeroed();
+            if libc::uname(&mut u) != 0 {
+                return String::new();
+            }
+            std::ffi::CStr::from_ptr(u.machine.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    fn comm_of(pid: u32) -> Option<String> {
+        crate::util::read_lossy(format!("/proc/{}/comm", pid)).map(|s| s.trim().to_string())
+    }
+
+    fn auditd_running(pid: u32) -> bool {
+        if comm_of(pid).as_deref() == Some("auditd") {
+            return true;
+        }
+        // Its id may be another namespace's: look for it by name.
+        std::fs::read_dir("/proc")
+            .map(|rd| {
+                rd.flatten().any(|e| {
+                    e.file_name()
+                        .to_str()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .and_then(comm_of)
+                        .as_deref()
+                        == Some("auditd")
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    fn auditd_log_path() -> PathBuf {
+        let conf = crate::util::read_lossy("/etc/audit/auditd.conf").unwrap_or_default();
+        for l in conf.lines() {
+            if let Some((k, v)) = l.split_once('=') {
+                if k.trim() == "log_file" && !v.trim().is_empty() {
+                    return PathBuf::from(v.trim());
+                }
+            }
+        }
+        PathBuf::from("/var/log/audit/audit.log")
+    }
+
+    // ------------------------------------------------------------ records
+
+    /// Turns records into events: from the netlink socket or auditd's log.
+    struct Feed {
+        gen: u64,
+        asm: Assembler,
+        pairer: Pairer,
+        /// Serials of the agent's own events, whose other records count.
+        wanted: VecDeque<u64>,
+        users: HashMap<u32, String>,
+        users_at: Instant,
+        /// As the audit daemon: pass everyone else's records on to syslog.
+        forward: Option<Forward>,
+        me: u32,
+    }
+
+    impl Feed {
+        fn new(gen: u64, forward: bool) -> Feed {
+            Feed {
+                gen,
+                asm: Assembler::default(),
+                pairer: Pairer::default(),
+                wanted: VecDeque::new(),
+                users: crate::detect::accounts::uid_names(),
+                users_at: Instant::now(),
+                forward: forward.then(Forward::new),
+                me: std::process::id(),
+            }
+        }
+
+        fn live(&self) -> bool {
+            GENERATION.load(Ordering::SeqCst) == self.gen
+        }
+
+        /// One record's text, of a known type.
+        fn record(&mut self, typ: u16, text: &str, now: Instant) {
+            let Some((serial, _)) = header(text) else {
+                return;
+            };
+            let keep = if typ == T_SYSCALL {
+                // Cheap test first: auditd hosts can log thousands a second.
+                let ours = text.contains("key=\"tripvex\"") || text.contains("74726970766578");
+                if ours {
+                    if self.wanted.len() >= 64 {
+                        self.wanted.pop_front();
+                    }
+                    self.wanted.push_back(serial);
+                }
+                ours
+            } else {
+                self.wanted.contains(&serial)
+            };
+            if !keep {
+                if let Some(f) = self.forward.as_mut().filter(|_| typ != T_EOE) {
+                    f.send(typ, text);
+                }
+                return;
+            }
+            if let Some(r) = parse_body(typ, text) {
+                for g in self.asm.push(r, now) {
+                    self.event(&g, now);
+                }
+            }
+        }
+
+        fn flush(&mut self, now: Instant) {
+            for g in self.asm.flush(now, Duration::from_millis(50)) {
+                self.event(&g, now);
+            }
+        }
+
+        fn proc_info(
+            &self,
+            pid: u32,
+            ppid: u32,
+            uid: Option<u32>,
+            comm: &str,
+            exe: &str,
+        ) -> ProcInfo {
+            let mut p = ProcInfo {
+                pid,
+                ppid,
+                name: comm.to_string(),
+                exe: exe.to_string(),
+                user: uid
+                    .and_then(|u| self.users.get(&u).cloned())
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
+            if TRUSTED.load(Ordering::Relaxed) {
+                if let Some(now) = procs::read_proc(pid, &self.users) {
+                    if exe.is_empty() || now.exe == exe || now.exe.starts_with(exe) {
+                        return now;
+                    }
+                    // The pid was reused, or the program changed since.
+                    p.start = now.start;
+                }
+            }
+            p
+        }
+
+        fn known(&self, pid: u32, comm: Option<String>) -> ProcInfo {
+            if TRUSTED.load(Ordering::Relaxed) {
+                if let Some(p) = procs::read_proc(pid, &self.users) {
+                    return p;
+                }
+            }
+            ProcInfo {
+                pid,
+                name: comm.unwrap_or_default(),
+                ..Default::default()
+            }
+        }
+
+        fn event(&mut self, group: &[Record], now: Instant) {
+            if let Some(i) = group
+                .first()
+                .and_then(|r| self.wanted.iter().position(|s| *s == r.serial))
+            {
+                self.wanted.remove(i);
+            }
+            let Some((who, call)) = interpret(group) else {
+                return;
+            };
+            if who.exe == self_exe() || (TRUSTED.load(Ordering::Relaxed) && who.pid == self.me) {
+                if matches!(call, Call::Bind { .. }) {
+                    *lock(&SELF_SEEN) = Some(who.pid);
+                }
+                return;
+            }
+            if self.users_at.elapsed() > Duration::from_secs(60) {
+                self.users = crate::detect::accounts::uid_names();
+                self.users_at = Instant::now();
+            }
+            let kind = match call {
+                Call::Bind { fd, addr, port } => {
+                    self.pairer.bind(who.pid, fd, addr, port, now);
+                    return;
+                }
+                Call::Listen { fd } => match self.pairer.listen(who.pid, fd) {
+                    Some((addr, port)) => Kind::Listen { addr, port },
+                    None => return,
+                },
+                Call::Connect { addr, port } => {
+                    record_connect(who.pid, &addr, port);
+                    return;
+                }
+                Call::ModuleLoad { fd, name } => {
+                    let file = fd
+                        .filter(|_| TRUSTED.load(Ordering::Relaxed))
+                        .and_then(|fd| {
+                            std::fs::read_link(format!("/proc/{}/fd/{}", who.pid, fd)).ok()
+                        })
+                        .map(|p| p.to_string_lossy().into_owned());
+                    Kind::ModuleLoad { name, file }
+                }
+                Call::ModuleUnload { name } => Kind::ModuleUnload { name },
+                Call::Ptrace {
+                    request,
+                    target,
+                    target_comm,
+                } => Kind::Ptrace {
+                    op: if request == PTRACE_SEIZE {
+                        "seize"
+                    } else {
+                        "attach"
+                    },
+                    write: false,
+                    target: self.known(target, target_comm),
+                },
+                Call::VmAccess {
+                    write,
+                    target,
+                    target_comm,
+                } => Kind::Ptrace {
+                    op: if write {
+                        "process_vm_writev"
+                    } else {
+                        "process_vm_readv"
+                    },
+                    write,
+                    target: self.known(target, target_comm),
+                },
+            };
+            let parent = (who.ppid > 1 && TRUSTED.load(Ordering::Relaxed))
+                .then(|| procs::read_proc(who.ppid, &self.users))
+                .flatten();
+            push(Event {
+                kind,
+                proc: self.proc_info(who.pid, who.ppid, Some(who.uid), &who.comm, &who.exe),
+                parent,
+                auid: who.auid,
+            });
+        }
+    }
+
+    fn push(e: Event) {
+        let mut q = lock(&EVENTS);
+        if q.len() >= MAX_EVENTS {
+            q.pop_front();
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            UNRELIABLE.store(true, Ordering::Relaxed);
+        }
+        q.push_back(e);
+        drop(q);
+        crate::detect::kevents::wake();
+    }
+
+    fn record_connect(pid: u32, addr: &str, port: u16) {
+        // Port 0: a UDP socket connected only to pick a source address
+        // (glibc does this to sort the addresses of a name).
+        if is_loopback(addr) || port == 0 {
+            return;
+        }
+        let mut g = lock(&CONNECTS);
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() >= 1024 && !m.contains_key(&pid) {
+            m.clear();
+        }
+        let v = m.entry(pid).or_default();
+        let a = if addr.contains(':') {
+            format!("[{}]:{}", addr, port)
+        } else {
+            format!("{}:{}", addr, port)
+        };
+        if !v.contains(&a) {
+            if v.len() >= 16 {
+                v.pop_front();
+            }
+            v.push_back(a);
+        }
+    }
+
+    /// The outside addresses a process connected to (with `audit_connect`).
+    pub fn connections_of(pid: u32) -> Vec<String> {
+        lock(&CONNECTS)
+            .as_ref()
+            .and_then(|m| m.get(&pid))
+            .map(|v| v.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Records that are not the agent's, while it is the audit daemon:
+    /// they go to syslog as the kernel would have printed them, at most 50
+    /// a second.
+    struct Forward {
+        window: Instant,
+        sent: u32,
+        dropped: u64,
+    }
+
+    impl Forward {
+        fn new() -> Forward {
+            static OPEN: OnceLock<()> = OnceLock::new();
+            OPEN.get_or_init(|| {
+                // SAFETY: openlog keeps the identity pointer: it is static.
+                unsafe {
+                    libc::openlog(c"tripvex-agent".as_ptr(), libc::LOG_PID, libc::LOG_AUTHPRIV)
+                };
+            });
+            Forward {
+                window: Instant::now(),
+                sent: 0,
+                dropped: 0,
+            }
+        }
+
+        fn send(&mut self, typ: u16, text: &str) {
+            if self.window.elapsed() >= Duration::from_secs(1) {
+                if self.dropped > 0 {
+                    self.line(&format!(
+                        "audit: {} records not logged (rate limit)",
+                        self.dropped
+                    ));
+                    self.dropped = 0;
+                }
+                self.window = Instant::now();
+                self.sent = 0;
+            }
+            if self.sent >= 50 {
+                self.dropped += 1;
+                return;
+            }
+            self.sent += 1;
+            self.line(&format!(
+                "audit: type={} {}",
+                typ,
+                text.trim_end_matches('\0')
+            ));
+        }
+
+        fn line(&self, s: &str) {
+            let Ok(c) = std::ffi::CString::new(s.replace('\0', " ")) else {
+                return;
+            };
+            // SAFETY: a constant format string and one NUL-terminated
+            // argument.
+            unsafe { libc::syslog(libc::LOG_NOTICE, c"%s".as_ptr(), c.as_ptr()) };
+        }
+    }
+
+    // ------------------------------------------------------------ readers
+
+    fn netlink_reader(s: Sock, mut feed: Feed) {
+        set_timeout(&s, Duration::from_millis(50));
+        let rcvbuf: libc::c_int = 4 << 20;
+        // SAFETY: setting an option from a live local of the size passed.
+        unsafe {
+            libc::setsockopt(
+                s.0,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &rcvbuf as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let mut buf = vec![0u8; 16 + 9000];
+        while feed.live() {
+            match recv(&s, &mut buf) {
+                Ok(Some((typ, n))) if (1100..3000).contains(&typ) => {
+                    let body = &buf[16..n];
+                    let end = body.iter().position(|b| *b == 0).unwrap_or(body.len());
+                    let text = String::from_utf8_lossy(&body[..end]);
+                    feed.record(typ, &text, Instant::now());
+                }
+                Ok(_) => {}
+                Err(libc::ENOBUFS) => {
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
+                    UNRELIABLE.store(true, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    crate::warn!("kernel audit events stopped: {}", err_text(e));
+                    if feed.live() {
+                        MODE.store(OFF, Ordering::SeqCst);
+                    }
+                    return;
+                }
+            }
+            feed.flush(Instant::now());
+        }
+    }
+
+    fn open_log(path: &std::path::Path, at_end: bool) -> Option<(std::fs::File, u64)> {
+        let mut f = std::fs::File::open(path).ok()?;
+        let ino = f.metadata().ok()?.ino();
+        if at_end {
+            f.seek(SeekFrom::End(0)).ok()?;
+        }
+        Some((f, ino))
+    }
+
+    /// `cur` is opened before the thread starts, so that nothing written
+    /// after the start (the self-test) is skipped.
+    fn log_reader(path: PathBuf, mut cur: Option<(std::fs::File, u64)>, mut feed: Feed) {
+        let open = |at_end: bool| open_log(&path, at_end);
+        let mut partial = String::new();
+        let mut chunk = Vec::new();
+        while feed.live() {
+            let mut read_any = false;
+            if let Some((f, _)) = &mut cur {
+                chunk.clear();
+                if f.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
+                    read_any = true;
+                    partial.push_str(&String::from_utf8_lossy(&chunk));
+                    let now = Instant::now();
+                    while let Some(nl) = partial.find('\n') {
+                        let line: String = partial.drain(..=nl).collect();
+                        if let Some(t) = log_type(&line) {
+                            let msg = line.find("msg=").map_or(line.as_str(), |i| &line[i..]);
+                            feed.record(t, msg, now);
+                        }
+                    }
+                }
+            }
+            if !read_any {
+                // Rotated or replaced: what the old file held was read.
+                // Or truncated in place (copytruncate): shorter than read.
+                let moved = match (&mut cur, std::fs::metadata(&path)) {
+                    (Some((f, ino)), Ok(m)) => {
+                        m.ino() != *ino || f.stream_position().map(|p| m.len() < p).unwrap_or(true)
+                    }
+                    (None, Ok(_)) => true,
+                    _ => false,
+                };
+                if moved {
+                    cur = open(false);
+                    partial.clear();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            feed.flush(Instant::now());
+        }
+    }
+
+    /// Wait for a bind made by a newly started copy of the agent to come
+    /// back through the mode just started: proof that rules and delivery
+    /// work, and of whose pids they are. Not the agent's own call: a
+    /// process started while audit was off is never audited.
+    fn self_test() -> Option<(u32, u32)> {
+        *lock(&SELF_SEEN) = None;
+        let mut child = std::process::Command::new(self_exe())
+            .arg("audit-selftest")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let pid = child.id();
+        let _ = child.wait();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(2500) {
+            if let Some(p) = *lock(&SELF_SEEN) {
+                return Some((p, pid));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    fn begin(mode: u8, forward: bool) -> Feed {
+        let gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        MODE.store(mode, Ordering::SeqCst);
+        Feed::new(gen, forward)
+    }
+
+    fn give_up() {
+        GENERATION.fetch_add(1, Ordering::SeqCst);
+        MODE.store(OFF, Ordering::SeqCst);
+    }
+
+    fn verified(how: &str) -> Result<String, String> {
+        match self_test() {
+            Some((seen, spawned)) => {
+                let ours = seen == spawned;
+                TRUSTED.store(ours, Ordering::SeqCst);
+                Ok(if ours {
+                    how.to_string()
+                } else {
+                    format!(
+                        "{}; processes named from the record only: audit reports another PID namespace's ids",
+                        how
+                    )
+                })
+            }
+            None => {
+                give_up();
+                Err(format!("{}: the agent's own test call never arrived", how))
+            }
+        }
+    }
+
+    fn start_multicast() -> Result<String, String> {
+        let s = open(NLGRP_READLOG).map_err(|e| format!("multicast: {}", err_text(e)))?;
+        let feed = begin(MULTICAST, false);
+        std::thread::spawn(move || netlink_reader(s, feed));
+        verified("multicast")
+    }
+
+    fn start_log() -> Result<String, String> {
+        let path = auditd_log_path();
+        if !path.exists() {
+            return Err(format!("auditd runs but {} does not exist", path.display()));
+        }
+        let cur = open_log(&path, true);
+        let feed = begin(AUDITD_LOG, false);
+        let p = path.clone();
+        std::thread::spawn(move || log_reader(p, cur, feed));
+        verified(&format!("auditd's log, {}", path.display()))
+    }
+
+    fn start_daemon() -> Result<String, String> {
+        let s = open(0).map_err(err_text)?;
+        transact(
+            &s,
+            AUDIT_SET,
+            &status_payload(STATUS_PID, 0, std::process::id()),
+        )
+        .map_err(|e| format!("registering as the audit daemon: {}", err_text(e)))?;
+        let feed = begin(DAEMON, true);
+        std::thread::spawn(move || netlink_reader(s, feed));
+        let r = verified("as the audit daemon; other audit records go to syslog");
+        if r.is_err() {
+            release_daemon();
+        }
+        r
+    }
+
+    fn release_daemon() {
+        let _ = control(AUDIT_SET, &status_payload(STATUS_PID, 0, 0));
+    }
+
+    pub fn start(cfg: &Config) -> Vec<String> {
+        const WHAT: &str = "listeners, module loads, ptrace";
+        if cfg.detect.kernel_audit == AuditMode::Off {
+            return vec![format!("{}: polling (detect.kernel_audit = \"off\")", WHAT)];
+        }
+        match try_start(cfg) {
+            Ok(how) => vec![format!("{}: kernel audit ({})", WHAT, how)],
+            Err(e) => {
+                cleanup();
+                vec![format!(
+                    "{}: listeners polled every {}s, modules every {}s ({})",
+                    WHAT, cfg.agent.interval_secs, cfg.detect.fim_interval_secs, e
+                )]
+            }
+        }
+    }
+
+    fn try_start(cfg: &Config) -> Result<String, String> {
+        let arches = arches_for(&machine());
+        if arches.is_empty() {
+            return Err(format!("no system call table for {}", machine()));
+        }
+        let st = get_status().map_err(|e| format!("kernel audit unavailable: {}", err_text(e)))?;
+        if st.enabled == 2 {
+            return Err("the audit configuration is locked until reboot (enabled = 2)".into());
+        }
+        // Left by a run that did not stop cleanly.
+        delete_ours();
+        if st.enabled == 0 {
+            let cmdline = crate::util::read_lossy("/proc/cmdline").unwrap_or_default();
+            if cmdline.split_whitespace().any(|w| w == "audit=0") {
+                return Err("audit is switched off at boot (audit=0)".into());
+            }
+            set_enabled(true).map_err(|e| format!("enabling audit: {}", err_text(e)))?;
+            ENABLED_BY_US.store(true, Ordering::SeqCst);
+        }
+        let rules = rules(&arches, cfg.detect.audit_connect);
+        let mut added = Vec::new();
+        let mut refused = None;
+        for r in rules {
+            match add_rule(&r) {
+                Ok(()) => added.push(r),
+                Err(e) => {
+                    refused.get_or_insert(e);
+                }
+            }
+        }
+        if added.is_empty() {
+            return Err(format!(
+                "audit rules refused: {}",
+                err_text(refused.unwrap_or(0))
+            ));
+        }
+        *lock(&RULES) = added;
+        LOST.store(st.lost, Ordering::SeqCst);
+
+        let r = receive();
+        if r.is_ok() {
+            // Losses while modes were tried are not losses of events.
+            if let Ok(st) = get_status() {
+                LOST.store(st.lost, Ordering::SeqCst);
+            }
+        }
+        r
+    }
+
+    /// Start receiving: multicast, else auditd's log, else as the daemon.
+    fn receive() -> Result<String, String> {
+        let mut why = Vec::new();
+        match start_multicast() {
+            Ok(how) => return Ok(how),
+            Err(e) => why.push(e),
+        }
+        let st = get_status().map_err(err_text)?;
+        if st.pid != 0 {
+            if auditd_running(st.pid) {
+                return start_log().map_err(|e| {
+                    why.push(e);
+                    why.join("; ")
+                });
+            }
+            why.push(format!(
+                "another audit daemon ({}, pid {}) receives the events",
+                comm_of(st.pid).unwrap_or_else(|| "unknown".into()),
+                st.pid
+            ));
+            return Err(why.join("; "));
+        }
+        start_daemon().map_err(|e| {
+            why.push(e);
+            why.join("; ")
+        })
+    }
+
+    fn cleanup() {
+        let mode = MODE.load(Ordering::SeqCst);
+        give_up();
+        delete_ours();
+        lock(&RULES).clear();
+        if mode == DAEMON {
+            release_daemon();
+        }
+        if ENABLED_BY_US.swap(false, Ordering::SeqCst) {
+            let _ = set_enabled(false);
+        }
+    }
+
+    /// On a clean stop: the agent's rules out, the daemon role and the
+    /// enabled flag back as they were.
+    pub fn stop() {
+        if MODE.load(Ordering::SeqCst) != OFF || !lock(&RULES).is_empty() {
+            cleanup();
+        }
+    }
+
+    pub fn active() -> bool {
+        MODE.load(Ordering::SeqCst) != OFF
+    }
+
+    /// On uninstall: rules an agent killed without a clean stop left.
+    pub fn remove_rules() {
+        delete_ours();
+    }
+
+    pub fn take_events() -> Vec<Event> {
+        lock(&EVENTS).drain(..).collect()
+    }
+
+    /// Were all events since the last call delivered?
+    pub fn events_reliable() -> bool {
+        !UNRELIABLE.swap(false, Ordering::SeqCst)
+    }
+
+    /// Every 30 seconds: put back rules someone removed (an auditd restart
+    /// deletes every rule), watch the kernel's lost counter, and follow
+    /// auditd taking over from the agent.
+    pub fn maintain() {
+        if !active() {
+            return;
+        }
+        {
+            let mut last = lock(&LAST_MAINTAIN);
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let want = lock(&RULES).clone();
+        if let Ok(have) = list_ours() {
+            if have.len() < want.len() {
+                let mut back = 0;
+                for r in &want {
+                    if add_rule(r).is_ok() {
+                        back += 1;
+                    }
+                }
+                crate::warn!(
+                    "kernel audit: {} of the agent's {} rules were gone (an auditd restart removes all rules); put back {}",
+                    want.len() - have.len(),
+                    want.len(),
+                    back
+                );
+                UNRELIABLE.store(true, Ordering::Relaxed);
+            }
+        }
+        let Ok(st) = get_status() else {
+            return;
+        };
+        let before = LOST.swap(st.lost, Ordering::SeqCst);
+        if st.lost > before {
+            UNRELIABLE.store(true, Ordering::Relaxed);
+            let lost = st.lost - before;
+            if lost > 100 && want.iter().any(|r| r.connect) {
+                for r in want.iter().filter(|r| r.connect) {
+                    let _ = control(AUDIT_DEL_RULE, &encode_rule(r));
+                }
+                lock(&RULES).retain(|r| !r.connect);
+                crate::warn!(
+                    "kernel audit lost {} records in 30s: stopped recording outbound connections (detect.audit_connect)",
+                    lost
+                );
+            } else {
+                crate::warn!(
+                    "kernel audit lost {} records (backlog {})",
+                    lost,
+                    st.backlog
+                );
+            }
+        }
+        if MODE.load(Ordering::SeqCst) == DAEMON && st.pid != std::process::id() {
+            if st.pid != 0 && auditd_running(st.pid) {
+                match start_log() {
+                    Ok(how) => crate::info!("kernel audit: auditd took over; now reading {}", how),
+                    Err(e) => crate::warn!(
+                        "kernel audit: auditd took over and its log cannot be read: {}",
+                        e
+                    ),
+                }
+            } else {
+                give_up();
+                crate::warn!(
+                    "kernel audit: no longer the audit daemon (pid {} is); polling",
+                    st.pid
+                );
+            }
+        }
+    }
+
+    /// For `check`: what the kernel offers, changing nothing.
+    pub fn probe() -> Vec<String> {
+        let arches = arches_for(&machine());
+        let line = match get_status() {
+            Err(e) => format!("kernel audit: unavailable ({})", err_text(e)),
+            Ok(_) if arches.is_empty() => {
+                format!("kernel audit: no system call table for {}", machine())
+            }
+            Ok(st) => {
+                let daemon = match st.pid {
+                    0 => "no audit daemon".to_string(),
+                    p => format!(
+                        "audit daemon {} (pid {})",
+                        comm_of(p).unwrap_or_else(|| "?".into()),
+                        p
+                    ),
+                };
+                let state = match st.enabled {
+                    0 => "disabled (the agent enables it)",
+                    2 => "locked until reboot",
+                    _ => "enabled",
+                };
+                format!(
+                    "kernel audit: available, {}, {}, {} records lost so far",
+                    state, daemon, st.lost
+                )
+            }
+        };
+        vec![line]
+    }
+
+    fn nlmsg(typ: u16, flags: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
+        let len = 16 + payload.len();
+        let mut m = Vec::with_capacity((len + 3) & !3);
+        m.extend((len as u32).to_ne_bytes());
+        m.extend(typ.to_ne_bytes());
+        m.extend(flags.to_ne_bytes());
+        m.extend(seq.to_ne_bytes());
+        m.extend(0u32.to_ne_bytes());
+        m.extend(payload);
+        while m.len() % 4 != 0 {
+            m.push(0);
+        }
+        m
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn request_layout() {
+            let m = nlmsg(AUDIT_GET, NLM_F_REQUEST | NLM_F_ACK, 7, &[1, 2, 3]);
+            assert_eq!(m.len(), 20);
+            assert_eq!(u32::from_ne_bytes(m[0..4].try_into().unwrap()), 19);
+            assert_eq!(u16::from_ne_bytes([m[4], m[5]]), 1000);
+            assert_eq!(u16::from_ne_bytes([m[6], m[7]]), 5);
+            assert_eq!(u32::from_ne_bytes(m[8..12].try_into().unwrap()), 7);
+            assert_eq!(&m[16..19], &[1, 2, 3]);
+            let s = status_payload(STATUS_PID, 0, 4242);
+            assert_eq!(s.len(), 32);
+            assert_eq!(u32::from_ne_bytes(s[0..4].try_into().unwrap()), 4);
+            assert_eq!(u32::from_ne_bytes(s[12..16].try_into().unwrap()), 4242);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(rtype: u16, text: &str) -> Record {
+        parse_body(rtype, text).expect(text)
+    }
+
+    #[test]
+    fn records_and_values() {
+        let r = rec(
+            T_SYSCALL,
+            r#"audit(1732800000.123:4567): arch=c000003e syscall=49 success=yes exit=0 a0=3 a1=7ffd a2=10 a3=0 items=0 ppid=1 pid=812 auid=4294967295 uid=0 comm="nc" exe="/usr/bin/nc.openbsd" key="tripvex""#,
+        );
+        assert_eq!(r.serial, 4567);
+        assert_eq!(r.num("pid"), Some(812));
+        assert_eq!(r.hex("arch"), Some(0xc000003e));
+        assert_eq!(r.text("comm").as_deref(), Some("nc"));
+        assert_eq!(r.text("key").as_deref(), Some(KEY));
+        // Hex-encoded: a name with a space in it.
+        let r = rec(T_SYSCALL, "audit(1.2:3): comm=6D7920746F6F6C exe=(null)");
+        assert_eq!(r.text("comm").as_deref(), Some("my tool"));
+        assert_eq!(r.text("exe"), None);
+    }
+
+    #[test]
+    fn log_lines_plain_and_enriched() {
+        let l = "type=SYSCALL msg=audit(1732800000.123:99): arch=c000003e syscall=50 success=yes exit=0 a0=3 a1=5 pid=9 ppid=1 uid=0 comm=\"python3\" exe=\"/usr/bin/python3.12\" key=\"tripvex\"\u{1d}ARCH=x86_64 SYSCALL=listen AUID=\"unset\" UID=\"root\"";
+        let r = parse_log_line(l).unwrap();
+        assert_eq!(r.rtype, T_SYSCALL);
+        assert_eq!(r.serial, 99);
+        assert_eq!(r.raw("UID"), None);
+        let r = parse_log_line("node=web1 type=UNKNOWN[1330] msg=audit(5.0:7): name=\"dummy\"")
+            .unwrap();
+        assert_eq!(r.rtype, T_KERN_MODULE);
+        assert_eq!(r.text("name").as_deref(), Some("dummy"));
+        assert!(parse_log_line("type=DAEMON_START msg=audit(1.0:1): op=start").is_none());
+    }
+
+    #[test]
+    fn addresses() {
+        // AF_INET 0.0.0.0:4444, little-endian family.
+        assert_eq!(
+            sockaddr("0200115C000000000000000000000000"),
+            Some(("0.0.0.0".into(), 4444))
+        );
+        // AF_INET6 [::]:31337
+        assert_eq!(
+            sockaddr("0A007A690000000000000000000000000000000000000000"),
+            Some(("::".into(), 31337))
+        );
+        // ::ffff:127.0.0.1:80
+        assert_eq!(
+            sockaddr("0A0000500000000000000000000000000000FFFF7F00000100000000"),
+            Some(("127.0.0.1".into(), 80))
+        );
+        // AF_UNIX
+        assert_eq!(sockaddr("01002F746D702F78"), None);
+    }
+
+    fn syscall(serial: u64, nr: u32, a0: &str, a1: &str, extra: &str) -> Record {
+        rec(
+            T_SYSCALL,
+            &format!(
+                "audit(1.0:{}): arch=c000003e syscall={} success=yes exit=0 a0={} a1={} a2=0 a3=0 items=0 ppid=100 pid=200 auid=1000 uid=0 comm=\"x\" exe=\"/tmp/x\" {}key=\"tripvex\"",
+                serial, nr, a0, a1, extra
+            ),
+        )
+    }
+
+    #[test]
+    fn calls() {
+        let bind = [
+            syscall(1, 49, "3", "0", ""),
+            rec(
+                T_SOCKADDR,
+                "audit(1.0:1): saddr=0200115C000000000000000000000000",
+            ),
+        ];
+        let (who, call) = interpret(&bind).unwrap();
+        assert_eq!(who.pid, 200);
+        assert_eq!(who.ppid, 100);
+        assert_eq!(who.auid, Some(1000));
+        assert_eq!(who.exe, "/tmp/x");
+        assert_eq!(
+            call,
+            Call::Bind {
+                fd: 3,
+                addr: "0.0.0.0".into(),
+                port: 4444
+            }
+        );
+        assert_eq!(
+            interpret(&[syscall(2, 50, "3", "5", "")]).unwrap().1,
+            Call::Listen { fd: 3 }
+        );
+        let load = [
+            syscall(3, 313, "4", "0", ""),
+            rec(T_KERN_MODULE, "audit(1.0:3): name=\"dummy\""),
+        ];
+        assert_eq!(
+            interpret(&load).unwrap().1,
+            Call::ModuleLoad {
+                fd: Some(4),
+                name: Some("dummy".into())
+            }
+        );
+        let attach = [
+            syscall(4, 101, "10", "3e8", ""),
+            rec(
+                T_OBJ_PID,
+                "audit(1.0:4): opid=1000 oauid=-1 ouid=0 oses=-1 ocomm=\"sshd\"",
+            ),
+        ];
+        assert_eq!(
+            interpret(&attach).unwrap().1,
+            Call::Ptrace {
+                request: 16,
+                target: 1000,
+                target_comm: Some("sshd".into())
+            }
+        );
+        // Someone else's rule, and a failed call.
+        let other = rec(
+            T_SYSCALL,
+            "audit(1.0:5): arch=c000003e syscall=49 success=yes a0=3 pid=1 key=\"mine\"",
+        );
+        assert!(interpret(&[other]).is_none());
+        let failed = rec(
+            T_SYSCALL,
+            "audit(1.0:6): arch=c000003e syscall=49 success=no exit=-98 a0=3 pid=1 key=\"tripvex\"",
+        );
+        assert!(interpret(&[failed]).is_none());
+        // Several keys: hex-encoded, separated by 0x01.
+        let keys = rec(
+            T_SYSCALL,
+            "audit(1.0:7): arch=c000003e syscall=50 success=yes a0=3 pid=1 key=6D696E650174726970766578",
+        );
+        assert!(interpret(&[keys]).is_some());
+    }
+
+    #[test]
+    fn socketcall_on_i386() {
+        let bind = [
+            rec(
+                T_SYSCALL,
+                "audit(1.0:1): arch=40000003 syscall=102 success=yes exit=0 a0=2 a1=bfd0 a2=0 a3=0 pid=5 ppid=1 uid=0 comm=\"nc\" exe=\"/bin/nc\" key=\"tripvex\"",
+            ),
+            rec(T_SOCKETCALL, "audit(1.0:1): nargs=3 a0=7 a1=bfe0 a2=10"),
+            rec(T_SOCKADDR, "audit(1.0:1): saddr=0200115C7F0000010000000000000000"),
+        ];
+        assert_eq!(
+            interpret(&bind).unwrap().1,
+            Call::Bind {
+                fd: 7,
+                addr: "127.0.0.1".into(),
+                port: 4444
+            }
+        );
+        let connect = rec(
+            T_SYSCALL,
+            "audit(1.0:2): arch=40000003 syscall=102 success=no exit=-115 a0=3 a1=bfd0 pid=5 key=\"tripvex\"",
+        );
+        let addr = rec(
+            T_SOCKADDR,
+            "audit(1.0:2): saddr=020001BBC63364050000000000000000",
+        );
+        let sc = rec(T_SOCKETCALL, "audit(1.0:2): nargs=3 a0=4 a1=bfe0 a2=10");
+        assert_eq!(
+            interpret(&[connect, sc, addr]).unwrap().1,
+            Call::Connect {
+                addr: "198.51.100.5".into(),
+                port: 443
+            }
+        );
+    }
+
+    #[test]
+    fn events_assemble() {
+        let t = Instant::now();
+        let mut a = Assembler::default();
+        assert!(a.push(syscall(1, 49, "3", "0", ""), t).is_empty());
+        assert!(a
+            .push(rec(T_SOCKADDR, "audit(1.0:1): saddr=00"), t)
+            .is_empty());
+        let done = a.push(rec(T_EOE, "audit(1.0:1): "), t);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].len(), 2);
+        // Without an end record: after a moment of quiet.
+        a.push(syscall(2, 50, "3", "0", ""), t);
+        assert!(a.flush(t, Duration::from_millis(50)).is_empty());
+        assert_eq!(
+            a.flush(t + Duration::from_millis(60), Duration::from_millis(50))
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn binds_become_listeners() {
+        let t = Instant::now();
+        let mut p = Pairer::default();
+        p.bind(10, 3, "0.0.0.0".into(), 4444, t);
+        assert_eq!(p.listen(10, 3), Some(("0.0.0.0".into(), 4444)));
+        assert_eq!(p.listen(10, 3), None);
+        // A descriptor bound to a port, then reused for a client socket.
+        p.bind(10, 4, "0.0.0.0".into(), 8080, t);
+        p.bind(10, 4, "0.0.0.0".into(), 0, t);
+        assert_eq!(p.listen(10, 4), None);
+        // Another process's descriptor 3.
+        p.bind(11, 3, "0.0.0.0".into(), 5555, t);
+        assert_eq!(p.listen(12, 3), None);
+    }
+
+    #[test]
+    fn rule_encoding() {
+        let rs = rules(&[X86_64, I386], false);
+        assert!(rs.iter().all(|r| !r.connect));
+        assert_eq!(rs.iter().filter(|r| r.arch == I386.id).count(), 7);
+        assert_eq!(rs.iter().filter(|r| r.arch == X86_64.id).count(), 5);
+        let r = &rs[0];
+        let d = encode_rule(r);
+        assert_eq!(d.len(), 1040 + KEY.len());
+        let u = |i: usize| u32::from_ne_bytes(d[i..i + 4].try_into().unwrap());
+        assert_eq!(u(0), FILTER_EXIT);
+        assert_eq!(u(4), ACTION_ALWAYS);
+        assert_eq!(u(8), 3); // arch, success, key
+                             // bind 49 and listen 50 in the first mask word... and the second.
+        assert_eq!(u(12 + 4), (1 << (49 - 32)) | (1 << (50 - 32)));
+        assert_eq!(u(268), F_ARCH);
+        assert_eq!(u(524), X86_64.id);
+        assert_eq!(u(780), OP_EQUAL);
+        assert_eq!(u(1036), KEY.len() as u32);
+        assert_eq!(&d[1040..], KEY.as_bytes());
+        assert_eq!(rule_key(&d).as_deref(), Some(KEY));
+        let with = rules(&[X86_64], true);
+        let pending = with
+            .iter()
+            .find(|r| r.fields.iter().any(|f| f.0 == F_EXIT))
+            .unwrap();
+        assert_eq!(pending.fields[0].1, (-115i32) as u32);
+    }
+
+    #[test]
+    fn keys_of_listed_rules() {
+        // A watch rule: the path comes before the key in the buffer.
+        let mut d = vec![0u8; 1040];
+        let put = |d: &mut Vec<u8>, i: usize, v: u32| d[i..i + 4].copy_from_slice(&v.to_ne_bytes());
+        put(&mut d, 8, 2);
+        put(&mut d, 268, 105);
+        put(&mut d, 272, F_FILTERKEY);
+        put(&mut d, 524, 11);
+        put(&mut d, 528, 5);
+        put(&mut d, 1036, 16);
+        d.extend(b"/etc/shadowmykey");
+        assert_eq!(rule_key(&d).as_deref(), Some("mykey"));
+        assert_eq!(rule_key(&d[..100]), None);
+    }
+
+    #[test]
+    fn module_names_from_files() {
+        assert_eq!(
+            module_name_of("/lib/modules/6.1/kernel/fs/udf/udf.ko.xz"),
+            "udf"
+        );
+        assert_eq!(
+            module_name_of("/tmp/nf-conntrack-ftp.ko"),
+            "nf_conntrack_ftp"
+        );
+        assert_eq!(module_name_of("x.ko.zst"), "x");
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn load(name: Option<&str>) -> Event {
+        Event {
+            kind: Kind::ModuleLoad {
+                name: name.map(|s| s.to_string()),
+                file: None,
+            },
+            proc: ProcInfo {
+                pid: 50,
+                name: "insmod".into(),
+                ..Default::default()
+            },
+            parent: None,
+            auid: None,
+        }
+    }
+
+    fn unload(name: Option<&str>) -> Event {
+        Event {
+            kind: Kind::ModuleUnload {
+                name: name.map(|s| s.to_string()),
+            },
+            ..load(None)
+        }
+    }
+
+    #[test]
+    fn ordinary_loads_and_unloads_are_quiet() {
+        let mut l = ModuleLedger::default();
+        let t = Instant::now();
+        let s = |x: u64| t + Duration::from_secs(x);
+        let base = set(&["ext4", "e1000"]);
+        let a = l.tick(s(0), &[], base.clone(), base.clone(), true);
+        assert!(a.hidden_loads.is_empty() && a.vanished.is_empty());
+        // Named load, module visible.
+        let two = set(&["ext4", "e1000", "udf"]);
+        l.tick(s(5), &[load(Some("udf"))], two.clone(), two.clone(), true);
+        // Unnamed (older kernel) load and unload in one pass.
+        let a = l.tick(
+            s(10),
+            &[load(None), unload(None)],
+            two.clone(),
+            two.clone(),
+            true,
+        );
+        assert!(a.hidden_loads.is_empty() && a.vanished.is_empty());
+        // The module appears a pass before its load is read.
+        let three = set(&["ext4", "e1000", "udf", "dummy"]);
+        l.tick(s(15), &[], three.clone(), three.clone(), true);
+        l.tick(s(20), &[load(None)], three.clone(), three.clone(), true);
+        // An unload read a pass after the module left.
+        l.tick(s(25), &[], two.clone(), two.clone(), true);
+        let a = l.tick(
+            s(30),
+            &[unload(Some("dummy"))],
+            two.clone(),
+            two.clone(),
+            true,
+        );
+        assert!(
+            a.hidden_loads.is_empty() && a.vanished.is_empty(),
+            "{:?}",
+            a
+        );
+        for x in 7..12 {
+            let a = l.tick(s(x * 5), &[], two.clone(), two.clone(), true);
+            assert!(
+                a.hidden_loads.is_empty() && a.vanished.is_empty(),
+                "{:?}",
+                a
+            );
+        }
+        // Many loads at once (boot, udev), in any order.
+        let many: Vec<&str> = vec!["ext4", "e1000", "udf", "a", "b", "c", "d"];
+        let evs = [load(None), load(Some("b")), load(None), load(None)];
+        let a = l.tick(s(70), &evs, set(&many), set(&many), true);
+        assert!(a.hidden_loads.is_empty());
+        let a = l.tick(s(75), &[], set(&many), set(&many), true);
+        assert!(
+            a.hidden_loads.is_empty() && a.vanished.is_empty(),
+            "{:?}",
+            a
+        );
+    }
+
+    #[test]
+    fn loaded_and_unloaded_within_a_pass_is_quiet() {
+        let mut l = ModuleLedger::default();
+        let t = Instant::now();
+        let s = |x: u64| t + Duration::from_secs(x);
+        let base = set(&["ext4"]);
+        l.tick(s(0), &[], base.clone(), base.clone(), true);
+        // Named (4.11 and later) and unnamed, in one pass.
+        let evs = [
+            load(Some("udf")),
+            unload(Some("udf")),
+            load(None),
+            unload(None),
+        ];
+        l.tick(s(5), &evs, base.clone(), base.clone(), true);
+        // The unload read a pass after the load (auditd's log is slower).
+        l.tick(
+            s(10),
+            &[load(Some("dummy"))],
+            base.clone(),
+            base.clone(),
+            true,
+        );
+        let a = l.tick(
+            s(15),
+            &[unload(Some("dummy"))],
+            base.clone(),
+            base.clone(),
+            true,
+        );
+        assert!(
+            a.hidden_loads.is_empty() && a.vanished.is_empty(),
+            "{:?}",
+            a
+        );
+        for x in 4..8 {
+            let a = l.tick(s(x * 5), &[], base.clone(), base.clone(), true);
+            assert!(
+                a.hidden_loads.is_empty() && a.vanished.is_empty(),
+                "{:?}",
+                a
+            );
+        }
+        // An old unload does not excuse a hidden load later.
+        l.tick(s(40), &[unload(None)], base.clone(), base.clone(), true);
+        l.tick(s(45), &[], base.clone(), base.clone(), true);
+        l.tick(s(50), &[], base.clone(), base.clone(), true);
+        l.tick(s(55), &[load(None)], base.clone(), base.clone(), true);
+        let a = l.tick(s(60), &[], base.clone(), base.clone(), true);
+        assert_eq!(a.hidden_loads.len(), 1);
+    }
+
+    #[test]
+    fn a_module_that_hides_itself_is_found() {
+        let mut l = ModuleLedger::default();
+        let t = Instant::now();
+        let s = |x: u64| t + Duration::from_secs(x);
+        let base = set(&["ext4"]);
+        l.tick(s(0), &[], base.clone(), base.clone(), true);
+        // Loaded, but in neither list.
+        let a = l.tick(s(5), &[load(None)], base.clone(), base.clone(), true);
+        assert!(a.hidden_loads.is_empty(), "judged a pass later");
+        let a = l.tick(s(10), &[], base.clone(), base.clone(), true);
+        assert_eq!(a.hidden_loads.len(), 1);
+        assert_eq!(
+            a.hidden_loads[0].missing_from,
+            vec!["/proc/modules", "/sys/module"]
+        );
+        assert_eq!(a.hidden_loads[0].loader.name, "insmod");
+        // Hidden from /proc/modules only.
+        let sys = set(&["ext4", "rk"]);
+        l.tick(s(15), &[load(Some("rk"))], base.clone(), sys.clone(), true);
+        let a = l.tick(s(20), &[], base.clone(), sys.clone(), true);
+        assert_eq!(a.hidden_loads.len(), 1);
+        assert_eq!(a.hidden_loads[0].name.as_deref(), Some("rk"));
+        assert_eq!(a.hidden_loads[0].missing_from, vec!["/proc/modules"]);
+        // Loaded long ago, hidden later: gone with no unload.
+        let a = l.tick(s(25), &[], set(&[]), sys.clone(), true);
+        assert!(a.vanished.is_empty(), "judged a pass later");
+        let a = l.tick(s(30), &[], set(&[]), sys.clone(), true);
+        assert_eq!(a.vanished, vec![("ext4".to_string(), "/proc/modules")]);
+    }
+
+    #[test]
+    fn lost_events_reset_the_books() {
+        let mut l = ModuleLedger::default();
+        let t = Instant::now();
+        let base = set(&["ext4"]);
+        l.tick(t, &[], base.clone(), base.clone(), true);
+        l.tick(
+            t + Duration::from_secs(5),
+            &[load(None)],
+            base.clone(),
+            base.clone(),
+            true,
+        );
+        let a = l.tick(t + Duration::from_secs(10), &[], set(&[]), set(&[]), false);
+        assert!(a.hidden_loads.is_empty() && a.vanished.is_empty());
+        let a = l.tick(t + Duration::from_secs(15), &[], set(&[]), set(&[]), true);
+        assert!(a.hidden_loads.is_empty() && a.vanished.is_empty());
+    }
+}

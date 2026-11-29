@@ -118,6 +118,12 @@ fn main() -> ExitCode {
             args.token.as_deref(),
         ),
         "uninstall" => install::uninstall(),
+        // Not for people: the call the agent makes at start, from a newly
+        // started process, to see its audit rules work (see detect/audit.rs).
+        "audit-selftest" => {
+            let _ = std::net::UdpSocket::bind("127.0.0.1:0");
+            Ok(())
+        }
         "default-config" => {
             print!("{}", config::EXAMPLE);
             Ok(())
@@ -697,6 +703,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     }
     let _ = disp.heartbeat(&heartbeat(true, &disp, &findings_total, &cfg));
     engine.state.save();
+    detect::audit::stop();
     drop(lock);
     Ok(())
 }

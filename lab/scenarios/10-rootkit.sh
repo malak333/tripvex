@@ -2,6 +2,7 @@
 # Scenario 10 — rootkit-style tampering on web1.
 #   - /etc/ld.so.preload hook   -> fim.ld_preload (critical)
 #   - load a kernel module       -> kernel.module_loaded
+#   - load and unload one at once -> kernel.module_loaded (kernel audit)
 #   - modify a watched system binary -> fim.system_binary
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/../lib.sh"
@@ -24,6 +25,12 @@ R=0
 assert_fired "rootkit/ld_preload"    fim.ld_preload       "$EX" || R=1
 assert_fired "rootkit/kmod"          kernel.module_loaded "$EX" || R=1
 assert_fired "rootkit/system_binary" fim.system_binary    "$EX" || R=1
+
+# A module loaded and unloaded at once, gone before the list is read: only
+# kernel audit (Linux) sees it.
+EX="$(snapshot_incidents)"
+op_sudo "$TGT" "for m in $MODS; do lsmod | grep -q \"^\$m \" || { modprobe \$m 2>/dev/null && modprobe -r \$m && { echo \"blinked \$m\"; break; }; }; done" 2>/dev/null || true
+assert_fired "rootkit/kmod_blink"    kernel.module_loaded "$EX" || R=1
 lab_release "$TGT"
 # restore ls and unload the candidate modules so the pool resets for next run
 op_sudo "$TGT" "rm -f /etc/ld.so.preload; [ -f /usr/bin/ls.bak ] && mv -f /usr/bin/ls.bak /usr/bin/ls; for m in $MODS; do modprobe -r \$m 2>/dev/null; done" 2>/dev/null || true

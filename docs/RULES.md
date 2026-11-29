@@ -47,6 +47,7 @@ enabled = true   # add one extended rule to the high-certainty profile
 | `proc.fileless` | high | A process runs from an anonymous in-memory file (`memfd`) | Linux |
 | `proc.deleted_exe` | high | A process runs from a binary that was deleted, outside system directories | Linux |
 | `proc.suspicious_path` | high (medium for per-user temp on Windows) | A program runs from `/tmp`, `/dev/shm`, `/var/tmp`, `C:\Users\Public`, `C:\Windows\Temp`, the recycle bin, ... | all |
+| `proc.ptrace_attach` | high (the target holds credentials or is pid 1: `sshd`, `sudo`, `su`, `login`, `ssh-agent`, `gpg-agent`, ...; the call writes the target's memory; or the tracer runs from a temp location, memory or a deleted file), medium otherwise | One process attaches to another with ptrace, or reads or writes its memory directly (`process_vm_readv` / `process_vm_writev`): how credentials are lifted from `sshd` or `sudo` and how code is injected. A debugger or profiler (`gdb`, `strace`, `perf`, `py-spy`, ...) on its own user's processes, and any process on its own child, are not reported. Needs kernel audit (see below) | Linux |
 
 `allow.process_names` and `allow.process_paths` exempt known-good software
 from every process rule.
@@ -57,6 +58,11 @@ from every process rule.
 |---|---|---|
 | `net.backdoor_port` | high | Something starts listening on a port popular with bind shells and bots (4444, 1337, 31337, 6667, ...) |
 | `net.new_listener` | medium | Any new non-loopback TCP listener appears after the baseline. Exempt ports with `allow.listen_ports` |
+
+On Linux with kernel audit (see below), a listener is reported as it opens,
+with the process that opened it, even if it closes again within a second.
+Without it, listeners are read every pass (5 seconds) and one that comes and
+goes in between is missed.
 
 ## Logins and accounts
 
@@ -104,7 +110,8 @@ from every process rule.
 |---|---|---|
 | `log.cleared` **HC** | critical | A Windows event log is cleared (events 1102 / 104, or `wevtutil cl`) |
 | `log.truncated` **HC** | high | The auth log shrinks without being rotated, or systemd journal files are deleted or emptied in a way journald itself never does: the file being written disappears, a recent archive is deleted while older ones are kept, or a file is truncated (Linux) |
-| `kernel.module_loaded` | low | A kernel module is loaded after the agent started (Linux) |
+| `kernel.module_hidden` | critical | Linux, with kernel audit: the kernel reported a module load, but `/proc/modules` or `/sys/module` never listed it, or a module left one of those lists without being unloaded. A module that takes itself off the list is how kernel rootkits hide (Diamorphine and its many copies). Loads followed by unloads, parallel loads and audit losses are accounted for: the books are reset, not judged, after any loss. Not in the high-certainty profile yet |
+| `kernel.module_loaded` | low | A kernel module is loaded after the agent started (Linux). With kernel audit it is reported as it happens, names the process that loaded it (and its parent and login uid), and is reported even if the module was unloaded again before the list was read |
 | `agent.stopped` **HC** | medium | The agent received a termination signal (sent by the agent on its way out) |
 | `agent.offline` | high | Raised by the **server** when an agent stops sending heartbeats without a clean stop or an announced containment |
 | `honeytoken.used_elsewhere` | critical | Raised by the **server** when a canary decoy planted on a host is used from anywhere (DNS lookup, HTTPS request, or a CloudTrail call with a decoy AWS key). See [HONEYTOKENS.md](HONEYTOKENS.md) |
@@ -169,6 +176,27 @@ current kernels and need no drivers, eBPF or kernel headers:
   counted N times, and failed `keyboard-interactive` logins count like
   failed passwords.
 
+- **Listeners, kernel module loads and unloads, and ptrace** (and, with
+  `detect.audit_connect = true`, outbound connections) come from the
+  kernel's audit subsystem, which reports single system calls from 2.6.18 to
+  current kernels without eBPF or kernel headers. The agent adds about a
+  dozen rules for rare calls (`bind`, `listen`, `init_module`,
+  `finit_module`, `delete_module`, `ptrace` attach and seize,
+  `process_vm_readv` / `process_vm_writev`), for 64-bit and, on x86, 32-bit
+  programs, all keyed `tripvex`. It never changes or removes anyone else's
+  rules, and removes its own when it stops. It reads the records:
+  - by **multicast** on 3.16 and later, read-only, beside auditd and journald;
+  - from **auditd's log** where auditd runs on an older kernel (CentOS 6 and
+    7 by default);
+  - as **the audit daemon** where nothing else is (CentOS 5, Ubuntu 14.04
+    without auditd). Records that are not the agent's (SELinux denials,
+    PAM's login records) then go to syslog, as the kernel would otherwise
+    have printed them.
+
+  An auditd restart removes every rule; the agent puts its own back within
+  30 seconds. Where audit is off and the kernel was not booted with
+  `audit=0`, the agent switches it on and back off when it stops.
+
 `tripvex-agent check` prints which of these the host allows; the agent logs
 it at start. Where one is refused (a container without `CAP_NET_ADMIN`, an
 old kernel without fanotify), the agent falls back to polling for it. What
@@ -182,6 +210,22 @@ remains true:
 - A reverse shell that never gives the shell the socket as its standard
   input or output (a loop reading from a separate descriptor, or a pty
   spawned by a script) is found only by its command line.
+- Kernel audit is refused outside the initial PID namespace (a WSL
+  distribution, most containers), where the configuration is locked
+  (`auditctl -e 2`), and on an old kernel (before 3.16) where an audit
+  daemon other than auditd holds the events. Listeners and modules are then
+  polled, and ptrace is not seen.
+- Where the agent had to switch audit on, programs that were already running
+  are not audited until they restart: the kernel decides at process start.
+  On such hosts (Ubuntu and Debian without auditd), boot with `audit=1`, or
+  install auditd, to cover them from the start.
+- From auditd's log, events arrive a fraction of a second later than by
+  multicast, so a finding raised at once may lack the connections
+  (`audit_connect`) its process made.
+- Outbound connections are off by default: on a busy server they load the
+  audit queue (2,000 connections took 0.37 s instead of 0.23 s in a test).
+  If the kernel starts losing records, the agent stops recording
+  connections and says so in its log.
 - On Windows, command lines are fetched only for the interpreters and system
   tools the rules care about.
 - An attacker who already has root/SYSTEM can stop or blind any host agent.

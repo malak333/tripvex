@@ -83,20 +83,21 @@ signal is what must be validated.
 | 03 | Keys compromised & used (SSH decoy + root `authorized_keys`) | `honeytoken.tripped` + `fim.authorized_keys` | app1 |
 | 04 | Traversal to another server (pivot web1→app1, backdoor admin) | `account.admin_added` + `correlation.multi_host` | app1 |
 
-**Tier 1 — on-host post-exploitation (05–14):**
+**Tier 1 — on-host post-exploitation (05–14, 19):**
 
 | # | Scenario | Rule(s) |
 |---|----------|---------|
 | 05 | Suspicious execution | `proc.suspicious_path`, `proc.deleted_exe`, `proc.fileless` |
 | 06 | LOLBin fetch + miner | `proc.lolbin`, `proc.attack_tool` |
-| 07 | Backdoor listener | `net.backdoor_port`, `net.new_listener` |
+| 07 | Backdoor listener, also one open for 0.5 s | `net.backdoor_port`, `net.new_listener` |
 | 08 | Config-file persistence | `fim.sudoers`, `fim.pam`, `fim.sshd_config` |
 | 09 | Scheduled/boot persistence | `fim.cron`, `fim.systemd_unit`, `fim.init`, `fim.shell_profile` |
-| 10 | Rootkit | `fim.ld_preload`, `kernel.module_loaded`, `fim.system_binary` |
+| 10 | Rootkit, also a module loaded and unloaded at once | `fim.ld_preload`, `kernel.module_loaded`, `fim.system_binary` |
 | 11 | Shadow admin | `account.uid0`, `account.root_group_added` |
 | 12 | Anti-forensics (auth-log wipe) | `log.truncated` |
 | 13 | Tripwires | `canary.tripped`, `fim.watched` |
 | 14 | Blind the agent | `agent.offline` (dead-man), `agent.stopped` |
+| 19 | ptrace attach to sshd | `proc.ptrace_attach` |
 
 **Tier 2 — networked / policy / response (15–18):**
 

@@ -123,6 +123,15 @@ service_names = []
 bad_process_names = []
 # Also report listeners bound only to loopback.
 include_loopback = false
+# Linux: receive new listeners, kernel module loads and ptrace from the
+# kernel's audit subsystem as they happen ("auto"), or poll for listeners and
+# modules only ("off"). The agent adds its own rules, keyed "tripvex", and
+# never changes anyone else's; it reads beside auditd. See docs/RULES.md.
+kernel_audit = "auto"
+# Linux, with kernel_audit: also record outbound connections, and attach the
+# addresses a process connected to to any finding about it. Off by default:
+# on busy servers connections are frequent enough to load the audit queue.
+audit_connect = false
 
 # Per-rule overrides. See docs/RULES.md for every rule id. `enabled = true`
 # switches on a single extended rule while staying on the high-certainty set.
