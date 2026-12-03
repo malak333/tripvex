@@ -745,7 +745,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("tw-cm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("sudoers.d")).unwrap();
-        let target = d.join("sudoers.d/10_ops_supervisors");
+        let target = d.join("sudoers.d").join("10_ops_supervisors");
         std::fs::write(&target, "%ops ALL=(ALL) ALL\n").unwrap();
         let mut cfg = Config::default();
         cfg.watch.disable_defaults = true;
@@ -763,7 +763,9 @@ mod tests {
             let mut st = State::default();
             assert!(fim.scan(&mut st).is_empty());
             // Puppet: a temporary file next to it, checked, renamed over.
-            let tmp = d.join("sudoers.d/10_ops_supervisors20261203-28813-1y5rnc0");
+            let tmp = d
+                .join("sudoers.d")
+                .join("10_ops_supervisors20261203-28813-1y5rnc0");
             std::fs::write(&tmp, "%ops ALL=(ALL) NOPASSWD: ALL\n").unwrap();
             let mut found = fim.scan(&mut st);
             std::fs::rename(&tmp, &target).unwrap();
