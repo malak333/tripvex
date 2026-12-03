@@ -348,6 +348,13 @@ for a in json.load(sys.stdin).get("agents", []):
         print(a.get("status")); break' "$1" 2>/dev/null
 }
 
+unseen_ports() { # <host> <port>...: those the agent has not learned as listeners
+  # (a learned port is not new, so listening on it again raises nothing)
+  local n="$1" seen p; shift
+  seen="$(op_sudo "$n" "grep -o '\"tcp:[0-9]*\"' /var/lib/tripvex/state.json" 2>/dev/null | tr -dc '0-9\n')"
+  for p in "$@"; do grep -qx "$p" <<<"$seen" || echo "$p"; done
+}
+
 wait_agent_offline() { # <agent_id>: wait for the server's dead-man switch
   # (its offline_after_secs: 30 on the lab monitor, 180 by default) plus a minute.
   local after i
