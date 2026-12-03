@@ -104,6 +104,74 @@ goes in between is missed.
 | `fim.scheduled_task` | medium | `System32\Tasks` (Windows) |
 | `fim.hosts` | low | hosts file |
 
+### Configuration management
+
+Puppet, Chef, Salt and Ansible change the same files an intruder would. On a
+managed host, a run that rewrites a sudoers drop-in looks the same, to a polled
+integrity check, as a backdoor being planted. Puppet writes a temporary file
+next to the drop-in, checks it with `visudo` and renames it into place. Name
+the tool, and on Linux with kernel audit the agent tells its changes apart:
+
+```toml
+[allow]
+config_management = ["puppet"]
+```
+
+The agent then adds kernel audit watch rules on the watched paths
+(`auditctl -w <path> -p wa`, key `tripvex`): directories as trees, files on
+their own. The kernel reports every write and attribute change there with the
+process that made it, its login uid and, from `/proc`, its parents. A change
+found by the next integrity pass is **expected** when all of these hold:
+
+- since the last pass, kernel audit ran and lost no events, and a watch rule
+  covered the path the whole time;
+- at least one reported write named the path, and every write that named it
+  came from an allowed run;
+- no other process wrote to a watched file under a name that is not watched
+  (a hard link, a bind mount) or under no name at all;
+- the file has not changed since the last allowed write (2 s allowance).
+
+An expected change is still reported, at most `high`, with the run that made
+it as evidence (`config_management`, `writer`, `writer_exe`,
+`writer_login`, `writer_parents`). It never contains the host, whatever
+`response.min_severity` is. A change that is not excused carries the reason
+in `not_config_management`. Every integrity finding names its writer when the
+kernel reported one.
+
+A process is a **run** of the tool when the program the kernel says it runs is
+the tool's interpreter (ruby or python) and its script is the tool's installed
+entry point: `/opt/puppetlabs/puppet/bin/puppet agent|apply` (or
+`/usr/bin/puppet`), Chef's `chef-client` and `cinc-client`, `salt-minion` and
+`salt-call`, Ansible's `AnsiballZ_*.py` module or its `BECOME-SUCCESS`
+wrapper. `ruby -e ...`, `ruby -I/tmp ...` or a copy of the script elsewhere
+are not runs. A writer started by a run (`useradd`, `yum`, `visudo`) counts as
+the run.
+
+**Who started the run** decides whether it is trusted:
+
+| Entry | Trusted runs |
+|---|---|
+| `"puppet"`, `"chef"`, `"salt"` | Started with no login uid: the tool's service or daemon |
+| `"puppet@root"` | Also those started from root's login, or from root's crontab on RHEL and CentOS (their cron sets the login uid) |
+| `"puppet@alice"` | Also `sudo puppet agent -t` typed by alice |
+| `"ansible@deploy"` | Ansible connecting as `deploy` (Ansible always arrives through an SSH login, so a bare `"ansible"` is refused) |
+
+The login uid survives `sudo`, `su` and daemonising, so someone at a root shell
+who runs `puppet apply evil.pp` is not a trusted run unless their login is
+listed.
+
+**What it does not stop.** Root can start the tool with no login uid
+(`systemd-run`), change the tool's script or the catalogue on the Puppet
+server, or rewrite its own command line. Such a change is reported (at most
+high) with the writer named, but it does not contain the host. An `@user`
+entry trusts everyone who can log in as that user. Without kernel audit (in a
+container, with `detect.kernel_audit = "off"`, or on a locked audit
+configuration) nothing is excused. Changes in the first minute after the
+agent starts are not excused either, until the watch rules have covered a
+whole pass. While watched files keep changing, the integrity pass waits until
+they have been quiet for 2 s, or for at most 10 s. A tool's write, check and
+rename is then seen once, finished. Canaries are never excused.
+
 ## Evidence tampering and agent health
 
 | Rule | Default | Fires when |
@@ -165,7 +233,9 @@ current kernels and need no drivers, eBPF or kernel headers:
   distribution, a container) checks this at start and, if so, captures
   starts from fanotify alone.
 - **Changes to watched files** (inotify) bring the integrity and account
-  checks forward instead of waiting `detect.fim_interval_secs`.
+  checks forward instead of waiting `detect.fim_interval_secs`. With
+  `allow.config_management`, kernel audit watch rules also name the process
+  that wrote each one (see Configuration management).
 - **Opens of the decoys** (fanotify or inotify), see Honeytokens.
 - **Logins** are read from `/var/log/auth.log` or `/var/log/secure` while a
   syslog daemon writes them, and otherwise from the systemd journal (Debian

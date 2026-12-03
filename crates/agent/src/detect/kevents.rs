@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static WAKE: AtomicBool = AtomicBool::new(false);
 static FIM_DIRTY: AtomicBool = AtomicBool::new(false);
+/// First and latest change to a watched file since the last pass.
+static FIM_CHANGES: std::sync::Mutex<Option<(std::time::Instant, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
 
 /// Something happened that the next pass should not wait for.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -40,6 +43,24 @@ pub fn fim_dirty() -> bool {
 
 pub fn clear_fim_dirty() {
     FIM_DIRTY.store(false, Ordering::SeqCst);
+    *FIM_CHANGES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn fim_changed() {
+    let now = std::time::Instant::now();
+    let mut c = FIM_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    *c = Some((c.map_or(now, |(first, _)| first), now));
+}
+
+/// Have watched files been left alone for `quiet` (or been changing for
+/// `max`)? A tool writing a temporary file, checking it and renaming it
+/// into place is then seen once, finished.
+pub fn fim_settled(quiet: std::time::Duration, max: std::time::Duration) -> bool {
+    FIM_CHANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none_or(|(first, last)| last.elapsed() >= quiet || first.elapsed() >= max)
 }
 
 /// One open of a decoy, as the kernel reported it.
@@ -843,6 +864,7 @@ mod linux {
                 let ino = FIM.get_or_init(|| ino);
                 std::thread::spawn(move || {
                     ino.run(|_, _, _| {
+                        super::fim_changed();
                         FIM_DIRTY.store(true, Ordering::SeqCst);
                         wake();
                     })

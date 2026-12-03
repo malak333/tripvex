@@ -116,6 +116,42 @@ target ran the 14 on-host scenarios (32 checks) as well:
 | Ubuntu 14.04 | 30 | `memfd` (3.17+), a systemd unit |
 | CentOS 5.11 | 30 | `memfd` (3.17+), a systemd unit |
 
+## Added after 0.2.0: configuration management
+
+A Puppet-managed CentOS 7.6 host running auditd showed the need. The weekly
+`puppet-agent` run rewrote `/etc/sudoers.d/10_ops_supervisors` through a
+temporary file next to it, then renamed it into place, and added a key to a
+user's `authorized_keys`. That came in as two critical `fim.sudoers` incidents
+and a high `fim.authorized_keys` one. Isolation armed at high would have cut
+the host off on every run. `allow.config_management` (see RULES.md) now tells
+such runs apart through kernel audit watch rules.
+
+Exercised so far:
+
+- Unit tests on macOS and on Linux (Debian 12, aarch64): matching Puppet,
+  Chef, Salt and Ansible runs; the login uid rules; every reason a change is
+  not excused; the watch rule layout; and write events parsed from PATH and
+  CWD records. One test replays the observed case through the real integrity
+  monitor and the response decision, armed at high: a Puppet-style rewrite
+  of a sudoers drop-in alerts and does not contain. The same rewrite by
+  `vim`, by Puppet's ruby running `-e`, or by `puppet apply` from a login
+  isolates.
+- A privileged container on Docker Desktop's Linux 7.0 kernel, the agent
+  acting as the audit daemon, armed to isolate at high (dry run), with real
+  `ruby` and `visudo` behind Puppet's paths:
+  - a Puppet-style run (temporary file, `visudo -cf`, rename, plus a key
+    appended to a user's `authorized_keys`) came in as one high incident
+    with `response: alert`, both findings naming the run;
+  - `sh -c 'echo ... > /etc/sudoers.d/zz'` and
+    `/opt/puppetlabs/puppet/bin/ruby -e 'File.write(...)'` each isolated
+    (critical);
+  - a second Puppet run alerted again.
+
+Not yet exercised: a real Puppet, Chef, Salt or Ansible run, auditd's log
+mode (CentOS 6 and 7), and multicast mode. Old kernels are also untested:
+directory watch rules need 2.6.25 or later, so on CentOS 5 the kernel refuses
+them, the agent logs it, and changes under directories are not excused.
+
 A stock AlmaLinux 8 cloud image has neither `iptables` nor `nft`. Isolation
 there falls back to taking the network interfaces down, which also cuts off
 the Tripvex server and remote `release`. With nftables installed (as
@@ -170,4 +206,6 @@ Before production use on Windows, run
   default, on Windows.
 - **Kernel audit** (listeners, module loads, ptrace) needs the initial PID
   namespace: in a WSL distribution or a container the agent polls instead.
+- **`allow.config_management`** needs kernel audit (Linux). Without it, every
+  change is judged as before and the agent says so at start.
 - **The server** is supported on Linux and macOS.

@@ -1,6 +1,8 @@
 //! Kernel audit events on Linux: new listeners, kernel module loads and
 //! unloads, and one process attaching to or reading another's memory, as
 //! they happen and with the process that did it.
+//! With `allow.config_management`, also every write to a watched file, so
+//! that changes made by configuration management can be told apart.
 //!
 //! The audit subsystem is the one kernel interface that reports individual
 //! system calls from 2.6.18 (CentOS 5) to current kernels with no eBPF,
@@ -36,6 +38,7 @@ const T_PATH: u16 = 1302;
 const T_SOCKETCALL: u16 = 1304;
 const T_CONFIG_CHANGE: u16 = 1305;
 const T_SOCKADDR: u16 = 1306;
+const T_CWD: u16 = 1307;
 const T_OBJ_PID: u16 = 1318;
 const T_EOE: u16 = 1320;
 const T_PROCTITLE: u16 = 1327;
@@ -48,6 +51,7 @@ fn type_number(name: &str) -> Option<u16> {
         "SOCKETCALL" => T_SOCKETCALL,
         "CONFIG_CHANGE" => T_CONFIG_CHANGE,
         "SOCKADDR" => T_SOCKADDR,
+        "CWD" => T_CWD,
         "OBJ_PID" => T_OBJ_PID,
         "EOE" => T_EOE,
         "PROCTITLE" => T_PROCTITLE,
@@ -71,6 +75,8 @@ fn type_number(name: &str) -> Option<u16> {
 pub struct Record {
     pub rtype: u16,
     pub serial: u64,
+    /// When the call was made: milliseconds since 1970.
+    pub ms: u64,
     fields: Vec<(String, String)>,
 }
 
@@ -149,20 +155,33 @@ fn fields(body: &str) -> Vec<(String, String)> {
 
 /// The serial number and the field text of `audit(1700000000.123:456): ...`.
 fn header(text: &str) -> Option<(u64, &str)> {
+    stamp(text).map(|(serial, _, body)| (serial, body))
+}
+
+/// Serial number, time in milliseconds and field text of a record.
+fn stamp(text: &str) -> Option<(u64, u64, &str)> {
     let rest = &text[text.find("audit(")? + 6..];
     let close = rest.find("):")?;
-    let serial = rest[..close].rsplit_once(':')?.1.parse().ok()?;
-    Some((serial, rest[close + 2..].trim()))
+    let (time, serial) = rest[..close].rsplit_once(':')?;
+    let serial = serial.parse().ok()?;
+    let (secs, frac) = time.split_once('.').unwrap_or((time, "0"));
+    let ms = secs.parse::<u64>().unwrap_or(0).saturating_mul(1000)
+        + format!("{:0<3}", frac)
+            .get(..3)
+            .and_then(|f| f.parse::<u64>().ok())
+            .unwrap_or(0);
+    Some((serial, ms, rest[close + 2..].trim()))
 }
 
 /// One record as the kernel sends it over netlink.
 pub fn parse_body(rtype: u16, text: &str) -> Option<Record> {
     // auditd's ENRICHED format adds interpreted fields after a 0x1d.
     let text = text.split('\u{1d}').next()?;
-    let (serial, body) = header(text)?;
+    let (serial, ms, body) = stamp(text)?;
     Some(Record {
         rtype,
         serial,
+        ms,
         fields: fields(body),
     })
 }
@@ -315,7 +334,12 @@ const F_ARCH: u32 = 11;
 const F_EXIT: u32 = 103;
 const F_SUCCESS: u32 = 104;
 const F_ARG0: u32 = 200;
+const F_WATCH: u32 = 105;
+const F_PERM: u32 = 106;
+const F_DIR: u32 = 107;
 const F_FILTERKEY: u32 = 210;
+/// Writes and attribute changes (`-p wa`).
+const PERM_WRITE_ATTR: u32 = 2 | 8;
 const OP_EQUAL: u32 = 0x4000_0000;
 const FILTER_EXIT: u32 = 0x04;
 const ACTION_ALWAYS: u32 = 2;
@@ -329,6 +353,21 @@ pub struct Rule {
     pub fields: Vec<(u32, u32)>,
     /// Records outbound connections (dropped first under load).
     pub connect: bool,
+    /// A watch on a path instead of system calls: (path, is a directory
+    /// tree), for writes and attribute changes, as `auditctl -w path -p wa`.
+    pub watch: Option<(String, bool)>,
+}
+
+impl Rule {
+    pub fn watch(path: &str, dir: bool) -> Rule {
+        Rule {
+            arch: 0,
+            syscalls: Vec::new(),
+            fields: Vec::new(),
+            connect: false,
+            watch: Some((path.to_string(), dir)),
+        }
+    }
 }
 
 /// Every rule the agent adds. All are calls a server makes rarely: binding
@@ -344,6 +383,7 @@ pub fn rules(arches: &[Arch], connect: bool) -> Vec<Rule> {
             syscalls,
             fields,
             connect,
+            watch: None,
         };
         out.push(rule(vec![a.bind, a.listen], vec![ok], false));
         if let Some(sc) = a.socketcall {
@@ -394,10 +434,25 @@ pub fn encode_rule(r: &Rule) -> Vec<u8> {
             mask[s as usize / 32] |= 1 << (s % 32);
         }
     }
-    let mut fields = vec![(F_ARCH, r.arch)];
-    fields.extend(r.fields.iter().copied());
+    // Strings, in the order of their fields.
+    let mut strings: Vec<u8> = Vec::new();
+    let mut fields = Vec::new();
+    match &r.watch {
+        Some((path, dir)) => {
+            // Every call; the kernel narrows them to the permission class.
+            mask = [u32::MAX; 64];
+            fields.push((if *dir { F_DIR } else { F_WATCH }, path.len() as u32));
+            strings.extend(path.as_bytes());
+            fields.push((F_PERM, PERM_WRITE_ATTR));
+        }
+        None => {
+            fields.push((F_ARCH, r.arch));
+            fields.extend(r.fields.iter().copied());
+        }
+    }
     fields.push((F_FILTERKEY, KEY.len() as u32));
-    let mut out = Vec::with_capacity(1040 + KEY.len());
+    strings.extend(KEY.as_bytes());
+    let mut out = Vec::with_capacity(1040 + strings.len());
     for v in [FILTER_EXIT, ACTION_ALWAYS, fields.len() as u32] {
         out.extend(v.to_ne_bytes());
     }
@@ -414,8 +469,8 @@ pub fn encode_rule(r: &Rule) -> Vec<u8> {
         let op = if i < fields.len() { OP_EQUAL } else { 0 };
         out.extend(op.to_ne_bytes());
     }
-    out.extend((KEY.len() as u32).to_ne_bytes());
-    out.extend(KEY.as_bytes());
+    out.extend((strings.len() as u32).to_ne_bytes());
+    out.extend(strings);
     out
 }
 
@@ -519,6 +574,99 @@ pub enum Call {
         target: u32,
         target_comm: Option<String>,
     },
+    /// A write or attribute change under a watch rule: the paths the call
+    /// named, absolute.
+    Write {
+        paths: Vec<String>,
+    },
+}
+
+/// `name` as an absolute path: relative names are taken from `cwd`. `.`
+/// and `..` are resolved as written; trailing slashes are dropped.
+pub fn absolute(cwd: Option<&str>, name: &str) -> Option<String> {
+    let joined = if name.starts_with('/') {
+        name.to_string()
+    } else {
+        format!("{}/{}", cwd?.trim_end_matches('/'), name)
+    };
+    if !joined.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for c in joined.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// The paths an event's PATH records name, each once. Parent directory
+/// records are left out: the entry itself has a record of its own.
+fn named_paths(group: &[Record]) -> Vec<String> {
+    let cwd = group
+        .iter()
+        .find(|r| r.rtype == T_CWD)
+        .and_then(|r| r.text("cwd"));
+    let mut out: Vec<String> = Vec::new();
+    for r in group
+        .iter()
+        .filter(|r| r.rtype == T_PATH && r.raw("nametype") != Some("PARENT"))
+    {
+        if let Some(p) = r.text("name").and_then(|n| absolute(cwd.as_deref(), &n)) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// The command line of the calling process, from its PROCTITLE record.
+pub fn proctitle(group: &[Record]) -> Option<String> {
+    let t = group
+        .iter()
+        .find(|r| r.rtype == T_PROCTITLE)?
+        .text("proctitle")?;
+    let t: String = t.chars().map(|c| if c == '\0' { ' ' } else { c }).collect();
+    Some(t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// A path with its directory's symbolic links resolved, so that names for
+/// the same file compare equal (`/bin/ls` and `/usr/bin/ls` on a merged
+/// /usr, `/proc/self/root/etc/...`). As given where that fails.
+pub fn canonical(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    match (p.parent(), p.file_name()) {
+        (Some(dir), Some(name)) => std::fs::canonicalize(dir)
+            .map(|d| d.join(name).to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string()),
+        _ => path.to_string(),
+    }
+}
+
+/// A write to a watched path, as the kernel reported it.
+#[derive(Clone, Debug)]
+pub struct Write {
+    /// The paths it named, absolute and through [`canonical`].
+    pub paths: Vec<String>,
+    /// When it was made: milliseconds since 1970.
+    pub ms: u64,
+    /// When the agent received it.
+    pub seen: Instant,
+    /// The process that made it.
+    pub proc: ProcInfo,
+    /// Its parent, grandparent and so on, as /proc showed them on arrival
+    /// (none where the kernel's process ids are another namespace's).
+    pub ancestors: Vec<ProcInfo>,
+    /// The user who logged in to start it, whatever it became since (a
+    /// name, or the uid without one); None for a service nobody logged in
+    /// to start. From the kernel's login uid.
+    pub login: Option<String>,
 }
 
 /// Is this event one of the agent's own rules?
@@ -606,7 +754,11 @@ pub fn interpret(group: &[Record]) -> Option<(Who, Call)> {
             target_comm: obj(),
         }
     } else {
-        return None;
+        // Only watch rules match other calls. One that names no path still
+        // wrote to a watched file.
+        Call::Write {
+            paths: named_paths(group),
+        }
     };
     let who = Who {
         pid: sys.num("pid")? as u32,
@@ -1021,6 +1173,16 @@ mod other {
     pub fn events_reliable() -> bool {
         true
     }
+    pub fn take_writes() -> Vec<super::Write> {
+        Vec::new()
+    }
+    pub fn events_reliable_so_far() -> bool {
+        true
+    }
+    pub fn watch_writes(_dirs: &[(std::path::PathBuf, Option<Vec<String>>)]) {}
+    pub fn watched_since(_path: &str) -> Option<std::time::Instant> {
+        None
+    }
     pub fn connections_of(_pid: u32) -> Vec<String> {
         Vec::new()
     }
@@ -1080,6 +1242,14 @@ mod linux {
     static LAST_MAINTAIN: Mutex<Option<Instant>> = Mutex::new(None);
     static CONNECTS: Mutex<Option<HashMap<u32, VecDeque<String>>>> = Mutex::new(None);
     static SEQ: AtomicU32 = AtomicU32::new(1);
+    /// Watch rules in place: (path, is a directory tree) -> since when.
+    static WATCHES: Mutex<std::collections::BTreeMap<(String, bool), Instant>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    /// Watch rules the kernel refused (not asked for again).
+    static WATCH_REFUSED: Mutex<BTreeSet<(String, bool)>> = Mutex::new(BTreeSet::new());
+    const MAX_WATCHES: usize = 1024;
+    const MAX_WRITES: usize = 4096;
+    static WRITES: Mutex<VecDeque<Write>> = Mutex::new(VecDeque::new());
 
     fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1482,6 +1652,22 @@ mod linux {
             }
         }
 
+        /// Parent, grandparent and so on, from /proc.
+        fn ancestors(&self, mut pid: u32) -> Vec<ProcInfo> {
+            let mut out = Vec::new();
+            if !TRUSTED.load(Ordering::Relaxed) {
+                return out;
+            }
+            while pid > 1 && out.len() < 8 {
+                let Some(p) = procs::read_proc(pid, &self.users) else {
+                    break;
+                };
+                pid = p.ppid;
+                out.push(p);
+            }
+            out
+        }
+
         fn event(&mut self, group: &[Record], now: Instant) {
             if let Some(i) = group
                 .first()
@@ -1513,6 +1699,25 @@ mod linux {
                 },
                 Call::Connect { addr, port } => {
                     record_connect(who.pid, &addr, port);
+                    return;
+                }
+                Call::Write { paths } => {
+                    let mut proc =
+                        self.proc_info(who.pid, who.ppid, Some(who.uid), &who.comm, &who.exe);
+                    if proc.cmdline.is_empty() {
+                        proc.cmdline = proctitle(group).unwrap_or_default();
+                    }
+                    let login = who
+                        .auid
+                        .map(|a| self.users.get(&a).cloned().unwrap_or_else(|| a.to_string()));
+                    push_write(Write {
+                        paths: paths.iter().map(|p| canonical(p)).collect(),
+                        ms: group.first().map_or(0, |r| r.ms),
+                        seen: now,
+                        proc,
+                        ancestors: self.ancestors(who.ppid),
+                        login,
+                    });
                     return;
                 }
                 Call::ModuleLoad { fd, name } => {
@@ -1574,6 +1779,91 @@ mod linux {
         q.push_back(e);
         drop(q);
         crate::detect::kevents::wake();
+    }
+
+    fn push_write(w: Write) {
+        let mut q = lock(&WRITES);
+        if q.len() >= MAX_WRITES {
+            q.pop_front();
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            UNRELIABLE.store(true, Ordering::Relaxed);
+        }
+        q.push_back(w);
+    }
+
+    /// Writes to watched paths reported since the last call.
+    pub fn take_writes() -> Vec<Write> {
+        lock(&WRITES).drain(..).collect()
+    }
+
+    /// Keep a watch rule on each of these: a directory (no names) as a
+    /// tree, else the named entries in it. Rules for paths no longer
+    /// listed are removed. Called after every integrity pass.
+    pub fn watch_writes(dirs: &[(PathBuf, Option<Vec<String>>)]) {
+        if !active() {
+            return;
+        }
+        let mut want = BTreeSet::new();
+        for (dir, names) in dirs {
+            let Ok(d) = std::fs::canonicalize(dir) else {
+                continue;
+            };
+            let d = d.to_string_lossy().into_owned();
+            match names {
+                None => {
+                    want.insert((d, true));
+                }
+                Some(ns) => {
+                    for n in ns {
+                        want.insert((format!("{}/{}", d.trim_end_matches('/'), n), false));
+                    }
+                }
+            }
+        }
+        let mut have = lock(&WATCHES);
+        let stale: Vec<(String, bool)> = have
+            .keys()
+            .filter(|k| !want.contains(*k))
+            .cloned()
+            .collect();
+        for k in stale {
+            let _ = control(AUDIT_DEL_RULE, &encode_rule(&Rule::watch(&k.0, k.1)));
+            have.remove(&k);
+        }
+        let mut refused = lock(&WATCH_REFUSED);
+        for k in want {
+            if have.contains_key(&k) || refused.contains(&k) {
+                continue;
+            }
+            if have.len() >= MAX_WATCHES {
+                break;
+            }
+            match add_rule(&Rule::watch(&k.0, k.1)) {
+                Ok(()) => {
+                    have.insert(k, Instant::now());
+                }
+                Err(e) => {
+                    crate::info!("kernel audit: no watch on {}: {}", k.0, err_text(e));
+                    refused.insert(k);
+                }
+            }
+        }
+    }
+
+    /// Since when a watch rule covers this path (through [`canonical`]):
+    /// its own, or one on a directory above it.
+    pub fn watched_since(path: &str) -> Option<Instant> {
+        lock(&WATCHES)
+            .iter()
+            .filter(|((p, dir), _)| {
+                p == path
+                    || (*dir
+                        && path.len() > p.len()
+                        && path.starts_with(p.as_str())
+                        && path[p.len()..].starts_with('/'))
+            })
+            .map(|(_, t)| *t)
+            .min()
     }
 
     fn record_connect(pid: u32, addr: &str, port: u16) {
@@ -1861,17 +2151,38 @@ mod linux {
 
     pub fn start(cfg: &Config) -> Vec<String> {
         const WHAT: &str = "listeners, module loads, ptrace";
+        let cm = &cfg.allow.config_management;
+        let writers = |ok: bool| {
+            (!cm.is_empty()).then(|| {
+                if ok {
+                    format!(
+                        "writers of watched files: kernel audit watch rules (allow.config_management = {})",
+                        cm.join(", ")
+                    )
+                } else {
+                    "writers of watched files: unknown without kernel audit, so no change is excused as configuration management".to_string()
+                }
+            })
+        };
         if cfg.detect.kernel_audit == AuditMode::Off {
-            return vec![format!("{}: polling (detect.kernel_audit = \"off\")", WHAT)];
+            let mut v = vec![format!("{}: polling (detect.kernel_audit = \"off\")", WHAT)];
+            v.extend(writers(false));
+            return v;
         }
         match try_start(cfg) {
-            Ok(how) => vec![format!("{}: kernel audit ({})", WHAT, how)],
+            Ok(how) => {
+                let mut v = vec![format!("{}: kernel audit ({})", WHAT, how)];
+                v.extend(writers(true));
+                v
+            }
             Err(e) => {
                 cleanup();
-                vec![format!(
+                let mut v = vec![format!(
                     "{}: listeners polled every {}s, modules every {}s ({})",
                     WHAT, cfg.agent.interval_secs, cfg.detect.fim_interval_secs, e
-                )]
+                )];
+                v.extend(writers(false));
+                v
             }
         }
     }
@@ -1958,6 +2269,7 @@ mod linux {
         give_up();
         delete_ours();
         lock(&RULES).clear();
+        lock(&WATCHES).clear();
         if mode == DAEMON {
             release_daemon();
         }
@@ -1992,6 +2304,11 @@ mod linux {
         !UNRELIABLE.swap(false, Ordering::SeqCst)
     }
 
+    /// The same, without resetting it for the next call.
+    pub fn events_reliable_so_far() -> bool {
+        !UNRELIABLE.load(Ordering::SeqCst)
+    }
+
     /// Every 30 seconds: put back rules someone removed (an auditd restart
     /// deletes every rule), watch the kernel's lost counter, and follow
     /// auditd taking over from the agent.
@@ -2008,17 +2325,27 @@ mod linux {
         }
         let want = lock(&RULES).clone();
         if let Ok(have) = list_ours() {
-            if have.len() < want.len() {
+            let mut watches = lock(&WATCHES);
+            let total = want.len() + watches.len();
+            if have.len() < total {
                 let mut back = 0;
                 for r in &want {
                     if add_rule(r).is_ok() {
                         back += 1;
                     }
                 }
+                // Writes made while they were gone were not seen: each
+                // watch counts from now.
+                let now = Instant::now();
+                watches.retain(|(p, dir), since| {
+                    *since = now;
+                    add_rule(&Rule::watch(p, *dir)).is_ok()
+                });
+                back += watches.len();
                 crate::warn!(
                     "kernel audit: {} of the agent's {} rules were gone (an auditd restart removes all rules); put back {}",
-                    want.len() - have.len(),
-                    want.len(),
+                    total - have.len(),
+                    total,
                     back
                 );
                 UNRELIABLE.store(true, Ordering::Relaxed);
@@ -2375,6 +2702,119 @@ mod tests {
             .find(|r| r.fields.iter().any(|f| f.0 == F_EXIT))
             .unwrap();
         assert_eq!(pending.fields[0].1, (-115i32) as u32);
+    }
+
+    #[test]
+    fn watch_rule_encoding() {
+        // auditctl -w /etc/sudoers.d -p wa -k tripvex: a tree, every call.
+        let d = encode_rule(&Rule::watch("/etc/sudoers.d", true));
+        let u = |i: usize| u32::from_ne_bytes(d[i..i + 4].try_into().unwrap());
+        assert_eq!((u(0), u(4), u(8)), (FILTER_EXIT, ACTION_ALWAYS, 3));
+        assert!((0..64).all(|i| u(12 + 4 * i) == u32::MAX));
+        assert_eq!((u(268), u(272), u(276)), (F_DIR, F_PERM, F_FILTERKEY));
+        assert_eq!((u(524), u(528), u(532)), (14, 2 | 8, KEY.len() as u32));
+        assert!((0..3).all(|i| u(780 + 4 * i) == OP_EQUAL));
+        assert_eq!(u(1036), (14 + KEY.len()) as u32);
+        assert_eq!(&d[1040..], b"/etc/sudoers.dtripvex");
+        assert_eq!(rule_key(&d).as_deref(), Some(KEY));
+        // A single file, and no architecture field for either.
+        let d = encode_rule(&Rule::watch("/etc/sudoers", false));
+        assert_eq!(u32::from_ne_bytes(d[268..272].try_into().unwrap()), F_WATCH);
+        assert_eq!(rule_key(&d).as_deref(), Some(KEY));
+    }
+
+    #[test]
+    fn writes_under_watch_rules() {
+        // Puppet renaming its checked temporary file over a sudoers drop-in
+        // (x86_64 rename = 82), as a 3.10 kernel reports it.
+        let g = [
+            rec(
+                T_SYSCALL,
+                r#"audit(1764755301.250:812): arch=c000003e syscall=82 success=yes exit=0 a0=7f a1=7e a2=0 a3=0 items=4 ppid=1 pid=28813 auid=4294967295 uid=0 gid=0 comm="puppet" exe="/opt/puppetlabs/puppet/bin/ruby" key="tripvex""#,
+            ),
+            rec(T_CWD, r#"audit(1764755301.250:812): cwd="/""#),
+            rec(
+                T_PATH,
+                r#"audit(1764755301.250:812): item=0 name="/etc/sudoers.d/" inode=1 nametype=PARENT"#,
+            ),
+            rec(
+                T_PATH,
+                r#"audit(1764755301.250:812): item=1 name="/etc/sudoers.d/" inode=1 nametype=PARENT"#,
+            ),
+            rec(
+                T_PATH,
+                r#"audit(1764755301.250:812): item=2 name="/etc/sudoers.d/10_ops_supervisors20261203-28813-1y5rnc0" inode=5 nametype=DELETE"#,
+            ),
+            rec(
+                T_PATH,
+                r#"audit(1764755301.250:812): item=3 name="/etc/sudoers.d/10_ops_supervisors" inode=4 nametype=DELETE"#,
+            ),
+            rec(
+                T_PATH,
+                r#"audit(1764755301.250:812): item=4 name="/etc/sudoers.d/10_ops_supervisors" inode=5 nametype=CREATE"#,
+            ),
+            rec(
+                T_PROCTITLE,
+                "audit(1764755301.250:812): proctitle=2F6F70742F707570706574006167656E74",
+            ),
+        ];
+        let (who, call) = interpret(&g).unwrap();
+        assert_eq!((who.pid, who.auid), (28813, None));
+        assert_eq!(
+            call,
+            Call::Write {
+                paths: vec![
+                    "/etc/sudoers.d/10_ops_supervisors20261203-28813-1y5rnc0".into(),
+                    "/etc/sudoers.d/10_ops_supervisors".into(),
+                ]
+            }
+        );
+        assert_eq!(g[0].ms, 1_764_755_301_250);
+        assert_eq!(proctitle(&g).as_deref(), Some("/opt/puppet agent"));
+        // Relative names are taken from the working directory.
+        let g = [
+            rec(
+                T_SYSCALL,
+                r#"audit(2.5:9): arch=c000003e syscall=2 success=yes exit=3 a0=1 a1=241 a2=1b6 a3=0 items=2 ppid=1 pid=7 auid=1000 uid=0 comm="vim" exe="/usr/bin/vim" key="tripvex""#,
+            ),
+            rec(T_CWD, r#"audit(2.5:9): cwd="/root/.ssh""#),
+            rec(
+                T_PATH,
+                r#"audit(2.5:9): item=0 name="../.ssh/./authorized_keys" inode=9 nametype=NORMAL"#,
+            ),
+        ];
+        let (who, call) = interpret(&g).unwrap();
+        assert_eq!(who.auid, Some(1000));
+        assert_eq!(
+            call,
+            Call::Write {
+                paths: vec!["/root/.ssh/authorized_keys".into()]
+            }
+        );
+        assert_eq!(g[0].ms, 2_500);
+        // A failed call wrote nothing; another key is not ours.
+        let mut failed = g.clone();
+        failed[0] = rec(
+            T_SYSCALL,
+            r#"audit(2.5:9): arch=c000003e syscall=2 success=no exit=-13 pid=7 uid=0 key="tripvex""#,
+        );
+        assert!(interpret(&failed).is_none());
+        let mut other = g.clone();
+        other[0] = rec(
+            T_SYSCALL,
+            r#"audit(2.5:9): arch=c000003e syscall=2 success=yes exit=3 pid=7 uid=0 key="sudoers""#,
+        );
+        assert!(interpret(&other).is_none());
+    }
+
+    #[test]
+    fn absolute_paths() {
+        assert_eq!(absolute(None, "/etc//x/").as_deref(), Some("/etc/x"));
+        assert_eq!(absolute(Some("/a/b"), "../c").as_deref(), Some("/a/c"));
+        assert_eq!(absolute(Some("/"), "x").as_deref(), Some("/x"));
+        assert_eq!(absolute(Some("/a"), "../../..").as_deref(), Some("/"));
+        assert_eq!(absolute(None, "x"), None);
+        assert_eq!(absolute(Some("relative"), "x"), None);
     }
 
     #[test]

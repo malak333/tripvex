@@ -107,6 +107,10 @@ pub struct AllowCfg {
     pub process_paths: Vec<String>,
     /// TCP ports that may start listening without an alert.
     pub listen_ports: Vec<u16>,
+    /// Configuration management whose changes to watched files are reported
+    /// but never contained (Linux, with kernel audit): "puppet", "chef",
+    /// "salt", each optionally "@<login user>"; "ansible@<login user>".
+    pub config_management: Vec<String>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -321,6 +325,10 @@ impl Config {
         for u in &cfg.server.urls {
             tripvex_common::http::parse_url(u).map_err(|e| format!("server.urls: {}", e))?;
         }
+        for e in &cfg.allow.config_management {
+            crate::detect::cm::Entry::parse(e)
+                .map_err(|why| format!("allow.config_management: {}", why))?;
+        }
         Ok(cfg)
     }
 
@@ -373,6 +381,13 @@ impl Config {
         #[cfg(not(unix))]
         {
             let _ = path;
+        }
+        if !self.allow.config_management.is_empty() {
+            if !cfg!(target_os = "linux") {
+                w.push("allow.config_management works on Linux only: its changes are treated like anyone else's here".into());
+            } else if self.detect.kernel_audit == AuditMode::Off {
+                w.push("allow.config_management needs kernel audit to name who changed a file; with detect.kernel_audit = \"off\" no change is excused".into());
+            }
         }
         if self.response.action != ResponseKind::Alert
             && self.response.min_severity < Severity::High
@@ -457,6 +472,19 @@ mod tests {
         ] {
             let t = format!("[response]\nisolate_allow = [\"{}\"]", bad);
             assert!(Config::parse(&t).is_err(), "{} must be refused", bad);
+        }
+    }
+
+    #[test]
+    fn config_management_entries() {
+        let c = Config::parse(
+            "[allow]\nconfig_management = [\"puppet\", \"chef@root\", \"salt\", \"ansible@deploy\"]",
+        )
+        .unwrap();
+        assert_eq!(c.allow.config_management.len(), 4);
+        for bad in ["cfengine", "ansible", "puppet@", "puppet@a b", "@root", ""] {
+            let t = format!("[allow]\nconfig_management = [\"{}\"]", bad);
+            assert!(Config::parse(&t).is_err(), "{:?} must be refused", bad);
         }
     }
 }

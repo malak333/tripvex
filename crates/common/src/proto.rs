@@ -84,6 +84,10 @@ pub struct Finding {
     /// What a responder should check next, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next_steps: Vec<String>,
+    /// The agent tied this change to a writer it was told to expect
+    /// (allowed configuration management): reported, never contained.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expected: bool,
 }
 
 impl Finding {
@@ -98,6 +102,7 @@ impl Finding {
             ts: crate::now(),
             evidence: BTreeMap::new(),
             next_steps: Vec::new(),
+            expected: false,
         }
     }
     pub fn detail(mut self, d: impl Into<String>) -> Finding {
