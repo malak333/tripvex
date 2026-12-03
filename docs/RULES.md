@@ -45,8 +45,9 @@ enabled = true   # add one extended rule to the high-certainty profile
 | `proc.ransomware_prep` | critical | Shadow copies or the backup catalog are being deleted, or Windows recovery is being disabled | Windows |
 | `proc.lolbin` | high | Built-in tools abused to fetch or run code: encoded PowerShell, `certutil -urlcache`, `mshta http`, `regsvr32 /i:http`, `bitsadmin /transfer`, `curl ... \| sh` | all |
 | `proc.fileless` | high | A process runs from an anonymous in-memory file (`memfd`) | Linux |
-| `proc.deleted_exe` | high | A process runs from a binary that was deleted, outside system directories | Linux |
+| `proc.deleted_exe` | high | A process runs from a binary that was deleted, outside system directories; checked on every pass, so a program that deletes itself after starting is caught too | Linux |
 | `proc.suspicious_path` | high (medium for per-user temp on Windows) | A program runs from `/tmp`, `/dev/shm`, `/var/tmp`, `C:\Users\Public`, `C:\Windows\Temp`, the recycle bin, ... | all |
+| `proc.ptrace_attach` | high (the target holds credentials or is pid 1: `sshd`, `sudo`, `su`, `login`, `ssh-agent`, `gpg-agent`, ...; the call writes the target's memory; or the tracer runs from a temp location, memory or a deleted file), medium otherwise | One process attaches to another with ptrace, or reads or writes its memory directly (`process_vm_readv` / `process_vm_writev`): how credentials are lifted from `sshd` or `sudo` and how code is injected. A debugger or profiler (`gdb`, `strace`, `perf`, `py-spy`, ...) on its own user's processes, and any process on its own child, are not reported. Needs kernel audit (see below) | Linux |
 
 `allow.process_names` and `allow.process_paths` exempt known-good software
 from every process rule.
@@ -57,6 +58,11 @@ from every process rule.
 |---|---|---|
 | `net.backdoor_port` | high | Something starts listening on a port popular with bind shells and bots (4444, 1337, 31337, 6667, ...) |
 | `net.new_listener` | medium | Any new non-loopback TCP listener appears after the baseline. Exempt ports with `allow.listen_ports` |
+
+On Linux with kernel audit (see below), a listener is reported as it opens,
+with the process that opened it, even if it closes again within a second.
+Without it, listeners are read every pass (5 seconds) and one that comes and
+goes in between is missed.
 
 ## Logins and accounts
 
@@ -98,13 +104,82 @@ from every process rule.
 | `fim.scheduled_task` | medium | `System32\Tasks` (Windows) |
 | `fim.hosts` | low | hosts file |
 
+### Configuration management
+
+Puppet, Chef, Salt and Ansible change the same files an intruder would. On a
+managed host, a run that rewrites a sudoers drop-in looks the same, to a polled
+integrity check, as a backdoor being planted. Puppet writes a temporary file
+next to the drop-in, checks it with `visudo` and renames it into place. Name
+the tool, and on Linux with kernel audit the agent tells its changes apart:
+
+```toml
+[allow]
+config_management = ["puppet"]
+```
+
+The agent then adds kernel audit watch rules on the watched paths
+(`auditctl -w <path> -p wa`, key `tripvex`): directories as trees, files on
+their own. The kernel reports every write and attribute change there with the
+process that made it, its login uid and, from `/proc`, its parents. A change
+found by the next integrity pass is **expected** when all of these hold:
+
+- since the last pass, kernel audit ran and lost no events, and a watch rule
+  covered the path the whole time;
+- at least one reported write named the path, and every write that named it
+  came from an allowed run;
+- no other process wrote to a watched file under a name that is not watched
+  (a hard link, a bind mount) or under no name at all;
+- the file has not changed since the last allowed write (2 s allowance).
+
+An expected change is still reported, at most `high`, with the run that made
+it as evidence (`config_management`, `writer`, `writer_exe`,
+`writer_login`, `writer_parents`). It never contains the host, whatever
+`response.min_severity` is. A change that is not excused carries the reason
+in `not_config_management`. Every integrity finding names its writer when the
+kernel reported one.
+
+A process is a **run** of the tool when the program the kernel says it runs is
+the tool's interpreter (ruby or python) and its script is the tool's installed
+entry point: `/opt/puppetlabs/puppet/bin/puppet agent|apply` (or
+`/usr/bin/puppet`), Chef's `chef-client` and `cinc-client`, `salt-minion` and
+`salt-call`, Ansible's `AnsiballZ_*.py` module or its `BECOME-SUCCESS`
+wrapper. `ruby -e ...`, `ruby -I/tmp ...` or a copy of the script elsewhere
+are not runs. A writer started by a run (`useradd`, `yum`, `visudo`) counts as
+the run.
+
+**Who started the run** decides whether it is trusted:
+
+| Entry | Trusted runs |
+|---|---|
+| `"puppet"`, `"chef"`, `"salt"` | Started with no login uid: the tool's service or daemon |
+| `"puppet@root"` | Also those started from root's login, or from root's crontab on RHEL and CentOS (their cron sets the login uid) |
+| `"puppet@alice"` | Also `sudo puppet agent -t` typed by alice |
+| `"ansible@deploy"` | Ansible connecting as `deploy` (Ansible always arrives through an SSH login, so a bare `"ansible"` is refused) |
+
+The login uid survives `sudo`, `su` and daemonising, so someone at a root shell
+who runs `puppet apply evil.pp` is not a trusted run unless their login is
+listed.
+
+**What it does not stop.** Root can start the tool with no login uid
+(`systemd-run`), change the tool's script or the catalogue on the Puppet
+server, or rewrite its own command line. Such a change is reported (at most
+high) with the writer named, but it does not contain the host. An `@user`
+entry trusts everyone who can log in as that user. Without kernel audit (in a
+container, with `detect.kernel_audit = "off"`, or on a locked audit
+configuration) nothing is excused. Changes in the first minute after the
+agent starts are not excused either, until the watch rules have covered a
+whole pass. While watched files keep changing, the integrity pass waits until
+they have been quiet for 2 s, or for at most 10 s. A tool's write, check and
+rename is then seen once, finished. Canaries are never excused.
+
 ## Evidence tampering and agent health
 
 | Rule | Default | Fires when |
 |---|---|---|
 | `log.cleared` **HC** | critical | A Windows event log is cleared (events 1102 / 104, or `wevtutil cl`) |
 | `log.truncated` **HC** | high | The auth log shrinks without being rotated, or systemd journal files are deleted or emptied in a way journald itself never does: the file being written disappears, a recent archive is deleted while older ones are kept, or a file is truncated (Linux) |
-| `kernel.module_loaded` | low | A kernel module is loaded after the agent started (Linux) |
+| `kernel.module_hidden` | critical | Linux, with kernel audit: the kernel reported a module load, but `/proc/modules` or `/sys/module` never listed it, or a module left one of those lists without being unloaded. A module that takes itself off the list is how kernel rootkits hide (Diamorphine and its many copies). Loads followed by unloads, parallel loads and audit losses are accounted for: the books are reset, not judged, after any loss. Not in the high-certainty profile yet |
+| `kernel.module_loaded` | low | A kernel module is loaded after the agent started (Linux). With kernel audit it is reported as it happens, names the process that loaded it (and its parent and login uid), and is reported even if the module was unloaded again before the list was read (on kernels before 4.x, which do not name the module in the audit record, as loaded and unloaded by its loader) |
 | `agent.stopped` **HC** | medium | The agent received a termination signal (sent by the agent on its way out) |
 | `agent.offline` | high | Raised by the **server** when an agent stops sending heartbeats without a clean stop or an announced containment |
 | `honeytoken.used_elsewhere` | critical | Raised by the **server** when a canary decoy planted on a host is used from anywhere (DNS lookup, HTTPS request, or a CloudTrail call with a decoy AWS key). See [HONEYTOKENS.md](HONEYTOKENS.md) |
@@ -158,7 +233,9 @@ current kernels and need no drivers, eBPF or kernel headers:
   distribution, a container) checks this at start and, if so, captures
   starts from fanotify alone.
 - **Changes to watched files** (inotify) bring the integrity and account
-  checks forward instead of waiting `detect.fim_interval_secs`.
+  checks forward instead of waiting `detect.fim_interval_secs`. With
+  `allow.config_management`, kernel audit watch rules also name the process
+  that wrote each one (see Configuration management).
 - **Opens of the decoys** (fanotify or inotify), see Honeytokens.
 - **Logins** are read from `/var/log/auth.log` or `/var/log/secure` while a
   syslog daemon writes them, and otherwise from the systemd journal (Debian
@@ -168,6 +245,27 @@ current kernels and need no drivers, eBPF or kernel headers:
   syslog ("message repeated N times", "last message repeated N times") are
   counted N times, and failed `keyboard-interactive` logins count like
   failed passwords.
+
+- **Listeners, kernel module loads and unloads, and ptrace** (and, with
+  `detect.audit_connect = true`, outbound connections) come from the
+  kernel's audit subsystem, which reports single system calls from 2.6.18 to
+  current kernels without eBPF or kernel headers. The agent adds about a
+  dozen rules for rare calls (`bind`, `listen`, `init_module`,
+  `finit_module`, `delete_module`, `ptrace` attach and seize,
+  `process_vm_readv` / `process_vm_writev`), for 64-bit and, on x86, 32-bit
+  programs, all keyed `tripvex`. It never changes or removes anyone else's
+  rules, and removes its own when it stops. It reads the records:
+  - by **multicast** on 3.16 and later, read-only, beside auditd and journald;
+  - from **auditd's log** where auditd runs on an older kernel (CentOS 6 and
+    7 by default);
+  - as **the audit daemon** where nothing else is (CentOS 5, Ubuntu 14.04
+    without auditd). Records that are not the agent's (SELinux denials,
+    PAM's login records) then go to syslog, as the kernel would otherwise
+    have printed them.
+
+  An auditd restart removes every rule; the agent puts its own back within
+  30 seconds. Where audit is off and the kernel was not booted with
+  `audit=0`, the agent switches it on and back off when it stops.
 
 `tripvex-agent check` prints which of these the host allows; the agent logs
 it at start. Where one is refused (a container without `CAP_NET_ADMIN`, an
@@ -182,6 +280,22 @@ remains true:
 - A reverse shell that never gives the shell the socket as its standard
   input or output (a loop reading from a separate descriptor, or a pty
   spawned by a script) is found only by its command line.
+- Kernel audit is refused outside the initial PID namespace (a WSL
+  distribution, most containers), where the configuration is locked
+  (`auditctl -e 2`), and on an old kernel (before 3.16) where an audit
+  daemon other than auditd holds the events. Listeners and modules are then
+  polled, and ptrace is not seen.
+- Where the agent had to switch audit on, programs that were already running
+  are not audited until they restart: the kernel decides at process start.
+  On such hosts (Ubuntu and Debian without auditd), boot with `audit=1`, or
+  install auditd, to cover them from the start.
+- From auditd's log, events arrive a fraction of a second later than by
+  multicast, so a finding raised at once may lack the connections
+  (`audit_connect`) its process made.
+- Outbound connections are off by default: on a busy server they load the
+  audit queue (2,000 connections took 0.37 s instead of 0.23 s in a test).
+  If the kernel starts losing records, the agent stops recording
+  connections and says so in its log.
 - On Windows, command lines are fetched only for the interpreters and system
   tools the rules care about.
 - An attacker who already has root/SYSTEM can stop or blind any host agent.

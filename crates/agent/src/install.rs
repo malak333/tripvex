@@ -352,6 +352,8 @@ pub fn uninstall() -> Result<(), String> {
             let _ = cmd_ok("update-rc.d", &["-f", "tripvex-agent", "remove"]);
             let _ = std::fs::remove_file("/etc/init.d/tripvex-agent");
         }
+        // Left by an agent that was killed rather than stopped.
+        crate::detect::audit::remove_rules();
     }
     #[cfg(target_os = "macos")]
     {

@@ -5,14 +5,15 @@
 #   - weaken sshd_config         -> fim.sshd_config
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/../lib.sh"
-TGT=web1
-echo "[08] config persistence  ->  fim.sudoers / fim.pam / fim.sshd_config  (web1)"
+TGT="${TVX_TARGET:-web1}"; ASSERT_HOST="$TGT"
+echo "[08] config persistence  ->  fim.sudoers / fim.pam / fim.sshd_config  ($TGT)"
 EX="$(snapshot_incidents)"
 SFX="$(date +%s)"   # unique each run (the agent baselines file state)
 
 op_sudo "$TGT" "
   echo 'evil$SFX ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/evil$SFX
-  echo '# implanted $SFX' >> /etc/pam.d/common-auth
+  chmod 440 /etc/sudoers.d/evil$SFX   # older sudo rejects all rules while any drop-in is 0644
+  for p in /etc/pam.d/common-auth /etc/pam.d/system-auth; do [ -f \$p ] && { echo '# implanted $SFX' >> \$p; break; }; done
   echo '# backdoor $SFX (PermitRootLogin)' >> /etc/ssh/sshd_config
 " 2>/dev/null || true
 echo "  on-host: added sudoers rule, edited PAM, weakened sshd_config"

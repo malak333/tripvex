@@ -3,7 +3,7 @@
 //! caller can combine several of them atomically.
 
 use crate::p;
-use crate::store::{Row, Tx, Val};
+use crate::store::{Dialect, Row, Tx, Val};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tripvex_common::{AgentInfo, Envelope, Heartbeat, Phase, ResponseKind, Severity};
@@ -385,59 +385,353 @@ pub fn incident_json(r: &Row) -> Value {
     })
 }
 
+/// Column the incident list is ordered by. Ties are broken by time, newest
+/// first, then by id, so every order is total and pages never overlap.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncidentSort {
+    /// `first_ts`.
+    #[default]
+    Time,
+    /// Rank: info < low < medium < high < critical.
+    Severity,
+    /// Host name (the agent id when there is none), case ignored.
+    Host,
+    /// Summary, case ignored.
+    Summary,
+    /// Strength of the response: pending < alert < isolate < shutdown, a
+    /// dry run just below the real one.
+    Response,
+    /// Not reviewed < true positive < undetermined < benign < false positive.
+    Verdict,
+}
+
+impl IncidentSort {
+    pub const NAMES: [&'static str; 6] =
+        ["time", "severity", "host", "summary", "response", "verdict"];
+
+    pub fn parse(s: &str) -> Option<IncidentSort> {
+        Some(match s {
+            "time" => IncidentSort::Time,
+            "severity" => IncidentSort::Severity,
+            "host" => IncidentSort::Host,
+            "summary" => IncidentSort::Summary,
+            "response" => IncidentSort::Response,
+            "verdict" => IncidentSort::Verdict,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+
+    /// The sort key, `None` for time (which needs no column of its own).
+    fn key_sql(self) -> Option<&'static str> {
+        Some(match self {
+            IncidentSort::Time => return None,
+            IncidentSort::Severity => "sev_rank",
+            IncidentSort::Host => "LOWER(CASE WHEN hostname = '' THEN agent_id ELSE hostname END)",
+            IncidentSort::Summary => "LOWER(summary)",
+            IncidentSort::Response => {
+                "(CASE response WHEN 'alert' THEN 1 WHEN 'isolate' THEN 3 WHEN 'shutdown' THEN 5 ELSE 0 END
+                  + CASE WHEN response <> '' AND NOT dry_run THEN 1 ELSE 0 END)"
+            }
+            IncidentSort::Verdict => {
+                "(CASE verdict WHEN '' THEN 0 WHEN 'true_positive' THEN 1 WHEN 'undetermined' THEN 2
+                  WHEN 'benign' THEN 3 WHEN 'false_positive' THEN 4 ELSE 5 END)"
+            }
+        })
+    }
+
+    fn text_key(self) -> bool {
+        matches!(self, IncidentSort::Host | IncidentSort::Summary)
+    }
+}
+
+/// Where the previous page ended: the last row's time, id and sort key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cursor {
+    pub ts: u64,
+    pub id: String,
+    /// `None` when sorting by time.
+    pub key: Option<Val>,
+}
+
+/// A value of the Response column, as `IncidentFilter::responses` takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResponseMatch {
+    /// No action reported yet (or a server-made incident).
+    Pending,
+    /// This response, carried out (`dry_run` false) or only logged.
+    Kind { kind: String, dry_run: bool },
+}
+
+impl ResponseMatch {
+    /// `pending`, `alert`, `isolate`, `shutdown`, or one of the last three
+    /// with `_dry_run` appended.
+    pub fn parse(s: &str) -> Option<ResponseMatch> {
+        if s == "pending" {
+            return Some(ResponseMatch::Pending);
+        }
+        let (kind, dry_run) = match s.strip_suffix("_dry_run") {
+            Some(k) => (k, true),
+            None => (s, false),
+        };
+        matches!(kind, "alert" | "isolate" | "shutdown").then(|| ResponseMatch::Kind {
+            kind: kind.to_string(),
+            dry_run,
+        })
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct IncidentFilter {
     pub limit: u32,
     pub agent: Option<String>,
     pub min: Option<Severity>,
+    /// Any of these severities (empty: any).
+    pub severities: Vec<Severity>,
     pub group: Option<String>,
-    /// `Some("")` selects incidents nobody has reviewed yet.
-    pub verdict: Option<String>,
-    /// Keyset cursor: only incidents older than (first_ts, incident_id).
-    pub before: Option<(u64, String)>,
+    /// Any of these verdicts; `""` selects incidents nobody has reviewed yet
+    /// (empty: any).
+    pub verdicts: Vec<String>,
+    /// Any of these responses (empty: any).
+    pub responses: Vec<ResponseMatch>,
+    /// Host name or agent id contains this, case ignored.
+    pub host: Option<String>,
+    /// Summary contains this, case ignored.
+    pub summary: Option<String>,
+    /// First seen at or after this time.
+    pub since: Option<u64>,
+    /// First seen at or before this time.
+    pub until: Option<u64>,
+    pub sort: IncidentSort,
+    pub ascending: bool,
+    /// Keyset cursor: only incidents after this one in the chosen order.
+    pub before: Option<Cursor>,
+    /// Also count every incident that matches (ignoring `limit` and `before`).
+    pub count: bool,
 }
 
-/// Newest first. Returns the page and the cursor for the next one.
-pub fn list_incidents(
-    tx: &mut dyn Tx,
-    f: &IncidentFilter,
-) -> Result<(Vec<Value>, Option<String>), String> {
-    let (bts, bid) = match &f.before {
-        Some((ts, id)) => (Val::from(*ts), Val::from(id.as_str())),
-        None => (Val::Int(i64::MAX), Val::Text(String::new())),
+/// One page of `list_incidents`.
+pub struct IncidentPage {
+    pub rows: Vec<Value>,
+    /// Cursor for the next page, if there may be one.
+    pub next: Option<String>,
+    /// Number of matches, when `IncidentFilter::count` asked for it.
+    pub total: Option<i64>,
+}
+
+/// Query parameters, numbered as they are added.
+#[derive(Default)]
+struct Params(Vec<Val>);
+
+impl Params {
+    /// Adds a parameter and returns its placeholder.
+    fn add(&mut self, v: Val) -> String {
+        self.0.push(v);
+        format!("${}", self.0.len())
+    }
+}
+
+/// A `LIKE` pattern that matches `s` anywhere, with `\` as the escape.
+fn contains_pattern(s: &str) -> String {
+    let mut p = String::with_capacity(s.len() + 2);
+    p.push('%');
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            p.push('\\');
+        }
+        p.push(c);
+    }
+    p.push('%');
+    p
+}
+
+/// Newest first unless the filter says otherwise.
+pub fn list_incidents(tx: &mut dyn Tx, f: &IncidentFilter) -> Result<IncidentPage, String> {
+    let mut params = Params::default();
+    let mut clauses: Vec<String> = Vec::new();
+    if let Some(a) = &f.agent {
+        clauses.push(format!("agent_id = {}", params.add(a.into())));
+    }
+    if let Some(m) = f.min {
+        clauses.push(format!("sev_rank >= {}", params.add(sev_rank(m).into())));
+    }
+    if !f.severities.is_empty() {
+        let list: Vec<String> = f
+            .severities
+            .iter()
+            .map(|s| params.add(sev_rank(*s).into()))
+            .collect();
+        clauses.push(format!("sev_rank IN ({})", list.join(", ")));
+    }
+    if let Some(g) = &f.group {
+        clauses.push(format!("group_id = {}", params.add(g.into())));
+    }
+    if !f.verdicts.is_empty() {
+        let list: Vec<String> = f.verdicts.iter().map(|v| params.add(v.into())).collect();
+        clauses.push(format!("verdict IN ({})", list.join(", ")));
+    }
+    if !f.responses.is_empty() {
+        let any: Vec<String> = f
+            .responses
+            .iter()
+            .map(|r| match r {
+                ResponseMatch::Pending => "response = ''".to_string(),
+                ResponseMatch::Kind { kind, dry_run } => format!(
+                    "(response = {} AND dry_run = {})",
+                    params.add(kind.into()),
+                    params.add((*dry_run).into())
+                ),
+            })
+            .collect();
+        clauses.push(format!("({})", any.join(" OR ")));
+    }
+    if let Some(h) = &f.host {
+        let p = params.add(contains_pattern(h).into());
+        clauses.push(format!(
+            "(LOWER(hostname) LIKE LOWER({p}) ESCAPE '\\' OR LOWER(agent_id) LIKE LOWER({p}) ESCAPE '\\')"
+        ));
+    }
+    if let Some(s) = &f.summary {
+        clauses.push(format!(
+            "LOWER(summary) LIKE LOWER({}) ESCAPE '\\'",
+            params.add(contains_pattern(s).into())
+        ));
+    }
+    if let Some(t) = f.since {
+        clauses.push(format!("first_ts >= {}", params.add(t.into())));
+    }
+    if let Some(t) = f.until {
+        clauses.push(format!("first_ts <= {}", params.add(t.into())));
+    }
+    let matching = clauses.len();
+    let matching_params = params.0.len();
+
+    // Text keys sort by bytes (after LOWER), as SQLite does, on PostgreSQL
+    // too: a locale's collation would make the two disagree.
+    let key = f.sort.key_sql().map(|k| match tx.dialect() {
+        Dialect::Postgres if f.sort.text_key() => format!("({} COLLATE \"C\")", k),
+        _ => k.to_string(),
+    });
+    let key = key.as_deref();
+    let (dir, cmp) = if f.ascending {
+        ("ASC", ">")
+    } else {
+        ("DESC", "<")
     };
-    let sql = format!(
-        "SELECT {} FROM incidents
-         WHERE ($1 IS NULL OR agent_id = $1) AND sev_rank >= $2 AND ($3 IS NULL OR group_id = $3)
-           AND ($4 IS NULL OR verdict = $4)
-           AND (first_ts < $5 OR (first_ts = $5 AND $6 <> '' AND incident_id < $6))
-         ORDER BY first_ts DESC, incident_id DESC LIMIT $7",
-        INCIDENT_COLS
-    );
+    if let Some(c) = &f.before {
+        let (t, i) = (params.add(c.ts.into()), params.add(c.id.as_str().into()));
+        clauses.push(match (key, &c.key) {
+            (None, _) => format!("(first_ts {cmp} {t} OR (first_ts = {t} AND incident_id {cmp} {i}))"),
+            (Some(k), Some(v)) => {
+                let kv = params.add(v.clone());
+                format!(
+                    "({k} {cmp} {kv} OR ({k} = {kv} AND (first_ts < {t} OR (first_ts = {t} AND incident_id < {i}))))"
+                )
+            }
+            (Some(_), None) => return Err("cursor without a sort key".into()),
+        });
+    }
+    let order = match key {
+        None => format!("first_ts {dir}, incident_id {dir}"),
+        Some(k) => format!("{k} {dir}, first_ts DESC, incident_id DESC"),
+    };
+    let where_all = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
     let limit = f.limit.clamp(1, 1000);
-    let rows = tx.query(
-        &sql,
-        &[
-            Val::from(f.agent.clone()),
-            Val::from(f.min.map_or(0, sev_rank)),
-            Val::from(f.group.clone()),
-            Val::from(f.verdict.clone()),
-            bts,
-            bid,
-            Val::from(limit),
-        ],
-    )?;
+    let lim = params.add(limit.into());
+    let sql = format!(
+        "SELECT {}{} FROM incidents {} ORDER BY {} LIMIT {}",
+        INCIDENT_COLS,
+        key.map(|k| format!(", {k}")).unwrap_or_default(),
+        where_all,
+        order,
+        lim
+    );
+    let rows = tx.query(&sql, &params.0)?;
     let next = if rows.len() as u32 == limit {
-        rows.last().map(|r| format!("{}:{}", r.int(3), r.text(0)))
+        rows.last().map(|r| {
+            let (ts, id) = (r.int(3), r.text(0));
+            match key {
+                None => format!("{}:{}", ts, id),
+                Some(_) => {
+                    // The key column follows INCIDENT_COLS.
+                    let k = if f.sort.text_key() {
+                        tripvex_common::hex(r.text(17).as_bytes())
+                    } else {
+                        r.int(17).to_string()
+                    };
+                    format!("{}:{}:{}:{}", f.sort.name(), ts, k, id)
+                }
+            }
+        })
     } else {
         None
     };
-    Ok((rows.iter().map(incident_json).collect(), next))
+    let total = if f.count {
+        // The filter's own clauses and parameters come first, the cursor's
+        // and the limit's after them.
+        let sql = format!(
+            "SELECT COUNT(*) FROM incidents {}",
+            if matching == 0 {
+                String::new()
+            } else {
+                format!("WHERE {}", clauses[..matching].join(" AND "))
+            }
+        );
+        tx.one(&sql, &params.0[..matching_params])?
+            .map(|r| r.int(0))
+    } else {
+        None
+    };
+    Ok(IncidentPage {
+        rows: rows.iter().map(incident_json).collect(),
+        next,
+        total,
+    })
 }
 
-pub fn parse_cursor(c: &str) -> Option<(u64, String)> {
-    let (ts, id) = c.split_once(':')?;
-    Some((ts.parse().ok()?, id.to_string()))
+/// Reads the `next` cursor of a page listed in `sort` order.
+pub fn parse_cursor(c: &str, sort: IncidentSort) -> Option<Cursor> {
+    if sort == IncidentSort::Time {
+        let (ts, id) = c.split_once(':')?;
+        return Some(Cursor {
+            ts: ts.parse().ok()?,
+            id: id.to_string(),
+            key: None,
+        });
+    }
+    let mut it = c.splitn(4, ':');
+    if it.next()? != sort.name() {
+        return None;
+    }
+    let ts = it.next()?.parse().ok()?;
+    let k = it.next()?;
+    let key = if sort.text_key() {
+        Val::Text(String::from_utf8(unhex(k)?).ok()?)
+    } else {
+        Val::Int(k.parse().ok()?)
+    };
+    Some(Cursor {
+        ts,
+        key: Some(key),
+        id: it.next()?.to_string(),
+    })
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 pub fn get_incident(tx: &mut dyn Tx, id: &str) -> Result<Option<Value>, String> {
@@ -672,7 +966,9 @@ mod tests {
                 min: Some(Severity::High),
                 ..Default::default()
             };
-            let (list, next) = list_incidents(tx, &f)?;
+            let IncidentPage {
+                rows: list, next, ..
+            } = list_incidents(tx, &f)?;
             assert_eq!(list.len(), 1);
             assert!(next.is_none());
             assert_eq!(list[0]["response"], "shutdown");
@@ -683,7 +979,7 @@ mod tests {
                 agent: Some("nobody".into()),
                 ..Default::default()
             };
-            assert!(list_incidents(tx, &none)?.0.is_empty());
+            assert!(list_incidents(tx, &none)?.rows.is_empty());
             let (agents, _) = list_agents(
                 tx,
                 &AgentFilter {
@@ -728,10 +1024,14 @@ mod tests {
             loop {
                 let f = IncidentFilter {
                     limit: 2,
-                    before: cursor.as_deref().and_then(parse_cursor),
+                    before: cursor
+                        .as_deref()
+                        .and_then(|c| parse_cursor(c, IncidentSort::Time)),
                     ..Default::default()
                 };
-                let (page, next) = list_incidents(tx, &f)?;
+                let IncidentPage {
+                    rows: page, next, ..
+                } = list_incidents(tx, &f)?;
                 seen.extend(
                     page.iter()
                         .map(|v| v["incident_id"].as_str().unwrap().to_string()),
@@ -745,6 +1045,381 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// Nine incidents with every column varied, ties included.
+    struct Spec {
+        host: &'static str,
+        sev: Severity,
+        summary: &'static str,
+        response: &'static str,
+        dry_run: bool,
+        verdict: &'static str,
+    }
+
+    const SPECS: [Spec; 9] = [
+        Spec {
+            host: "Web1",
+            sev: Severity::High,
+            summary: "Login as root",
+            response: "",
+            dry_run: false,
+            verdict: "",
+        },
+        Spec {
+            host: "app1",
+            sev: Severity::Critical,
+            summary: "reverse shell bash",
+            response: "alert",
+            dry_run: false,
+            verdict: "benign",
+        },
+        Spec {
+            host: "web1",
+            sev: Severity::Medium,
+            summary: "100% CPU_spike",
+            response: "isolate",
+            dry_run: true,
+            verdict: "true_positive",
+        },
+        Spec {
+            host: "",
+            sev: Severity::Critical,
+            summary: "Agent stopped",
+            response: "isolate",
+            dry_run: false,
+            verdict: "",
+        },
+        Spec {
+            host: "db",
+            sev: Severity::Low,
+            summary: "canary modified",
+            response: "shutdown",
+            dry_run: true,
+            verdict: "false_positive",
+        },
+        Spec {
+            host: "APP1",
+            sev: Severity::Info,
+            summary: "Login as appsvc",
+            response: "shutdown",
+            dry_run: false,
+            verdict: "undetermined",
+        },
+        Spec {
+            host: "zeta",
+            sev: Severity::High,
+            summary: "100 percent",
+            response: "alert",
+            dry_run: false,
+            verdict: "",
+        },
+        Spec {
+            host: "app1",
+            sev: Severity::Critical,
+            summary: "Reverse shell setsid",
+            response: "",
+            dry_run: false,
+            verdict: "benign",
+        },
+        Spec {
+            host: "web1",
+            sev: Severity::Medium,
+            summary: "login as root",
+            response: "isolate",
+            dry_run: false,
+            verdict: "",
+        },
+    ];
+
+    fn varied() -> Store {
+        let s = Store::memory();
+        for (i, sp) in SPECS.iter().enumerate() {
+            let mut e = sample(Phase::Detected);
+            e.incident_id = format!("inc-{}", i);
+            ingest(&s, &e, 100 + (i / 2) as u64);
+            s.tx(|tx| {
+                tx.exec(
+                    "UPDATE incidents SET agent_id = $2, hostname = $3, severity = $4, sev_rank = $5,
+                       summary = $6, response = $7, dry_run = $8, verdict = $9, first_ts = $10
+                     WHERE incident_id = $1",
+                    p![
+                        &e.incident_id,
+                        format!("agent-{}", i),
+                        sp.host,
+                        sp.sev.as_str(),
+                        sev_rank(sp.sev),
+                        sp.summary,
+                        sp.response,
+                        sp.dry_run,
+                        sp.verdict,
+                        100 + (i / 2) as u64
+                    ],
+                )
+            })
+            .unwrap();
+        }
+        s
+    }
+
+    /// Every page of a listing, followed through its cursors.
+    fn all_pages(s: &Store, f: &IncidentFilter, limit: u32) -> Vec<String> {
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut f = f.clone();
+            f.limit = limit;
+            f.before = cursor.as_deref().map(|c| parse_cursor(c, f.sort).unwrap());
+            let page = s.tx(|tx| list_incidents(tx, &f)).unwrap();
+            seen.extend(
+                page.rows
+                    .iter()
+                    .map(|v| v["incident_id"].as_str().unwrap().to_string()),
+            );
+            assert!(seen.len() <= SPECS.len(), "pages overlap: {:?}", seen);
+            match page.next {
+                Some(n) => cursor = Some(n),
+                None => return seen,
+            }
+        }
+    }
+
+    #[test]
+    fn every_column_sorts_across_pages() {
+        let s = varied();
+        let response_rank = |sp: &Spec| -> i64 {
+            let base = match sp.response {
+                "alert" => 1,
+                "isolate" => 3,
+                "shutdown" => 5,
+                _ => 0,
+            };
+            base + i64::from(!sp.response.is_empty() && !sp.dry_run)
+        };
+        let verdict_rank = |v: &str| -> i64 {
+            [
+                "",
+                "true_positive",
+                "undetermined",
+                "benign",
+                "false_positive",
+            ]
+            .iter()
+            .position(|x| *x == v)
+            .unwrap() as i64
+        };
+        for name in IncidentSort::NAMES {
+            let sort = IncidentSort::parse(name).unwrap();
+            assert_eq!(sort.name(), name);
+            for ascending in [false, true] {
+                // The reference order, computed here.
+                let mut want: Vec<usize> = (0..SPECS.len()).collect();
+                let ts = |i: usize| 100 + i / 2;
+                want.sort_by(|&a, &b| {
+                    let (x, y) = (&SPECS[a], &SPECS[b]);
+                    let host = |i: usize, sp: &Spec| {
+                        if sp.host.is_empty() {
+                            format!("agent-{}", i)
+                        } else {
+                            sp.host.to_lowercase()
+                        }
+                    };
+                    let key = match sort {
+                        IncidentSort::Time => ts(a).cmp(&ts(b)).then(a.cmp(&b)),
+                        IncidentSort::Severity => sev_rank(x.sev).cmp(&sev_rank(y.sev)),
+                        IncidentSort::Host => host(a, x).cmp(&host(b, y)),
+                        IncidentSort::Summary => {
+                            x.summary.to_lowercase().cmp(&y.summary.to_lowercase())
+                        }
+                        IncidentSort::Response => response_rank(x).cmp(&response_rank(y)),
+                        IncidentSort::Verdict => {
+                            verdict_rank(x.verdict).cmp(&verdict_rank(y.verdict))
+                        }
+                    };
+                    let key = if ascending { key } else { key.reverse() };
+                    // Ties: newest first, then the larger id.
+                    key.then(ts(b).cmp(&ts(a))).then(b.cmp(&a))
+                });
+                let want: Vec<String> = want.iter().map(|i| format!("inc-{}", i)).collect();
+                let f = IncidentFilter {
+                    sort,
+                    ascending,
+                    ..Default::default()
+                };
+                for limit in [1, 2, 4, 1000] {
+                    assert_eq!(
+                        all_pages(&s, &f, limit),
+                        want,
+                        "sort {} ascending {} limit {}",
+                        name,
+                        ascending,
+                        limit
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_column_filters() {
+        let s = varied();
+        let ids = |f: IncidentFilter| -> Vec<usize> {
+            let mut v: Vec<usize> = all_pages(&s, &f, 2)
+                .iter()
+                .map(|id| id["inc-".len()..].parse().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+        let of = |f: IncidentFilter| f;
+        assert_eq!(
+            ids(of(IncidentFilter {
+                severities: vec![Severity::Critical, Severity::Info],
+                ..Default::default()
+            })),
+            [1, 3, 5, 7]
+        );
+        assert_eq!(
+            ids(of(IncidentFilter {
+                verdicts: vec![String::new(), "benign".into()],
+                ..Default::default()
+            })),
+            [0, 1, 3, 6, 7, 8]
+        );
+        let r = |s: &str| ResponseMatch::parse(s).unwrap();
+        assert_eq!(
+            ids(of(IncidentFilter {
+                responses: vec![r("pending"), r("isolate_dry_run"), r("shutdown")],
+                ..Default::default()
+            })),
+            [0, 2, 5, 7]
+        );
+        assert_eq!(
+            ids(of(IncidentFilter {
+                responses: vec![r("isolate")],
+                ..Default::default()
+            })),
+            [3, 8]
+        );
+        for bad in ["reboot", "pending_dry_run", "", "isolate_dry_run_dry_run"] {
+            assert!(ResponseMatch::parse(bad).is_none(), "{}", bad);
+        }
+        // Host: case ignored, and the agent id counts when there is no name.
+        assert_eq!(
+            ids(of(IncidentFilter {
+                host: Some("APP".into()),
+                ..Default::default()
+            })),
+            [1, 5, 7]
+        );
+        assert_eq!(
+            ids(of(IncidentFilter {
+                host: Some("agent-3".into()),
+                ..Default::default()
+            })),
+            [3]
+        );
+        // Summary: `%` and `_` are plain characters, not wildcards.
+        assert_eq!(
+            ids(of(IncidentFilter {
+                summary: Some("LOGIN AS".into()),
+                ..Default::default()
+            })),
+            [0, 5, 8]
+        );
+        assert_eq!(
+            ids(of(IncidentFilter {
+                summary: Some("100%".into()),
+                ..Default::default()
+            })),
+            [2]
+        );
+        assert_eq!(
+            ids(of(IncidentFilter {
+                summary: Some("u_s".into()),
+                ..Default::default()
+            })),
+            [2]
+        );
+        assert!(ids(of(IncidentFilter {
+            summary: Some("cpu%spike".into()),
+            ..Default::default()
+        }))
+        .is_empty());
+        // Time: both ends inclusive (incidents 2 and 3 at 101, 4 and 5 at 102).
+        assert_eq!(
+            ids(of(IncidentFilter {
+                since: Some(101),
+                until: Some(102),
+                ..Default::default()
+            })),
+            [2, 3, 4, 5]
+        );
+        // Everything at once, sorted, paged and counted.
+        let f = IncidentFilter {
+            min: Some(Severity::Medium),
+            severities: vec![Severity::Critical, Severity::High, Severity::Medium],
+            verdicts: vec![String::new()],
+            host: Some("w".into()),
+            since: Some(100),
+            sort: IncidentSort::Severity,
+            ascending: true,
+            count: true,
+            ..Default::default()
+        };
+        assert_eq!(all_pages(&s, &f, 1), ["inc-8", "inc-0"]);
+        for before in [
+            None,
+            parse_cursor("severity:100:2:inc-8", IncidentSort::Severity),
+        ] {
+            let page = s
+                .tx(|tx| {
+                    list_incidents(
+                        tx,
+                        &IncidentFilter {
+                            limit: 1,
+                            before: before.clone(),
+                            ..f.clone()
+                        },
+                    )
+                })
+                .unwrap();
+            assert_eq!(page.total, Some(2), "the cursor does not change the count");
+        }
+        let page = s
+            .tx(|tx| {
+                list_incidents(
+                    tx,
+                    &IncidentFilter {
+                        limit: 10,
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert_eq!(page.total, None, "counted only when asked");
+    }
+
+    #[test]
+    fn cursors_belong_to_their_sort() {
+        let t = parse_cursor("100:inc:with:colons", IncidentSort::Time).unwrap();
+        assert_eq!((t.ts, t.id.as_str(), t.key), (100, "inc:with:colons", None));
+        let h = parse_cursor("host:100:776562:inc:1", IncidentSort::Host).unwrap();
+        assert_eq!(h.key, Some(Val::Text("web".into())));
+        assert_eq!(h.id, "inc:1");
+        let v = parse_cursor("verdict:100:3:inc-1", IncidentSort::Verdict).unwrap();
+        assert_eq!(v.key, Some(Val::Int(3)));
+        for (c, sort) in [
+            ("host:100:776562:inc-1", IncidentSort::Summary),
+            ("100:inc-1", IncidentSort::Host),
+            ("host:100:776:inc-1", IncidentSort::Host),
+            ("host:100:zz:inc-1", IncidentSort::Host),
+            ("verdict:100:x:inc-1", IncidentSort::Verdict),
+            ("verdict:100:3", IncidentSort::Verdict),
+            ("x:inc-1", IncidentSort::Time),
+        ] {
+            assert!(parse_cursor(c, sort).is_none(), "{} for {:?}", c, sort);
+        }
     }
 
     #[test]
@@ -828,7 +1503,7 @@ mod tests {
                     ..Default::default()
                 }
             )?
-            .0
+            .rows
             .is_empty());
             Ok(())
         })

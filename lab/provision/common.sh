@@ -8,6 +8,23 @@ SEGIP="$1"
 
 sudo mkdir -p /etc/tvx /opt/tvx
 echo "$SEGIP" | sudo tee /etc/tvx/segip >/dev/null
+# CentOS 5's sudo resets PATH to /usr/bin:/bin (no secure_path), so `sudo useradd`
+# and friends would not be found.
+sudo grep -q '^Defaults[[:space:]]*secure_path' /etc/sudoers || \
+  echo 'Defaults secure_path = /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' | sudo tee -a /etc/sudoers >/dev/null
+# Tests run air-gapped: sshd's reverse lookup of every client (UseDNS, on by default on
+# Red Hat) would time out against an unreachable resolver and stall each login.
+if ! grep -q '^UseDNS no' /etc/ssh/sshd_config; then
+  echo 'UseDNS no' | sudo tee -a /etc/ssh/sshd_config >/dev/null
+  sudo systemctl restart sshd 2>/dev/null || sudo service sshd restart >/dev/null 2>&1 || true
+fi
+# Older images don't map their own hostname (sudo then warns on every call).
+H="$(hostname)"
+grep -qw "$H" /etc/hosts 2>/dev/null || echo "127.0.1.1 $H" | sudo tee -a /etc/hosts >/dev/null 2>&1
+# Hyper-V guests get their segment address statically at first boot.
+if /sbin/ip -4 addr 2>/dev/null | grep -q " $SEGIP/"; then
+  echo "common: segment IP $SEGIP already set"; exit 0
+fi
 
 sudo tee /usr/local/sbin/tvx-segip.sh >/dev/null <<'EOS'
 #!/bin/bash

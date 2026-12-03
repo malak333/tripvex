@@ -49,6 +49,23 @@ pre { margin:0; padding:12px; white-space:pre-wrap; word-break:break-word; font:
 .badge { display:inline-block; padding:1px 8px; border-radius:10px; border:1px solid var(--line); font-size:12px; }
 .ai { border:1px solid var(--line); border-radius:8px; padding:8px 12px; margin:8px 0; }
 [hidden] { display:none !important; }
+th.sortable { padding:0; }
+th.sortable button { border:0; background:none; border-radius:0; width:100%; text-align:left; padding:7px 12px; font:inherit; color:inherit; display:flex; gap:6px; align-items:center; }
+th.sortable button:hover, th.sortable button:focus-visible { color:var(--text); }
+th[aria-sort] button { color:var(--text); }
+th .ind { font-size:10px; min-width:10px; }
+tr.filters th { padding:0 8px 8px; font-weight:400; vertical-align:top; }
+tr.filters input, tr.filters select, .ms summary { font-size:12px; padding:3px 8px; width:100%; min-width:90px; }
+tr.filters input.on, tr.filters select.on, .ms.on summary { border-color:var(--accent); }
+.ms summary { list-style:none; cursor:pointer; border:1px solid var(--line); border-radius:6px; background:var(--panel); overflow:hidden; text-overflow:ellipsis; max-width:190px; }
+.ms summary::-webkit-details-marker { display:none; }
+.ms summary::after { content:" ▾"; color:var(--muted); }
+.ms .menu { position:fixed; z-index:20; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:4px; box-shadow:0 6px 24px rgba(0,0,0,.25); min-width:220px; font-size:13px; color:var(--text); }
+.ms label { display:flex; gap:8px; align-items:center; padding:4px 6px; border-radius:4px; cursor:pointer; white-space:nowrap; }
+.ms label:hover { background:var(--bg); }
+.ms label input { width:auto; min-width:0; margin:0; }
+.range { display:flex; flex-direction:column; gap:4px; margin-top:4px; }
+.range input { min-width:170px; }
 </style>
 </head>
 <body>
@@ -78,16 +95,55 @@ pre { margin:0; padding:12px; white-space:pre-wrap; word-break:break-word; font:
 
   <section id="tab-incidents" hidden>
     <div class="row">
-      <select id="f-verdict"><option value="">All incidents</option><option value="unreviewed">Not reviewed yet</option>
-        <option value="true_positive">True positive</option><option value="benign">Benign</option>
-        <option value="false_positive">False positive</option><option value="undetermined">Undetermined</option></select>
-      <select id="f-sev"><option value="">Any severity</option><option>critical</option><option>high</option><option>medium</option><option>low</option></select>
+      <span id="inc-count" class="muted"></span>
+      <button id="f-clear" hidden>Clear filters and sorting</button>
     </div>
-    <div class="panel"><table>
-      <thead><tr><th>Time</th><th>Severity</th><th>Host</th><th>Summary</th><th>Response</th><th>Verdict</th></tr></thead>
+    <div class="panel"><table id="inc-table">
+      <thead>
+        <tr>
+          <th class="sortable" data-sort="time"><button type="button">Time<span class="ind"></span></button></th>
+          <th class="sortable" data-sort="severity"><button type="button">Severity<span class="ind"></span></button></th>
+          <th class="sortable" data-sort="host"><button type="button">Host<span class="ind"></span></button></th>
+          <th class="sortable" data-sort="summary"><button type="button">Summary<span class="ind"></span></button></th>
+          <th class="sortable" data-sort="response"><button type="button">Response<span class="ind"></span></button></th>
+          <th class="sortable" data-sort="verdict"><button type="button">Verdict<span class="ind"></span></button></th>
+        </tr>
+        <tr class="filters">
+          <th>
+            <select id="f-time" aria-label="Filter by time">
+              <option value="">Any time</option><option value="1">Last hour</option><option value="6">Last 6 hours</option>
+              <option value="24">Last 24 hours</option><option value="168">Last 7 days</option><option value="720">Last 30 days</option>
+              <option value="range">Between…</option></select>
+            <div class="range" id="f-range" hidden>
+              <input id="f-from" type="datetime-local" aria-label="From">
+              <input id="f-to" type="datetime-local" aria-label="To">
+            </div>
+          </th>
+          <th><details class="ms" data-param="severity"><summary aria-label="Filter by severity"></summary><div class="menu">
+            <label><input type="checkbox" value="critical">critical</label><label><input type="checkbox" value="high">high</label>
+            <label><input type="checkbox" value="medium">medium</label><label><input type="checkbox" value="low">low</label>
+            <label><input type="checkbox" value="info">info</label></div></details></th>
+          <th><input id="f-host" type="search" placeholder="contains…" aria-label="Filter by host"></th>
+          <th><input id="f-summary" type="search" placeholder="contains…" aria-label="Filter by summary"></th>
+          <th><details class="ms" data-param="response"><summary aria-label="Filter by response"></summary><div class="menu">
+            <label><input type="checkbox" value="pending">pending</label>
+            <label><input type="checkbox" value="alert">alert only</label>
+            <label><input type="checkbox" value="alert_dry_run">alert only (dry run)</label>
+            <label><input type="checkbox" value="isolate">network isolated</label>
+            <label><input type="checkbox" value="isolate_dry_run">network isolated (dry run)</label>
+            <label><input type="checkbox" value="shutdown">shut down</label>
+            <label><input type="checkbox" value="shutdown_dry_run">shut down (dry run)</label></div></details></th>
+          <th><details class="ms" data-param="verdict"><summary aria-label="Filter by verdict"></summary><div class="menu">
+            <label><input type="checkbox" value="unreviewed">not reviewed</label>
+            <label><input type="checkbox" value="true_positive">true positive</label>
+            <label><input type="checkbox" value="benign">benign</label>
+            <label><input type="checkbox" value="false_positive">false positive</label>
+            <label><input type="checkbox" value="undetermined">undetermined</label></div></details></th>
+        </tr>
+      </thead>
       <tbody id="incidents"></tbody>
     </table></div>
-    <div class="row"><button id="more" hidden>Older incidents</button></div>
+    <div class="row"><button id="more" hidden>Show more</button></div>
     <div id="detailwrap" hidden><h2>Incident</h2><div class="panel detail" id="detail"></div></div>
   </section>
 
@@ -215,12 +271,79 @@ async function load() {
   } catch (e) { problem(e); }
 }
 
+// The Incidents view: sort and filters, kept in the page's URL (?sort=...)
+// so a view can be reloaded or shared. The server sorts and filters, so they
+// cover every incident, not just the rows on screen.
+const sortDefaults = { time: "desc", severity: "desc", host: "asc", summary: "asc", response: "desc", verdict: "asc" };
+const view = { sort: "time", order: "desc", severity: [], response: [], verdict: [], host: "", summary: "", hours: "", from: "", to: "" };
+let incSeq = 0;
+let rangeOpen = false; // "Between…" chosen, dates perhaps not yet entered
+
+function readView() {
+  const u = new URLSearchParams(location.search);
+  const list = (k, allowed) => (u.get(k) || "").split(",").filter((v) => allowed.includes(v));
+  const opts = (p) => [...document.querySelectorAll('.ms[data-param="' + p + '"] input')].map((i) => i.value);
+  view.sort = sortDefaults[u.get("sort")] ? u.get("sort") : "time";
+  view.order = u.get("order") === "asc" || u.get("order") === "desc" ? u.get("order") : sortDefaults[view.sort];
+  for (const p of ["severity", "response", "verdict"]) view[p] = list(p, opts(p));
+  view.host = u.get("host") || ""; view.summary = u.get("summary") || "";
+  view.hours = /^\d+(\.\d+)?$/.test(u.get("hours") || "") ? u.get("hours") : "";
+  const dt = (v) => (/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(v || "") ? v : "");
+  view.from = dt(u.get("from")); view.to = dt(u.get("to"));
+  rangeOpen = !!(view.from || view.to);
+}
+function writeView() {
+  const u = new URLSearchParams();
+  if (view.sort !== "time" || view.order !== "desc") { u.set("sort", view.sort); u.set("order", view.order); }
+  for (const p of ["severity", "response", "verdict"]) if (view[p].length) u.set(p, view[p].join(","));
+  for (const p of ["host", "summary", "hours", "from", "to"]) if (view[p]) u.set(p, view[p]);
+  const qs = u.toString().replace(/%2C/gi, ",").replace(/%3A/gi, ":"); // readable, and still valid
+  history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
+}
+function filtered() {
+  return !!(view.severity.length || view.response.length || view.verdict.length || view.host || view.summary || view.hours || view.from || view.to);
+}
+// Puts the view into the controls.
+function showView() {
+  for (const th of document.querySelectorAll("th.sortable")) {
+    const on = th.dataset.sort === view.sort;
+    if (on) th.setAttribute("aria-sort", view.order === "asc" ? "ascending" : "descending"); else th.removeAttribute("aria-sort");
+    th.querySelector(".ind").textContent = on ? (view.order === "asc" ? "▲" : "▼") : "";
+    th.querySelector("button").title = "Sort by " + th.textContent.replace(/[▲▼]/g, "").trim().toLowerCase();
+  }
+  for (const ms of document.querySelectorAll(".ms")) {
+    const p = ms.dataset.param; const picked = [];
+    for (const i of ms.querySelectorAll("input")) { i.checked = view[p].includes(i.value); if (i.checked) picked.push(i.parentElement.textContent.trim()); }
+    ms.querySelector("summary").textContent = picked.length === 0 ? "Any" : picked.length <= 2 ? picked.join(", ") : picked.length + " selected";
+    ms.classList.toggle("on", picked.length > 0);
+  }
+  $("f-host").value = view.host; $("f-summary").value = view.summary;
+  $("f-host").classList.toggle("on", !!view.host); $("f-summary").classList.toggle("on", !!view.summary);
+  const range = rangeOpen || !!(view.from || view.to);
+  $("f-time").value = range ? "range" : view.hours && [...$("f-time").options].some((o) => o.value === view.hours) ? view.hours : "";
+  if (view.hours && $("f-time").value !== view.hours) {
+    const o = el("option", "Last " + view.hours + " hours"); o.value = view.hours; $("f-time").insertBefore(o, $("f-time").lastElementChild); $("f-time").value = view.hours;
+  }
+  $("f-time").classList.toggle("on", !!$("f-time").value);
+  $("f-range").hidden = $("f-time").value !== "range";
+  $("f-from").value = view.from; $("f-to").value = view.to;
+  $("f-clear").hidden = !filtered() && view.sort === "time" && view.order === "desc";
+}
+function changed() { writeView(); showView(); loadIncidents(false).catch(problem); }
+
 async function loadIncidents(more) {
-  const q = new URLSearchParams({ limit: "100" });
-  if ($("f-verdict").value) q.set("verdict", $("f-verdict").value);
-  if ($("f-sev").value) q.set("min_severity", $("f-sev").value);
+  const q = new URLSearchParams({ limit: "100", count: "true" });
+  if (view.sort !== "time" || view.order !== "desc") { q.set("sort", view.sort); q.set("order", view.order); }
+  for (const p of ["severity", "response", "verdict", "host", "summary"]) if (view[p].length) q.set(p, Array.isArray(view[p]) ? view[p].join(",") : view[p]);
+  if (view.hours) q.set("since", String(Math.floor(Date.now() / 1000 - Number(view.hours) * 3600)));
+  const secs = (v) => String(Math.floor(new Date(v).getTime() / 1000));
+  if (view.from) q.set("since", secs(view.from));
+  if (view.to) q.set("until", String(Number(secs(view.to)) + 59)); // the whole minute
   if (more && cursor) q.set("before", cursor);
+  // Answers can arrive out of order while someone types: keep the latest.
+  const seq = ++incSeq;
   const d = await api("/api/v1/incidents?" + q);
+  if (seq !== incSeq) return;
   const it = $("incidents");
   if (!more) it.replaceChildren();
   for (const n of d.incidents) {
@@ -231,8 +354,11 @@ async function loadIncidents(more) {
     tr.addEventListener("click", () => detail(n.incident_id));
     it.append(tr);
   }
-  if (!more && !d.incidents.length) empty(it, 6, "No incidents.");
+  if (!more && !d.incidents.length) empty(it, 6, filtered() ? "No incident matches these filters." : "No incidents.");
   cursor = d.next; $("more").hidden = !cursor;
+  const shown = it.querySelectorAll("tr.click").length;
+  const total = typeof d.total === "number" ? d.total : shown;
+  $("inc-count").textContent = (total === 1 ? "1 incident" : total + " incidents") + (filtered() ? " match" : "") + (shown < total ? " · showing " + shown : "");
 }
 
 async function detail(id) {
@@ -425,8 +551,45 @@ $("token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("signin
 $("logout").addEventListener("click", () => { token = ""; me = null; store.set(""); $("detailwrap").hidden = true; $("who").textContent = ""; show(false); });
 $("refresh").addEventListener("click", load);
 $("more").addEventListener("click", () => loadIncidents(true).catch(problem));
-$("f-verdict").addEventListener("change", load);
-$("f-sev").addEventListener("change", load);
+for (const th of document.querySelectorAll("th.sortable")) th.querySelector("button").addEventListener("click", () => {
+  const k = th.dataset.sort;
+  if (view.sort === k) view.order = view.order === "asc" ? "desc" : "asc"; else { view.sort = k; view.order = sortDefaults[k]; }
+  changed();
+});
+for (const ms of document.querySelectorAll(".ms")) {
+  ms.addEventListener("toggle", () => {
+    if (!ms.open) return;
+    for (const other of document.querySelectorAll(".ms[open]")) if (other !== ms) other.open = false;
+    // The menu floats over the table (whose panel clips overflow).
+    const r = ms.querySelector("summary").getBoundingClientRect(); const menu = ms.querySelector(".menu");
+    menu.style.top = (r.bottom + 4) + "px"; menu.style.left = Math.max(4, Math.min(r.left, window.innerWidth - menu.offsetWidth - 8)) + "px";
+  });
+  ms.querySelector(".menu").addEventListener("change", () => {
+    view[ms.dataset.param] = [...ms.querySelectorAll("input:checked")].map((i) => i.value); changed();
+  });
+}
+const closeMenus = () => { for (const ms of document.querySelectorAll(".ms[open]")) ms.open = false; };
+document.addEventListener("click", (e) => { if (!e.target.closest(".ms")) closeMenus(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenus(); });
+window.addEventListener("scroll", closeMenus, true); window.addEventListener("resize", closeMenus);
+let typing = null;
+for (const id of ["f-host", "f-summary"]) $(id).addEventListener("input", () => {
+  clearTimeout(typing);
+  typing = setTimeout(() => { view.host = $("f-host").value.trim(); view.summary = $("f-summary").value.trim(); changed(); }, 300);
+});
+$("f-time").addEventListener("change", () => {
+  const v = $("f-time").value;
+  rangeOpen = v === "range";
+  if (rangeOpen) { const had = view.hours; view.hours = ""; showView(); $("f-from").focus(); if (had) changed(); return; }
+  view.hours = v; view.from = ""; view.to = ""; changed();
+});
+for (const id of ["f-from", "f-to"]) $(id).addEventListener("change", () => { view.from = $("f-from").value; view.to = $("f-to").value; view.hours = ""; changed(); });
+$("f-clear").addEventListener("click", () => {
+  Object.assign(view, { sort: "time", order: "desc", severity: [], response: [], verdict: [], host: "", summary: "", hours: "", from: "", to: "" });
+  rangeOpen = false; changed();
+});
+window.addEventListener("popstate", () => { readView(); showView(); if (tab === "incidents") loadIncidents(false).catch(problem); });
+readView(); showView();
 $("q-days").addEventListener("change", load);
 $("verify").addEventListener("click", async () => {
   try { const v = await api("/api/v1/audit/verify");

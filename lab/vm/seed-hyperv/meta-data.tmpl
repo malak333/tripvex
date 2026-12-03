@@ -1,0 +1,10 @@
+instance-id: __NAME__
+local-hostname: __NAME__
+# Read by cloud-init versions without network-config support (Ubuntu 14.04).
+network-interfaces: |
+  auto eth0
+  iface eth0 inet static
+    address __IP__
+    netmask 255.255.255.0
+    gateway __GW__
+    dns-nameservers __DNS__

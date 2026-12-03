@@ -1,6 +1,8 @@
 //! Detection engine: runs every detector once per pass and returns findings.
 
 pub mod accounts;
+pub mod audit;
+pub mod cm;
 pub mod fim;
 pub mod honeytokens;
 pub mod kevents;
@@ -25,14 +27,31 @@ pub struct Engine {
     logins: logins::LoginMon,
     last_slow: Option<Instant>,
     modules: Option<BTreeSet<String>>,
+    /// When the slow pass last found a new module it could not tie to a
+    /// load audit reported (that load's event may still be on its way).
+    listed_alone: Option<Instant>,
+    /// Module lists held against the loads audit reports.
+    ledger: audit::ModuleLedger,
+    /// Recent process starts: pid -> (parent, when seen).
+    parents: std::collections::HashMap<u32, (u32, Instant)>,
     context: Context,
     /// The next pass is the first of this run.
     first: bool,
+    /// `allow.config_management`.
+    cm: Vec<cm::Entry>,
+    /// Writes to watched files the kernel reported since the last
+    /// integrity pass started.
+    writes: Vec<audit::Write>,
+    /// Kernel audit ran, and lost nothing, since then.
+    writes_reliable: bool,
+    /// When the last integrity pass started.
+    fim_window: Option<Instant>,
 }
 
 impl Engine {
     pub fn new(cfg: Config, mut state: State) -> Engine {
         fix_first_seen(&mut state, tripvex_common::now());
+        let cm = cm::entries(&cfg.allow.config_management);
         Engine {
             fim: fim::Fim::new(&cfg),
             cfg,
@@ -41,8 +60,15 @@ impl Engine {
             logins: logins::LoginMon::new(),
             last_slow: None,
             modules: None,
+            listed_alone: None,
+            ledger: audit::ModuleLedger::default(),
+            parents: std::collections::HashMap::new(),
             context: Context::default(),
             first: true,
+            cm,
+            writes: Vec::new(),
+            writes_reliable: false,
+            fim_window: None,
         }
     }
 
@@ -58,11 +84,40 @@ impl Engine {
 
         // Started since the last pass, captured as they started.
         let started = kevents::take_execs();
+        // Listeners, module loads and ptrace, as the kernel's audit
+        // subsystem reported them.
+        let heard = audit::take_events();
+        let reliable = audit::events_reliable();
+        audit::maintain();
+        if !self.cm.is_empty() {
+            self.collect_writes(reliable);
+        }
+        // Parents of processes that may be gone by now, for ptrace targets:
+        // an event can be read a pass after the start it follows.
+        let now = Instant::now();
+        self.parents
+            .retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(30));
+        if self.parents.len() > 8192 {
+            self.parents.clear();
+        }
+        for c in &started {
+            self.parents.insert(c.p.pid, (c.p.ppid, now));
+        }
+        let parents: std::collections::HashMap<u32, u32> =
+            self.parents.iter().map(|(p, (pp, _))| (*p, *pp)).collect();
         let mut plist = procs::list();
         out.extend(self.procs.scan(&self.cfg, &mut plist, started));
+        out.extend(procs::scan_ptrace(&self.cfg, &heard, &parents));
 
         let listeners = net::list(&plist);
-        out.extend(net::scan(&self.cfg, &mut self.state, &listeners));
+        // Those audit reported first: they name the process, even if the
+        // listener closed again within the pass.
+        let mut opened = net::heard(&heard);
+        opened.extend(listeners.iter().cloned());
+        out.extend(net::scan(&self.cfg, &mut self.state, &opened));
+        if audit::active() {
+            out.extend(self.audited_modules(&heard, reliable));
+        }
 
         let sessions = logins::sessions(&plist);
         self.logins.syslog_running = logins::syslog_daemon(&plist);
@@ -72,19 +127,33 @@ impl Engine {
         out.extend(honeytokens::scan(&self.cfg, &mut self.state));
 
         // Every fim_interval_secs, or as soon as the kernel reports that a
-        // watched file changed (at most once a second).
+        // watched file changed (at most once a second). With configuration
+        // management allowed, once the files have been left alone for 2s:
+        // its write, check and rename are then judged finished, with the
+        // kernel's reports of them in.
+        let settled = self.cm.is_empty()
+            || kevents::fim_settled(Duration::from_secs(2), Duration::from_secs(10));
         let slow_due = self
             .last_slow
             .map(|t| {
                 t.elapsed() >= Duration::from_secs(self.cfg.detect.fim_interval_secs)
-                    || (kevents::fim_dirty() && t.elapsed() >= Duration::from_secs(1))
+                    || (kevents::fim_dirty() && settled && t.elapsed() >= Duration::from_secs(1))
             })
             .unwrap_or(true);
         if slow_due {
-            self.last_slow = Some(Instant::now());
+            let started = Instant::now();
+            self.last_slow = Some(started);
             kevents::clear_fim_dirty();
-            out.extend(self.fim.scan(&mut self.state));
-            kevents::watch_dirs(&self.fim.watch_dirs());
+            let mut changed = self.fim.scan(&mut self.state);
+            if !self.cm.is_empty() {
+                self.judge_writers(&mut changed, started);
+            }
+            out.extend(changed);
+            let dirs = self.fim.watch_dirs();
+            kevents::watch_dirs(&dirs);
+            if !self.cm.is_empty() {
+                audit::watch_writes(&dirs);
+            }
             if let Some(users) = accounts::current() {
                 out.extend(accounts::scan(&mut self.state, &users));
             }
@@ -94,7 +163,22 @@ impl Engine {
             if let Some(members) = accounts::current_root_groups() {
                 out.extend(accounts::scan_root_groups(&mut self.state, &members));
             }
-            out.extend(self.kernel_modules());
+            let found = self.kernel_modules(&[]);
+            if !found.is_empty() {
+                self.listed_alone = Some(Instant::now());
+            }
+            out.extend(found);
+        }
+        if self.cfg.detect.audit_connect {
+            for f in &mut out {
+                let Some(pid) = f.evidence.get("pid").and_then(|p| p.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let seen = audit::connections_of(pid);
+                if !seen.is_empty() {
+                    f.evidence.insert("connections".into(), seen.join(", "));
+                }
+            }
         }
 
         if self.state.baseline_ts == 0 {
@@ -167,32 +251,271 @@ impl Engine {
             .partition(|f| !startup && now.saturating_sub(f.ts) <= LEFTOVER_SECS)
     }
 
-    fn kernel_modules(&mut self) -> Vec<Finding> {
+    /// Writes to watched files from the kernel, for the next integrity pass.
+    fn collect_writes(&mut self, reliable: bool) {
+        let mut w = audit::take_writes();
+        if !reliable || !audit::active() {
+            self.writes_reliable = false;
+        }
+        // Bounded: a window that overflows is not trusted.
+        if self.writes.len() + w.len() > 8192 {
+            self.writes_reliable = false;
+            self.writes.clear();
+        }
+        self.writes.append(&mut w);
+    }
+
+    /// Tell configuration management's changes from anyone else's, then
+    /// start the next window.
+    fn judge_writers(&mut self, changed: &mut [Finding], started: Instant) {
+        // The latest reports, read after the scan.
+        self.collect_writes(audit::events_reliable_so_far());
+        let host = LiveHost {
+            window: self.fim_window,
+        };
+        let trusted = self.writes_reliable && self.fim_window.is_some() && audit::active();
+        cm::judge(&self.cm, changed, &self.writes, trusted, &host);
+        // Kept a little longer: an event read just before this pass may
+        // be for a write the next one sees.
+        let keep = started
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or(started);
+        self.writes.retain(|w| w.seen >= keep);
+        self.writes_reliable = audit::active();
+        self.fim_window = Some(started);
+    }
+
+    /// New entries in /proc/modules since the last look, with the process
+    /// that loaded each where audit reported it.
+    fn kernel_modules(&mut self, loads: &[&audit::Event]) -> Vec<Finding> {
         let mut out = Vec::new();
         if !cfg!(target_os = "linux") {
             return out;
         }
-        let Ok(text) = std::fs::read_to_string("/proc/modules") else {
+        let Some(now) =
+            crate::util::read_lossy("/proc/modules").map(|t| audit::parse_proc_modules(&t))
+        else {
             return out;
         };
-        let now: BTreeSet<String> = text
-            .lines()
-            .filter_map(|l| l.split_whitespace().next())
-            .map(|s| s.to_string())
-            .collect();
         if let Some(prev) = &self.modules {
             for m in now.difference(prev) {
-                out.push(
-                    Finding::new("kernel.module_loaded", Severity::Low, format!("Kernel module loaded: {}", m))
-                        .key(m)
-                        .detail("A kernel module was loaded after the agent started. Usually hardware or filesystem support; rarely a rootkit.")
-                        .ev("module", m),
-                );
+                let mut f = Finding::new("kernel.module_loaded", Severity::Low, format!("Kernel module loaded: {}", m))
+                    .key(m)
+                    .detail("A kernel module was loaded after the agent started. Usually hardware or filesystem support; rarely a rootkit.")
+                    .ev("module", m);
+                if let Some(e) = loader_of(m, loads) {
+                    f = loader_evidence(f, e);
+                }
+                out.push(f);
             }
         }
         self.modules = Some(now);
         out
     }
+
+    /// Module loads as audit reports them: judged at once, and held
+    /// against /proc/modules and /sys/module for a module that hides.
+    fn audited_modules(&mut self, heard: &[audit::Event], reliable: bool) -> Vec<Finding> {
+        let mut out = Vec::new();
+        let Some(procfs) =
+            crate::util::read_lossy("/proc/modules").map(|t| audit::parse_proc_modules(&t))
+        else {
+            return out;
+        };
+        let sysfs = std::fs::read_dir("/sys/module")
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect::<BTreeSet<String>>()
+            })
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| procfs.clone());
+        let loads: Vec<&audit::Event> = heard
+            .iter()
+            .filter(|e| matches!(e.kind, audit::Kind::ModuleLoad { .. }))
+            .collect();
+        if !loads.is_empty() {
+            let had_list = self.modules.is_some();
+            let listed = self.kernel_modules(&loads);
+            // Loaders the new list entries were tied to.
+            let tied: BTreeSet<String> = listed
+                .iter()
+                .filter_map(|f| f.evidence.get("loader_pid").cloned())
+                .collect();
+            let mut unnamed_told = BTreeSet::new();
+            // Loaded and unloaded again before the list was read: still a
+            // load, where audit names the module.
+            let current = self.modules.clone().unwrap_or_default();
+            let mut told: BTreeSet<String> = listed
+                .iter()
+                .filter_map(|f| f.evidence.get("module").cloned())
+                .collect();
+            for e in &loads {
+                let audit::Kind::ModuleLoad { name, file } = &e.kind else {
+                    continue;
+                };
+                let Some(m) = name
+                    .clone()
+                    .or_else(|| file.as_deref().map(audit::module_name_of))
+                else {
+                    // Kernels before 4.x name no module, and init_module
+                    // gives no file (CentOS 5/6). A load that left nothing new
+                    // in the list was unloaded again (one that hides is the
+                    // ledger's). Unless the slow pass just listed a module
+                    // alone: that may be this load, seen before its event.
+                    let recent = self
+                        .listed_alone
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                    if had_list
+                        && !recent
+                        && !tied.contains(&e.proc.pid.to_string())
+                        && unnamed_told.insert(e.proc.pid)
+                    {
+                        let f = Finding::new("kernel.module_loaded", Severity::Low, format!("Kernel module loaded and unloaded again by {} (pid {})", e.proc.name, e.proc.pid))
+                            .key(format!("?|{}|{}", e.proc.pid, e.proc.start))
+                            .detail("A kernel module was loaded after the agent started and was gone again before the module list was read. This kernel does not report the module's name: the loader's command line usually shows it. Usually a probe by modprobe or a test; a module that does its work and leaves is also a way to run code in the kernel unseen.")
+                            .ev("module", "unknown (not named by this kernel)");
+                        out.push(loader_evidence(f, e));
+                    }
+                    continue;
+                };
+                if current.contains(&m) || !told.insert(m.clone()) {
+                    continue;
+                }
+                let f = Finding::new("kernel.module_loaded", Severity::Low, format!("Kernel module loaded and unloaded again: {}", m))
+                    .key(format!("{}|{}", m, e.proc.pid))
+                    .detail("A kernel module was loaded after the agent started and was gone again before the module list was read. Usually a probe by modprobe or a test; a module that does its work and leaves is also a way to run code in the kernel unseen.")
+                    .ev("module", &m);
+                out.push(loader_evidence(f, e));
+            }
+            out.extend(listed);
+        }
+        let alarms = self
+            .ledger
+            .tick(Instant::now(), heard, procfs, sysfs, reliable);
+        for h in alarms.hidden_loads {
+            let name = h
+                .name
+                .clone()
+                .or_else(|| h.file.as_deref().map(audit::module_name_of));
+            let shown = name.clone().unwrap_or_else(|| "name unknown".into());
+            let lists = h.missing_from.join(" and ");
+            let f = Finding::new(
+                "kernel.module_hidden",
+                Severity::Critical,
+                format!("Kernel module hidden after loading ({}) by {} (pid {})", shown, h.loader.name, h.loader.pid),
+            )
+            .key(format!("{}|{}|{}", h.loader.pid, h.loader.start, shown))
+            .detail(format!(
+                "The kernel reported that {} (pid {}) loaded a kernel module, but {} never listed it. A module that takes itself off the module list is how kernel rootkits hide: treat the kernel as compromised and rebuild the host from known-good media.",
+                h.loader.name, h.loader.pid, lists
+            ))
+            .ev("module", name.unwrap_or_default())
+            .ev("missing_from", &lists);
+            let e = audit::Event {
+                kind: audit::Kind::ModuleLoad {
+                    name: h.name,
+                    file: h.file,
+                },
+                proc: h.loader,
+                parent: h.parent,
+                auid: None,
+            };
+            out.push(loader_evidence(f, &e));
+        }
+        for (m, list) in alarms.vanished {
+            out.push(
+                Finding::new("kernel.module_hidden", Severity::Critical, format!("Kernel module disappeared without being unloaded: {}", m))
+                    .key(format!("gone|{}|{}", m, list))
+                    .detail(format!(
+                        "The module '{}' left {} but no unload (delete_module) was made. Rootkits take themselves off the module list this way after loading: treat the kernel as compromised and rebuild the host from known-good media.",
+                        m, list
+                    ))
+                    .ev("module", &m)
+                    .ev("missing_from", list),
+            );
+        }
+        out
+    }
+}
+
+/// The host as configuration-management judging sees it.
+struct LiveHost {
+    /// When the window being judged started.
+    window: Option<Instant>,
+}
+
+impl cm::Host for LiveHost {
+    fn covered(&self, path: &str) -> bool {
+        match (self.window, audit::watched_since(path)) {
+            (Some(w), Some(since)) => since <= w,
+            _ => false,
+        }
+    }
+    fn watched(&self, path: &str) -> bool {
+        audit::watched_since(path).is_some()
+    }
+    fn changed_ms(&self, path: &str) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(path).ok()?;
+            Some((m.ctime().max(0) as u64) * 1000 + (m.ctime_nsec().max(0) as u64) / 1_000_000)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    }
+    fn canonical(&self, path: &str) -> String {
+        audit::canonical(path)
+    }
+}
+
+/// The load audit reported for a module: by name, else the only loader.
+fn loader_of<'a>(m: &str, loads: &[&'a audit::Event]) -> Option<&'a audit::Event> {
+    let named = loads.iter().find(|e| match &e.kind {
+        audit::Kind::ModuleLoad { name, file } => {
+            name.as_deref() == Some(m)
+                || file.as_deref().map(audit::module_name_of).as_deref() == Some(m)
+        }
+        _ => false,
+    });
+    // Else the one process that made every load: modprobe loading a
+    // module and the modules it needs.
+    let one = || {
+        let first = loads.first()?;
+        loads
+            .iter()
+            .all(|e| e.proc.pid == first.proc.pid)
+            .then_some(first)
+    };
+    named.or_else(one).copied()
+}
+
+fn loader_evidence(f: Finding, e: &audit::Event) -> Finding {
+    let file = match &e.kind {
+        audit::Kind::ModuleLoad { file, .. } => file.clone().unwrap_or_default(),
+        _ => String::new(),
+    };
+    let parent = e
+        .parent
+        .as_ref()
+        .map(|p| format!("{} (pid {})", p.name, p.pid))
+        .unwrap_or_default();
+    f.ev("loader", &e.proc.name)
+        .ev("loader_pid", e.proc.pid)
+        .ev("loader_exe", &e.proc.exe)
+        .ev("loader_cmdline", crate::util::clip(&e.proc.cmdline, 300))
+        .ev("loader_user", &e.proc.user)
+        .ev("loader_parent", parent)
+        .ev(
+            "login_uid",
+            e.auid.map(|a| a.to_string()).unwrap_or_default(),
+        )
+        .ev("module_file", file)
 }
 
 /// How old a finding left over from the previous run may be to act on it.
@@ -398,6 +721,57 @@ mod tests {
         e.state.reset_baseline();
         assert!(e.state.globs.is_empty() && !e.state.root_groups_learned);
         assert!(e.state.pending.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A load audit reported without a module name (kernels before 4.x
+    /// with init_module) that left nothing new in the list: told, with its
+    /// loader, unless the slow pass may just have listed that module.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unnamed_load_gone_again() {
+        if std::fs::read_to_string("/proc/modules").is_err() {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("tripvex-kmod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut e = Engine::new(Config::default(), State::load(&d));
+        let load = audit::Event {
+            kind: audit::Kind::ModuleLoad {
+                name: None,
+                file: None,
+            },
+            proc: tripvex_common::proto::ProcInfo {
+                pid: 42,
+                name: "modprobe".into(),
+                cmdline: "modprobe ac97_bus".into(),
+                start: 7,
+                ..Default::default()
+            },
+            parent: None,
+            auid: None,
+        };
+        let loaded = |out: &[Finding]| {
+            out.iter()
+                .filter(|f| f.rule == "kernel.module_loaded")
+                .map(|f| f.title.clone())
+                .collect::<Vec<_>>()
+        };
+        // No module list yet: nothing to compare with.
+        assert!(loaded(&e.audited_modules(std::slice::from_ref(&load), true)).is_empty());
+        let out = e.audited_modules(std::slice::from_ref(&load), true);
+        assert_eq!(
+            loaded(&out),
+            ["Kernel module loaded and unloaded again by modprobe (pid 42)"]
+        );
+        let f = out
+            .iter()
+            .find(|f| f.rule == "kernel.module_loaded")
+            .unwrap();
+        assert_eq!(f.evidence["loader_cmdline"], "modprobe ac97_bus");
+        e.listed_alone = Some(Instant::now());
+        assert!(loaded(&e.audited_modules(&[load], true)).is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 

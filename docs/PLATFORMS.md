@@ -79,6 +79,78 @@ Defects that surfaced and are fixed:
   starts were looked up under the wrong ids. The agent now checks this at
   start and falls back to fanotify.
 
+## Added after 0.2.0: kernel audit events
+
+The x86_64 machines ran under KVM on real x86_64 hardware (an AMD Ryzen 9
+7900X3D, in QEMU inside WSL2 on Windows 11), from the distributions' own cloud
+images; CentOS 5 and Debian 12 arm64 in QEMU on Apple silicon. On every
+machine: a listener on a backdoor port and one on a random port, each open
+for 300 ms, reported with the program that opened them (a 64-bit and a 32-bit
+one on x86_64); `modprobe` of a module reported as it loaded, naming
+`modprobe` and its parent; `ptrace` attach to `sshd` reported (high), while
+attaching to the tracer's own child stayed quiet; 50 load and unload cycles
+(10 on the emulated machines), some in parallel, gave no `kernel.module_hidden`.
+
+| Machine | Kernel | Mode | Also run |
+|---|---|---|---|
+| CentOS 5.11 x86_64 and i686 | 2.6.18 | as the audit daemon | i686: `socketcall` (no direct `bind` on 2.6.18 i386) |
+| CentOS 6.10 | 2.6.32 | auditd's log | 32-bit listener through `socketcall`; `service auditd restart` deleted the agent's 12 rules, put back within 40 s with no alert |
+| CentOS 7.9 | 3.10 | auditd's log | auditd restart as on CentOS 6; `audit_connect` |
+| Ubuntu 14.04 | 3.13 | as the audit daemon (no auditd) | audit switched on by the agent; `kill -9` of the agent: only its own records reached the kernel log (11 lines for 3 listeners), and a restart took over again |
+| AlmaLinux 8.4 and 8.8 | 4.18.0-305 and 4.18.0-477 | multicast, beside auditd (audit 3.0 and 3.0.7) | no `python3`, so the ptrace test ran from `platform-python`; `service auditd restart` (which runs `augenrules`) deleted the agent's 12 rules, put back within 40 s with no alert and a listener caught afterwards; clean stop left no rules and audit on; `audit_connect`: a program from `/tmp` reported with its address, 2,000 connections in 0.29–0.30 s against 0.22–0.23 s without, nothing lost |
+| Rocky Linux 9 | 5.14 | multicast, beside auditd | clean stop left no rules; `audit_connect`: a program from `/tmp` reported with the address it connected to; 2,000 connections in 0.37 s against 0.23 s without, nothing lost |
+| Ubuntu 24.04 | 6.8 | multicast (no auditd) | two test modules that unlink themselves at load: from `/proc/modules` only, and from both lists, each reported as `kernel.module_hidden` naming `insmod`; clean stop switched audit back off |
+| Debian 12 arm64 | 6.1 | multicast | the aarch64 call table; a module loaded and unloaded before the list was read still reported |
+| Ubuntu 24.04 in WSL2 | 5.15 | none: refused outside the initial PID namespace | falls back to polling |
+
+The multi-VM lab (`lab/labctl`) ran all 21 scenarios on the same Windows
+machine, including the short-lived listener (07), the module loaded and
+unloaded at once (10) and ptrace on `sshd` (19). It ran first in QEMU inside
+WSL2, then as real Hyper-V VMs (`TVX_LAB_BACKEND=hyperv`). On Hyper-V, every
+target ran the 14 on-host scenarios (32 checks) as well:
+
+| Target | Passed | Skipped (not in that system) |
+|---|---|---|
+| Ubuntu 24.04 (web1, app1) | 32 each | |
+| CentOS 7.9, AlmaLinux 8.4 and 8.8 | 32 each | |
+| Ubuntu 14.04 | 30 | `memfd` (3.17+), a systemd unit |
+| CentOS 5.11 | 30 | `memfd` (3.17+), a systemd unit |
+
+A real, Puppet-managed test appliance (CentOS 7.6, kernel 3.10.0-957, auditd
+running) ran the detect-only subset in `lab/appliance.sh`: 19 of 19 checks
+passed with the agent alerting only, including the 0.5 s listener through
+auditd's log. The weekly Puppet run during the test was reported as two
+critical `fim.sudoers` incidents (Puppet writes a sudoers drop-in through a
+temporary file in `/etc/sudoers.d`) and a high `fim.authorized_keys` one.
+These are real changes. `allow.config_management` now tells such runs apart
+from other writers (see "configuration management" below); without it, a
+Puppet-managed host should run alert-only.
+
+A stock AlmaLinux 8 cloud image has neither `iptables` nor `nft`. Isolation
+there falls back to taking the network interfaces down, which also cuts off
+the Tripvex server and remote `release`. With nftables installed (as
+firewalld brings it), isolation keeps the allowed addresses reachable.
+
+Defects that surfaced and are fixed (none shipped):
+
+- Where audit was off, the agent's own test call never arrived: the kernel
+  audits only processes started after audit is switched on. The test call is
+  now made by a newly started copy of the agent.
+- A module loaded and unloaded between two looks at the module lists was
+  reported as hidden (74 false alarms in 50 cycles). Loads and unloads are
+  now paired first.
+- In auditd's log mode, a ptrace on a child that had already exited was
+  reported (the parent could not be read): the parents of recent process
+  starts are kept for this.
+- On CentOS 5 (kernel 2.6.18), **a module loaded and unloaded before the
+  list was read was not reported**: kernels before 4.x name no module in
+  the audit record, and `init_module` gives no file. Such a load is now
+  reported with its loader ("loaded and unloaded again by modprobe").
+- **A program that deleted its own file after starting was not reported**
+  (`proc.deleted_exe`, older than this work): a process was judged once,
+  when first seen, and on fast hardware that was before the delete. Every
+  running process is now checked on every pass, once each.
+
 Not yet exercised: Okta and Microsoft Entra ID against real tenants (tested
 against mocks of their APIs; needs test tenants and credentials), the Claude
 API itself (tested against a mock, a failing and an unreachable endpoint;
@@ -87,6 +159,42 @@ needs an API key), and a real Windows Active Directory domain controller
 
 Before production use on Windows, run
 `tripvex-agent check`, `test-alert`, and a `dry_run = true` rehearsal there.
+
+## Added after 0.2.0: configuration management
+
+A Puppet-managed CentOS 7.6 host running auditd showed the need. The weekly
+`puppet-agent` run rewrote `/etc/sudoers.d/10_ops_supervisors` through a
+temporary file next to it, then renamed it into place, and added a key to a
+user's `authorized_keys`. That came in as two critical `fim.sudoers` incidents
+and a high `fim.authorized_keys` one. Isolation armed at high would have cut
+the host off on every run. `allow.config_management` (see RULES.md) now tells
+such runs apart through kernel audit watch rules.
+
+Exercised so far:
+
+- Unit tests on macOS and on Linux (Debian 12, aarch64): matching Puppet,
+  Chef, Salt and Ansible runs; the login uid rules; every reason a change is
+  not excused; the watch rule layout; and write events parsed from PATH and
+  CWD records. One test replays the observed case through the real integrity
+  monitor and the response decision, armed at high: a Puppet-style rewrite
+  of a sudoers drop-in alerts and does not contain. The same rewrite by
+  `vim`, by Puppet's ruby running `-e`, or by `puppet apply` from a login
+  isolates.
+- A privileged container on Docker Desktop's Linux 7.0 kernel, the agent
+  acting as the audit daemon, armed to isolate at high (dry run), with real
+  `ruby` and `visudo` behind Puppet's paths:
+  - a Puppet-style run (temporary file, `visudo -cf`, rename, plus a key
+    appended to a user's `authorized_keys`) came in as one high incident
+    with `response: alert`, both findings naming the run;
+  - `sh -c 'echo ... > /etc/sudoers.d/zz'` and
+    `/opt/puppetlabs/puppet/bin/ruby -e 'File.write(...)'` each isolated
+    (critical);
+  - a second Puppet run alerted again.
+
+Not yet exercised: a real Puppet, Chef, Salt or Ansible run, auditd's log
+mode (CentOS 6 and 7), and multicast mode. Old kernels are also untested:
+directory watch rules need 2.6.25 or later, so on CentOS 5 the kernel refuses
+them, the agent logs it, and changes under directories are not excused.
 
 ## Platform notes
 
@@ -102,6 +210,12 @@ Before production use on Windows, run
 - **Windows event-log rules** need the default Security auditing of logon
   events. Account lock on Windows disables the account but does not log off
   an existing session; isolation cuts its network path.
-- **Honeytoken read detection** needs access times: not available on
-  `noatime` mounts or, by default, on Windows.
+- **Honeytoken read detection** on Linux comes from the kernel (fanotify,
+  or inotify before 2.6.37) and works on `noatime` mounts. On macOS and
+  Windows it needs access times: not available on `noatime` mounts or, by
+  default, on Windows.
+- **Kernel audit** (listeners, module loads, ptrace) needs the initial PID
+  namespace: in a WSL distribution or a container the agent polls instead.
+- **`allow.config_management`** needs kernel audit (Linux). Without it, every
+  change is judged as before and the agent says so at start.
 - **The server** is supported on Linux and macOS.

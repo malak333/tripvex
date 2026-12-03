@@ -118,6 +118,12 @@ fn main() -> ExitCode {
             args.token.as_deref(),
         ),
         "uninstall" => install::uninstall(),
+        // Not for people: the call the agent makes at start, from a newly
+        // started process, to see its audit rules work (see detect/audit.rs).
+        "audit-selftest" => {
+            let _ = std::net::UdpSocket::bind("127.0.0.1:0");
+            Ok(())
+        }
         "default-config" => {
             print!("{}", config::EXAMPLE);
             Ok(())
@@ -237,7 +243,25 @@ fn handle_incident(
         startup,
         test,
     };
-    let mut action = respond::decide(cfg, situation, severity);
+    // Changes made by allowed configuration management are reported but
+    // never contain the host.
+    let containing = respond::containing_severity(&findings);
+    let mut action = respond::decide(cfg, situation, containing);
+    if !test
+        && cfg.response.action != ResponseKind::Alert
+        && containing < cfg.response.min_severity
+        && severity >= cfg.response.min_severity
+    {
+        let excused = "changes made by allowed configuration management are reported, never contained (allow.config_management)";
+        action.reason = if findings.iter().all(|f| f.expected) {
+            excused.to_string()
+        } else {
+            format!(
+                "{}; the other findings ({}) are below response.min_severity {}",
+                excused, containing, cfg.response.min_severity
+            )
+        };
+    }
     let acting = action.response != ResponseKind::Alert;
     let keep = if action.response == ResponseKind::Isolate {
         disp.server_ips_within(Duration::from_secs(5))
@@ -697,6 +721,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     }
     let _ = disp.heartbeat(&heartbeat(true, &disp, &findings_total, &cfg));
     engine.state.save();
+    detect::audit::stop();
     drop(lock);
     Ok(())
 }

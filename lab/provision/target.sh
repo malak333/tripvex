@@ -4,14 +4,15 @@
 # reaches over the segment, and the lateral-movement deploy key. The agent is
 # STARTED later by `labctl deploy`, so all of this becomes the clean baseline.
 #
-# args: <name> <monitor_seg_ip> <api_port> <agent_token>
+# args: <name> <monitor_seg_ip> <api_port> <agent_token> [operator_net]
 # pre-staged in /tmp by labctl: tripvex-agent, atk.pub,
 #   web1 -> deploy (private key)   app1 -> deploy.pub
 set -euo pipefail
-NAME="$1"; MONIP="$2"; PORT="$3"; TOK="$4"
+NAME="$1"; MONIP="$2"; PORT="$3"; TOK="$4"; OPNET="${5:-10.0.2.0/24}"
 
 [ -f /tmp/tripvex-agent ] && sudo mv /tmp/tripvex-agent /opt/tvx/
-sudo chmod +x /opt/tvx/tripvex-agent
+[ -f /tmp/tvxhelp ] && sudo mv /tmp/tvxhelp /opt/tvx/
+sudo chmod +x /opt/tvx/tripvex-agent /opt/tvx/tvxhelp
 
 sudo tee /opt/tvx/agent.toml >/dev/null <<TOML
 [agent]
@@ -36,7 +37,7 @@ ai_review = false
 lock_account = false
 # Keep the operator's mgmt NIC and the monitor reachable through containment;
 # everything else on the segment (the attacker, the other target) is cut off.
-isolate_allow = ["10.0.2.0/24", "$MONIP/32"]
+isolate_allow = ["$OPNET", "$MONIP/32"]
 [honeytokens]
 enabled = true
 dir = "/root/honey"
@@ -51,6 +52,16 @@ fim_interval_secs = 3
 files = ["/root/.tvx-watched"]
 canaries = ["/root/.tvx-canary"]
 TOML
+# Isolation needs iptables or nft. Without either (AlmaLinux 8 cloud images) the
+# agent's last resort takes the NICs down, which also cuts the monitor and the
+# operator; a real server would have firewalld (and so nft).
+if ! command -v iptables >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1 \
+   && ! [ -x /sbin/iptables ] && ! [ -x /usr/sbin/nft ]; then
+  # (AlmaLinux rotated its signing key in 2024; older images carry only the old one)
+  [ -f /etc/almalinux-release ] && sudo rpm --import https://repo.almalinux.org/almalinux/RPM-GPG-KEY-AlmaLinux
+  { command -v dnf >/dev/null 2>&1 && sudo dnf install -y -q nftables; } \
+    || sudo yum install -y -q nftables || sudo apt-get install -y -q nftables
+fi
 # Baseline content for the watched/canary files (present before the agent's
 # first scan, so a later change is what trips the rule).
 echo "baseline do-not-modify" | sudo tee /root/.tvx-watched >/dev/null
@@ -63,8 +74,14 @@ sudo cp /tmp/atk.pub /home/appsvc/.ssh/authorized_keys
 # A deliberately over-broad sudo rule (a GTFOBin) standing in for a real
 # privesc. Present at baseline, so using it during an attack is not itself the
 # signal — the honeytoken read / admin change it enables is.
-echo 'appsvc ALL=(ALL) NOPASSWD: /usr/bin/env' | sudo tee /etc/sudoers.d/appsvc >/dev/null
-sudo chmod 440 /etc/sudoers.d/appsvc
+# (CentOS 5's sudo reads no sudoers.d until told to.)
+# The file is written 0440 in one step: sudo rejects every rule while any
+# sudoers.d file has another mode (and the chmod itself would then fail).
+echo 'appsvc ALL=(ALL) NOPASSWD: /usr/bin/env' > /tmp/appsvc.sudo
+sudo mkdir -p /etc/sudoers.d
+sudo install -m 0440 -o root -g root /tmp/appsvc.sudo /etc/sudoers.d/appsvc
+rm -f /tmp/appsvc.sudo
+sudo grep -q '^#includedir /etc/sudoers.d' /etc/sudoers || echo '#includedir /etc/sudoers.d' | sudo tee -a /etc/sudoers >/dev/null
 
 if [ "$NAME" = web1 ]; then
   # Monitored web stack + a command-injection endpoint (the "CVE").

@@ -38,7 +38,7 @@ the minute is over. Failed sign-ins and refused actions are audited.
 | Method and path | Permission | What |
 |---|---|---|
 | `GET /api/v1/whoami` | read | Your identity, role and permissions |
-| `GET /api/v1/incidents` | read | Newest first. Query: `limit`, `agent`, `min_severity`, `group`, `verdict` (`unreviewed` or a verdict), `before` (the `next` cursor of the previous page) |
+| `GET /api/v1/incidents` | read | Paged, newest first by default. Filters, sorting and paging: see [Listing incidents](#listing-incidents) |
 | `GET /api/v1/incidents/{id}` | read | Calls, notifications, AI reviews, directory and fleet lockouts, group |
 | `POST /api/v1/incidents/{id}/verdict` | respond | `{"verdict": "true_positive" \| "benign" \| "false_positive" \| "undetermined", "note": "...", "apply_to_group": false}` |
 | `POST /api/v1/incidents/{id}/restore-accounts` | respond | Re-enable every account this incident disabled (directories and fleet) |
@@ -57,6 +57,45 @@ the minute is over. Failed sign-ins and refused actions are audited.
 
 Reading the audit log is itself audited. With `server.audit_reads = true`,
 viewing an incident's details is audited too.
+
+## Listing incidents
+
+`GET /api/v1/incidents` filters and sorts on the server, so a filter or an
+order covers every stored incident, not just the page in hand. All query
+parameters are optional and combine (AND); a list parameter is
+comma-separated and matches any of its values.
+
+| Parameter | Meaning |
+|---|---|
+| `severity` | List of `critical`, `high`, `medium`, `low`, `info` |
+| `min_severity` | This severity or higher |
+| `host` | Host name or agent id contains this text (case ignored, at most 200 characters) |
+| `agent` | Exactly this agent id |
+| `summary` | Summary contains this text (case ignored, at most 200 characters; `%` and `_` are plain characters) |
+| `response` | List of `pending` (no action reported yet), `alert`, `isolate`, `shutdown`, `alert_dry_run`, `isolate_dry_run`, `shutdown_dry_run`. `isolate` matches only a real isolation; add `isolate_dry_run` for the dry runs too |
+| `verdict` | List of `unreviewed`, `true_positive`, `benign`, `false_positive`, `undetermined` |
+| `group` | Incidents of this group |
+| `since`, `until` | First seen at or after / at or before this time (Unix seconds) |
+| `sort` | `time` (default), `severity`, `host`, `summary`, `response` or `verdict` |
+| `order` | `desc` (default) or `asc` |
+| `limit` | Page size, 1 to 1000 (default 100) |
+| `before` | The `next` cursor of the previous page, with the same `sort` and filters |
+| `count` | `true` adds `total`, the number of incidents that match (all pages) |
+
+Sort orders: severity by rank (info < low < medium < high < critical);
+`host` (the agent id when the host name is empty) and `summary`
+alphabetically by character code, case ignored; `response` by strength
+(pending < alert < isolate < shutdown, each dry run just below the real
+action); `verdict` as not reviewed < true positive < undetermined < benign <
+false positive. Incidents with the same value are listed newest first.
+
+```json
+GET /api/v1/incidents?severity=critical,high&response=isolate,isolate_dry_run&verdict=unreviewed&sort=severity&count=true
+{"incidents": [...], "next": "severity:1764772320:4:inc-...", "total": 37}
+```
+
+`next` is `null` on the last page. A cursor only fits the `sort` it was made
+for; with another one the request is refused (400), as is any unknown value.
 
 ## False-alarm rate
 

@@ -4,8 +4,8 @@
 #   - add a user to a root-equivalent group (disk) -> account.root_group_added
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/../lib.sh"
-TGT=web1; SFX="$(date +%s)"
-echo "[11] shadow admin  ->  account.uid0 / account.root_group_added  (web1)"
+TGT="${TVX_TARGET:-web1}"; ASSERT_HOST="$TGT"; SFX="$(date +%s)"
+echo "[11] shadow admin  ->  account.uid0 / account.root_group_added  ($TGT)"
 EX="$(snapshot_incidents)"
 
 op_sudo "$TGT" "
