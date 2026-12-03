@@ -759,6 +759,11 @@ pub async fn bind_agent(
                 ip,
                 "per-agent keys are required (agent_auth = per_agent)",
             )),
+            _ if state.cfg.server.enrollment == "approval" => Err(reject(
+                state,
+                ip,
+                "agents need an approved key (enrollment = approval)",
+            )),
             _ => match state.agent_generation(claimed).await.map_err(internal)? {
                 // This agent has its own key: the shared token must not be
                 // able to speak for it (that is the whole point of the key).
@@ -1131,23 +1136,49 @@ async fn enroll(
         crate::util::trunc(&req.agent.hostname, 255),
     );
     let proof = req.proof.clone();
+    let os = crate::util::trunc(&req.agent.os, 128);
+    let approval = state.cfg.server.enrollment == "approval";
     let (aid2, host2) = (aid.clone(), host.clone());
     let outcome = state
         .tx(move |tx| {
+            use crate::agentkeys::Enrollment;
             let now = tripvex_common::now();
-            let r = crate::agentkeys::enroll(tx, &aid, &ipstr, &proof, now)?;
-            let issued = matches!(r, crate::agentkeys::Enrollment::Issued(_));
-            if !issued {
+            let r = if approval {
+                let who = crate::agentkeys::Asker {
+                    ip: &ipstr,
+                    hostname: &host,
+                    os: &os,
+                };
+                crate::agentkeys::enroll_with_approval(tx, &aid, &who, &proof, now)?
+            } else {
+                crate::agentkeys::enroll(tx, &aid, &ipstr, &proof, now)?
+            };
+            let entry = match &r {
+                Enrollment::Issued(_) => {
+                    Entry::new(&format!("agent:{}", aid), "agent", "agent.enroll", &aid)
+                        .ip(&ipstr)
+                        .details(json!({ "hostname": host }))
+                }
+                Enrollment::Pending {
+                    request,
+                    first: true,
+                } => Entry::new(
+                    &format!("agent:{}", aid),
+                    "agent",
+                    "agent.enroll_requested",
+                    &aid,
+                )
+                .ip(&ipstr)
+                .outcome("pending")
+                .details(json!({ "hostname": host, "os": os, "request": request })),
+                _ => return Ok(r),
+            };
+            // A repeat by the installation that already has its key is not
+            // news (its first answer was lost).
+            if approval && matches!(r, Enrollment::Issued(_)) {
                 return Ok(r);
             }
-            audit::append(
-                tx,
-                key.as_deref(),
-                &Entry::new(&format!("agent:{}", aid), "agent", "agent.enroll", &aid)
-                    .ip(&ipstr)
-                    .details(json!({ "hostname": host })),
-                now,
-            )?;
+            audit::append(tx, key.as_deref(), &entry, now)?;
             Ok(r)
         })
         .await
@@ -1187,6 +1218,45 @@ async fn enroll(
             Err(fail(
                 StatusCode::CONFLICT,
                 "this agent id already has a key; an admin must reset it first (tripvex-server agent-key reset <id>)",
+            ))
+        }
+        crate::agentkeys::Enrollment::Pending { request, first } => {
+            if first {
+                crate::warn!(
+                    "agent {} ({}, from {}) asks to enroll: approve it with `tripvex-server agent approve {}` (request {})",
+                    id,
+                    host2,
+                    ip,
+                    id,
+                    request
+                );
+            }
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "ok": true,
+                    "pending": true,
+                    "agent_id": id,
+                    "request": request,
+                    "message": "waiting for an administrator to approve this agent",
+                })),
+            )
+                .into_response())
+        }
+        crate::agentkeys::Enrollment::NoProof => Err(fail(
+            StatusCode::BAD_REQUEST,
+            "enrollment needs approval, and this agent sends no enrollment proof: upgrade it",
+        )),
+        crate::agentkeys::Enrollment::Full => {
+            crate::warn!(
+                "refused enrollment of {} from {}: {} enrollments are already waiting",
+                id,
+                ip,
+                crate::agentkeys::MAX_PENDING
+            );
+            Err(fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many enrollments are waiting for approval",
             ))
         }
     }
@@ -1238,6 +1308,24 @@ async fn canary_aws(
     Ok(Json(json!({ "ok": true, "hits": raised })).into_response())
 }
 
+/// What every network may reach when `admin_networks` is set: the agents'
+/// calls, health checks, the decoy key feed and the published rate.
+fn open_to_all(path: &str) -> bool {
+    matches!(
+        path,
+        API_EVENTS
+            | API_HEARTBEAT
+            | API_DECOYS
+            | tripvex_common::API_ENROLL
+            | tripvex_common::API_REVIEW
+            | tripvex_common::API_COMMAND_RESULT
+            | "/api/v1/canary/aws"
+            | "/api/v1/public/false-alarm-rate"
+            | "/healthz"
+            | "/readyz"
+    )
+}
+
 /// Requests for canary hostnames never reach the API or the dashboard: they
 /// are recorded as decoy use and answered with a dull 404. Every other
 /// response gets baseline security headers.
@@ -1287,6 +1375,13 @@ async fn edge(
                     });
                 }
             }
+            return (StatusCode::NOT_FOUND, "Not Found").into_response();
+        }
+    }
+    let nets = &state.cfg.server.admin_nets;
+    if !nets.is_empty() && !open_to_all(req.uri().path()) {
+        let ip = ip.to_canonical();
+        if !nets.iter().any(|n| crate::config::cidr_contains(n, &ip)) {
             return (StatusCode::NOT_FOUND, "Not Found").into_response();
         }
     }
@@ -1423,6 +1518,11 @@ pub fn render_metrics(snap: &db::MetricsSnapshot, fa: Option<&Value>) -> String 
     out.push_str(&format!("tripvex_events_received_total {}\n", events));
     out.push_str("# HELP tripvex_outbox_pending Notifications queued and not yet delivered.\n# TYPE tripvex_outbox_pending gauge\n");
     out.push_str(&format!("tripvex_outbox_pending {}\n", snap.outbox_pending));
+    out.push_str("# HELP tripvex_enrollments_pending Agent enrollments waiting for an administrator.\n# TYPE tripvex_enrollments_pending gauge\n");
+    out.push_str(&format!(
+        "tripvex_enrollments_pending {}\n",
+        snap.enrollments_pending
+    ));
     out.push_str("# HELP tripvex_directory_actions_total Directory lockouts and restores, by directory, action and result.\n# TYPE tripvex_directory_actions_total counter\n");
     out.push_str(&directory);
     out.push_str("# HELP tripvex_directory_actions_pending Directory lockouts or restores waiting to run.\n# TYPE tripvex_directory_actions_pending gauge\n");
@@ -1550,6 +1650,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/agents/{id}/reset-key",
             post(admin::reset_agent_key),
+        )
+        .route("/api/v1/enrollments", get(admin::list_enrollments))
+        .route(
+            "/api/v1/enrollments/{id}/approve",
+            post(admin::approve_enrollment),
+        )
+        .route(
+            "/api/v1/enrollments/{id}/reject",
+            post(admin::reject_enrollment),
         )
         .route("/api/v1/canary/aws", post(canary_aws))
         .route("/api/v1/whoami", get(admin::whoami))

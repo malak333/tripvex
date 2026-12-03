@@ -292,7 +292,22 @@ ALTER TABLE directory_actions ADD COLUMN prior TEXT NOT NULL DEFAULT '';
 UPDATE directory_actions SET prior = 'unsure' WHERE status = 'pending' AND attempts > 0;
 ";
 
-pub const LATEST: i64 = 7;
+/// Enrollments waiting for an administrator (server.enrollment = "approval").
+/// One row per agent id and installation (the hash of its enrollment proof).
+const V8: &str = "
+CREATE TABLE enroll_requests (
+  agent_id TEXT NOT NULL,
+  proof TEXT NOT NULL,
+  hostname TEXT NOT NULL DEFAULT '',
+  os TEXT NOT NULL DEFAULT '',
+  ip TEXT NOT NULL DEFAULT '',
+  first_ts {int} NOT NULL,
+  last_ts {int} NOT NULL,
+  PRIMARY KEY (agent_id, proof)
+);
+";
+
+pub const LATEST: i64 = 8;
 
 fn render(sql: &str, d: Dialect) -> String {
     let (int, serial, boolean, f, t) = match d {
@@ -328,6 +343,7 @@ fn script(version: i64, d: Dialect) -> String {
         (5, _) => render(V5, d),
         (6, _) => render(V6, d),
         (7, _) => render(V7, d),
+        (8, _) => render(V8, d),
         _ => String::new(),
     }
 }

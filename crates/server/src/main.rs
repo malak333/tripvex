@@ -49,6 +49,9 @@ COMMANDS:
     api-key list
     api-key revoke <id>
     agent-key reset <agent id>   Invalidate an agent's key so it can enroll again
+    agent pending           List enrollments waiting for approval (enrollment = approval)
+    agent approve <agent id> [--request <id>]   Let the installation that asked have its key
+    agent reject <agent id> [--request <id>]    Turn a pending enrollment away
     audit accept-start      Accept where the log starts (after an older server
                             pruned it during an upgrade); recorded in the log
     audit verify            Re-compute the audit log's hash chain
@@ -83,7 +86,8 @@ fn parse_args() -> Result<Args, String> {
             "-h" | "--help" => a.command = vec!["help".into()],
             "-V" | "--version" => a.command = vec!["version".into()],
             s if s.starts_with("--config=") => a.config = PathBuf::from(&s["--config=".len()..]),
-            "--name" | "--role" | "--expires-days" | "--after" | "--days" | "--to" => {
+            "--name" | "--role" | "--expires-days" | "--after" | "--days" | "--to"
+            | "--request" => {
                 let v = it.next().ok_or_else(|| format!("{} needs a value", arg))?;
                 a.flags.insert(arg.trim_start_matches('-').to_string(), v);
             }
@@ -167,6 +171,7 @@ fn main() -> ExitCode {
                 Err(format!("no enrolled agent {}", id))
             }
         }),
+        ["agent", rest @ ..] => Config::load(&args.config).and_then(|c| agent_cmd(&c, rest, &args)),
         ["audit", rest @ ..] => Config::load(&args.config).and_then(|c| audit_cmd(&c, rest, &args)),
         ["report", "false-alarms"] => Config::load(&args.config).and_then(|c| {
             let days: u64 = args
@@ -319,6 +324,78 @@ fn api_key(c: &Config, rest: &[&str], args: &Args) -> Result<(), String> {
             "usage: api-key create --name <n> --role <r> | api-key list | api-key revoke <id>"
                 .into(),
         ),
+    }
+}
+
+fn agent_cmd(c: &Config, rest: &[&str], args: &Args) -> Result<(), String> {
+    let s = open_store(c)?;
+    let key = c.server.audit_key.as_deref().map(str::as_bytes);
+    let request = args.flags.get("request").cloned();
+    let now = tripvex_common::now();
+    let actor = cli_actor();
+    match rest {
+        ["pending"] => {
+            let rows = s.tx(|tx| agentkeys::pending(tx, now))?;
+            if c.server.enrollment != "approval" {
+                eprintln!("note: enrollment = \"{}\": agents are not waiting for approval", c.server.enrollment);
+            }
+            if rows.is_empty() {
+                println!("no enrollments waiting");
+            }
+            for r in rows {
+                println!(
+                    "{:<24} request {}  {:<24} {:<10} from {:<15} first {}, last {}{}",
+                    r.agent_id,
+                    r.request,
+                    r.hostname,
+                    r.os,
+                    r.ip,
+                    util::rfc3339(r.first_ts as u64),
+                    util::rfc3339(r.last_ts as u64),
+                    if r.has_key { "  (has a key: reset it first)" } else { "" }
+                );
+            }
+            Ok(())
+        }
+        ["approve", id] => {
+            let (generation, req) = s.tx(|tx| {
+                let r = agentkeys::approve(tx, id, request.as_deref(), now)?;
+                audit::append(
+                    tx,
+                    key,
+                    &audit::Entry::new(&actor, "cli", "agent.enroll_approved", id)
+                        .details(serde_json::json!({ "request": r.1, "generation": r.0 })),
+                    now,
+                )?;
+                Ok(r)
+            })?;
+            println!(
+                "approved {} (request {}, key generation {}): it receives its key the next time it asks (within ten minutes)",
+                id, req, generation
+            );
+            Ok(())
+        }
+        ["reject", id] => {
+            let n = s.tx(|tx| {
+                let n = agentkeys::reject(tx, id, request.as_deref())?;
+                if n > 0 {
+                    audit::append(
+                        tx,
+                        key,
+                        &audit::Entry::new(&actor, "cli", "agent.enroll_rejected", id)
+                            .details(serde_json::json!({ "request": request, "removed": n })),
+                        now,
+                    )?;
+                }
+                Ok(n)
+            })?;
+            if n == 0 {
+                return Err(format!("no pending enrollment for {}", id));
+            }
+            println!("removed {} pending enrollment(s) of {}", n, id);
+            Ok(())
+        }
+        _ => Err("usage: agent pending | agent approve <id> [--request <id>] | agent reject <id> [--request <id>]".into()),
     }
 }
 

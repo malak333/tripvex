@@ -63,6 +63,41 @@ pub enum Enrollment {
     Issued(i64),
     /// The id already has a key; only an admin reset re-opens it.
     Taken,
+    /// Waiting for an administrator (enrollment = "approval"). `first` the
+    /// first time this installation asked.
+    Pending {
+        request: String,
+        first: bool,
+    },
+    /// Approval needs the installation's proof to tie the key to it.
+    NoProof,
+    /// Too many enrollments are waiting already.
+    Full,
+}
+
+/// Pending enrollments kept at most; older ones are forgotten after
+/// `PENDING_DAYS` without a new request.
+pub const MAX_PENDING: i64 = 10_000;
+pub const PENDING_DAYS: u64 = 30;
+
+/// What an installation says about itself when it asks.
+pub struct Asker<'a> {
+    pub ip: &'a str,
+    pub hostname: &'a str,
+    pub os: &'a str,
+}
+
+fn proof_hash(proof: &str) -> String {
+    if proof.len() >= 32 {
+        tripvex_common::sha256_hex(proof.as_bytes())
+    } else {
+        String::new()
+    }
+}
+
+/// How an administrator tells two requests for one agent id apart.
+pub fn request_id(proof_hash: &str) -> String {
+    proof_hash.chars().take(12).collect()
 }
 
 pub fn enroll(
@@ -72,11 +107,7 @@ pub fn enroll(
     proof: &str,
     now: u64,
 ) -> Result<Enrollment, String> {
-    let proof = if proof.len() >= 32 {
-        tripvex_common::sha256_hex(proof.as_bytes())
-    } else {
-        String::new()
-    };
+    let proof = proof_hash(proof);
     let inserted = tx.query(
         "INSERT INTO agent_keys(agent_id, generation, enroll_open, enrolled_ts, enrolled_ip, enroll_proof) VALUES($1, 1, FALSE, $2, $3, $4)
          ON CONFLICT(agent_id) DO NOTHING RETURNING generation",
@@ -105,6 +136,209 @@ pub fn enroll(
         }
         _ => Enrollment::Taken,
     })
+}
+
+/// Enrollment when an administrator approves every key: the same
+/// installation asking again for the key it was approved for gets it;
+/// anything else is recorded and waits.
+pub fn enroll_with_approval(
+    tx: &mut dyn Tx,
+    agent_id: &str,
+    who: &Asker,
+    proof: &str,
+    now: u64,
+) -> Result<Enrollment, String> {
+    let proof = proof_hash(proof);
+    if let Some(r) = tx.one(
+        "SELECT generation, enroll_open, enroll_proof FROM agent_keys WHERE agent_id = $1",
+        p![agent_id],
+    )? {
+        if !r.boolean(1) {
+            return Ok(
+                if !proof.is_empty() && crate::util::ct_eq(&r.text(2), &proof) {
+                    Enrollment::Issued(r.int(0))
+                } else {
+                    Enrollment::Taken
+                },
+            );
+        }
+    }
+    if proof.is_empty() {
+        return Ok(Enrollment::NoProof);
+    }
+    tx.exec(
+        "DELETE FROM enroll_requests WHERE last_ts < $1",
+        p![now.saturating_sub(PENDING_DAYS * 86_400)],
+    )?;
+    let (host, os) = (
+        crate::util::trunc(who.hostname, 255),
+        crate::util::trunc(who.os, 128),
+    );
+    let updated = tx.exec(
+        "UPDATE enroll_requests SET last_ts = $3, ip = $4, hostname = $5, os = $6 WHERE agent_id = $1 AND proof = $2",
+        p![agent_id, &proof, now, who.ip, &host, &os],
+    )?;
+    let request = request_id(&proof);
+    if updated > 0 {
+        return Ok(Enrollment::Pending {
+            request,
+            first: false,
+        });
+    }
+    let waiting = tx
+        .one("SELECT COUNT(*) FROM enroll_requests", p![])?
+        .map_or(0, |r| r.int(0));
+    if waiting >= MAX_PENDING {
+        return Ok(Enrollment::Full);
+    }
+    tx.exec(
+        "INSERT INTO enroll_requests(agent_id, proof, hostname, os, ip, first_ts, last_ts) VALUES($1, $2, $3, $4, $5, $6, $6)
+         ON CONFLICT(agent_id, proof) DO UPDATE SET last_ts = excluded.last_ts",
+        p![agent_id, &proof, &host, &os, who.ip, now],
+    )?;
+    Ok(Enrollment::Pending {
+        request,
+        first: true,
+    })
+}
+
+/// One enrollment waiting for an administrator.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PendingRequest {
+    pub agent_id: String,
+    pub request: String,
+    pub hostname: String,
+    pub os: String,
+    pub ip: String,
+    pub first_ts: i64,
+    pub last_ts: i64,
+    /// The id already has a key (an approval would need a reset first).
+    pub has_key: bool,
+}
+
+pub fn pending(tx: &mut dyn Tx, now: u64) -> Result<Vec<PendingRequest>, String> {
+    Ok(tx
+        .query(
+            "SELECT r.agent_id, r.proof, r.hostname, r.os, r.ip, r.first_ts, r.last_ts,
+                    CASE WHEN k.agent_id IS NOT NULL AND k.enroll_open = FALSE THEN 1 ELSE 0 END
+             FROM enroll_requests r LEFT JOIN agent_keys k ON k.agent_id = r.agent_id
+             WHERE r.last_ts >= $1
+             ORDER BY r.first_ts, r.agent_id",
+            p![now.saturating_sub(PENDING_DAYS * 86_400)],
+        )?
+        .iter()
+        .map(|r| PendingRequest {
+            agent_id: r.text(0),
+            request: request_id(&r.text(1)),
+            hostname: r.text(2),
+            os: r.text(3),
+            ip: r.text(4),
+            first_ts: r.int(5),
+            last_ts: r.int(6),
+            has_key: r.int(7) != 0,
+        })
+        .collect())
+}
+
+pub fn pending_count(tx: &mut dyn Tx) -> Result<i64, String> {
+    Ok(tx
+        .one("SELECT COUNT(*) FROM enroll_requests", p![])?
+        .map_or(0, |r| r.int(0)))
+}
+
+/// The pending request of `agent_id` that `request` (a prefix of its id,
+/// or None when there is only one) names: (proof hash, ip).
+fn pick(
+    tx: &mut dyn Tx,
+    agent_id: &str,
+    request: Option<&str>,
+) -> Result<(String, String), String> {
+    let rows: Vec<(String, String)> = tx
+        .query(
+            "SELECT proof, ip FROM enroll_requests WHERE agent_id = $1 ORDER BY first_ts",
+            p![agent_id],
+        )?
+        .iter()
+        .map(|r| (r.text(0), r.text(1)))
+        .filter(|(proof, _)| request.is_none_or(|q| !q.is_empty() && proof.starts_with(q)))
+        .collect();
+    match rows.len() {
+        0 => Err(match request {
+            Some(q) => format!("no pending enrollment {} for agent {}", q, agent_id),
+            None => format!("no pending enrollment for agent {}", agent_id),
+        }),
+        1 => Ok(rows.into_iter().next().unwrap_or_default()),
+        _ => Err(format!(
+            "{} installations ask to enroll as {} ({}): name one with its request id",
+            rows.len(),
+            agent_id,
+            rows.iter()
+                .map(|(p, _)| request_id(p))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// Approve a pending enrollment: the installation that asked gets the key
+/// the next time it asks. Returns the key generation and the request id.
+pub fn approve(
+    tx: &mut dyn Tx,
+    agent_id: &str,
+    request: Option<&str>,
+    now: u64,
+) -> Result<(i64, String), String> {
+    let (proof, ip) = pick(tx, agent_id, request)?;
+    let generation = match generation(tx, agent_id)? {
+        Some((_, false)) => {
+            return Err(format!(
+                "agent {} already has a key: reset it first (tripvex-server agent-key reset {})",
+                agent_id, agent_id
+            ))
+        }
+        Some((g, true)) => {
+            tx.exec(
+                "UPDATE agent_keys SET enroll_open = FALSE, enrolled_ts = $2, enrolled_ip = $3, enroll_proof = $4 WHERE agent_id = $1",
+                p![agent_id, now, &ip, &proof],
+            )?;
+            g
+        }
+        None => {
+            tx.exec(
+                "INSERT INTO agent_keys(agent_id, generation, enroll_open, enrolled_ts, enrolled_ip, enroll_proof) VALUES($1, 1, FALSE, $2, $3, $4)",
+                p![agent_id, now, &ip, &proof],
+            )?;
+            1
+        }
+    };
+    tx.exec(
+        "DELETE FROM enroll_requests WHERE agent_id = $1",
+        p![agent_id],
+    )?;
+    tx.exec(
+        "INSERT INTO settings(key, value) VALUES('agent_keys_version', $1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        p![crate::util::random_token()?],
+    )?;
+    Ok((generation, request_id(&proof)))
+}
+
+/// Turn pending enrollments away (all of an agent id's, or the one named).
+/// Returns how many were removed. They may ask again.
+pub fn reject(tx: &mut dyn Tx, agent_id: &str, request: Option<&str>) -> Result<u64, String> {
+    match request {
+        None => tx.exec(
+            "DELETE FROM enroll_requests WHERE agent_id = $1",
+            p![agent_id],
+        ),
+        Some(_) => {
+            let (proof, _) = pick(tx, agent_id, request)?;
+            tx.exec(
+                "DELETE FROM enroll_requests WHERE agent_id = $1 AND proof = $2",
+                p![agent_id, &proof],
+            )
+        }
+    }
 }
 
 /// Changes whenever a key is reset, so every server drops its cached keys.

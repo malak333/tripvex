@@ -41,6 +41,7 @@ pub struct MetricsSnapshot {
     pub agents: Vec<(String, String, i64)>,
     pub outbox_pending: i64,
     pub directory_pending: i64,
+    pub enrollments_pending: i64,
 }
 
 pub fn bump(tx: &mut dyn Tx, parts: &[&str]) -> Result<(), String> {
@@ -897,12 +898,14 @@ pub fn metrics(tx: &mut dyn Tx, per_agent_limit: u32) -> Result<MetricsSnapshot,
             p![],
         )?
         .map_or(0, |r| r.int(0));
+    let enrollments_pending = crate::agentkeys::pending_count(tx)?;
     Ok(MetricsSnapshot {
         counters,
         agents_by_status,
         agents,
         outbox_pending,
         directory_pending,
+        enrollments_pending,
     })
 }
 

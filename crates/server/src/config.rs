@@ -75,6 +75,13 @@ pub struct ServerCfg {
     ///   host can then speak for any other).
     #[serde(default = "d_agent_auth")]
     pub agent_auth: String,
+    /// Who decides that an agent id gets its key:
+    /// * "open" (default): the first agent to enroll with the shared token.
+    /// * "approval": every enrollment waits until an administrator approves
+    ///   it (`tripvex-server agent approve <id>`); the shared token is then
+    ///   good for nothing but asking.
+    #[serde(default = "d_enrollment")]
+    pub enrollment: String,
     /// Secret from which per-agent keys are derived. When unset, one is
     /// generated and kept in the database (shared by every server).
     #[serde(default)]
@@ -110,6 +117,11 @@ pub struct ServerCfg {
     /// Reverse proxies whose X-Forwarded-For header is believed (CIDRs).
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// Networks (CIDRs) the dashboard, the admin API and /metrics answer.
+    /// Empty: every network. Agents' calls, health checks and the public
+    /// false-alarm rate are answered from anywhere.
+    #[serde(default)]
+    pub admin_networks: Vec<String>,
     /// Serve the aggregate false-alarm rate without authentication at
     /// `/api/v1/public/false-alarm-rate`.
     #[serde(default)]
@@ -134,11 +146,16 @@ pub struct ServerCfg {
     #[serde(skip)]
     pub proxies: Vec<(IpAddr, u8)>,
     #[serde(skip)]
+    pub admin_nets: Vec<(IpAddr, u8)>,
+    #[serde(skip)]
     pub location: Option<Location>,
 }
 
 fn d_agent_auth() -> String {
     "mixed".into()
+}
+fn d_enrollment() -> String {
+    "open".into()
 }
 fn d_listen() -> String {
     "0.0.0.0:8443".into()
@@ -637,6 +654,12 @@ impl Config {
         if !matches!(s.agent_auth.as_str(), "mixed" | "per_agent" | "shared") {
             return Err("server.agent_auth must be \"mixed\", \"per_agent\" or \"shared\"".into());
         }
+        if !matches!(s.enrollment.as_str(), "open" | "approval") {
+            return Err("server.enrollment must be \"open\" or \"approval\"".into());
+        }
+        if s.enrollment == "approval" && s.agent_auth == "shared" {
+            return Err("server.enrollment = \"approval\" needs per-agent keys: agent_auth must be \"mixed\" or \"per_agent\"".into());
+        }
         if let Some(k) = &s.agent_key_secret {
             if k.is_empty() {
                 s.agent_key_secret = None;
@@ -705,6 +728,11 @@ impl Config {
             .trusted_proxies
             .iter()
             .map(|c| parse_cidr(c).map_err(|e| format!("server.trusted_proxies: {}", e)))
+            .collect::<Result<_, _>>()?;
+        s.admin_nets = s
+            .admin_networks
+            .iter()
+            .map(|c| parse_cidr(c).map_err(|e| format!("server.admin_networks: {}", e)))
             .collect::<Result<_, _>>()?;
         if !matches!(s.log_format.as_str(), "text" | "json") {
             return Err("server.log_format must be \"text\" or \"json\"".into());

@@ -27,7 +27,9 @@ to reproduce.
 ## Design notes
 
 - **Agents** enroll with a shared token and then use their own key, derived
-  from `agent_key_secret`. The server takes the agent's identity from the key;
+  from `agent_key_secret`. With `enrollment = "approval"` the key is only
+  issued to the installation (identified by a random proof it keeps) that
+  an administrator approved. The server takes the agent's identity from the key;
   a body naming another agent is refused, and an enrolled id cannot be claimed
   again without an admin reset. Commands to agents (fleet lockout) are signed
   with the agent's key and only sent to agents that use one.
@@ -49,6 +51,9 @@ to reproduce.
 - Use per-agent keys (`agent_auth = "mixed"` or `"per_agent"`), set
   `agent_key_secret` and `audit_key`, leave `admin_token` empty and give
   people named API keys with the smallest role that works.
+- Set `enrollment = "approval"` so no host gets an agent id's key without
+  an administrator's approval, and `admin_networks` so only your own
+  networks reach the dashboard and admin API.
 - Rotate the enrollment token by listing old and new in `agent_tokens`,
   rolling the agents, then removing the old one. Reset an agent's key
   (`tripvex-server agent-key reset <id>`) if its host may have leaked it.

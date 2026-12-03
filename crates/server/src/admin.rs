@@ -693,3 +693,121 @@ pub async fn reset_agent_key(
     }
     Ok(Json(json!({ "ok": true, "agent_id": id, "note": "the old key no longer works; the agent re-enrolls with the shared token" })).into_response())
 }
+
+/// Enrollments waiting for an administrator (server.enrollment = "approval").
+pub async fn list_enrollments(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+) -> ApiResult {
+    authorize(&state, &headers, ip, Perm::Read).await?;
+    let rows = state
+        .tx(|tx| crate::agentkeys::pending(tx, tripvex_common::now()))
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({
+        "enrollment": state.cfg.server.enrollment,
+        "pending": rows,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct EnrollmentChoice {
+    #[serde(default)]
+    request: Option<String>,
+}
+
+fn choice(b: &Bytes) -> Result<Option<String>, crate::app::ApiError> {
+    if b.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let c: EnrollmentChoice = body(b)?;
+    Ok(c.request.filter(|r| !r.is_empty()))
+}
+
+/// Approve a pending enrollment: the installation that asked gets its key
+/// the next time it asks (within ten minutes).
+pub async fn approve_enrollment(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    b: Bytes,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Manage).await?;
+    let request = choice(&b)?;
+    let key = state.audit_key.clone();
+    let (actor, role, ipstr, aid) = (p.actor.clone(), p.role, p.ip.clone(), id.clone());
+    let done = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            let r = crate::agentkeys::approve(tx, &aid, request.as_deref(), now);
+            if let Ok((generation, req)) = &r {
+                audit::append(
+                    tx,
+                    key.as_deref(),
+                    &Entry::new(&actor, role.as_str(), "agent.enroll_approved", &aid)
+                        .ip(&ipstr)
+                        .details(json!({ "request": req, "generation": generation })),
+                    now,
+                )?;
+            }
+            Ok(r)
+        })
+        .await
+        .map_err(internal)?;
+    state.forget_agent_key(&id);
+    match done {
+        Ok((_, req)) => Ok(Json(json!({
+            "ok": true,
+            "agent_id": id,
+            "request": req,
+            "note": "the agent receives its key the next time it asks (within ten minutes)",
+        }))
+        .into_response()),
+        Err(e) => Err(fail(StatusCode::CONFLICT, &e)),
+    }
+}
+
+/// Turn pending enrollments away. They may ask again.
+pub async fn reject_enrollment(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    b: Bytes,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Manage).await?;
+    let request = choice(&b)?;
+    let key = state.audit_key.clone();
+    let (actor, role, ipstr, aid) = (p.actor.clone(), p.role, p.ip.clone(), id.clone());
+    let done = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            let r = crate::agentkeys::reject(tx, &aid, request.as_deref());
+            if let Ok(n) = &r {
+                if *n > 0 {
+                    audit::append(
+                        tx,
+                        key.as_deref(),
+                        &Entry::new(&actor, role.as_str(), "agent.enroll_rejected", &aid)
+                            .ip(&ipstr)
+                            .details(json!({ "request": request, "removed": n })),
+                        now,
+                    )?;
+                }
+            }
+            Ok(r)
+        })
+        .await
+        .map_err(internal)?;
+    match done {
+        Ok(0) => Err(fail(
+            StatusCode::NOT_FOUND,
+            "no pending enrollment for that agent id",
+        )),
+        Ok(n) => Ok(Json(json!({ "ok": true, "agent_id": id, "removed": n })).into_response()),
+        Err(e) => Err(fail(StatusCode::CONFLICT, &e)),
+    }
+}

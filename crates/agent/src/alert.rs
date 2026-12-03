@@ -186,6 +186,18 @@ impl Dispatcher {
                 .client
                 .post_json(&format!("{}{}", base, API_ENROLL), &headers, &body)
             {
+                Ok(r) if r.status == 202 => {
+                    // enrollment = "approval": recorded, waiting for an
+                    // administrator. Asked again on the next try.
+                    let request = serde_json::from_str::<serde_json::Value>(&r.body)
+                        .ok()
+                        .and_then(|v| v["request"].as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    return Err(format!(
+                        "{} is waiting for an administrator to approve this agent (request {}): tripvex-server agent approve {}",
+                        base, request, self.agent.id
+                    ));
+                }
                 Ok(r) if r.ok() => {
                     let k: AgentKey = serde_json::from_str(&r.body)
                         .map_err(|_| "unreadable enrollment answer".to_string())?;
@@ -780,6 +792,25 @@ mod key_tests {
                 }
             })
             .sum()
+    }
+
+    /// enrollment = "approval": the server answers 202 until an administrator
+    /// approves; the agent keeps asking and keeps any key it has.
+    #[test]
+    fn waiting_for_approval_is_not_a_key() {
+        let (url, seen) = counting_server(401, 202);
+        let (disp, d) = agent("approval", &url, false);
+        let e = disp.enroll().unwrap_err();
+        assert!(e.contains("approve"), "{}", e);
+        assert!(!disp.has_key());
+        assert!(disp.enroll().is_err());
+        assert_eq!(seen.lock().unwrap().len(), 2, "asks again each time");
+        let _ = std::fs::remove_dir_all(d);
+
+        let (disp, d) = agent("approval-key", &url, true);
+        assert!(disp.post(API_HEARTBEAT, b"{}").is_err());
+        assert!(disp.has_key(), "the key is kept while waiting");
+        let _ = std::fs::remove_dir_all(d);
     }
 
     /// A load balancer without a backend answers 404 for a while: an alert
