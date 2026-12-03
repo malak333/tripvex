@@ -116,6 +116,15 @@ target ran the 14 on-host scenarios (32 checks) as well:
 | Ubuntu 14.04 | 30 | `memfd` (3.17+), a systemd unit |
 | CentOS 5.11 | 30 | `memfd` (3.17+), a systemd unit |
 
+A real, Puppet-managed test appliance (CentOS 7.6, kernel 3.10.0-957, auditd
+running) ran the detect-only subset in `lab/appliance.sh`: 19 of 19 checks
+passed with the agent alerting only, including the 0.5 s listener through
+auditd's log. The weekly Puppet run during the test was reported as two
+critical `fim.sudoers` incidents (Puppet writes a sudoers drop-in through a
+temporary file in `/etc/sudoers.d`) and a high `fim.authorized_keys` one.
+These are real changes, but nothing yet tells configuration management apart
+from an intruder, so a Puppet-managed host should run alert-only until it does.
+
 A stock AlmaLinux 8 cloud image has neither `iptables` nor `nft`. Isolation
 there falls back to taking the network interfaces down, which also cuts off
 the Tripvex server and remote `release`. With nftables installed (as
