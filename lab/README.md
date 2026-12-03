@@ -170,7 +170,9 @@ first test appliance (CentOS 7.6, Puppet-managed) the weekly Puppet run rewrote 
 sudoers drop-in through a temporary file in `/etc/sudoers.d` and added an
 authorized SSH key, which came in as two critical `fim.sudoers` incidents and a
 high `fim.authorized_keys` one. Isolation armed at high would have cut that host
-off on every Puppet run.
+off on every Puppet run. `allow.config_management` (docs/RULES.md) is the way to
+arm such a host: with `"puppet"` listed, or `"puppet@root"` if the run comes
+from root's crontab, Puppet's own changes are reported but not contained.
 
 ## Scenarios
 

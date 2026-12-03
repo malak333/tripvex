@@ -122,8 +122,9 @@ passed with the agent alerting only, including the 0.5 s listener through
 auditd's log. The weekly Puppet run during the test was reported as two
 critical `fim.sudoers` incidents (Puppet writes a sudoers drop-in through a
 temporary file in `/etc/sudoers.d`) and a high `fim.authorized_keys` one.
-These are real changes; see the configuration management section below for
-how such runs are now told apart from an intruder.
+These are real changes. `allow.config_management` now tells such runs apart
+from other writers (see "configuration management" below); without it, a
+Puppet-managed host should run alert-only.
 
 A stock AlmaLinux 8 cloud image has neither `iptables` nor `nft`. Isolation
 there falls back to taking the network interfaces down, which also cuts off
