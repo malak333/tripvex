@@ -116,6 +116,50 @@ target ran the 14 on-host scenarios (32 checks) as well:
 | Ubuntu 14.04 | 30 | `memfd` (3.17+), a systemd unit |
 | CentOS 5.11 | 30 | `memfd` (3.17+), a systemd unit |
 
+A real, Puppet-managed test appliance (CentOS 7.6, kernel 3.10.0-957, auditd
+running) ran the detect-only subset in `lab/appliance.sh`: 19 of 19 checks
+passed with the agent alerting only, including the 0.5 s listener through
+auditd's log. The weekly Puppet run during the test was reported as two
+critical `fim.sudoers` incidents (Puppet writes a sudoers drop-in through a
+temporary file in `/etc/sudoers.d`) and a high `fim.authorized_keys` one.
+These are real changes. `allow.config_management` now tells such runs apart
+from other writers (see "configuration management" below); without it, a
+Puppet-managed host should run alert-only.
+
+A stock AlmaLinux 8 cloud image has neither `iptables` nor `nft`. Isolation
+there falls back to taking the network interfaces down, which also cuts off
+the Tripvex server and remote `release`. With nftables installed (as
+firewalld brings it), isolation keeps the allowed addresses reachable.
+
+Defects that surfaced and are fixed (none shipped):
+
+- Where audit was off, the agent's own test call never arrived: the kernel
+  audits only processes started after audit is switched on. The test call is
+  now made by a newly started copy of the agent.
+- A module loaded and unloaded between two looks at the module lists was
+  reported as hidden (74 false alarms in 50 cycles). Loads and unloads are
+  now paired first.
+- In auditd's log mode, a ptrace on a child that had already exited was
+  reported (the parent could not be read): the parents of recent process
+  starts are kept for this.
+- On CentOS 5 (kernel 2.6.18), **a module loaded and unloaded before the
+  list was read was not reported**: kernels before 4.x name no module in
+  the audit record, and `init_module` gives no file. Such a load is now
+  reported with its loader ("loaded and unloaded again by modprobe").
+- **A program that deleted its own file after starting was not reported**
+  (`proc.deleted_exe`, older than this work): a process was judged once,
+  when first seen, and on fast hardware that was before the delete. Every
+  running process is now checked on every pass, once each.
+
+Not yet exercised: Okta and Microsoft Entra ID against real tenants (tested
+against mocks of their APIs; needs test tenants and credentials), the Claude
+API itself (tested against a mock, a failing and an unreachable endpoint;
+needs an API key), and a real Windows Active Directory domain controller
+(Samba implements the same LDAP and `userAccountControl` semantics).
+
+Before production use on Windows, run
+`tripvex-agent check`, `test-alert`, and a `dry_run = true` rehearsal there.
+
 ## Added after 0.2.0: configuration management
 
 A Puppet-managed CentOS 7.6 host running auditd showed the need. The weekly
@@ -151,40 +195,6 @@ Not yet exercised: a real Puppet, Chef, Salt or Ansible run, auditd's log
 mode (CentOS 6 and 7), and multicast mode. Old kernels are also untested:
 directory watch rules need 2.6.25 or later, so on CentOS 5 the kernel refuses
 them, the agent logs it, and changes under directories are not excused.
-
-A stock AlmaLinux 8 cloud image has neither `iptables` nor `nft`. Isolation
-there falls back to taking the network interfaces down, which also cuts off
-the Tripvex server and remote `release`. With nftables installed (as
-firewalld brings it), isolation keeps the allowed addresses reachable.
-
-Defects that surfaced and are fixed (none shipped):
-
-- Where audit was off, the agent's own test call never arrived: the kernel
-  audits only processes started after audit is switched on. The test call is
-  now made by a newly started copy of the agent.
-- A module loaded and unloaded between two looks at the module lists was
-  reported as hidden (74 false alarms in 50 cycles). Loads and unloads are
-  now paired first.
-- In auditd's log mode, a ptrace on a child that had already exited was
-  reported (the parent could not be read): the parents of recent process
-  starts are kept for this.
-- On CentOS 5 (kernel 2.6.18), **a module loaded and unloaded before the
-  list was read was not reported**: kernels before 4.x name no module in
-  the audit record, and `init_module` gives no file. Such a load is now
-  reported with its loader ("loaded and unloaded again by modprobe").
-- **A program that deleted its own file after starting was not reported**
-  (`proc.deleted_exe`, older than this work): a process was judged once,
-  when first seen, and on fast hardware that was before the delete. Every
-  running process is now checked on every pass, once each.
-
-Not yet exercised: Okta and Microsoft Entra ID against real tenants (tested
-against mocks of their APIs; needs test tenants and credentials), the Claude
-API itself (tested against a mock, a failing and an unreachable endpoint;
-needs an API key), and a real Windows Active Directory domain controller
-(Samba implements the same LDAP and `userAccountControl` semantics).
-
-Before production use on Windows, run
-`tripvex-agent check`, `test-alert`, and a `dry_run = true` rehearsal there.
 
 ## Platform notes
 

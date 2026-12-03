@@ -139,6 +139,41 @@ instead of failing. The on-host scenarios run through `lab/tools/tvxhelp`, a
 static helper built with `zig cc -target x86_64-linux-musl -static`. They need
 no Python on the target, because CentOS 5 has only Python 2.4.
 
+## A real server outside the lab (detect only)
+
+`lab/appliance.sh` puts an agent on a real machine on the local network and runs
+the safe subset of the on-host tests against it, reporting to the running lab's
+server and dashboard. It is meant for production-like boxes, so:
+
+- The agent runs with `response.action = "alert"` and `dry_run`: it never
+  isolates, shuts down or locks anything. It is not installed as a service.
+- Each test adds only its own temporary processes, listeners and `tvx-test-*`
+  files, and removes them again. Tests that would change existing files or
+  accounts, load kernel code or send bursts of ssh logins are reported as
+  `[SKIP]`; the lab VMs cover those.
+- The appliance reaches the server through a reverse ssh tunnel from the
+  operator's machine, so it needs no route to the lab network.
+
+Put the lab's `vmkey.pub` in the login's `authorized_keys` (root, or a user with
+passwordless sudo), then:
+
+```bash
+export TVX_APPLIANCE=root@192.0.2.56 TVX_APPLIANCE_PORT=3999 TVX_APPLIANCE_ID=ltn
+./appliance.sh install     # copy the agent, open the tunnel, start it
+./appliance.sh run         # all steps a1..a8; or e.g. `run a7,a8`
+./appliance.sh status
+./appliance.sh uninstall   # stop the agent, remove its files and audit rules, close the tunnel
+```
+
+What the agent reports by itself while it runs is the interesting part: on the
+first test appliance (CentOS 7.6, Puppet-managed) the weekly Puppet run rewrote a
+sudoers drop-in through a temporary file in `/etc/sudoers.d` and added an
+authorized SSH key, which came in as two critical `fim.sudoers` incidents and a
+high `fim.authorized_keys` one. Isolation armed at high would have cut that host
+off on every Puppet run. `allow.config_management` (docs/RULES.md) is the way to
+arm such a host: with `"puppet"` listed, or `"puppet@root"` if the run comes
+from root's crontab, Puppet's own changes are reported but not contained.
+
 ## Scenarios
 
 The targets run the `extended` detection profile (every rule active), alert
