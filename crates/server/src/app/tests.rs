@@ -377,6 +377,71 @@ async fn three_phase_incident_end_to_end() {
             .status,
         400
     );
+    // Sorting and filtering on every column.
+    let shutdown = if v["incidents"][0]["dry_run"] == true {
+        "shutdown_dry_run"
+    } else {
+        "shutdown"
+    };
+    let r = admin_get(
+        &base,
+        &format!(
+            "/api/v1/incidents?sort=severity&order=asc&severity=critical,high&response=pending,{}\
+             &verdict=unreviewed,benign&host=WEB-01&summary=reverse%20SHELL&since=1&until=99999999999&count=true",
+            shutdown
+        ),
+        ADMIN_TOKEN,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = json_of(&r);
+    assert_eq!(v["incidents"].as_array().unwrap().len(), 1);
+    assert_eq!(v["total"], 1);
+    let v = json_of(
+        &admin_get(
+            &base,
+            "/api/v1/incidents?host=nowhere&summary=reverse&count=true",
+            ADMIN_TOKEN,
+        )
+        .await,
+    );
+    assert_eq!(
+        (v["incidents"].as_array().unwrap().len(), &v["total"]),
+        (0, &json!(0))
+    );
+    assert!(
+        json_of(&admin_get(&base, "/api/v1/incidents", ADMIN_TOKEN).await)
+            .get("total")
+            .is_none()
+    );
+    // A sorted listing pages with its own cursors.
+    let v = json_of(&admin_get(&base, "/api/v1/incidents?sort=host&limit=1", ADMIN_TOKEN).await);
+    let next = v["next"].as_str().unwrap().to_string();
+    assert!(next.starts_with("host:"), "{}", next);
+    let r = admin_get(
+        &base,
+        &format!("/api/v1/incidents?sort=host&limit=1&before={}", next),
+        ADMIN_TOKEN,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(json_of(&r)["incidents"].as_array().unwrap().is_empty());
+    let long = "a".repeat(201);
+    for bad in [
+        "sort=bogus".to_string(),
+        "order=up".into(),
+        "severity=critical,bogus".into(),
+        "verdict=unreviewed,bogus".into(),
+        "response=reboot".into(),
+        format!("host={}", long),
+        format!("summary={}", long),
+        "since=yesterday".into(),
+        format!("sort=summary&before={}", next),
+        "sort=host&before=1700000000:inc-1".into(),
+    ] {
+        let r = admin_get(&base, &format!("/api/v1/incidents?{}", bad), ADMIN_TOKEN).await;
+        assert_eq!(r.status, 400, "{}: {}", bad, r.body);
+    }
     assert_eq!(
         admin_get(&base, "/api/v1/incidents/nope", ADMIN_TOKEN)
             .await

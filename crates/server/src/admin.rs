@@ -44,10 +44,45 @@ pub struct IncidentQuery {
     limit: Option<u32>,
     agent: Option<String>,
     min_severity: Option<String>,
+    /// Comma-separated severities.
+    severity: Option<String>,
     group: Option<String>,
-    /// "unreviewed" or a verdict.
+    /// Comma-separated: "unreviewed" or a verdict.
     verdict: Option<String>,
+    /// Comma-separated: "pending", a response, or a response + "_dry_run".
+    response: Option<String>,
+    /// Host name or agent id contains this.
+    host: Option<String>,
+    /// Summary contains this.
+    summary: Option<String>,
+    since: Option<u64>,
+    until: Option<u64>,
+    sort: Option<String>,
+    order: Option<String>,
+    count: Option<bool>,
     before: Option<String>,
+}
+
+/// The longest text a `host` or `summary` filter may hold.
+const MAX_MATCH: usize = 200;
+
+/// Splits a comma-separated filter; an absent or empty one is empty.
+fn list(v: &Option<String>) -> impl Iterator<Item = &str> {
+    v.as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn text_match(v: Option<String>, name: &str) -> Result<Option<String>, crate::app::ApiError> {
+    match v.filter(|s| !s.trim().is_empty()) {
+        Some(s) if s.chars().count() > MAX_MATCH => Err(fail(
+            StatusCode::BAD_REQUEST,
+            &format!("{} filter longer than {} characters", name, MAX_MATCH),
+        )),
+        other => Ok(other.map(|s| s.trim().to_string())),
+    }
 }
 
 pub async fn list_incidents(
@@ -57,38 +92,69 @@ pub async fn list_incidents(
     Query(q): Query<IncidentQuery>,
 ) -> ApiResult {
     authorize(&state, &headers, ip, Perm::Read).await?;
+    let bad = |m: &str| fail(StatusCode::BAD_REQUEST, m);
     let min = match q.min_severity.as_deref().filter(|s| !s.is_empty()) {
         Some(s) => Some(
             s.parse::<Severity>()
-                .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid min_severity"))?,
+                .map_err(|_| bad("invalid min_severity"))?,
         ),
         None => None,
     };
-    let verdict = match q.verdict.as_deref().filter(|s| !s.is_empty()) {
-        Some("unreviewed") => Some(String::new()),
-        Some(v) if stats::VERDICTS.contains(&v) => Some(v.to_string()),
-        Some(_) => return Err(fail(StatusCode::BAD_REQUEST, "invalid verdict filter")),
-        None => None,
+    let severities = list(&q.severity)
+        .map(|s| {
+            s.parse::<Severity>()
+                .map_err(|_| bad("invalid severity filter"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let verdicts = list(&q.verdict)
+        .map(|v| match v {
+            "unreviewed" => Ok(String::new()),
+            v if stats::VERDICTS.contains(&v) => Ok(v.to_string()),
+            _ => Err(bad("invalid verdict filter")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let responses = list(&q.response)
+        .map(|r| db::ResponseMatch::parse(r).ok_or_else(|| bad("invalid response filter")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sort = match q.sort.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => db::IncidentSort::parse(s).ok_or_else(|| bad("invalid sort"))?,
+        None => db::IncidentSort::Time,
+    };
+    let ascending = match q.order.as_deref().filter(|s| !s.is_empty()) {
+        Some("asc") => true,
+        Some("desc") | None => false,
+        Some(_) => return Err(bad("invalid order (asc or desc)")),
     };
     let before = match q.before.as_deref().filter(|s| !s.is_empty()) {
-        Some(c) => Some(
-            db::parse_cursor(c).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "invalid cursor"))?,
-        ),
+        Some(c) => Some(db::parse_cursor(c, sort).ok_or_else(|| bad("invalid cursor"))?),
         None => None,
     };
     let f = db::IncidentFilter {
         limit: q.limit.unwrap_or(100),
         agent: q.agent.filter(|a| !a.is_empty()),
         min,
+        severities,
         group: q.group.filter(|g| !g.is_empty()),
-        verdict,
+        verdicts,
+        responses,
+        host: text_match(q.host, "host")?,
+        summary: text_match(q.summary, "summary")?,
+        since: q.since,
+        until: q.until,
+        sort,
+        ascending,
         before,
+        count: q.count.unwrap_or(false),
     };
-    let (rows, next) = state
+    let page = state
         .tx(move |tx| db::list_incidents(tx, &f))
         .await
         .map_err(internal)?;
-    Ok(Json(json!({ "incidents": rows, "next": next })).into_response())
+    let mut out = json!({ "incidents": page.rows, "next": page.next });
+    if let Some(t) = page.total {
+        out["total"] = json!(t);
+    }
+    Ok(Json(out).into_response())
 }
 
 pub async fn get_incident(
