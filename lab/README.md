@@ -165,6 +165,14 @@ export TVX_APPLIANCE=root@192.0.2.56 TVX_APPLIANCE_PORT=3999 TVX_APPLIANCE_ID=lt
 ./appliance.sh uninstall   # stop the agent, remove its files and audit rules, close the tunnel
 ```
 
+To arm containment there instead (only when the host's owner agrees: isolation
+cuts everything but the server and the operator), reinstall with
+`TVX_APPLIANCE_RESPONSE=isolate` and, on a Puppet-managed host,
+`TVX_APPLIANCE_CM=puppet@root`; each test step then ends with a release, and
+`./appliance.sh release` lifts isolation by hand. `TVX_APPLIANCE_SERVER`,
+`TVX_APPLIANCE_CA` and `TVX_APPLIANCE_TOKEN_FILE` point the agent straight at
+any reachable server instead of the tunnel (see `deploy/gcp`).
+
 What the agent reports by itself while it runs is the interesting part: on the
 first test appliance (CentOS 7.6, Puppet-managed) the weekly Puppet run rewrote a
 sudoers drop-in through a temporary file in `/etc/sudoers.d` and added an
