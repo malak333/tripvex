@@ -126,6 +126,16 @@ These are real changes. `allow.config_management` now tells such runs apart
 from other writers (see "configuration management" below); without it, a
 Puppet-managed host should run alert-only.
 
+The same tests ran with the server on a Google Cloud VM (`deploy/gcp`: TLS
+from a private CA, agents across the internet, a 180 s offline threshold),
+using the build merged with #10. The lab suite passed 21 of 21; the on-host
+scenarios passed 32 each on Ubuntu 24.04 (web1, app1), CentOS 7.9 and
+AlmaLinux 8.4 and 8.8, and 30 plus the two skips on Ubuntu 14.04. The test
+appliance, now armed to isolate at high with
+`config_management = ["puppet@root"]`, passed 18 of 18: every high and
+critical finding isolated it, the operator and the server stayed reachable,
+and each step released it again. CentOS 5.11 was not part of this run.
+
 A stock AlmaLinux 8 cloud image has neither `iptables` nor `nft`. Isolation
 there falls back to taking the network interfaces down, which also cuts off
 the Tripvex server and remote `release`. With nftables installed (as
