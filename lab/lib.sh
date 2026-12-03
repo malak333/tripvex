@@ -181,9 +181,15 @@ kill_vm() { # kill_vm <name>
 }
 
 # ---- monitor API (host -> monitor over the forwarded mgmt port) -----------
+# The server the assertions query: the lab monitor by default, or any server
+# (TVX_API_URL, e.g. https://host:8443, with TVX_API_CA for a private CA and
+# TVX_ADMIN_TOKEN_FILE for its admin token).
+export TVX_API_URL="${TVX_API_URL:-http://127.0.0.1:$MON_API}"
+export TVX_API_CA="${TVX_API_CA:-}"
+export TVX_ADMIN_TOKEN_FILE="${TVX_ADMIN_TOKEN_FILE:-$WORK/admin.token}"
 api() { # api <path>   e.g. api /api/v1/incidents
-  curl -fsS -H "Authorization: Bearer $(cat "$WORK/admin.token" 2>/dev/null)" \
-       "http://127.0.0.1:${MON_API}$1"
+  curl -fsS ${TVX_API_CA:+--cacert "$TVX_API_CA"} \
+       -H "Authorization: Bearer $(cat "$TVX_ADMIN_TOKEN_FILE" 2>/dev/null)" "$TVX_API_URL$1"
 }
 
 snapshot_incidents() { # space-separated incident ids currently known
@@ -200,11 +206,14 @@ find_inc() {
 import json, sys, urllib.request
 rule, ex, work, port = sys.argv[1], set(sys.argv[2].split()), sys.argv[3], sys.argv[4]
 only = sys.argv[5] if len(sys.argv) > 5 else ""
-tok = open(work + "/admin.token").read().strip()
+import os, ssl
+base = os.environ["TVX_API_URL"]
+ctx = ssl.create_default_context(cafile=os.environ.get("TVX_API_CA") or None)
+tok = open(os.environ["TVX_ADMIN_TOKEN_FILE"]).read().strip()
 def get(path):
-    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+    r = urllib.request.Request(f"{base}{path}",
                                headers={"Authorization": "Bearer " + tok})
-    return json.load(urllib.request.urlopen(r, timeout=5))
+    return json.load(urllib.request.urlopen(r, timeout=5, context=ctx))
 try:
     incs = get("/api/v1/incidents").get("incidents", [])
 except Exception:
@@ -222,7 +231,7 @@ for it in incs:
               for f in e.get("envelope", {}).get("findings", []))
     if hit:
         host = it.get("hostname") or it.get("agent_id") or "-"
-        print(iid, it.get("response"), it.get("dry_run"), host)
+        print(iid, it.get("response") or "-", it.get("dry_run"), host)  # "-": response not reported yet
         sys.exit()
 PY
 }
@@ -232,7 +241,9 @@ PY
 assert_rule() {
   local label="$1" rule="$2" want="$3" ex="$4" tries="${5:-90}" hit i
   for i in $(seq 1 "$tries"); do
-    hit="$(find_inc "$rule" "$ex")"; [ -n "$hit" ] && break; sleep 1
+    # Wait for the response too: it arrives in the agent's third call, which a
+    # distant server can receive a second or two after the incident opens.
+    hit="$(find_inc "$rule" "$ex")"; [ -n "$hit" ] && [ "$(echo "$hit" | awk '{print $2}')" != - ] && break; sleep 1
   done
   if [ -z "$hit" ]; then
     printf '  [FAIL] %-22s no incident for rule %s\n' "$label" "$rule"; return 1
@@ -272,10 +283,13 @@ find_summary() {
 import sys, urllib.request, json
 sub, ex, work, port = sys.argv[1].lower(), set(sys.argv[2].split()), sys.argv[3], sys.argv[4]
 only = sys.argv[5] if len(sys.argv) > 5 else ""
-tok = open(work + "/admin.token").read().strip()
+import os, ssl
+base = os.environ["TVX_API_URL"]
+ctx = ssl.create_default_context(cafile=os.environ.get("TVX_API_CA") or None)
+tok = open(os.environ["TVX_ADMIN_TOKEN_FILE"]).read().strip()
 def get(p):
-    r = urllib.request.Request(f"http://127.0.0.1:{port}{p}", headers={"Authorization": "Bearer " + tok})
-    return json.load(urllib.request.urlopen(r, timeout=5))
+    r = urllib.request.Request(f"{base}{p}", headers={"Authorization": "Bearer " + tok})
+    return json.load(urllib.request.urlopen(r, timeout=5, context=ctx))
 try:
     incs = get("/api/v1/incidents").get("incidents", [])
 except Exception:
@@ -309,11 +323,14 @@ offline_lastts() {
   python3 - "$1" "$WORK" "$MON_API" <<'PY'
 import sys, urllib.request, json
 host, work, port = sys.argv[1], sys.argv[2], sys.argv[3]
-tok = open(work + "/admin.token").read().strip()
+import os, ssl
+base = os.environ["TVX_API_URL"]
+ctx = ssl.create_default_context(cafile=os.environ.get("TVX_API_CA") or None)
+tok = open(os.environ["TVX_ADMIN_TOKEN_FILE"]).read().strip()
 mx = 0
 try:
-    r = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/incidents", headers={"Authorization": "Bearer " + tok})
-    for it in json.load(urllib.request.urlopen(r, timeout=5)).get("incidents", []):
+    r = urllib.request.Request(f"{base}/api/v1/incidents", headers={"Authorization": "Bearer " + tok})
+    for it in json.load(urllib.request.urlopen(r, timeout=5, context=ctx)).get("incidents", []):
         if "stopped reporting" in str(it.get("summary", "")).lower() and (it.get("hostname") == host or it.get("agent_id") == host):
             mx = max(mx, int(it.get("last_ts") or 0))
 except Exception:
@@ -329,6 +346,16 @@ want = sys.argv[1]
 for a in json.load(sys.stdin).get("agents", []):
     if a.get("id") == want:
         print(a.get("status")); break' "$1" 2>/dev/null
+}
+
+wait_agent_offline() { # <agent_id>: wait for the server's dead-man switch
+  # (its offline_after_secs: 30 on the lab monitor, 180 by default) plus a minute.
+  local after i
+  after="$(api /api/v1/agents 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("offline_after_secs") or 180)' 2>/dev/null)"
+  for i in $(seq 1 $(( (${after:-180} + 60) / 4 ))); do
+    sleep 4; [ "$(agent_status "$1")" = offline ] && return 0
+  done
+  return 1
 }
 
 agent_restart() { # restart the agent on a target (re-baseline after a kill)

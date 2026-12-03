@@ -20,6 +20,10 @@
 # Convenience: `setup` = build + up provision + provision + down ; `start` = up + deploy.
 # Backend: TVX_LAB_BACKEND=hyperv drives real Hyper-V VMs on a Windows host
 # (TVX_HV_HOST=user@host, optional TVX_HV_CTL=<ssh ControlPath>); see README.
+# Outside server (Hyper-V): TVX_API_URL=https://host:8443 TVX_API_CA=<ca.pem>
+# TVX_ADMIN_TOKEN_FILE=<file> TVX_AGENT_TOKEN_FILE=<file> [TVX_AGENT_BIN=<agent>]
+# makes `deploy` point every agent there (and gives the lab internet access
+# through NAT so it can reach it); the scenarios then assert against it.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
@@ -231,6 +235,7 @@ cmd_deploy(){
     # Enrollment is signed with a timestamp, so set every clock from the operator.
     local v; for v in $(lab_names); do op_ssh "$v" "sudo date -u -s @$(date +%s) >/dev/null" & done; wait
   fi
+  if [ -n "${TVX_AGENT_TOKEN_FILE:-}" ]; then deploy_outside; return; fi
   log "starting monitor server ..."
   op_ssh monitor "sudo bash -c 'setsid /opt/tvx/tripvex-server run --config /opt/tvx/server.toml >/opt/tvx/server.log 2>&1 </dev/null &'"
   local i
@@ -254,6 +259,32 @@ cmd_deploy(){
   log "enrolled agents:"
   api /api/v1/agents | python3 -c 'import json,sys
 for a in json.load(sys.stdin).get("agents",[]): print("   -",a.get("id"),a.get("status"))' 2>/dev/null || true
+}
+
+# Agents report to a server outside the lab (TVX_API_URL), e.g. one in the cloud.
+deploy_outside(){
+  [ "$LAB_BACKEND" = hyperv ] || die "an outside server needs the Hyper-V backend (internet through NAT)"
+  curl -fsS -m 5 ${TVX_API_CA:+--cacert "$TVX_API_CA"} "$TVX_API_URL/readyz" >/dev/null || die "$TVX_API_URL is not reachable"
+  log "lab internet on (NAT), agents -> $TVX_API_URL"
+  hv nat on >/dev/null
+  local n tok; tok="$(cat "$TVX_AGENT_TOKEN_FILE")"
+  for n in $(lab_names); do
+    [ "$(lab_role "$n")" = target ] || continue
+    (
+      # Old images have no default route on the segment (CentOS 5).
+      op_sudo "$n" "/sbin/ip route | grep -q '^default' || /sbin/ip route add default via $SEG_GW"
+      [ -n "${TVX_AGENT_BIN:-}" ] && { op_scp "$TVX_AGENT_BIN" "$n" /tmp/tripvex-agent; op_sudo "$n" 'install -m 0755 /tmp/tripvex-agent /opt/tvx/tripvex-agent; rm -f /tmp/tripvex-agent'; }
+      [ -n "${TVX_API_CA:-}" ] && { op_scp "$TVX_API_CA" "$n" /tmp/tvx-ca.pem; op_sudo "$n" 'install -m 0644 /tmp/tvx-ca.pem /opt/tvx/ca.pem; rm -f /tmp/tvx-ca.pem'; }
+      # A new server: fresh enrollment, baseline and decoys.
+      op_sudo "$n" "pkill -x tripvex-agent; sleep 1; pkill -KILL -x tripvex-agent; /opt/tvx/tripvex-agent release --config /opt/tvx/agent.toml >/dev/null 2>&1
+        rm -rf /var/lib/tripvex /root/honey
+        sed -i -e '/^ca_file = /d' -e 's|^urls = .*|urls = [\"$TVX_API_URL\"]|' -e 's|^token = .*|token = \"$tok\"${TVX_API_CA:+\\nca_file = \"/opt/tvx/ca.pem\"}|' /opt/tvx/agent.toml
+        setsid /opt/tvx/tripvex-agent run --config /opt/tvx/agent.toml >/opt/tvx/agent.log 2>&1 </dev/null &" 2>/dev/null
+      local i; for i in $(seq 1 90); do [ "$(agent_status "$n")" = online ] && break; sleep 2; done
+      printf '   %-9s %s\n' "$n" "$(agent_status "$n")"
+    ) &
+  done
+  wait
 }
 
 # --------------------------------------------------------------------------- run

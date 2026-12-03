@@ -17,9 +17,7 @@ ensure_online() { local i; for i in $(seq 1 20); do [ "$(agent_status "$TGT")" =
 ensure_online
 op_sudo "$TGT" 'pkill -KILL -x tripvex-agent' 2>/dev/null || true
 echo "  on-host: SIGKILLed tripvex-agent; waiting for the server dead-man switch"
-ok=0
-for i in $(seq 1 20); do sleep 4; [ "$(agent_status "$TGT")" = offline ] && { ok=1; break; }; done
-if [ "$ok" = 1 ]; then
+if wait_agent_offline "$TGT"; then
   printf '  [PASS] %-26s server marked %s offline (agent.offline dead-man)\n' "blind/agent_offline" "$TGT"
 else
   printf '  [FAIL] %-26s %s did not go offline (status=%s)\n' "blind/agent_offline" "$TGT" "$(agent_status "$TGT")"; R=1
