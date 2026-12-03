@@ -414,16 +414,8 @@ pub fn evaluate(p: &ProcInfo, ancestors: &[&ProcInfo], cfg: &Config) -> Vec<Find
                         .detail("The process runs from an anonymous in-memory file (memfd), a technique for leaving no binary on disk."),
                 );
             }
-        } else if p.exe.ends_with(" (deleted)") {
-            let system = ["/usr/", "/bin/", "/sbin/", "/lib", "/opt/", "/snap/"]
-                .iter()
-                .any(|d| p.exe.starts_with(d));
-            if !system {
-                out.push(
-                    base("proc.deleted_exe", Severity::High, format!("Running from a deleted binary: {} (pid {})", p.name, p.pid), p)
-                        .detail("The executable was deleted from disk after it started and it does not live in a system directory. Malware commonly deletes itself after launch."),
-                );
-            }
+        } else if deleted_outside_system(&p.exe) {
+            out.push(deleted_exe(p));
         }
         if let Some(sev) = suspicious_path(&p.exe) {
             out.push(
@@ -435,6 +427,21 @@ pub fn evaluate(p: &ProcInfo, ancestors: &[&ProcInfo], cfg: &Config) -> Vec<Find
     out
 }
 
+/// The program's file was deleted while it runs, and it is not a system
+/// directory, where package upgrades replace binaries under running programs.
+fn deleted_outside_system(exe: &str) -> bool {
+    exe.ends_with(" (deleted)")
+        && !exe.starts_with("/memfd:")
+        && !["/usr/", "/bin/", "/sbin/", "/lib", "/opt/", "/snap/"]
+            .iter()
+            .any(|d| exe.starts_with(d))
+}
+
+fn deleted_exe(p: &ProcInfo) -> Finding {
+    base("proc.deleted_exe", Severity::High, format!("Running from a deleted binary: {} (pid {})", p.name, p.pid), p)
+        .detail("The executable was deleted from disk after it started and it does not live in a system directory. Malware commonly deletes itself after launch.")
+}
+
 #[derive(Default)]
 pub struct ProcMon {
     /// (pid, start) -> the program it was running when last looked at. A
@@ -442,6 +449,8 @@ pub struct ProcMon {
     seen: HashMap<(u32, u64), Option<Program>>,
     /// Shells already reported for talking over a network connection.
     socket_shells: HashSet<(u32, u64)>,
+    /// Processes already judged while running from a deleted binary.
+    deleted: HashSet<(u32, u64)>,
 }
 
 /// The program a process is running: the file itself (device, inode) and the
@@ -533,6 +542,9 @@ impl ProcMon {
                 continue;
             }
             out.extend(evaluate_captured(c, cfg));
+            if deleted_outside_system(&c.p.exe) {
+                self.deleted.insert((c.p.pid, c.p.start));
+            }
             if let Some(remote) = &c.socket {
                 if self.socket_shells.insert((c.p.pid, c.p.start)) && !allowed(&c.p, cfg) {
                     out.push(socket_shell(&c.p, remote));
@@ -580,7 +592,32 @@ impl ProcMon {
             if ancestors.iter().any(|a| a.pid == me) {
                 continue;
             }
+            if deleted_outside_system(&p.exe) {
+                self.deleted.insert((p.pid, p.start));
+            }
             out.extend(evaluate(p, &ancestors, cfg));
+        }
+        // A program can delete its own file after it was first looked at
+        // (malware often does, right after it starts): check every running
+        // one on every pass, and report each once.
+        self.deleted.retain(|id| now.contains_key(id));
+        let gone: Vec<usize> = procs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.pid != me
+                    && p.ppid != me
+                    && deleted_outside_system(&p.exe)
+                    && !self.deleted.contains(&(p.pid, p.start))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for i in gone {
+            self.deleted.insert((procs[i].pid, procs[i].start));
+            if !allowed(&procs[i], cfg) {
+                fill_cmdline(&mut procs[i]);
+                out.push(deleted_exe(&procs[i]));
+            }
         }
         self.seen = now;
         out
@@ -1580,6 +1617,33 @@ mod tests {
         let s = "1234 (my (odd) name) S 1 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 98765 1000000 200 18446744073709551615 0 0 0";
         let (name, ppid, start) = parse_stat(s).unwrap();
         assert_eq!((name.as_str(), ppid, start), ("my (odd) name", 1, 98765));
+    }
+
+    #[test]
+    fn deleted_after_first_look() {
+        let cfg = Config::default();
+        let mut mon = ProcMon::default();
+        let mut procs = vec![
+            p(100, 1, "implant", "/root/.implant", "/root/.implant"),
+            p(101, 1, "nginx", "/usr/sbin/nginx", "nginx"),
+        ];
+        assert!(mon.scan(&cfg, &mut procs, Vec::new()).is_empty());
+        // The implant deletes its file; a package upgrade replaces nginx's.
+        procs[0].exe = "/root/.implant (deleted)".into();
+        procs[1].exe = "/usr/sbin/nginx (deleted)".into();
+        let f = mon.scan(&cfg, &mut procs, Vec::new());
+        assert_eq!(rules(&f), vec!["proc.deleted_exe"]);
+        assert_eq!(f[0].evidence["pid"], "100");
+        assert!(
+            mon.scan(&cfg, &mut procs, Vec::new()).is_empty(),
+            "reported once"
+        );
+        // Seen deleted from the start: still one report, not two.
+        let mut mon = ProcMon::default();
+        let mut procs = vec![p(200, 1, "x", "/tmp/x (deleted)", "/tmp/x")];
+        let f = mon.scan(&cfg, &mut procs, Vec::new());
+        assert_eq!(f.iter().filter(|f| f.rule == "proc.deleted_exe").count(), 1);
+        assert!(mon.scan(&cfg, &mut procs, Vec::new()).is_empty());
     }
 
     #[test]

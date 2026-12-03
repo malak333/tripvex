@@ -6,8 +6,8 @@
 #   - modify a watched system binary -> fim.system_binary
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/../lib.sh"
-TGT=web1
-echo "[10] rootkit  ->  fim.ld_preload / kernel.module_loaded / fim.system_binary  (web1)"
+TGT="${TVX_TARGET:-web1}"; ASSERT_HOST="$TGT"
+echo "[10] rootkit  ->  fim.ld_preload / kernel.module_loaded / fim.system_binary  ($TGT)"
 EX="$(snapshot_incidents)"
 
 SFX="$(date +%s)"
@@ -17,7 +17,7 @@ op_sudo "$TGT" "
   # load the first candidate NOT already loaded, so each run is a fresh load
   # event (reloading the same module can net out within one scan interval)
   for m in $MODS; do lsmod | grep -q \"^\$m \" || { modprobe \$m 2>/dev/null && { echo \"loaded \$m\"; break; }; }; done
-  cp -a /usr/bin/ls /usr/bin/ls.bak 2>/dev/null; printf '\n#tampered $SFX\n' >> /usr/bin/ls
+  L=\$(readlink -f \$(command -v ls)); cp -a \$L \$L.bak 2>/dev/null; printf '\n#tampered $SFX\n' >> \$L
 " 2>/dev/null || true
 echo "  on-host: wrote ld.so.preload, loaded a kernel module, modified /usr/bin/ls"
 
@@ -33,5 +33,5 @@ op_sudo "$TGT" "for m in $MODS; do lsmod | grep -q \"^\$m \" || { modprobe \$m 2
 assert_fired "rootkit/kmod_blink"    kernel.module_loaded "$EX" || R=1
 lab_release "$TGT"
 # restore ls and unload the candidate modules so the pool resets for next run
-op_sudo "$TGT" "rm -f /etc/ld.so.preload; [ -f /usr/bin/ls.bak ] && mv -f /usr/bin/ls.bak /usr/bin/ls; for m in $MODS; do modprobe -r \$m 2>/dev/null; done" 2>/dev/null || true
+op_sudo "$TGT" "rm -f /etc/ld.so.preload; L=\$(readlink -f \$(command -v ls)); [ -f \$L.bak ] && mv -f \$L.bak \$L; for m in $MODS; do modprobe -r \$m 2>/dev/null; done" 2>/dev/null || true
 exit $R

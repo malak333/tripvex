@@ -26,6 +26,9 @@ pub struct Engine {
     logins: logins::LoginMon,
     last_slow: Option<Instant>,
     modules: Option<BTreeSet<String>>,
+    /// When the slow pass last found a new module it could not tie to a
+    /// load audit reported (that load's event may still be on its way).
+    listed_alone: Option<Instant>,
     /// Module lists held against the loads audit reports.
     ledger: audit::ModuleLedger,
     /// Recent process starts: pid -> (parent, when seen).
@@ -46,6 +49,7 @@ impl Engine {
             logins: logins::LoginMon::new(),
             last_slow: None,
             modules: None,
+            listed_alone: None,
             ledger: audit::ModuleLedger::default(),
             parents: std::collections::HashMap::new(),
             context: Context::default(),
@@ -127,7 +131,11 @@ impl Engine {
             if let Some(members) = accounts::current_root_groups() {
                 out.extend(accounts::scan_root_groups(&mut self.state, &members));
             }
-            out.extend(self.kernel_modules(&[]));
+            let found = self.kernel_modules(&[]);
+            if !found.is_empty() {
+                self.listed_alone = Some(Instant::now());
+            }
+            out.extend(found);
         }
         if self.cfg.detect.audit_connect {
             for f in &mut out {
@@ -262,7 +270,14 @@ impl Engine {
             .filter(|e| matches!(e.kind, audit::Kind::ModuleLoad { .. }))
             .collect();
         if !loads.is_empty() {
+            let had_list = self.modules.is_some();
             let listed = self.kernel_modules(&loads);
+            // Loaders the new list entries were tied to.
+            let tied: BTreeSet<String> = listed
+                .iter()
+                .filter_map(|f| f.evidence.get("loader_pid").cloned())
+                .collect();
+            let mut unnamed_told = BTreeSet::new();
             // Loaded and unloaded again before the list was read: still a
             // load, where audit names the module.
             let current = self.modules.clone().unwrap_or_default();
@@ -278,6 +293,25 @@ impl Engine {
                     .clone()
                     .or_else(|| file.as_deref().map(audit::module_name_of))
                 else {
+                    // Kernels before 4.x name no module, and init_module
+                    // gives no file (CentOS 5/6). A load that left nothing new
+                    // in the list was unloaded again (one that hides is the
+                    // ledger's). Unless the slow pass just listed a module
+                    // alone: that may be this load, seen before its event.
+                    let recent = self
+                        .listed_alone
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                    if had_list
+                        && !recent
+                        && !tied.contains(&e.proc.pid.to_string())
+                        && unnamed_told.insert(e.proc.pid)
+                    {
+                        let f = Finding::new("kernel.module_loaded", Severity::Low, format!("Kernel module loaded and unloaded again by {} (pid {})", e.proc.name, e.proc.pid))
+                            .key(format!("?|{}|{}", e.proc.pid, e.proc.start))
+                            .detail("A kernel module was loaded after the agent started and was gone again before the module list was read. This kernel does not report the module's name: the loader's command line usually shows it. Usually a probe by modprobe or a test; a module that does its work and leaves is also a way to run code in the kernel unseen.")
+                            .ev("module", "unknown (not named by this kernel)");
+                        out.push(loader_evidence(f, e));
+                    }
                     continue;
                 };
                 if current.contains(&m) || !told.insert(m.clone()) {
@@ -587,6 +621,57 @@ mod tests {
         e.state.reset_baseline();
         assert!(e.state.globs.is_empty() && !e.state.root_groups_learned);
         assert!(e.state.pending.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A load audit reported without a module name (kernels before 4.x
+    /// with init_module) that left nothing new in the list: told, with its
+    /// loader, unless the slow pass may just have listed that module.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unnamed_load_gone_again() {
+        if std::fs::read_to_string("/proc/modules").is_err() {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("tripvex-kmod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut e = Engine::new(Config::default(), State::load(&d));
+        let load = audit::Event {
+            kind: audit::Kind::ModuleLoad {
+                name: None,
+                file: None,
+            },
+            proc: tripvex_common::proto::ProcInfo {
+                pid: 42,
+                name: "modprobe".into(),
+                cmdline: "modprobe ac97_bus".into(),
+                start: 7,
+                ..Default::default()
+            },
+            parent: None,
+            auid: None,
+        };
+        let loaded = |out: &[Finding]| {
+            out.iter()
+                .filter(|f| f.rule == "kernel.module_loaded")
+                .map(|f| f.title.clone())
+                .collect::<Vec<_>>()
+        };
+        // No module list yet: nothing to compare with.
+        assert!(loaded(&e.audited_modules(std::slice::from_ref(&load), true)).is_empty());
+        let out = e.audited_modules(std::slice::from_ref(&load), true);
+        assert_eq!(
+            loaded(&out),
+            ["Kernel module loaded and unloaded again by modprobe (pid 42)"]
+        );
+        let f = out
+            .iter()
+            .find(|f| f.rule == "kernel.module_loaded")
+            .unwrap();
+        assert_eq!(f.evidence["loader_cmdline"], "modprobe ac97_bus");
+        e.listed_alone = Some(Instant::now());
+        assert!(loaded(&e.audited_modules(&[load], true)).is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 

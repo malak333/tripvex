@@ -1,0 +1,16 @@
+#cloud-config
+# Hyper-V lab guest. No `groups:` (CentOS/Alma have no `sudo` group, and an
+# unknown group makes older cloud-init skip the user); the sudo rule is enough.
+hostname: __NAME__
+preserve_hostname: false
+users:
+  - name: lab
+    sudo: 'ALL=(ALL) NOPASSWD:ALL'
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - __PUBKEY__
+ssh_pwauth: false
+runcmd:
+  # Older sudo refuses to run without a terminal; the operator runs sudo over ssh.
+  - sed -i 's/^Defaults[[:space:]]*requiretty/#&/' /etc/sudoers

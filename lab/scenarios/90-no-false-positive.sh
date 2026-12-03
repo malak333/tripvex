@@ -5,8 +5,8 @@
 # alerting from `low`, ordinary use should produce zero new incidents.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/../lib.sh"
-TGT=web1
-echo "[90] benign activity  ->  NO new incident (false-positive gate)  (web1)"
+TGT="${TVX_TARGET:-web1}"; ASSERT_HOST="$TGT"
+echo "[90] benign activity  ->  NO new incident (false-positive gate)  ($TGT)"
 lab_release "$TGT" >/dev/null 2>&1
 EX="$(snapshot_incidents)"
 
@@ -21,7 +21,11 @@ op_ssh "$TGT" '
 echo "  on-host: ran routine commands and wrote a file in \$HOME"
 sleep 12
 
-NEW="$(comm -13 <(printf '%s\n' $EX | sort -u) <(snapshot_incidents | tr ' ' '\n' | sort -u) | grep -c . || true)"
+NEW="$(api /api/v1/incidents 2>/dev/null | python3 -c '
+import json, sys
+ex, host = set(sys.argv[1].split()), sys.argv[2]
+print(sum(1 for i in json.load(sys.stdin).get("incidents", [])
+          if i["incident_id"] not in ex and host in (i.get("hostname"), i.get("agent_id"))))' "$EX" "$TGT")"
 if [ "${NEW:-0}" -eq 0 ]; then
   printf '  [PASS] %-26s 0 new incidents after benign activity\n' "no-false-positive"; R=0
 else

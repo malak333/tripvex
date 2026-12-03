@@ -35,10 +35,26 @@ one-line topology edit or a new self-contained script.
 
 ## Requirements
 
-macOS on Apple Silicon with: `qemu-system-aarch64` (+`qemu-img`), Docker
-(for the native-arm64 binary build), and the host EDK2 firmware at
-`/opt/homebrew/share/qemu/`. No internet is needed on the guests; the host
-downloads the Ubuntu cloud image and builds the binaries once.
+Either of:
+
+- **macOS on Apple Silicon** with `qemu-system-aarch64` (+`qemu-img`),
+  `vde_switch`, Docker (for the native-arm64 binary build), and the host EDK2
+  firmware at `/opt/homebrew/share/qemu/`.
+- **x86_64 Linux with KVM** (`/dev/kvm`), including a WSL2 distribution, with
+  `qemu-system-x86_64` (+`qemu-img`, QEMU 7.2 or later), `cloud-localds`
+  (cloud-image-utils), Python 3, ssh and curl. The guests are amd64 and boot
+  with BIOS. The shared segment is `vm/seghub.py`, a small UDP hub on the
+  loopback. Put x86_64 builds of `tripvex-server` and `tripvex-agent` in
+  `$TVX_LAB_WORK/bin` first (for example `cargo zigbuild --release
+  --target x86_64-unknown-linux-musl`); `build` stops and says so if they
+  are missing. Run `labctl` as root, or as a user who can use `/dev/kvm`. On
+  WSL2, keep the distribution running (for example with a `wsl -d <distro> --
+  sleep` session), since WSL stops it when no session is open, and do not
+  run a Tripvex agent in the WSL distribution itself: all WSL2 distributions
+  share one network, and an isolation there cuts them all off.
+
+No internet is needed on the guests at test time; provisioning installs
+packages once, and the host downloads the Ubuntu cloud image.
 
 ## Usage
 
@@ -63,6 +79,65 @@ Or step by step:
 Operational artifacts (disk overlays, seeds, keys, tokens, console logs) live in
 `$TVX_LAB_WORK` (default `$TMPDIR/tvx-lab`), **never in the repo**. Set
 `TVX_LAB_WORK` to a stable path to keep a lab across reboots.
+
+## Hyper-V (real VMs on a Windows host, every supported distribution)
+
+`TVX_LAB_BACKEND=hyperv` runs the lab as Hyper-V VMs on a Windows machine,
+driven over ssh by `labctl` on another machine (macOS or Linux). The roster in
+`config/topology-hyperv.env` adds a target per distribution next to the
+Ubuntu 24.04 lab: `c5` (CentOS 5.11), `c7` (CentOS 7), `a84`/`a88`
+(AlmaLinux 8.4/8.8) and `u1404` (Ubuntu 14.04).
+
+- Windows needs Hyper-V and OpenSSH Server, and the ssh user must be an
+  administrator. `lab/hyperv/hv.ps1` (copied over by `labctl build`) does the
+  Windows side. It sets up the internal switch `tvx-lab` (10.77.0.0/24, the host
+  is 10.77.0.1) and creates Generation 1 VMs named `tvx-<name>`, each on
+  differencing disks over bases in `C:\tvx\hvlab\base`. It uses
+  `New-NetNat` only while provisioning: tests run air-gapped. Nothing outside
+  `C:\tvx\hvlab` and the `tvx-*` VMs is touched.
+- The operator reaches the VMs with ssh jumps through the Windows host, and
+  the monitor API is forwarded to `127.0.0.1:18443`.
+- `labctl build` downloads and converts the cloud images (`IMG_URL_*`) on its
+  own. Two bases need a Linux machine with root and `qemu-nbd`/KVM (a WSL2
+  distribution on the same Windows host works):
+  - **CentOS 5** has no cloud image: `sudo hyperv/centos5-image.sh out.qcow2
+    c5 10.77.0.51 10.77.0.1 1.1.1.1 vmkey.pub` installs it from
+    vault.centos.org by kickstart. Its initrd carries the Hyper-V drivers,
+    since 5.11 hands IDE disks to `hv_storvsc`, and it uses the legacy (tulip)
+    adapter. The address and key are baked in, so build it with the
+    `$TVX_LAB_WORK/vmkey.pub` that `labctl build` made.
+  - **AlmaLinux 8.4**'s cloud image has a host-only initramfs that finds no
+    disk on Hyper-V. Fix it with `sudo hyperv/hv-ready.sh alma84.qcow2`.
+
+  Convert each with `qemu-img convert -O vhdx -o subformat=dynamic` and
+  place it in `C:\tvx\hvlab\base\<image>.vhdx`.
+- `hv.ps1 log <name> <seconds> [restart]` reads a VM's serial console (COM1),
+  which is where these images print their boot.
+- Provisioning evens out the old systems. It gives sudo a `secure_path`
+  (CentOS 5 resets PATH to `/usr/bin:/bin`), turns off sshd's `UseDNS` (each
+  login would wait on an unreachable resolver), and installs nftables on a
+  target with neither `iptables` nor `nft` (the AlmaLinux 8 cloud images).
+  Without one of those, isolation takes the network interfaces down, and the
+  operator and the monitor are cut off too. `deploy` sets every clock from the
+  operator: the segment has no NTP, and CentOS 5 reads Hyper-V's local-time
+  clock as UTC, which breaks the timestamped enrollment.
+
+```bash
+export TVX_LAB_BACKEND=hyperv TVX_HV_HOST=user@windows-host
+export TVX_HV_CTL=/tmp/tvxwin.sock   # optional: an ssh ControlMaster socket for that host
+./labctl build && ./labctl up provision && ./labctl provision
+./labctl up && ./labctl deploy
+./labctl run all          # the web1/app1 suite
+./labctl run-hosts        # the on-host scenarios on every target, in parallel
+./labctl run-hosts c5,a84 rootkit   # some targets / one scenario (logs: $TVX_LAB_WORK/run-<host>.log)
+```
+
+The work directory defaults to `~/tvx-hvlab` for this backend. A scenario that
+needs something an old system lacks, such as `memfd_create` on CentOS 5/7 or
+systemd on CentOS 5 and Ubuntu 14.04, reports `[SKIP]` with the reason
+instead of failing. The on-host scenarios run through `lab/tools/tvxhelp`, a
+static helper built with `zig cc -target x86_64-linux-musl -static`. They need
+no Python on the target, because CentOS 5 has only Python 2.4.
 
 ## Scenarios
 

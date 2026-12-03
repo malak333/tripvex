@@ -5,8 +5,8 @@
 #   - modify a watched file  -> fim.watched
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/../lib.sh"
-TGT=web1
-echo "[13] tripwires  ->  canary.tripped / fim.watched  (web1)"
+TGT="${TVX_TARGET:-web1}"; ASSERT_HOST="$TGT"
+echo "[13] tripwires  ->  canary.tripped / fim.watched  ($TGT)"
 EX="$(snapshot_incidents)"
 
 op_sudo "$TGT" '

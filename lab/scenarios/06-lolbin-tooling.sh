@@ -4,8 +4,8 @@
 #   - a cryptominer command line             -> proc.attack_tool (critical)
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/../lib.sh"
-TGT=web1; MON="$(seg_ip monitor)"
-echo "[06] LOLBin fetch + miner  ->  proc.lolbin / proc.attack_tool  (web1)"
+TGT="${TVX_TARGET:-web1}"; ASSERT_HOST="$TGT"; MON="$(seg_ip monitor)"
+echo "[06] LOLBin fetch + miner  ->  proc.lolbin / proc.attack_tool  ($TGT)"
 EX="$(snapshot_incidents)"
 
 op_sudo "$TGT" '

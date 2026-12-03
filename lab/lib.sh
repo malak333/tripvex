@@ -4,14 +4,30 @@
 
 LAB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$LAB_DIR/.." && pwd)"
+# Backend: qemu (default; VMs on this machine) or hyperv (real Hyper-V VMs on a
+# Windows host reached over ssh: TVX_HV_HOST=user@host, and TVX_HV_CTL=<ssh
+# ControlPath> to reuse an authenticated connection).
+LAB_BACKEND="${TVX_LAB_BACKEND:-qemu}"
 # shellcheck source=/dev/null
-source "$LAB_DIR/config/topology.env"
+if [ "$LAB_BACKEND" = hyperv ]; then
+  source "$LAB_DIR/config/topology-hyperv.env"
+else
+  source "$LAB_DIR/config/topology.env"
+fi
 
 # Operational artifacts (disk images, seeds, console logs, keys, tokens) live
 # here — NOT in the repo. Override to keep a lab across reboots.
-: "${TVX_LAB_WORK:=${TMPDIR:-/tmp}/tvx-lab}"
+if [ "$LAB_BACKEND" = hyperv ]; then
+  : "${TVX_LAB_WORK:=$HOME/tvx-hvlab}"
+else
+  : "${TVX_LAB_WORK:=${TMPDIR:-/tmp}/tvx-lab}"
+fi
 WORK="$TVX_LAB_WORK"
 
+# Two hosts are supported: macOS on Apple silicon (arm64 guests under HVF, UEFI
+# firmware, vde_switch segment) and x86_64 Linux with KVM (amd64 guests, BIOS
+# boot, the seghub.py segment), which includes a WSL2 distribution.
+LAB_HOST="$(uname -s)"
 FW_CODE=/opt/homebrew/share/qemu/edk2-aarch64-code.fd
 FW_VARS=/opt/homebrew/share/qemu/edk2-arm-vars.fd
 MONIP=""   # set below once topology is parsed
@@ -30,18 +46,56 @@ seg_mac()   { _f "$1" 4; }
 mgmt_mac()  { _f "$1" 5; }
 mgmt_port() { _f "$1" 6; }
 ram_mb()    { _f "$1" 7; }
+lab_image() { _f "$1" 8; }   # Hyper-V: base disk name
+seg_udp()   { echo $((SEG_PORT + $(lab_names | grep -nx "$1" | cut -d: -f1))); }  # Linux segment port
 MONIP="$(seg_ip "$SEG_HUB")"
 
 # ---- operator SSH (host -> VM over the per-VM NAT NIC) --------------------
 _sshopts=(-i "$WORK/vmkey" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
           -o LogLevel=ERROR -o ConnectTimeout=6 -o BatchMode=yes)
-op_ssh()  { local n="$1"; shift; ssh "${_sshopts[@]}" -p "$(mgmt_port "$n")" lab@127.0.0.1 "$@"; }
-op_scp()  { scp "${_sshopts[@]}" -P "$(mgmt_port "$2")" "$1" "lab@127.0.0.1:$3"; }  # op_scp <src> <vm> <dst>
+if [ "$LAB_BACKEND" = hyperv ]; then
+  # Old guests (CentOS 5's OpenSSH 4.3) need SHA-1 RSA and group14 key exchange.
+  _legacy=(-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa -o KexAlgorithms=+diffie-hellman-group14-sha1)
+  _hvssh=(ssh -o BatchMode=yes -o ConnectTimeout=10)
+  [ -n "${TVX_HV_CTL:-}" ] && _hvssh+=(-o "ControlPath=$TVX_HV_CTL")
+  _sshopts+=("${_legacy[@]}" -o "ProxyCommand=${_hvssh[*]} -W %h:%p ${TVX_HV_HOST:-}")
+  op_ssh() { local n="$1"; shift; ssh "${_sshopts[@]}" "lab@$(seg_ip "$n")" "$@"; }
+  op_scp() { scp "${_sshopts[@]}" "$1" "lab@$(seg_ip "$2"):$3"; }
+  # The Windows host: hv_ssh <cmd>, hv <hv.ps1 args>, hv_put <local> <C:/path>
+  hv_ssh() { [ -n "${TVX_HV_HOST:-}" ] || { echo "lib: set TVX_HV_HOST=user@windows-host" >&2; return 1; }
+             "${_hvssh[@]}" "$TVX_HV_HOST" "$@"; }
+  hv()     { hv_ssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\tvx\\hvlab\\hv.ps1 $*" | tr -d '\r'; }
+  hv_put() { scp -q -o BatchMode=yes ${TVX_HV_CTL:+-o ControlPath=$TVX_HV_CTL} "$1" "$TVX_HV_HOST:$2"; }
+  hv_forward() { # the monitor API on the operator's 127.0.0.1:$MON_API
+    curl -fsS -m 3 "http://127.0.0.1:$MON_API/readyz" >/dev/null 2>&1 && return 0
+    if [ -n "${TVX_HV_CTL:-}" ]; then
+      ssh -o "ControlPath=$TVX_HV_CTL" -O forward -L "$MON_API:$(seg_ip "$SEG_HUB"):$MON_API" "$TVX_HV_HOST" 2>/dev/null
+    else
+      ssh -fN -o BatchMode=yes -o ExitOnForwardFailure=yes -L "$MON_API:$(seg_ip "$SEG_HUB"):$MON_API" "$TVX_HV_HOST"
+    fi
+  }
+  OPERATOR_NET="$SEG_GW/32"   # the operator reaches the VMs from the Windows host
+else
+  _legacy=()
+  op_ssh()  { local n="$1"; shift; ssh "${_sshopts[@]}" -p "$(mgmt_port "$n")" lab@127.0.0.1 "$@"; }
+  op_scp()  { scp "${_sshopts[@]}" -P "$(mgmt_port "$2")" "$1" "lab@127.0.0.1:$3"; }  # op_scp <src> <vm> <dst>
+  OPERATOR_NET="10.0.2.0/24"  # QEMU user-net: the operator's per-VM NAT NIC
+fi
 op_sudo() { local n="$1"; shift; op_ssh "$n" "sudo bash -c $(printf '%q' "$*")"; }
 
 # SSH options the attacker VM uses to reach a foothold over the segment,
 # interpolated into commands that run ON the attacker (as the `lab` user).
-ATK_SSH='-i /home/lab/.ssh/atk -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=6 -o BatchMode=yes'
+# ATK_LEGACY lets it reach old guests too. No GSSAPI: Red Hat servers offer it,
+# and the client's Kerberos lookup stalls on the air-gapped segment.
+ATK_LEGACY='-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa -o KexAlgorithms=+diffie-hellman-group14-sha1 -o GSSAPIAuthentication=no'
+ATK_SSH="-i /home/lab/.ssh/atk -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=6 -o BatchMode=yes $ATK_LEGACY"
+
+# ---- per-host scenario helpers ----------------------------------------------
+# On-host scenarios run against TVX_TARGET (default: their usual host) and only
+# count incidents from that host, so several hosts can be tested at once.
+skip() { printf '  [SKIP] %-26s %s\n' "$1" "$2"; }
+tgt_has() { op_ssh "$1" "command -v $2 >/dev/null 2>&1 || test -e $2"; }    # tgt_has <vm> <cmd|path>
+tgt_first() { local n="$1"; shift; op_ssh "$n" "for f in $*; do [ -e \$f ] && { echo \$f; break; }; done"; }
 
 wait_ssh() { # wait_ssh <name> [tries]
   local n="$1" i
@@ -51,6 +105,7 @@ wait_ssh() { # wait_ssh <name> [tries]
 
 # ---- QEMU ------------------------------------------------------------------
 boot_vm() { # boot_vm <name> <provision|test>
+  if [ "$LAB_BACKEND" = hyperv ]; then hv start "$1" >/dev/null; return; fi
   local n="$1" mode="$2"
   local port mem mmac smac mgmt segdev
   port="$(mgmt_port "$n")"; mem="$(ram_mb "$n")"; mmac="$(mgmt_mac "$n")"; smac="$(seg_mac "$n")"
@@ -62,6 +117,19 @@ boot_vm() { # boot_vm <name> <provision|test>
   fi
   # The monitor also forwards its API off the mgmt NIC so the host can query it.
   [ "$n" = "$SEG_HUB" ] && mgmt="${mgmt},hostfwd=tcp::${MON_API}-:${MON_API}"
+
+  if [ "$LAB_HOST" = Linux ]; then
+    # One shared L2 segment for every VM via seghub.py on the loopback.
+    segdev="dgram,id=s,local.type=inet,local.host=127.0.0.1,local.port=$(seg_udp "$n"),remote.type=inet,remote.host=127.0.0.1,remote.port=${SEG_PORT}"
+    qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m "$mem" \
+      -drive if=virtio,format=qcow2,file="$WORK/$n.qcow2" \
+      -drive if=virtio,format=raw,file="$WORK/$n-seed.iso" \
+      -netdev "$mgmt"   -device virtio-net-pci,netdev=m,mac="$mmac" \
+      -netdev "$segdev" -device virtio-net-pci,netdev=s,mac="$smac" \
+      -display none -serial file:"$WORK/$n-console.log" \
+      -pidfile "$WORK/$n.pid" -daemonize
+    return
+  fi
 
   # One shared L2 segment for every VM via the vde_switch hub.
   segdev="vde,id=s,sock=${VDE_CTL}"
@@ -78,6 +146,16 @@ boot_vm() { # boot_vm <name> <provision|test>
 }
 
 start_switch() { # bring up the shared-segment hub (idempotent)
+  if [ "$LAB_BACKEND" = hyperv ]; then hv setup >/dev/null; return; fi
+  if [ "$LAB_HOST" = Linux ]; then
+    pgrep -f "seghub.py $SEG_PORT " >/dev/null 2>&1 && return 0
+    local ports="" n; for n in $(lab_names); do ports="$ports $(seg_udp "$n")"; done
+    # shellcheck disable=SC2086
+    setsid python3 "$LAB_DIR/vm/seghub.py" "$SEG_PORT" $ports >"$WORK/seghub.log" 2>&1 < /dev/null &
+    echo $! > "$WORK/seghub.pid"; sleep 1
+    kill -0 "$(cat "$WORK/seghub.pid")" 2>/dev/null || { echo "lib: seghub.py failed (see $WORK/seghub.log)" >&2; return 1; }
+    return 0
+  fi
   pgrep -f "vde_switch -d -s $VDE_CTL" >/dev/null 2>&1 && return 0
   rm -rf "$VDE_CTL"
   vde_switch -d -s "$VDE_CTL" -p "$WORK/vde.pid" 2>"$WORK/vde.log"
@@ -85,14 +163,20 @@ start_switch() { # bring up the shared-segment hub (idempotent)
   [ -S "$VDE_CTL/ctl" ] || { echo "lib: vde_switch failed to start (see $WORK/vde.log)" >&2; return 1; }
 }
 stop_switch() {
+  [ "$LAB_BACKEND" = hyperv ] && return 0
+  if [ "$LAB_HOST" = Linux ]; then
+    [ -f "$WORK/seghub.pid" ] && kill "$(cat "$WORK/seghub.pid")" 2>/dev/null
+    pkill -f "seghub.py $SEG_PORT " 2>/dev/null; rm -f "$WORK/seghub.pid"; return 0
+  fi
   [ -f "$WORK/vde.pid" ] && kill "$(cat "$WORK/vde.pid")" 2>/dev/null
   pkill -f "vde_switch -d -s $VDE_CTL" 2>/dev/null
   rm -rf "$VDE_CTL"; rm -f "$WORK/vde.pid"
 }
 
 kill_vm() { # kill_vm <name>
+  if [ "$LAB_BACKEND" = hyperv ]; then hv kill "$1" >/dev/null; return; fi
   local n="$1" pf="$WORK/$1.pid"
-  [ -f "$pf" ] && kill "$(cat "$pf")" 2>/dev/null
+  [ -f "$pf" ] && kill "$(cat "$pf" 2>/dev/null)" 2>/dev/null
   rm -f "$pf"
 }
 
@@ -112,9 +196,10 @@ snapshot_incidents() { # space-separated incident ids currently known
 # Python does all the HTTP itself (no stdin pipe — a pipe collides with the
 # heredoc that carries the script).
 find_inc() {
-  python3 - "$1" "$2" "$WORK" "$MON_API" <<'PY'
+  python3 - "$1" "$2" "$WORK" "$MON_API" "${ASSERT_HOST:-}" <<'PY'
 import json, sys, urllib.request
 rule, ex, work, port = sys.argv[1], set(sys.argv[2].split()), sys.argv[3], sys.argv[4]
+only = sys.argv[5] if len(sys.argv) > 5 else ""
 tok = open(work + "/admin.token").read().strip()
 def get(path):
     r = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
@@ -126,7 +211,7 @@ except Exception:
     incs = []
 for it in incs:
     iid = it["incident_id"]
-    if iid in ex:
+    if iid in ex or (only and only not in (it.get("hostname"), it.get("agent_id"))):
         continue
     try:
         d = get(f"/api/v1/incidents/{iid}")
@@ -183,9 +268,10 @@ assert_fired() {
 # the first incident NOT excluded whose summary contains <substr>. Used for
 # server-raised incidents (e.g. agent.offline) that carry no agent findings.
 find_summary() {
-  python3 - "$1" "$2" "$WORK" "$MON_API" <<'PY'
+  python3 - "$1" "$2" "$WORK" "$MON_API" "${ASSERT_HOST:-}" <<'PY'
 import sys, urllib.request, json
 sub, ex, work, port = sys.argv[1].lower(), set(sys.argv[2].split()), sys.argv[3], sys.argv[4]
+only = sys.argv[5] if len(sys.argv) > 5 else ""
 tok = open(work + "/admin.token").read().strip()
 def get(p):
     r = urllib.request.Request(f"http://127.0.0.1:{port}{p}", headers={"Authorization": "Bearer " + tok})
@@ -195,7 +281,7 @@ try:
 except Exception:
     incs = []
 for it in incs:
-    if it["incident_id"] in ex:
+    if it["incident_id"] in ex or (only and only not in (it.get("hostname"), it.get("agent_id"))):
         continue
     if sub in str(it.get("summary", "")).lower():
         print(it["incident_id"], it.get("response"), it.get("dry_run"), it.get("hostname") or it.get("agent_id") or "-")
@@ -270,7 +356,9 @@ agent_rebaseline() { # drop learned state and restart so current state becomes
   # the baseline (used after a scenario changes config/OS setup that would
   # otherwise be flagged as the signal itself). Clears isolation too.
   lab_release "$1" >/dev/null 2>&1
-  op_ssh "$1" 'sudo pkill -KILL -x tripvex-agent 2>/dev/null; sleep 1; sudo rm -f /var/lib/tripvex/state.json'
+  # The decoys go too: the agent knows its decoys only from state.json and
+  # does not take over files that already exist, so it plants fresh ones.
+  op_ssh "$1" 'sudo pkill -KILL -x tripvex-agent 2>/dev/null; sleep 1; sudo rm -rf /var/lib/tripvex/state.json /root/honey'
   agent_restart "$1"
   local i; for i in $(seq 1 20); do [ "$(agent_status "$1")" = online ] && break; sleep 2; done
 }

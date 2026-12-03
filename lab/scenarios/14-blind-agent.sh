@@ -7,8 +7,8 @@
 # The agent is restarted after each so the lab stays usable.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/../lib.sh"
-TGT=web1
-echo "[14] blind the agent  ->  agent.offline / agent.stopped  (web1)"
+TGT="${TVX_TARGET:-web1}"; ASSERT_HOST="$TGT"
+echo "[14] blind the agent  ->  agent.offline / agent.stopped  ($TGT)"
 R=0
 
 ensure_online() { local i; for i in $(seq 1 20); do [ "$(agent_status "$TGT")" = online ] && return 0; sleep 2; done; }

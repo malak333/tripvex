@@ -103,6 +103,24 @@ attaching to the tracer's own child stayed quiet; 50 load and unload cycles
 | Debian 12 arm64 | 6.1 | multicast | the aarch64 call table; a module loaded and unloaded before the list was read still reported |
 | Ubuntu 24.04 in WSL2 | 5.15 | none: refused outside the initial PID namespace | falls back to polling |
 
+The multi-VM lab (`lab/labctl`) ran all 21 scenarios on the same Windows
+machine, including the short-lived listener (07), the module loaded and
+unloaded at once (10) and ptrace on `sshd` (19). It ran first in QEMU inside
+WSL2, then as real Hyper-V VMs (`TVX_LAB_BACKEND=hyperv`). On Hyper-V, every
+target ran the 14 on-host scenarios (32 checks) as well:
+
+| Target | Passed | Skipped (not in that system) |
+|---|---|---|
+| Ubuntu 24.04 (web1, app1) | 32 each | |
+| CentOS 7.9, AlmaLinux 8.4 and 8.8 | 32 each | |
+| Ubuntu 14.04 | 30 | `memfd` (3.17+), a systemd unit |
+| CentOS 5.11 | 30 | `memfd` (3.17+), a systemd unit |
+
+A stock AlmaLinux 8 cloud image has neither `iptables` nor `nft`. Isolation
+there falls back to taking the network interfaces down, which also cuts off
+the Tripvex server and remote `release`. With nftables installed (as
+firewalld brings it), isolation keeps the allowed addresses reachable.
+
 Defects that surfaced and are fixed (none shipped):
 
 - Where audit was off, the agent's own test call never arrived: the kernel
@@ -114,6 +132,14 @@ Defects that surfaced and are fixed (none shipped):
 - In auditd's log mode, a ptrace on a child that had already exited was
   reported (the parent could not be read): the parents of recent process
   starts are kept for this.
+- On CentOS 5 (kernel 2.6.18), **a module loaded and unloaded before the
+  list was read was not reported**: kernels before 4.x name no module in
+  the audit record, and `init_module` gives no file. Such a load is now
+  reported with its loader ("loaded and unloaded again by modprobe").
+- **A program that deleted its own file after starting was not reported**
+  (`proc.deleted_exe`, older than this work): a process was judged once,
+  when first seen, and on fast hardware that was before the delete. Every
+  running process is now checked on every pass, once each.
 
 Not yet exercised: Okta and Microsoft Entra ID against real tenants (tested
 against mocks of their APIs; needs test tenants and credentials), the Claude
