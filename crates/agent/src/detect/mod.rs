@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod audit;
+pub mod cm;
 pub mod fim;
 pub mod honeytokens;
 pub mod kevents;
@@ -36,11 +37,21 @@ pub struct Engine {
     context: Context,
     /// The next pass is the first of this run.
     first: bool,
+    /// `allow.config_management`.
+    cm: Vec<cm::Entry>,
+    /// Writes to watched files the kernel reported since the last
+    /// integrity pass started.
+    writes: Vec<audit::Write>,
+    /// Kernel audit ran, and lost nothing, since then.
+    writes_reliable: bool,
+    /// When the last integrity pass started.
+    fim_window: Option<Instant>,
 }
 
 impl Engine {
     pub fn new(cfg: Config, mut state: State) -> Engine {
         fix_first_seen(&mut state, tripvex_common::now());
+        let cm = cm::entries(&cfg.allow.config_management);
         Engine {
             fim: fim::Fim::new(&cfg),
             cfg,
@@ -54,6 +65,10 @@ impl Engine {
             parents: std::collections::HashMap::new(),
             context: Context::default(),
             first: true,
+            cm,
+            writes: Vec::new(),
+            writes_reliable: false,
+            fim_window: None,
         }
     }
 
@@ -74,6 +89,9 @@ impl Engine {
         let heard = audit::take_events();
         let reliable = audit::events_reliable();
         audit::maintain();
+        if !self.cm.is_empty() {
+            self.collect_writes(reliable);
+        }
         // Parents of processes that may be gone by now, for ptrace targets:
         // an event can be read a pass after the start it follows.
         let now = Instant::now();
@@ -109,19 +127,33 @@ impl Engine {
         out.extend(honeytokens::scan(&self.cfg, &mut self.state));
 
         // Every fim_interval_secs, or as soon as the kernel reports that a
-        // watched file changed (at most once a second).
+        // watched file changed (at most once a second). With configuration
+        // management allowed, once the files have been left alone for 2s:
+        // its write, check and rename are then judged finished, with the
+        // kernel's reports of them in.
+        let settled = self.cm.is_empty()
+            || kevents::fim_settled(Duration::from_secs(2), Duration::from_secs(10));
         let slow_due = self
             .last_slow
             .map(|t| {
                 t.elapsed() >= Duration::from_secs(self.cfg.detect.fim_interval_secs)
-                    || (kevents::fim_dirty() && t.elapsed() >= Duration::from_secs(1))
+                    || (kevents::fim_dirty() && settled && t.elapsed() >= Duration::from_secs(1))
             })
             .unwrap_or(true);
         if slow_due {
-            self.last_slow = Some(Instant::now());
+            let started = Instant::now();
+            self.last_slow = Some(started);
             kevents::clear_fim_dirty();
-            out.extend(self.fim.scan(&mut self.state));
-            kevents::watch_dirs(&self.fim.watch_dirs());
+            let mut changed = self.fim.scan(&mut self.state);
+            if !self.cm.is_empty() {
+                self.judge_writers(&mut changed, started);
+            }
+            out.extend(changed);
+            let dirs = self.fim.watch_dirs();
+            kevents::watch_dirs(&dirs);
+            if !self.cm.is_empty() {
+                audit::watch_writes(&dirs);
+            }
             if let Some(users) = accounts::current() {
                 out.extend(accounts::scan(&mut self.state, &users));
             }
@@ -217,6 +249,40 @@ impl Engine {
         let startup = self.state.pending_startup;
         p.into_iter()
             .partition(|f| !startup && now.saturating_sub(f.ts) <= LEFTOVER_SECS)
+    }
+
+    /// Writes to watched files from the kernel, for the next integrity pass.
+    fn collect_writes(&mut self, reliable: bool) {
+        let mut w = audit::take_writes();
+        if !reliable || !audit::active() {
+            self.writes_reliable = false;
+        }
+        // Bounded: a window that overflows is not trusted.
+        if self.writes.len() + w.len() > 8192 {
+            self.writes_reliable = false;
+            self.writes.clear();
+        }
+        self.writes.append(&mut w);
+    }
+
+    /// Tell configuration management's changes from anyone else's, then
+    /// start the next window.
+    fn judge_writers(&mut self, changed: &mut [Finding], started: Instant) {
+        // The latest reports, read after the scan.
+        self.collect_writes(audit::events_reliable_so_far());
+        let host = LiveHost {
+            window: self.fim_window,
+        };
+        let trusted = self.writes_reliable && self.fim_window.is_some() && audit::active();
+        cm::judge(&self.cm, changed, &self.writes, trusted, &host);
+        // Kept a little longer: an event read just before this pass may
+        // be for a write the next one sees.
+        let keep = started
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or(started);
+        self.writes.retain(|w| w.seen >= keep);
+        self.writes_reliable = audit::active();
+        self.fim_window = Some(started);
     }
 
     /// New entries in /proc/modules since the last look, with the process
@@ -371,6 +437,40 @@ impl Engine {
             );
         }
         out
+    }
+}
+
+/// The host as configuration-management judging sees it.
+struct LiveHost {
+    /// When the window being judged started.
+    window: Option<Instant>,
+}
+
+impl cm::Host for LiveHost {
+    fn covered(&self, path: &str) -> bool {
+        match (self.window, audit::watched_since(path)) {
+            (Some(w), Some(since)) => since <= w,
+            _ => false,
+        }
+    }
+    fn watched(&self, path: &str) -> bool {
+        audit::watched_since(path).is_some()
+    }
+    fn changed_ms(&self, path: &str) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(path).ok()?;
+            Some((m.ctime().max(0) as u64) * 1000 + (m.ctime_nsec().max(0) as u64) / 1_000_000)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    }
+    fn canonical(&self, path: &str) -> String {
+        audit::canonical(path)
     }
 }
 

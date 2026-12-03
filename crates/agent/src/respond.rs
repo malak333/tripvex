@@ -36,6 +36,18 @@ pub fn alert_only_until(cfg: &Config, first_seen_ts: u64) -> u64 {
     }
 }
 
+/// The severity that decides containment: of the findings not tied to an
+/// expected writer (allowed configuration management), which are reported
+/// but never contain the host.
+pub fn containing_severity(findings: &[tripvex_common::Finding]) -> Severity {
+    findings
+        .iter()
+        .filter(|f| !f.expected)
+        .map(|f| f.severity)
+        .max()
+        .unwrap_or(Severity::Info)
+}
+
 /// Decide what to do about an incident. Pure.
 pub fn decide(cfg: &Config, s: Situation, max: Severity) -> Action {
     let r = &cfg.response;
