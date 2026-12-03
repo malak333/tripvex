@@ -194,7 +194,7 @@ scan, sends nothing), `baseline` (re-learn after planned changes), `release`
 
 | Platform | Agent binary | Status |
 |---|---|---|
-| Linux x86_64 / i686 / aarch64 (CentOS/RHEL 5 through current, Ubuntu LTS) | static musl | Exercised in Ubuntu 24.04 and CentOS 5.11 containers, including real isolation and shutdown. Not yet run on a real 2.6.18 kernel |
+| Linux x86_64 / i686 / aarch64 (CentOS/RHEL 5 through current, Ubuntu LTS) | static musl | Exercised on real kernels from 2.6.18 (CentOS 5.11) to 6.8 (Ubuntu 24.04), in VMs and on a Puppet-managed CentOS 7.6 appliance: detection, kernel audit events, real isolation, release and shutdown |
 | macOS, Apple silicon | native arm64 | Exercised live (response in dry-run) |
 | Windows 10 / 11, Server 2016+ | `x86_64-pc-windows-msvc` | Built, tested and smoke-run in CI. Response actions not yet exercised on a live host |
 | Windows 7 / 8 / Server 2008 R2 | `x86_64-win7-windows-msvc`, `i686-win7-windows-msvc` | Built and smoke-run in CI. Not yet run on a real Windows 7 machine |
