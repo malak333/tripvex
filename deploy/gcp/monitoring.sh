@@ -22,8 +22,8 @@ gcloud logging sinks describe tvx-audit-anchors --project "$P" >/dev/null 2>&1 |
 # Where alerts go.
 CHANNEL=
 if [ -n "${ALERT_EMAIL:-}" ]; then
-  CHANNEL=$(gcloud monitoring channels list --project "$P" --filter "type=email AND labels.email_address=$ALERT_EMAIL" --format 'value(name)' | head -1)
-  [ -n "$CHANNEL" ] || CHANNEL=$(gcloud monitoring channels create --project "$P" --type email \
+  CHANNEL=$(gcloud beta monitoring channels list --project "$P" --filter "type=\"email\" AND labels.email_address=\"$ALERT_EMAIL\"" --format 'value(name)' | head -1)
+  [ -n "$CHANNEL" ] || CHANNEL=$(gcloud beta monitoring channels create --project "$P" --type email \
     --display-name "Tripvex alerts ($ALERT_EMAIL)" --channel-labels "email_address=$ALERT_EMAIL" --format 'value(name)')
 fi
 
