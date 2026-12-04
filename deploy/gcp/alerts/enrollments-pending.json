@@ -1,0 +1,25 @@
+{
+  "displayName": "Tripvex: agent enrollment waiting for approval",
+  "combiner": "OR",
+  "severity": "WARNING",
+  "conditions": [
+    {
+      "displayName": "Tripvex: agent enrollment waiting for approval",
+      "conditionPrometheusQueryLanguage": {
+        "query": "max(tripvex_enrollments_pending) > 0",
+        "duration": "300s",
+        "evaluationInterval": "60s"
+      }
+    }
+  ],
+  "documentation": {
+    "content": "An agent asks for its key. Check it (`tripvex-server agent pending` on a server VM, or `GET /api/v1/enrollments`) and approve it only if it is yours: `tripvex-server agent approve <id>`.",
+    "mimeType": "text/markdown"
+  },
+  "alertStrategy": {
+    "autoClose": "1800s"
+  },
+  "userLabels": {
+    "app": "tripvex"
+  }
+}

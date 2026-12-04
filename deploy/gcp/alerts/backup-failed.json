@@ -1,0 +1,26 @@
+{
+  "displayName": "Tripvex: database backup failed",
+  "combiner": "OR",
+  "severity": "ERROR",
+  "conditions": [
+    {
+      "displayName": "tripvex-backup.service failed",
+      "conditionMatchedLog": {
+        "filter": "resource.type=\"gce_instance\" AND jsonPayload.message:\"tripvex-backup.service: Failed with result\""
+      }
+    }
+  ],
+  "documentation": {
+    "content": "The six-hourly SQLite backup to Cloud Storage failed. On the VM: `journalctl -u tripvex-backup`, then `sudo systemctl start tripvex-backup` to retry.",
+    "mimeType": "text/markdown"
+  },
+  "alertStrategy": {
+    "autoClose": "86400s",
+    "notificationRateLimit": {
+      "period": "3600s"
+    }
+  },
+  "userLabels": {
+    "app": "tripvex"
+  }
+}

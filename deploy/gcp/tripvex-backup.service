@@ -1,10 +1,11 @@
 [Unit]
-Description=Tripvex server: online SQLite backup (kept 14 days)
+Description=Tripvex server: SQLite backup to Cloud Storage
 After=tripvex-server.service
+Requires=tripvex-server.service
 
 [Service]
 Type=oneshot
-User=tripvex
-Group=tripvex
+# Root: it reads the server's credentials (the config names them) and uses
+# the VM's service account for the upload.
+ExecStart=/usr/local/sbin/tripvex-backup
 UMask=0077
-ExecStart=/bin/sh -c '/usr/bin/tripvex-server backup --config /etc/tripvex/server.toml --to /var/backups/tripvex/tripvex-$(date +%%F).db && find /var/backups/tripvex -name "tripvex-*.db" -mtime +14 -delete'

@@ -1,0 +1,25 @@
+{
+  "displayName": "Tripvex: agents going offline",
+  "combiner": "OR",
+  "severity": "ERROR",
+  "conditions": [
+    {
+      "displayName": "Tripvex: agents going offline",
+      "conditionPrometheusQueryLanguage": {
+        "query": "max(tripvex_agents{status=\"offline\"}) > max(tripvex_agents{status=\"offline\"} offset 15m)",
+        "duration": "0s",
+        "evaluationInterval": "60s"
+      }
+    }
+  ],
+  "documentation": {
+    "content": "More agents are offline than 15 minutes ago. Each one also raised an incident on the server: check those hosts.",
+    "mimeType": "text/markdown"
+  },
+  "alertStrategy": {
+    "autoClose": "1800s"
+  },
+  "userLabels": {
+    "app": "tripvex"
+  }
+}

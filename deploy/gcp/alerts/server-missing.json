@@ -1,0 +1,25 @@
+{
+  "displayName": "Tripvex: the server is down",
+  "combiner": "OR",
+  "severity": "ERROR",
+  "conditions": [
+    {
+      "displayName": "Tripvex: the server is down",
+      "conditionPrometheusQueryLanguage": {
+        "query": "absent(up{job=\"tripvex\"} == 1)",
+        "duration": "300s",
+        "evaluationInterval": "60s"
+      }
+    }
+  ],
+  "documentation": {
+    "content": "The Tripvex server has not answered its metrics scrape for 5 minutes. Agents spool their calls meanwhile. On the VM: `journalctl -u tripvex-server`; to rebuild, see deploy/gcp/README.md (Restore).",
+    "mimeType": "text/markdown"
+  },
+  "alertStrategy": {
+    "autoClose": "1800s"
+  },
+  "userLabels": {
+    "app": "tripvex"
+  }
+}

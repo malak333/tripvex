@@ -1,9 +1,9 @@
 [Unit]
-Description=Daily Tripvex server backup
+Description=Tripvex server backup every six hours
 
 [Timer]
-OnCalendar=*-*-* 03:30:00
-RandomizedDelaySec=15m
+OnCalendar=*-*-* 00/6:15:00
+RandomizedDelaySec=10m
 Persistent=true
 
 [Install]
