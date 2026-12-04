@@ -19,6 +19,8 @@ Where the product plan stands against what is in this repository.
 | Scale beyond a few thousand agents | Built: PostgreSQL with any number of servers, durable notification queue, coalesced heartbeats. Measured 100,000 enrolled simulated agents on one server process. [OPERATIONS.md](OPERATIONS.md) |
 | Grouped incidents with duplicate removal | Built: one group per rule and indicator across hosts; one page, then summaries at 2, 5, 10, ... hosts |
 | Per-host credentials | Built: per-agent keys; one host cannot speak for another |
+| Approval of new agents before they may enroll | Built: `enrollment = "approval"`; each key is tied to the installation an administrator approved. [API.md](API.md#agent-endpoints) |
+| Admin API off the internet | Built: `admin_networks` keeps the dashboard, admin API and metrics to named networks while agents connect from anywhere |
 | AI second opinion | Built: Claude review of incidents and an optional veto before containment, with proxy support and fail-open behaviour. [AI-REVIEW.md](AI-REVIEW.md) |
 | Linux production packaging | Built: static binaries, `.deb` / `.rpm`, hardened systemd units (notify + watchdog), container image |
 | Linux kernel-level telemetry | Built: process starts (process-events connector), watched-file changes (inotify) and decoy opens (fanotify); new listeners, kernel module loads and unloads, ptrace and direct memory access, and optionally outbound connections, from the kernel audit subsystem, all back to 2.6.18. Self-hiding kernel modules are detected. eBPF was not used: it needs 4.x+ kernels (5.x with BTF in practice) and a large loader, and would still leave CentOS 5 to 7 on polling. [RULES.md](RULES.md) |
@@ -31,5 +33,4 @@ Where the product plan stands against what is in this repository.
 | Hosted, multi-tenant service with self-serve sign-up | Tenancy in the data model, sign-up, per-customer tokens and billing. Today each organisation runs its own server |
 | One-click recovery including credential rotation | Directory connectors that rotate passwords and keys, not only re-enable accounts |
 | A detection for decoy *database* passwords used elsewhere | A decoy database endpoint (the canary database URL catches the connection attempt by name lookup; the password itself is not checked) |
-| Approval of new agents before they may enroll | Today the first agent to claim an id gets its key (an admin can reset it) |
 | Single sign-on for the dashboard | OIDC / SAML sign-in mapped to the roles; today people use API keys |

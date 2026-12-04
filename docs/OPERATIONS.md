@@ -102,6 +102,11 @@ Set these three, each from `tripvex-server gen-token`:
 | `audit_key` | Keys the audit log's hash chain: database access alone cannot forge or edit entries. It can still delete entries from either end *together with* the log's records in `settings`; export the log regularly to notice that. After a key change the old entries no longer verify, and entries that do not verify are never pruned. During a rolling upgrade from an older release, an old server may prune after a new one has recorded where the log starts; `audit verify` then says that the first entries are missing. If that is the reason, `tripvex-server audit accept-start` accepts it, and says so in the log. |
 | `agent_key_secret` | Per-agent keys are derived from it. Without it the secret is generated and kept in the database. |
 
+To move a secret the server generated into the database out of it (an
+existing server, `agent_key_secret`): copy the value of the
+`agent_key_secret` row of the `settings` table into the config, restart
+every server, then delete the row. Keys derived from it keep working.
+
 Leave `admin_token` empty in production and give people named API keys
 (`tripvex-server api-key create --name alice --role responder`). See
 [API.md](API.md) for the roles.
@@ -248,6 +253,20 @@ verify` proves nothing before them was changed.
   `CAP_NET_BIND_SERVICE` lines in the unit; see [HONEYTOKENS.md](HONEYTOKENS.md).
 - Terminate TLS on the server (`tls_cert`, reloaded hourly) or on a reverse
   proxy; header-read timeouts against slow clients are best enforced there.
+
+### Who may enroll, and who may administer
+
+- `enrollment = "approval"` makes every new agent id, every key reset and
+  every second host claiming an id wait for an administrator
+  (`tripvex-server agent pending`, `agent approve <id>`). Without it, the
+  first installation to enroll an id with the shared token gets its key.
+  See [API.md](API.md#agent-endpoints).
+- `admin_networks = ["203.0.113.0/24"]` answers the dashboard, the admin API
+  and `/metrics` only from those networks, so the agent port can face the
+  internet. Add `127.0.0.1` if a local collector scrapes `/metrics`. The
+  client address is the connection's, or `X-Forwarded-For` from
+  `trusted_proxies`; behind a load balancer that hides addresses, set
+  `trusted_proxies` or restrict at the balancer instead.
 
 ## 9. Rehearse before arming
 

@@ -46,7 +46,10 @@ the minute is over. Failed sign-ins and refused actions are audited.
 | `GET /api/v1/groups/{id}` | read | Hosts and incidents of one group |
 | `GET /api/v1/agents` | read | Paged (`limit`, `after`, `status`), with counts per status |
 | `POST /api/v1/agents/{id}/block` | manage | Shut a compromised agent out until its key is reset. Rotate `agent_tokens` too: the shared token can still enroll new ids |
-| `POST /api/v1/agents/{id}/reset-key` | manage | Invalidate an agent's key so it enrolls again |
+| `POST /api/v1/agents/{id}/reset-key` | manage | Invalidate an agent's key so it enrolls again (with `enrollment = "approval"`, that enrollment waits for approval too) |
+| `GET /api/v1/enrollments` | read | Enrollments waiting for approval: agent id, request id, hostname, OS, address, first and last request, and whether the id already has a key |
+| `POST /api/v1/enrollments/{id}/approve` | manage | Approve the waiting enrollment of agent `{id}`. When several installations ask for the same id, name one: `{"request": "<request id>"}`. The installation receives its key the next time it asks (within ten minutes) |
+| `POST /api/v1/enrollments/{id}/reject` | manage | Remove waiting enrollments of `{id}` (all, or `{"request": "..."}`); they may ask again |
 | `GET /api/v1/decoys` | read | Planted canary decoys and how often each was used |
 | `GET /api/v1/stats/false-alarms` | read | False-alarm report (`days`, default 90) |
 | `GET /api/v1/audit` | audit | Entries oldest first: `after` (seq), `limit`, `since`, `action` (exact or prefix like `directory`), `actor`, `newest=true` (the last `limit` entries), `format=ndjson` |
@@ -136,7 +139,7 @@ clock skew allowed). The key is either:
 
 | Method and path | What |
 |---|---|
-| `POST /api/v1/enroll` | Shared token. `{"agent": {...}}` returns `{"agent_id", "key"}` once per agent id; 409 if the id already has a key |
+| `POST /api/v1/enroll` | Shared token. `{"agent": {...}, "proof": "..."}` returns `{"agent_id", "key"}` once per agent id; 409 if the id already has a key. With `enrollment = "approval"`: 202 `{"pending": true, "request": "..."}` until an administrator approves |
 | `POST /api/v1/events` | One of the three calls of an incident |
 | `POST /api/v1/heartbeat` | Liveness; the answer may carry signed `commands` (fleet lockout) |
 | `POST /api/v1/review` | Ask for the AI double-check before containment |
@@ -155,6 +158,25 @@ clean stop, an incident, a review request or a command result for another.
 - `per_agent`: the shared token only enrolls.
 - `shared`: no per-agent keys (not recommended).
 
+**Enrollment approval.** By default the first installation to enroll an
+agent id gets its key. With `server.enrollment = "approval"`, nobody does
+until an administrator approves it:
+
+1. The agent asks with the shared token and a random proof of its own
+   installation. The server records the request (`agent.enroll_requested` in
+   the audit log, a warning in the server log, `tripvex_enrollments_pending`
+   in /metrics) and answers 202. Meanwhile the shared token speaks for no
+   agent: the agent keeps its alerts spooled.
+2. An administrator checks the request (`tripvex-server agent pending`, or
+   `GET /api/v1/enrollments`) and approves it (`tripvex-server agent approve
+   <id>`, or the API). The key is tied to that installation's proof.
+3. The agent asks again (every minute without a key, every ten minutes with
+   a refused one), receives its key and delivers what it spooled.
+
+A key reset, a fresh database or a second host claiming an id all go through
+the same approval. Agents older than 0.3.0 log "unreadable enrollment
+answer" while they wait, and then enroll normally.
+
 ## Other endpoints
 
 | Path | What |
@@ -162,6 +184,11 @@ clean stop, an incident, a review request or a command result for another.
 | `GET /healthz` | Process is up |
 | `GET /readyz` | Database answers (503 otherwise); use for load balancers |
 | `GET /metrics` | Prometheus; `metrics_token` if set |
+
+With `server.admin_networks` set, only those networks reach the dashboard,
+the admin API and `/metrics` (anyone else gets 404). The agent endpoints,
+`/healthz`, `/readyz`, `/api/v1/canary/aws` and the public false-alarm rate
+answer every network.
 | `GET /` | Dashboard |
 | `POST /api/v1/canary/aws` | CloudTrail events for decoy AWS keys ([HONEYTOKENS.md](HONEYTOKENS.md)) |
 | `GET /api/v1/public/false-alarm-rate` | Only with `publish_false_alarm_rate = true` |

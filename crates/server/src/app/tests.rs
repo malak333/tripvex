@@ -96,6 +96,7 @@ fn metrics_rendering_escapes_labels() {
         agents: vec![("a\"1".into(), "online".into(), 42)],
         outbox_pending: 7,
         directory_pending: 0,
+        enrollments_pending: 0,
     };
     let fa = json!({"overall": {"false_alarm_rate": 0.25, "coverage": 0.5}, "rules": [{"rule": "r\"x", "false_alarm_rate": 0.5}]});
     let text = render_metrics(&snap, Some(&fa));
@@ -2376,6 +2377,175 @@ async fn failed_sign_ins_never_lock_out_a_valid_key() {
         admin_get(&base, "/api/v1/incidents", ADMIN_TOKEN)
             .await
             .status,
+        200
+    );
+}
+
+async fn enroll_with_proof(base: &str, id: &str, proof: &str) -> tripvex_common::http::Response {
+    let mut agent = sample(Phase::Detected).agent;
+    agent.id = id.into();
+    let body = json!({ "agent": agent, "proof": proof })
+        .to_string()
+        .into_bytes();
+    post_signed(base, tripvex_common::API_ENROLL, AGENT_TOKEN, body).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enrollment_waits_for_an_administrator() {
+    let (base, _state) = spawn_server("enrollment = \"approval\"\n").await;
+    let mine = "a".repeat(64);
+    let theirs = "b".repeat(64);
+
+    // Asking is recorded, and answered "wait".
+    let r = enroll_with_proof(&base, "web-01", &mine).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(json_of(&r)["pending"], true);
+    // Without a proof there is nothing to tie a key to.
+    assert_eq!(enroll_agent(&base, "web-01").await.status, 400);
+    // Meanwhile the shared token speaks for nobody.
+    let r = post_signed(
+        &base,
+        API_HEARTBEAT,
+        AGENT_TOKEN,
+        heartbeat_for("web-01", false),
+    )
+    .await;
+    assert_eq!(r.status, 401);
+
+    // A second installation claims the same id: both wait.
+    assert_eq!(
+        enroll_with_proof(&base, "web-01", &theirs).await.status,
+        202
+    );
+    let r = admin_get(&base, "/api/v1/enrollments", ADMIN_TOKEN).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let pending = json_of(&r)["pending"].as_array().unwrap().clone();
+    assert_eq!(pending.len(), 2);
+
+    // Approving needs to say which one.
+    let r = admin_send(
+        "POST",
+        &base,
+        "/api/v1/enrollments/web-01/approve",
+        ADMIN_TOKEN,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    let mine_id = tripvex_common::sha256_hex(mine.as_bytes())[..12].to_string();
+    let r = admin_send(
+        "POST",
+        &base,
+        "/api/v1/enrollments/web-01/approve",
+        ADMIN_TOKEN,
+        json!({ "request": mine_id }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // The approved installation gets its key; the other is refused.
+    let r = enroll_with_proof(&base, "web-01", &mine).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let k: tripvex_common::AgentKey = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(
+        enroll_with_proof(&base, "web-01", &theirs).await.status,
+        409
+    );
+    let r = post_as_agent(
+        &base,
+        API_HEARTBEAT,
+        "web-01",
+        &k.key,
+        heartbeat_for("web-01", false),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = admin_get(&base, "/api/v1/enrollments", ADMIN_TOKEN).await;
+    assert!(json_of(&r)["pending"].as_array().unwrap().is_empty());
+
+    // A reset needs approval again.
+    let r = admin_send(
+        "POST",
+        &base,
+        "/api/v1/agents/web-01/reset-key",
+        ADMIN_TOKEN,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        enroll_with_proof(&base, "web-01", &theirs).await.status,
+        202
+    );
+    let r = admin_send(
+        "POST",
+        &base,
+        "/api/v1/enrollments/web-01/reject",
+        ADMIN_TOKEN,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(enroll_with_proof(&base, "web-01", &mine).await.status, 202);
+    let r = admin_send(
+        "POST",
+        &base,
+        "/api/v1/enrollments/web-01/approve",
+        ADMIN_TOKEN,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = enroll_with_proof(&base, "web-01", &mine).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let k2: tripvex_common::AgentKey = serde_json::from_str(&r.body).unwrap();
+    assert_ne!(k.key, k2.key, "a reset issues a new key");
+
+    // Every step is in the audit log.
+    let r = admin_get(&base, "/api/v1/audit?limit=100", ADMIN_TOKEN).await;
+    let actions: Vec<String> = json_of(&r)["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| e["action"].as_str().map(str::to_string))
+        .collect();
+    for a in [
+        "agent.enroll_requested",
+        "agent.enroll_approved",
+        "agent.enroll_rejected",
+    ] {
+        assert!(
+            actions.iter().any(|x| x == a),
+            "{} missing: {:?}",
+            a,
+            actions
+        );
+    }
+    let m = admin_get(&base, "/metrics", ADMIN_TOKEN).await;
+    assert!(
+        m.body.contains("tripvex_enrollments_pending 0"),
+        "{}",
+        m.body
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_networks_keep_the_admin_api_private() {
+    let (base, _state) = spawn_server("admin_networks = [\"192.0.2.0/24\"]\n").await;
+    // From 127.0.0.1: no dashboard, no admin API, no metrics.
+    for path in ["/", "/api/v1/incidents", "/api/v1/whoami", "/metrics"] {
+        let r = admin_get(&base, path, ADMIN_TOKEN).await;
+        assert_eq!(r.status, 404, "{} answered {}", path, r.status);
+    }
+    // Agents and health checks still get through.
+    assert_eq!(admin_get(&base, "/healthz", "").await.status, 200);
+    let r = enroll_agent(&base, "web-01").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let (base, _state) = spawn_server("admin_networks = [\"192.0.2.0/24\", \"127.0.0.1\"]\n").await;
+    assert_eq!(
+        admin_get(&base, "/api/v1/whoami", ADMIN_TOKEN).await.status,
         200
     );
 }
