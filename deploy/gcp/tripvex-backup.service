@@ -1,0 +1,11 @@
+[Unit]
+Description=Tripvex server: SQLite backup to Cloud Storage
+After=tripvex-server.service
+Requires=tripvex-server.service
+
+[Service]
+Type=oneshot
+# Root: it reads the server's credentials (the config names them) and uses
+# the VM's service account for the upload.
+ExecStart=/usr/local/sbin/tripvex-backup
+UMask=0077

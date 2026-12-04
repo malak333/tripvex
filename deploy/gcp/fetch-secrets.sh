@@ -9,7 +9,7 @@ D=/etc/tripvex/secrets
 umask 077
 install -d -m 0700 -o root -g root "$D"
 for pair in agent.token:tvx-agent-token admin.token:tvx-admin-token audit.key:tvx-audit-key \
-    agent-key.secret:tvx-agent-key-secret metrics.token:tvx-metrics-token db.url:tvx-db-url \
+    agent-key.secret:tvx-agent-key-secret metrics.token:tvx-metrics-token \
     tls.key:tvx-tls-key; do
   file=${pair%%:*}; secret=${pair#*:}
   gcloud secrets versions access latest --project "$P" --secret "$secret" --quiet > "$D/$file.new"

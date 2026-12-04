@@ -1,33 +1,39 @@
-# Tripvex server on Google Cloud (two servers, Cloud SQL, load balancer)
+# Tripvex server on Google Cloud (one VM, SQLite)
 
-Two Compute Engine VMs in different zones run `tripvex-server` under the
-packaged systemd unit. They sit behind a regional passthrough load balancer on
-one static IP and share a Cloud SQL PostgreSQL database with a standby in a
-second zone. Secrets live in Secret Manager, logs and metrics go to Cloud
-Logging and Cloud Monitoring, and the alert policies in `alerts/` watch the
-service. This is the "several servers, one PostgreSQL" row of
-[docs/OPERATIONS.md](../../docs/OPERATIONS.md#4-choosing-storage-and-sizing).
+One small Compute Engine VM runs `tripvex-server` under the packaged systemd
+unit, with SQLite on its disk, built-in TLS and a reserved static IP. This is
+the "one server, up to ~5,000 agents" row of
+[docs/OPERATIONS.md](../../docs/OPERATIONS.md#4-choosing-storage-and-sizing):
+about $17 a month. The production hardening is all here: secrets in Secret
+Manager, a keyed audit log with external anchors, enrollment approval, the
+admin API limited to the operator's networks, metrics and alerts.
 
-Why VMs rather than Cloud Run: the servers work between requests (dead-man
+What it does not have is a second server. If the VM or its zone fails, agents
+spool their calls until it is rebuilt (it keeps nothing a backup does not),
+and up to six hours of incidents and audit entries may be lost with the disk.
+For more, move to PostgreSQL and two servers behind a load balancer (see
+[Growing](#growing)).
+
+Why a VM rather than Cloud Run: the server works between requests (dead-man
 switch, heartbeat flushes, notification delivery), and isolated hosts keep
-only the server's resolved IPs reachable, so the address must never change.
+only the server's resolved IPs reachable, so its address must not change.
 
 ## What runs where
 
 | Piece | Value |
 |---|---|
 | Project | `my-gcp-project` (billing: "My Billing Account 1") |
-| Region | `us-east4` |
-| Network | `tvx-net`, subnet `tvx-subnet` 10.90.0.0/24 (Private Google Access), Cloud NAT `tvx-nat` for outbound (notifiers, identity providers, packages) |
-| Servers | `tvx-server-a` (us-east4-a), `tvx-server-b` (us-east4-b): e2-small, Debian 12, Shielded VM, OS Login, no external IP, service account `tvx-server@` (log writer, metric writer, Cloud SQL client, accessor of the `tvx-*` secrets only) |
-| Load balancer | forwarding rule `tvx-agents`: static `tvx-server-ip` = 203.0.113.10, tcp/8443 → backend service `tvx-servers` (instance groups `tvx-servers-a`, `tvx-servers-b`), health check `tvx-readyz` (HTTPS `/readyz`). Passthrough: the servers see client addresses, which `admin_networks` needs |
-| Database | Cloud SQL `tvx-db`, PostgreSQL 17, `db-custom-1-3840`, REGIONAL (standby in another zone), private IP only, encrypted connections only, daily backups (14) and point-in-time recovery. Each server reaches it through the Cloud SQL Auth Proxy on 127.0.0.1:5432 (mutual TLS, IAM) |
-| Secrets | Secret Manager `tvx-agent-token`, `tvx-admin-token`, `tvx-audit-key`, `tvx-agent-key-secret`, `tvx-metrics-token`, `tvx-db-url`, `tvx-tls-key`. `tripvex-secrets.service` copies them to `/etc/tripvex/secrets` (root, 0600) at boot; the server unit loads them as systemd credentials |
-| Firewall | `tvx-allow-8443-agents`: tcp/8443 from anywhere (agents); `tvx-allow-8443-healthcheck`: the load balancer's checkers; `tvx-allow-ssh-iap`: tcp/22 from IAP only |
+| Region / zone | `us-east4` / `us-east4-a` |
+| Network | `tvx-net`, subnet `tvx-subnet` 10.90.0.0/24, nothing else on it |
+| VM | `tvx-server-a`: e2-small, Debian 12, 20 GB pd-balanced, Shielded VM, OS Login, service account `tvx-server@` (log writer, metric writer, accessor of the `tvx-*` secrets, creator of backup objects) |
+| Address | static `tvx-server-ip` = 203.0.113.10 on the VM |
+| Firewall | `tvx-allow-8443-agents`: tcp/8443 from anywhere (agents); `tvx-allow-ssh-iap`: tcp/22 from IAP only |
 | Admin access | `admin_networks` in `server.toml`: the dashboard, admin API and `/metrics` answer only those addresses (and 127.0.0.1); everyone else gets 404 |
 | Enrollment | `enrollment = "approval"`: a new agent, a key reset or a second host claiming an id waits for an administrator |
-| TLS | a private CA (`ca.pem`); server certificate for the static IP and 127.0.0.1, 397 days |
-| Monitoring | Ops Agent on each server: the journal to Cloud Logging, `/metrics` (with the metrics token) to Managed Service for Prometheus. Alert policies from `alerts/`, uptime check "Tripvex agent endpoint" from several regions. The hourly `audit chain head` lines are routed to the log bucket `tvx-audit-anchors` (400 days) |
+| Secrets | Secret Manager `tvx-agent-token`, `tvx-admin-token`, `tvx-audit-key`, `tvx-agent-key-secret`, `tvx-metrics-token`, `tvx-tls-key`. `tripvex-secrets.service` copies them to `/etc/tripvex/secrets` (root, 0600) at boot; the server unit loads them as systemd credentials. `server.toml` holds none |
+| TLS | a private CA (`ca.pem`); server certificate for the IP and 127.0.0.1, 397 days (to 2028-01-04). Only TLS 1.2 and 1.3 |
+| Backups | `tripvex-backup.timer`: every six hours an online copy, gzipped, kept 7 days on the disk and sent to the bucket `tvx-backups-my-gcp-project` (the VM can add objects but not read, replace or delete them; deleted after 30 days, 7 days of soft delete). Snapshot schedule `tvx-daily`: the disk, daily, 7 kept |
+| Monitoring | Ops Agent: the journal to Cloud Logging, `/metrics` (with the metrics token) to Managed Service for Prometheus. Alert policies from `alerts/`, uptime check "Tripvex agent endpoint" from several regions. The hourly `audit chain head` lines also go to the log bucket `tvx-audit-anchors` (400 days) |
 
 The CA key, the server certificate and a copy of each secret stay on the
 operator's machine (`~/tvx-gcp`, mode 0700; secrets in `~/tvx-gcp/prod`).
@@ -35,81 +41,68 @@ operator's machine (`~/tvx-gcp`, mode 0700; secrets in `~/tvx-gcp/prod`).
 ## Build it
 
 ```bash
-P=my-gcp-project; R=us-east4
-gcloud services enable compute.googleapis.com iap.googleapis.com sqladmin.googleapis.com \
-    servicenetworking.googleapis.com secretmanager.googleapis.com monitoring.googleapis.com \
-    logging.googleapis.com cloudresourcemanager.googleapis.com --project $P
+P=my-gcp-project; R=us-east4; Z=us-east4-a
+gcloud services enable compute.googleapis.com iap.googleapis.com secretmanager.googleapis.com \
+    monitoring.googleapis.com logging.googleapis.com cloudresourcemanager.googleapis.com --project $P
 
-# Network (tvx-net and tvx-subnet as before), NAT, private access to Cloud SQL.
-gcloud compute networks subnets update tvx-subnet --project $P --region $R --enable-private-ip-google-access
-gcloud compute routers create tvx-router --project $P --network tvx-net --region $R
-gcloud compute routers nats create tvx-nat --project $P --router tvx-router --region $R \
-    --auto-allocate-nat-external-ips --nat-all-subnet-ip-ranges
-gcloud compute addresses create tvx-sql-range --project $P --global --purpose VPC_PEERING \
-    --prefix-length 20 --addresses 10.91.0.0 --network tvx-net
-gcloud services vpc-peerings connect --project $P --service servicenetworking.googleapis.com \
-    --ranges tvx-sql-range --network tvx-net
+gcloud compute networks create tvx-net --project $P --subnet-mode custom
+gcloud compute networks subnets create tvx-subnet --project $P --network tvx-net --region $R --range 10.90.0.0/24
+gcloud compute firewall-rules create tvx-allow-8443-agents --project $P --network tvx-net \
+    --allow tcp:8443 --source-ranges 0.0.0.0/0 --target-tags tvx-server
+gcloud compute firewall-rules create tvx-allow-ssh-iap --project $P --network tvx-net \
+    --allow tcp:22 --source-ranges 35.235.240.0/20 --target-tags tvx-server
+gcloud compute addresses create tvx-server-ip --project $P --region $R
+IP=$(gcloud compute addresses describe tvx-server-ip --project $P --region $R --format 'value(address)')
 
-# Database.
-gcloud sql instances create tvx-db --project $P --database-version POSTGRES_17 --edition ENTERPRISE \
-    --tier db-custom-1-3840 --region $R --availability-type REGIONAL \
-    --network projects/$P/global/networks/tvx-net --no-assign-ip --ssl-mode ENCRYPTED_ONLY \
-    --storage-type SSD --storage-size 10GB --storage-auto-increase --backup-start-time 07:00 \
-    --enable-point-in-time-recovery --retained-backups-count 14 --deletion-protection \
-    --maintenance-window-day SUN --maintenance-window-hour 8
-gcloud sql databases create tripvex --instance tvx-db --project $P
-gcloud sql users create tripvex --instance tvx-db --project $P --password "$(cat ~/tvx-gcp/prod/db.password)"
-
-# Service account for the servers.
 SA=tvx-server@$P.iam.gserviceaccount.com
 gcloud iam service-accounts create tvx-server --project $P --display-name "Tripvex server VMs"
-for r in roles/logging.logWriter roles/monitoring.metricWriter roles/cloudsql.client; do
+for r in roles/logging.logWriter roles/monitoring.metricWriter; do
   gcloud projects add-iam-policy-binding $P --member serviceAccount:$SA --role $r --condition None
 done
+
+B=tvx-backups-$P
+gcloud storage buckets create gs://$B --project $P --location $R --uniform-bucket-level-access --public-access-prevention
+echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}' > /tmp/lc.json
+gcloud storage buckets update gs://$B --lifecycle-file /tmp/lc.json
+gcloud storage buckets add-iam-policy-binding gs://$B --member serviceAccount:$SA --role roles/storage.objectCreator
+
+gcloud compute instances create tvx-server-a --project $P --zone $Z --machine-type e2-small \
+    --subnet tvx-subnet --address $IP --tags tvx-server --labels app=tripvex,role=server \
+    --image-family debian-12 --image-project debian-cloud --boot-disk-size 20GB --boot-disk-type pd-balanced \
+    --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
+    --service-account $SA --scopes cloud-platform --metadata enable-oslogin=TRUE
+gcloud compute ssh tvx-server-a --project $P --zone $Z --tunnel-through-iap --command \
+    'curl -sSO https://dl.google.com/cloudagents/add-google-cloud-ops-agent-repo.sh && sudo bash add-google-cloud-ops-agent-repo.sh --also-install'
+gcloud compute resource-policies create snapshot-schedule tvx-daily --project $P --region $R \
+    --daily-schedule --start-time 08:00 --max-retention-days 7 --on-source-disk-delete keep-auto-snapshots
+gcloud compute disks add-resource-policies tvx-server-a --project $P --zone $Z --resource-policies tvx-daily
 ```
 
-Secrets (on the operator's machine; each from `openssl rand -hex 32`, except
-the agent token the agents already use and the server's TLS key):
+Certificates (on the operator's machine; `server.ext` must keep the key
+identifiers, which Python 3.13+ requires):
 
 ```bash
-cd ~/tvx-gcp/prod && umask 077
-printf 'postgres://tripvex:%s@127.0.0.1:5432/tripvex?sslmode=disable' "$(cat db.password)" > db.url
+mkdir -p ~/tvx-gcp && chmod 700 ~/tvx-gcp && cd ~/tvx-gcp && umask 077
+openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+openssl req -x509 -new -key ca.key -sha256 -days 3650 -subj "/CN=Tripvex CA" \
+    -addext "basicConstraints=critical,CA:TRUE,pathlen:0" -addext "keyUsage=critical,keyCertSign,cRLSign" -out ca.pem
+openssl ecparam -name prime256v1 -genkey -noout -out server.key
+openssl req -new -key server.key -subj "/CN=$IP" -out server.csr
+printf 'subjectAltName=IP:%s,IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n' "$IP" > server.ext
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 397 -sha256 -extfile server.ext -out server.pem
+```
+
+Secrets (each from `openssl rand -hex 32`, except the agent token the agents
+already use and the server's TLS key):
+
+```bash
+mkdir -p ~/tvx-gcp/prod && cd ~/tvx-gcp/prod && umask 077 && cp ../server.key tls.key
 for pair in tvx-agent-token:agent.token tvx-admin-token:admin.token tvx-audit-key:audit.key \
-    tvx-agent-key-secret:agent-key.secret tvx-metrics-token:metrics.token tvx-db-url:db.url tvx-tls-key:tls.key; do
+    tvx-agent-key-secret:agent-key.secret tvx-metrics-token:metrics.token tvx-tls-key:tls.key; do
   gcloud secrets create ${pair%%:*} --project $P --replication-policy user-managed --locations $R --data-file ${pair#*:}
   gcloud secrets add-iam-policy-binding ${pair%%:*} --project $P --member serviceAccount:$SA \
       --role roles/secretmanager.secretAccessor
 done
-```
-
-Servers and load balancer:
-
-```bash
-for z in a b; do
-  gcloud compute instances create tvx-server-$z --project $P --zone $R-$z --machine-type e2-small \
-      --subnet tvx-subnet --no-address --tags tvx-server --labels app=tripvex,role=server \
-      --image-family debian-12 --image-project debian-cloud --boot-disk-size 20GB --boot-disk-type pd-balanced \
-      --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
-      --service-account $SA --scopes cloud-platform --metadata enable-oslogin=TRUE
-  gcloud compute ssh tvx-server-$z --project $P --zone $R-$z --tunnel-through-iap --command \
-      'curl -sSO https://dl.google.com/cloudagents/add-google-cloud-ops-agent-repo.sh && sudo bash add-google-cloud-ops-agent-repo.sh --also-install'
-  gcloud compute instance-groups unmanaged create tvx-servers-$z --project $P --zone $R-$z
-  gcloud compute instance-groups unmanaged add-instances tvx-servers-$z --project $P --zone $R-$z --instances tvx-server-$z
-done
-gcloud compute firewall-rules create tvx-allow-8443-agents --project $P --network tvx-net \
-    --allow tcp:8443 --source-ranges 0.0.0.0/0 --target-tags tvx-server
-gcloud compute firewall-rules create tvx-allow-8443-healthcheck --project $P --network tvx-net \
-    --allow tcp:8443 --source-ranges 35.191.0.0/16,209.85.152.0/22,209.85.204.0/22 --target-tags tvx-server
-gcloud compute health-checks create https tvx-readyz --project $P --region $R --port 8443 \
-    --request-path /readyz --check-interval 5s --timeout 4s --healthy-threshold 2 --unhealthy-threshold 3
-gcloud compute backend-services create tvx-servers --project $P --region $R --load-balancing-scheme EXTERNAL \
-    --protocol TCP --health-checks tvx-readyz --health-checks-region $R
-for z in a b; do
-  gcloud compute backend-services add-backend tvx-servers --project $P --region $R \
-      --instance-group tvx-servers-$z --instance-group-zone $R-$z
-done
-gcloud compute forwarding-rules create tvx-agents --project $P --region $R --load-balancing-scheme EXTERNAL \
-    --address tvx-server-ip --ip-protocol TCP --ports 8443 --backend-service tvx-servers --backend-service-region $R
 ```
 
 ## Install and upgrade
@@ -118,16 +111,15 @@ Install from a release: download `tripvex-server-x86_64-unknown-linux-musl`
 and `SHA256SUMS` from the GitHub release and check the hash. Then:
 
 ```bash
-P=my-gcp-project PUBLIC_IP=203.0.113.10 INSTANCE=my-gcp-project:us-east4:tvx-db \
-ADMIN_NETWORKS='"203.0.113.7/32"' deploy/gcp/deploy.sh ./tripvex-server-x86_64-unknown-linux-musl
+P=my-gcp-project PUBLIC_IP=203.0.113.10 ADMIN_NETWORKS='"203.0.113.7/32"' \
+    deploy/gcp/deploy.sh ./tripvex-server-x86_64-unknown-linux-musl
 ```
 
-`deploy.sh` renders `server.toml` and upgrades the servers one at a time. On
-each, `install-server.sh` installs the config, certificate, secrets service,
-Cloud SQL Auth Proxy (a pinned release, hash-checked), binary (keeping the
-previous one as `tripvex-server.prev`) and Ops Agent config, restarts the
-server and waits for `/readyz`. The first server to start on a new release
-migrates the schema. Meanwhile the load balancer sends agents to the other.
+`deploy.sh` renders `server.toml` and runs `install-server.sh` on the VM. That
+installs the config, certificate, secrets service, binary (keeping the
+previous one as `tripvex-server.prev`), backup timer and Ops Agent config,
+restarts the server (which migrates the schema) and waits for `/readyz`.
+Agents spool their calls for the few seconds it is down.
 
 Monitoring (idempotent; run it again once notifiers or directories are
 configured, as Cloud Monitoring refuses policies on metrics it has never
@@ -146,8 +138,8 @@ token = "<agent token>"
 ca_file = "/etc/tripvex/ca.pem"   # the private CA
 ```
 
-A new agent waits for approval (an alert policy says when one does). On a
-server VM:
+A new agent waits for approval (an alert policy says when one does). On the
+VM:
 
 ```bash
 sudo tripvex-server agent pending --config /etc/tripvex/server.toml
@@ -165,10 +157,13 @@ curl --cacert ~/tvx-gcp/ca.pem https://203.0.113.10:8443/readyz
 curl --cacert ~/tvx-gcp/ca.pem -H "Authorization: Bearer $(cat ~/tvx-gcp/admin.token)" https://203.0.113.10:8443/api/v1/agents
 ```
 
+A browser warns about the private CA: trust `ca.pem` on the operator's
+machine, or use a domain name with a public certificate.
+
 ## Secrets
 
-Rotate one by adding a version in Secret Manager, then on each server in
-turn: `sudo systemctl restart tripvex-secrets tripvex-server`.
+Rotate one by adding a version in Secret Manager, then on the VM:
+`sudo systemctl restart tripvex-secrets tripvex-server`.
 
 - `tvx-agent-token`: add the new token as a second entry first (agents
   accept a list in `agent_tokens`), roll the agents, then drop the old one.
@@ -176,21 +171,40 @@ turn: `sudo systemctl restart tripvex-secrets tripvex-server`.
   OPERATIONS.md). Export the log first.
 - `tvx-agent-key-secret`: every agent's key changes; with
   `enrollment = "approval"` each one has to be approved again.
+- `tvx-tls-key` and `server.pem`: reissue before 2028-01-04.
 
 ## Restore
 
-- Database: Cloud SQL backups or point-in-time recovery to a new instance,
-  then point `tvx-db-url` at it (or the proxy's `INSTANCE`) and restart the
-  servers.
-- A server: it holds no state. Recreate the VM, add it to its instance group
-  and run `deploy.sh` for it.
+- From a backup in the bucket (operator credentials):
+  `gcloud storage cp gs://tvx-backups-my-gcp-project/tvx-server-a/<name>.db.gz .`
+  and `gunzip` it, copy it to the VM, then `systemctl stop tripvex-server`,
+  put it at `/var/lib/tripvex-server/tripvex.db` (owner tripvex, mode 0600)
+  and start the server.
+- From a snapshot: create a disk from it and a VM from that disk with the same
+  static IP, or attach it to the running VM and copy the database out.
+- A lost VM: build a new one as above (same name, same static IP), run
+  `deploy.sh`, then restore the newest backup.
 - Rolling back a binary: `install -m 0755 /usr/bin/tripvex-server.prev /usr/bin/tripvex-server`
   and restart, as long as the schema version did not change
   ([OPERATIONS.md, upgrades](../../docs/OPERATIONS.md#6-upgrades)).
 
-## Before December 2026
+## Growing
 
-Until 2026-12-03 a single VM, `tvx-server`, ran the server on SQLite with the
-admin port open to the operator's address only. It is stopped, not deleted;
-its disk is in the snapshot `tvx-server-sqlite-final-20261203`. The new
-database started empty: agents re-enrolled through approval.
+The server needs no change for more: set `database_url` to a PostgreSQL
+database (Cloud SQL, or self-managed with a standby), run a second VM with
+the same config in another zone, and put a regional passthrough load balancer
+holding the static IP in front of both (health check: HTTPS `/readyz`). Keep
+it a passthrough balancer, so `admin_networks` sees client addresses. That
+layout ran here briefly in December 2026 at about $160 a month, most of it
+for a Cloud SQL instance with a standby. With Cloud SQL, connect through the
+Cloud SQL Auth Proxy: its server certificates name a DNS name ending in a
+dot, which the server's TLS library does not accept.
+
+## History
+
+- Until 2026-12-03: one VM, `tvx-server`, on SQLite, with the admin port open
+  to the operator's address only and the secrets in its config. Deleted.
+- 2026-12-03 to 12-04: two servers, Cloud SQL with a standby, a load
+  balancer. Replaced by this layout to save cost; its audit log (38 entries,
+  verified) is archived on the operator's machine. Agents re-enrolled through
+  approval each time.

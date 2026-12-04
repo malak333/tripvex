@@ -2,7 +2,7 @@
 # Alerting and log anchors for the Tripvex servers (idempotent).
 #   deploy/gcp/monitoring.sh            policies, uptime check, anchor bucket
 #   ALERT_EMAIL=ops@example.com deploy/gcp/monitoring.sh   ...and email them
-# Env: P (project), PUBLIC_IP (the load balancer's address).
+# Env: P (project), PUBLIC_IP (the server's static address).
 set -eu
 P=${P:-my-gcp-project}
 : "${PUBLIC_IP:?}"
@@ -49,7 +49,7 @@ sed "s|@CHECK_ID@|$CHECK_ID|" > "$HERE/alerts/.uptime.json" <<'JSON'
       "duration": "120s"
     }
   }],
-  "documentation": {"content": "Agents cannot reach https://PUBLIC_IP:8443 from the internet: the load balancer, both servers or the network are down. Agents spool their calls meanwhile; isolated hosts keep only this address reachable.", "mimeType": "text/markdown"},
+  "documentation": {"content": "Agents cannot reach https://PUBLIC_IP:8443 from the internet: the server VM or its network is down. Agents spool their calls meanwhile; isolated hosts keep only this address reachable.", "mimeType": "text/markdown"},
   "alertStrategy": {"autoClose": "1800s"},
   "userLabels": {"app": "tripvex"}
 }
