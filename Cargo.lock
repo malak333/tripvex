@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "tripvex-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.2.17",
  "libc",
@@ -2021,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "tripvex-common"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hmac 0.12.1",
  "rustls",
@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "tripvex-loadgen"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tripvex-common",
@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "tripvex-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "axum-server",
