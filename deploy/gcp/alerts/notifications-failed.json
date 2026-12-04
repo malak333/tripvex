@@ -1,0 +1,25 @@
+{
+  "displayName": "Tripvex: notification deliveries failed",
+  "combiner": "OR",
+  "severity": "CRITICAL",
+  "conditions": [
+    {
+      "displayName": "Tripvex: notification deliveries failed",
+      "conditionPrometheusQueryLanguage": {
+        "query": "sum(increase(tripvex_notifications_total{status=\"failed\"}[15m])) > 0",
+        "duration": "0s",
+        "evaluationInterval": "60s"
+      }
+    }
+  ],
+  "documentation": {
+    "content": "A notifier gave up on a delivery in the last 15 minutes. Run `tripvex-server test-notify` and check the server log.",
+    "mimeType": "text/markdown"
+  },
+  "alertStrategy": {
+    "autoClose": "1800s"
+  },
+  "userLabels": {
+    "app": "tripvex"
+  }
+}

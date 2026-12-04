@@ -1,0 +1,25 @@
+{
+  "displayName": "Tripvex: notifications not getting out",
+  "combiner": "OR",
+  "severity": "CRITICAL",
+  "conditions": [
+    {
+      "displayName": "Tripvex: notifications not getting out",
+      "conditionPrometheusQueryLanguage": {
+        "query": "min_over_time(max(tripvex_outbox_pending)[15m:1m]) > 0",
+        "duration": "0s",
+        "evaluationInterval": "60s"
+      }
+    }
+  ],
+  "documentation": {
+    "content": "Notifications have been waiting in the outbox for 15 minutes. A notifier is down or misconfigured: `tripvex-server test-notify` on a server VM.",
+    "mimeType": "text/markdown"
+  },
+  "alertStrategy": {
+    "autoClose": "1800s"
+  },
+  "userLabels": {
+    "app": "tripvex"
+  }
+}

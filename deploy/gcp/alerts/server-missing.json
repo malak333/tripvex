@@ -1,0 +1,25 @@
+{
+  "displayName": "Tripvex: a server is down",
+  "combiner": "OR",
+  "severity": "ERROR",
+  "conditions": [
+    {
+      "displayName": "Tripvex: a server is down",
+      "conditionPrometheusQueryLanguage": {
+        "query": "count(up{job=\"tripvex\"} == 1) < 2",
+        "duration": "300s",
+        "evaluationInterval": "60s"
+      }
+    }
+  ],
+  "documentation": {
+    "content": "Fewer than two Tripvex servers answer their metrics scrape. The load balancer sends agents to the other one; find out why this one stopped (`journalctl -u tripvex-server -u cloud-sql-proxy` on the VM).",
+    "mimeType": "text/markdown"
+  },
+  "alertStrategy": {
+    "autoClose": "1800s"
+  },
+  "userLabels": {
+    "app": "tripvex"
+  }
+}

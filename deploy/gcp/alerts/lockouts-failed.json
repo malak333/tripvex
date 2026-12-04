@@ -1,0 +1,25 @@
+{
+  "displayName": "Tripvex: directory lockouts failed",
+  "combiner": "OR",
+  "severity": "CRITICAL",
+  "conditions": [
+    {
+      "displayName": "Tripvex: directory lockouts failed",
+      "conditionPrometheusQueryLanguage": {
+        "query": "sum(increase(tripvex_directory_actions_total{status=\"failed\"}[15m])) > 0",
+        "duration": "0s",
+        "evaluationInterval": "60s"
+      }
+    }
+  ],
+  "documentation": {
+    "content": "An account lockout or restore in a directory failed (each also raised a `directory.lockout_failed` alarm).",
+    "mimeType": "text/markdown"
+  },
+  "alertStrategy": {
+    "autoClose": "1800s"
+  },
+  "userLabels": {
+    "app": "tripvex"
+  }
+}

@@ -1,0 +1,33 @@
+# Tripvex server on Google Cloud: two VMs behind a load balancer, one Cloud SQL
+# PostgreSQL database. No secrets in this file: each `file:` path is a systemd
+# credential loaded from /etc/tripvex/secrets, which tripvex-secrets.service
+# fills from Secret Manager at boot. install-server.sh replaces @PUBLIC_IP@
+# and @ADMIN_NETWORKS@.
+[server]
+listen = "0.0.0.0:8443"
+# Required, unused with database_url.
+db_path = "/var/lib/tripvex-server/unused.db"
+# postgres://tripvex:...@127.0.0.1:5432/tripvex?sslmode=disable: the Cloud
+# SQL Auth Proxy on this VM carries it to the database over mutual TLS.
+database_url = "file:/run/credentials/tripvex-server.service/db.url"
+db_pool_size = 8
+
+agent_tokens = ["file:/run/credentials/tripvex-server.service/agent.token"]
+# Agents sign with their own keys; the shared token only asks to enroll, and
+# no enrollment gets a key until an administrator approves it.
+agent_auth = "per_agent"
+enrollment = "approval"
+agent_key_secret = "file:/run/credentials/tripvex-server.service/agent-key.secret"
+audit_key = "file:/run/credentials/tripvex-server.service/audit.key"
+# Break-glass; day-to-day access should use named API keys.
+admin_token = "file:/run/credentials/tripvex-server.service/admin.token"
+metrics_token = "file:/run/credentials/tripvex-server.service/metrics.token"
+# The agent port faces the internet; the dashboard, admin API and /metrics
+# answer only these (the load balancer passes client addresses through).
+admin_networks = [@ADMIN_NETWORKS@, "127.0.0.1"]
+
+tls_cert = "/etc/tripvex/tls/server.pem"
+tls_key = "/run/credentials/tripvex-server.service/tls.key"
+public_url = "https://@PUBLIC_IP@:8443"
+log_format = "json"
+offline_after_secs = 180

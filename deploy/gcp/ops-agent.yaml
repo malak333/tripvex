@@ -1,0 +1,33 @@
+# Google Cloud Ops Agent: the journal to Cloud Logging (the hourly "audit chain
+# head" lines are the audit log's external anchors), and the server's
+# Prometheus metrics to Cloud Monitoring for the alert policies in alerts/.
+logging:
+  receivers:
+    journal:
+      type: systemd_journald
+  service:
+    pipelines:
+      journal:
+        receivers: [journal]
+metrics:
+  receivers:
+    tripvex:
+      type: prometheus
+      config:
+        scrape_configs:
+          - job_name: tripvex
+            scrape_interval: 60s
+            scheme: https
+            metrics_path: /metrics
+            authorization:
+              type: Bearer
+              credentials_file: /etc/tripvex/secrets/metrics.token
+            tls_config:
+              ca_file: /etc/tripvex/tls/ca.pem
+              server_name: 127.0.0.1
+            static_configs:
+              - targets: ["127.0.0.1:8443"]
+  service:
+    pipelines:
+      tripvex:
+        receivers: [tripvex]
