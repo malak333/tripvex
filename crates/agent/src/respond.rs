@@ -455,11 +455,12 @@ pub fn execute(
 }
 
 fn isolate_now(cfg: &Config, state: &mut State, keep: &[IpAddr], failed: &mut Vec<String>) {
-    let mut allow: Vec<String> = keep.iter().map(|ip| ip.to_string()).collect();
-    allow.extend(cfg.response.isolate_allow.iter().cloned());
+    let allow = Allow::new(keep.iter().map(|ip| ip.to_string()).collect(), cfg);
     crate::warn!(
-        "ISOLATING HOST from the network (still reachable: {:?})",
-        allow
+        "ISOLATING HOST from the network (still reachable: {:?}; TCP ports {} from {:?})",
+        allow.full,
+        allow.port_list(),
+        allow.limited
     );
     let methods = isolate(&allow, &cfg.agent.state_dir);
     if methods.is_empty() {
@@ -583,6 +584,53 @@ fn family(allow: &[String], v6: bool) -> Vec<String> {
     allow.iter().filter(|a| is_v6(a) == v6).cloned().collect()
 }
 
+/// What stays reachable while isolated.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Allow {
+    /// Reachable in both directions on every port: the Tripvex server.
+    full: Vec<String>,
+    /// `response.isolate_allow`: may connect to `ports` on this host, and
+    /// nothing else. Unlimited, they let an attacker who holds a jump host
+    /// keep using the hole they came in through (a web app on port 80).
+    limited: Vec<String>,
+    /// Local TCP ports open to `limited` (`response.isolate_allow_ports`).
+    ports: Vec<u16>,
+}
+
+impl Allow {
+    fn new(full: Vec<String>, cfg: &Config) -> Self {
+        Allow {
+            full,
+            limited: cfg.response.isolate_allow.clone(),
+            ports: cfg.response.isolate_allow_ports.clone(),
+        }
+    }
+
+    /// The entries of one address family (IPv6 when `v6`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn family(&self, v6: bool) -> Self {
+        Allow {
+            full: family(&self.full, v6),
+            limited: family(&self.limited, v6),
+            ports: self.ports.clone(),
+        }
+    }
+
+    /// The port list as firewalls write it: "22,443".
+    fn port_list(&self) -> String {
+        self.ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Something limited to reach: no ports means nothing to open.
+    fn has_limited(&self) -> bool {
+        !self.limited.is_empty() && !self.ports.is_empty()
+    }
+}
+
 /// Rules appended to the isolation chain, in order: loopback in and out,
 /// every allowed address in both directions, then drop everything else.
 /// There is deliberately no ESTABLISHED/RELATED rule: open sessions to any
@@ -652,10 +700,60 @@ const ND_TYPES: &[&str] = &[
     "neighbour-advertisement",
 ];
 
-/// The isolation chain for one address family.
+/// Rules that let the `limited` hosts connect to the allowed local TCP ports
+/// (and get the replies), one port per rule so no extra match module is
+/// needed. The direction check is the one `iptables_chain_rules` explains.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn iptables_family_rules(allow: &[String], v6: bool) -> Vec<Vec<String>> {
-    let mut v = iptables_chain_rules(allow);
+fn iptables_port_rules(allow: &Allow) -> Vec<Vec<String>> {
+    let mut v = Vec::new();
+    for a in &allow.limited {
+        for p in &allow.ports {
+            let p = p.to_string();
+            v.push(strings(&[
+                "-A",
+                IPT_CHAIN,
+                "-s",
+                a,
+                "-p",
+                "tcp",
+                "--dport",
+                &p,
+                "-m",
+                "addrtype",
+                "--dst-type",
+                "LOCAL",
+                "-j",
+                "ACCEPT",
+            ]));
+            v.push(strings(&[
+                "-A",
+                IPT_CHAIN,
+                "-d",
+                a,
+                "-p",
+                "tcp",
+                "--sport",
+                &p,
+                "-m",
+                "addrtype",
+                "--src-type",
+                "LOCAL",
+                "-j",
+                "ACCEPT",
+            ]));
+        }
+    }
+    v
+}
+
+/// The isolation chain for one address family (`allow` holds that family
+/// only).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn iptables_family_rules(allow: &Allow, v6: bool) -> Vec<Vec<String>> {
+    let mut v = iptables_chain_rules(&allow.full);
+    let drop = v.pop();
+    v.extend(iptables_port_rules(allow));
+    v.extend(drop);
     if v6 {
         let drop = v.pop();
         for t in ND_TYPES {
@@ -800,6 +898,27 @@ fn iptables_hook_cmds() -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Commands that remove the jumps to `IPT_CHAIN` in `hook` after the first,
+/// read from `iptables -S <hook>`. Isolating a host that is already isolated
+/// inserts a fresh jump at the top; this drops the older copies below it.
+/// Highest rule number first, so each deletion leaves the others in place.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn iptables_dup_hook_cmds(hook: &str, listing: &str) -> Vec<Vec<String>> {
+    let jump = format!("-A {} -j {}", hook, IPT_CHAIN);
+    let mut nums: Vec<usize> = listing
+        .lines()
+        .filter(|l| l.starts_with("-A "))
+        .enumerate()
+        .filter(|(_, l)| l.trim_end() == jump)
+        .map(|(i, _)| i + 1)
+        .skip(1)
+        .collect();
+    nums.reverse();
+    nums.into_iter()
+        .map(|n| strings(&["-D", hook, &n.to_string()]))
+        .collect()
+}
+
 /// Inverse of `iptables_hook_cmds`: each removes one jump, so `release`
 /// repeats it until it fails.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -858,12 +977,13 @@ fn without_overlap(allow: &[String]) -> Vec<String> {
 /// transaction that replaces whatever an earlier isolation left. (`fwd` is a
 /// word of the language, so the chains have names of their own.)
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn nft_script(allow: &[String], dhcp: &[String]) -> String {
+fn nft_script(allow: &Allow, dhcp: &[String]) -> String {
     // nft refuses a set with overlapping entries.
-    let allow = &without_overlap(allow);
+    let limited = &without_overlap(&allow.limited);
+    let allow_full = &without_overlap(&allow.full);
     let (v4, v6) = (
-        family(allow, false).join(", "),
-        family(allow, true).join(", "),
+        family(allow_full, false).join(", "),
+        family(allow_full, true).join(", "),
     );
     // IPv6 neighbour/router discovery stays on the local link; see ND_TYPES.
     let nd = "icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept; ";
@@ -894,6 +1014,21 @@ fn nft_script(allow: &[String], dhcp: &[String]) -> String {
         rules_in.push_str(&format!("ip6 saddr {{ {} }} accept; ", v6));
         rules_out.push_str(&format!("ip6 daddr {{ {} }} accept; ", v6));
     }
+    if allow.has_limited() {
+        let ports = allow.port_list();
+        for (fam, ip) in [(false, "ip"), (true, "ip6")] {
+            let set = family(limited, fam).join(", ");
+            if set.is_empty() {
+                continue;
+            }
+            rules_in.push_str(&format!(
+                "{ip} saddr {{ {set} }} tcp dport {{ {ports} }} accept; "
+            ));
+            rules_out.push_str(&format!(
+                "{ip} daddr {{ {set} }} tcp sport {{ {ports} }} accept; "
+            ));
+        }
+    }
     format!(
         "table inet {t}\ndelete table inet {t}\ntable inet {t} {{\n chain tvx_in {{ type filter hook input priority -300; policy drop; {i} }}\n chain tvx_out {{ type filter hook output priority -300; policy drop; {o} }}\n chain tvx_fwd {{ type filter hook forward priority -300; policy drop; }}\n}}\n",
         t = NFT_TABLE,
@@ -911,13 +1046,21 @@ fn nft_release_args() -> Vec<String> {
 /// pf ruleset: loopback untouched, the allowed addresses pass (pf is
 /// last-match-wins, so they are `quick`), everything else is dropped.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn pf_rules(allow: &[String]) -> String {
+fn pf_rules(allow: &Allow) -> String {
     let mut rules = String::from("set skip on lo0\nblock drop all\n");
-    if !allow.is_empty() {
-        let table = allow.join(", ");
+    if !allow.full.is_empty() {
+        let table = allow.full.join(", ");
         rules.push_str(&format!(
             "pass out quick to {{ {t} }} keep state\npass in quick from {{ {t} }} keep state\n",
             t = table
+        ));
+    }
+    if allow.has_limited() {
+        // Replies go out through the state the inbound rule keeps.
+        rules.push_str(&format!(
+            "pass in quick proto tcp from {{ {} }} to any port {{ {} }} keep state\n",
+            allow.limited.join(", "),
+            allow.port_list()
         ));
     }
     rules
@@ -926,26 +1069,43 @@ fn pf_rules(allow: &[String]) -> String {
 /// netsh commands adding the allow rules for isolation (none when nothing
 /// is allowed).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn netsh_allow_cmds(allow: &[String]) -> Vec<Vec<String>> {
-    if allow.is_empty() {
-        return Vec::new();
+fn netsh_allow_cmds(allow: &Allow) -> Vec<Vec<String>> {
+    let mut v: Vec<Vec<String>> = Vec::new();
+    if !allow.full.is_empty() {
+        let ips = format!("remoteip={}", allow.full.join(","));
+        v.extend(
+            [("TripvexIsolateOut", "out"), ("TripvexIsolateIn", "in")]
+                .iter()
+                .map(|(name, dir)| {
+                    vec![
+                        "advfirewall".to_string(),
+                        "firewall".to_string(),
+                        "add".to_string(),
+                        "rule".to_string(),
+                        format!("name={}", name),
+                        format!("dir={}", dir),
+                        "action=allow".to_string(),
+                        ips.clone(),
+                    ]
+                }),
+        );
     }
-    let ips = format!("remoteip={}", allow.join(","));
-    [("TripvexIsolateOut", "out"), ("TripvexIsolateIn", "in")]
-        .iter()
-        .map(|(name, dir)| {
-            vec![
-                "advfirewall".to_string(),
-                "firewall".to_string(),
-                "add".to_string(),
-                "rule".to_string(),
-                format!("name={}", name),
-                format!("dir={}", dir),
-                "action=allow".to_string(),
-                ips.clone(),
-            ]
-        })
-        .collect()
+    if allow.has_limited() {
+        // The Windows firewall lets the replies of an allowed connection out.
+        v.push(vec![
+            "advfirewall".to_string(),
+            "firewall".to_string(),
+            "add".to_string(),
+            "rule".to_string(),
+            "name=TripvexIsolateJumpHosts".to_string(),
+            "dir=in".to_string(),
+            "action=allow".to_string(),
+            "protocol=tcp".to_string(),
+            format!("localport={}", allow.port_list()),
+            format!("remoteip={}", allow.limited.join(",")),
+        ]);
+    }
+    v
 }
 
 /// netsh commands that switch every profile to block in both directions.
@@ -997,15 +1157,15 @@ fn fw_run(bin: &str, args: &[String]) -> bool {
 /// Cut the host off the network. Returns the methods that were applied
 /// (empty = nothing worked).
 #[cfg(target_os = "linux")]
-fn isolate(allow: &[String], state_dir: &std::path::Path) -> Vec<String> {
+fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
     let mut methods = Vec::new();
     let dhcp = dhcp_servers();
-    if iptables_isolate("iptables", &family(allow, false), &dhcp) {
+    if iptables_isolate("iptables", &allow.family(false), &dhcp) {
         methods.push("iptables".to_string());
         if std::path::Path::new("/proc/net/if_inet6").exists() {
             const OFF: &str = "/proc/sys/net/ipv6/conf/all/disable_ipv6";
             let already = crate::util::read_lossy(OFF).is_some_and(|v| v.trim() == "1");
-            if iptables_isolate("ip6tables", &family(allow, true), &dhcp) {
+            if iptables_isolate("ip6tables", &allow.family(true), &dhcp) {
                 methods.push("ip6tables".to_string());
             } else if already {
                 // Off before us: nothing to cut, and nothing to turn on later.
@@ -1056,7 +1216,7 @@ fn isolate(allow: &[String], state_dir: &std::path::Path) -> Vec<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn iptables_isolate(bin: &str, allow: &[String], dhcp: &[String]) -> bool {
+fn iptables_isolate(bin: &str, allow: &Allow, dhcp: &[String]) -> bool {
     let run = |args: &[String]| fw_run(bin, args);
     let _ = run(&strings(&["-N", IPT_CHAIN]));
     if !run(&strings(&["-F", IPT_CHAIN])) {
@@ -1094,11 +1254,34 @@ fn iptables_isolate(bin: &str, allow: &[String], dhcp: &[String]) -> bool {
     for c in iptables_hook_cmds() {
         ok &= run(&c);
     }
+    // A host isolated again keeps one jump per hook, not one per time.
+    // Old iptables without -S leaves the copies; they are harmless.
+    if ok {
+        for h in IPT_HOOKS {
+            if let Some(listing) = fw_stdout(bin, &strings(&["-S", h])) {
+                for c in iptables_dup_hook_cmds(h, &listing) {
+                    let _ = run(&c);
+                }
+            }
+        }
+    }
     ok
 }
 
+/// Output of a firewall tool, found the way `fw_run` finds it.
+#[cfg(target_os = "linux")]
+fn fw_stdout(bin: &str, args: &[String]) -> Option<String> {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut waiting = vec!["-w", "5"];
+    waiting.extend(&a);
+    crate::util::cmd_stdout(bin, &waiting)
+        .or_else(|| crate::util::cmd_stdout(bin, &a))
+        .or_else(|| crate::util::cmd_stdout(&format!("/sbin/{}", bin), &a))
+        .or_else(|| crate::util::cmd_stdout(&format!("/usr/sbin/{}", bin), &a))
+}
+
 #[cfg(target_os = "macos")]
-fn isolate(allow: &[String], state_dir: &std::path::Path) -> Vec<String> {
+fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
     let rules = pf_rules(allow);
     let file = state_dir.join("isolate.pf.conf");
     if crate::util::write_private(&file, rules.as_bytes()).is_ok()
@@ -1122,7 +1305,7 @@ fn isolate(allow: &[String], state_dir: &std::path::Path) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn isolate(allow: &[String], state_dir: &std::path::Path) -> Vec<String> {
+fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
     // Save the current firewall policy so `release` can restore it exactly.
     let backup = state_dir.join("firewall-backup.wfw");
     let _ = std::fs::remove_file(&backup);
@@ -1161,7 +1344,7 @@ fn isolate(allow: &[String], state_dir: &std::path::Path) -> Vec<String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn isolate(_allow: &[String], _state_dir: &std::path::Path) -> Vec<String> {
+fn isolate(_allow: &Allow, _state_dir: &std::path::Path) -> Vec<String> {
     Vec::new()
 }
 
@@ -1317,8 +1500,7 @@ pub fn maintain(cfg: &Config, state: &mut State) -> bool {
         if !should_maintain(cfg, state) || isolation_intact(&state.isolation) {
             return false;
         }
-        let mut allow = state.server_ips.clone();
-        allow.extend(cfg.response.isolate_allow.iter().cloned());
+        let allow = Allow::new(state.server_ips.clone(), cfg);
         crate::warn!("isolation is no longer in force: applying it again");
         let methods = isolate(&allow, &cfg.agent.state_dir);
         if methods.is_empty() {
@@ -1890,6 +2072,14 @@ mod tests {
         ]
     }
 
+    /// Addresses reachable on every port, as the Tripvex server is.
+    fn full(v: Vec<String>) -> Allow {
+        Allow {
+            full: v,
+            ..Allow::default()
+        }
+    }
+
     fn joined(cmds: &[Vec<String>]) -> Vec<String> {
         cmds.iter().map(|c| c.join(" ")).collect()
     }
@@ -1937,6 +2127,86 @@ mod tests {
         for cmd in iptables_chain_rules(&v4) {
             assert!(cmd.iter().all(|a| !a.contains(' ')));
         }
+    }
+
+    #[test]
+    fn jump_hosts_reach_only_the_allowed_ports() {
+        // The lab case: 10.77.0.1 is a jump host, the attack came through it
+        // to a web app on port 80. Isolated, it may reach SSH and nothing else.
+        let a = Allow {
+            full: vec!["198.51.100.10".to_string(), "2001:db8::10".to_string()],
+            limited: vec!["10.77.0.1".to_string(), "fd00:1::/64".to_string()],
+            ports: vec![22, 2222],
+        };
+        let v4 = joined(&iptables_family_rules(&a.family(false), false));
+        assert_eq!(
+            v4,
+            vec![
+                "-A TRIPVEX_ISOLATE -i lo -j ACCEPT",
+                "-A TRIPVEX_ISOLATE -o lo -j ACCEPT",
+                "-A TRIPVEX_ISOLATE -s 198.51.100.10 -m addrtype --dst-type LOCAL -j ACCEPT",
+                "-A TRIPVEX_ISOLATE -d 198.51.100.10 -m addrtype --src-type LOCAL -j ACCEPT",
+                "-A TRIPVEX_ISOLATE -s 10.77.0.1 -p tcp --dport 22 -m addrtype --dst-type LOCAL -j ACCEPT",
+                "-A TRIPVEX_ISOLATE -d 10.77.0.1 -p tcp --sport 22 -m addrtype --src-type LOCAL -j ACCEPT",
+                "-A TRIPVEX_ISOLATE -s 10.77.0.1 -p tcp --dport 2222 -m addrtype --dst-type LOCAL -j ACCEPT",
+                "-A TRIPVEX_ISOLATE -d 10.77.0.1 -p tcp --sport 2222 -m addrtype --src-type LOCAL -j ACCEPT",
+                "-A TRIPVEX_ISOLATE -j DROP",
+            ]
+        );
+        // No rule lets the jump host through without a port.
+        for r in &v4 {
+            if r.contains("10.77.0.1") {
+                assert!(r.contains(" -p tcp --"), "{}", r);
+            }
+        }
+        let v6 = joined(&iptables_family_rules(&a.family(true), true));
+        assert!(v6.contains(&"-A TRIPVEX_ISOLATE -s fd00:1::/64 -p tcp --dport 22 -m addrtype --dst-type LOCAL -j ACCEPT".to_string()));
+        assert!(v6.iter().all(|r| !r.contains("10.77.0.1")));
+        assert_eq!(v6.last().unwrap(), "-A TRIPVEX_ISOLATE -j DROP");
+        // Without addrtype (old ip6tables) the port stays.
+        let plain = without_addrtype(&iptables_port_rules(&a)[0]).unwrap();
+        assert_eq!(
+            plain.join(" "),
+            "-A TRIPVEX_ISOLATE -s 10.77.0.1 -p tcp --dport 22 -j ACCEPT"
+        );
+
+        let n = nft_script(&a, &[]);
+        assert!(n.contains("ip saddr { 198.51.100.10 } accept;"), "{}", n);
+        assert!(
+            n.contains("ip saddr { 10.77.0.1 } tcp dport { 22,2222 } accept;"),
+            "{}",
+            n
+        );
+        assert!(
+            n.contains("ip daddr { 10.77.0.1 } tcp sport { 22,2222 } accept;"),
+            "{}",
+            n
+        );
+        assert!(
+            n.contains("ip6 saddr { fd00:1::/64 } tcp dport { 22,2222 } accept;"),
+            "{}",
+            n
+        );
+        assert!(!n.contains("{ 10.77.0.1 } accept"), "{}", n);
+
+        let pf = pf_rules(&a);
+        assert!(pf.contains("pass in quick proto tcp from { 10.77.0.1, fd00:1::/64 } to any port { 22,2222 } keep state\n"), "{}", pf);
+        assert!(!pf.contains("pass out quick to { 10.77.0.1"), "{}", pf);
+
+        let ns = joined(&netsh_allow_cmds(&a));
+        assert_eq!(ns.len(), 3);
+        assert_eq!(ns[2], "advfirewall firewall add rule name=TripvexIsolateJumpHosts dir=in action=allow protocol=tcp localport=22,2222 remoteip=10.77.0.1,fd00:1::/64");
+        assert!(!ns[0].contains("10.77.0.1") && !ns[1].contains("10.77.0.1"));
+
+        // No jump hosts: no port rules anywhere.
+        let none = Allow {
+            ports: vec![22],
+            ..full(vec!["198.51.100.10".to_string()])
+        };
+        assert!(iptables_port_rules(&none).is_empty());
+        assert!(!nft_script(&none, &[]).contains("tcp dport"));
+        assert!(!pf_rules(&none).contains("proto tcp"));
+        assert_eq!(netsh_allow_cmds(&none).len(), 2);
     }
 
     #[test]
@@ -2003,6 +2273,29 @@ mod tests {
     }
 
     #[test]
+    fn iptables_reisolate_keeps_one_hook() {
+        // Re-isolated twice: three jumps, the newest at the top.
+        let listing = "-P INPUT ACCEPT\n\
+            -A INPUT -j TRIPVEX_ISOLATE\n\
+            -A INPUT -i docker0 -j ACCEPT\n\
+            -A INPUT -j TRIPVEX_ISOLATE\n\
+            -A INPUT -s 10.0.0.0/8 -j TRIPVEX_ISOLATE\n\
+            -A INPUT -j TRIPVEX_ISOLATE\n";
+        assert_eq!(
+            joined(&iptables_dup_hook_cmds("INPUT", listing)),
+            vec!["-D INPUT 5", "-D INPUT 3"]
+        );
+        // One jump (or none): nothing to remove.
+        assert!(
+            iptables_dup_hook_cmds("INPUT", "-P INPUT ACCEPT\n-A INPUT -j TRIPVEX_ISOLATE\n")
+                .is_empty()
+        );
+        assert!(iptables_dup_hook_cmds("OUTPUT", "-P OUTPUT ACCEPT\n").is_empty());
+        // Another hook's jumps are not this hook's.
+        assert!(iptables_dup_hook_cmds("OUTPUT", listing).is_empty());
+    }
+
+    #[test]
     fn iptables_release_undoes_every_hook_and_the_chain() {
         let hooks = iptables_hook_cmds();
         let unhooks = iptables_unhook_cmds();
@@ -2029,7 +2322,7 @@ mod tests {
 
     #[test]
     fn ipv6_isolation_keeps_neighbour_discovery() {
-        let v6 = iptables_family_rules(&["2001:db8::1".to_string()], true);
+        let v6 = iptables_family_rules(&full(vec!["2001:db8::1".to_string()]), true);
         let text: Vec<String> = v6.iter().map(|r| r.join(" ")).collect();
         assert!(
             text.last().unwrap().ends_with("-j DROP"),
@@ -2041,14 +2334,14 @@ mod tests {
         }
         // Only discovery, never echo or anything that carries data.
         assert!(!text.iter().any(|r| r.contains("echo")));
-        let v4 = iptables_family_rules(&["192.0.2.1".to_string()], false);
+        let v4 = iptables_family_rules(&full(vec!["192.0.2.1".to_string()]), false);
         assert!(!v4.iter().any(|r| r.join(" ").contains("icmpv6")));
-        assert!(nft_script(&[], &[]).contains("nd-neighbor-solicit"));
+        assert!(nft_script(&Allow::default(), &[]).contains("nd-neighbor-solicit"));
     }
 
     #[test]
     fn nft_script_mirrors_the_iptables_policy() {
-        let s = nft_script(&allow(), &[]);
+        let s = nft_script(&full(allow()), &[]);
         // Created if need be, emptied and filled in one transaction.
         assert!(s.starts_with(
             "table inet tripvex_isolate\ndelete table inet tripvex_isolate\ntable inet tripvex_isolate {\n"
@@ -2102,10 +2395,10 @@ mod tests {
 
     #[test]
     fn nft_script_omits_empty_families() {
-        let only_v4 = nft_script(&["192.0.2.1".to_string()], &[]);
+        let only_v4 = nft_script(&full(vec!["192.0.2.1".to_string()]), &[]);
         assert!(only_v4.contains("ip saddr { 192.0.2.1 } accept;"));
         assert!(!only_v4.contains("ip6 saddr {"));
-        let none = nft_script(&[], &[]);
+        let none = nft_script(&Allow::default(), &[]);
         assert!(!none.contains("ip saddr") && !none.contains("ip daddr {"));
         assert!(none.contains("iif \"lo\" accept;"));
         // An empty set "{ }" would be a syntax error.
@@ -2114,7 +2407,7 @@ mod tests {
 
     #[test]
     fn nft_release_deletes_the_table_isolation_created() {
-        let s = nft_script(&allow(), &[]);
+        let s = nft_script(&full(allow()), &[]);
         let rel = nft_release_args();
         assert_eq!(rel, strings(&["delete", "table", "inet", NFT_TABLE]));
         assert!(s.contains(&format!("\ntable {} {} {{", rel[2], rel[3])));
@@ -2122,7 +2415,7 @@ mod tests {
 
     #[test]
     fn pf_rules_pass_allowed_hosts_both_ways_and_block_the_rest() {
-        let r = pf_rules(&allow());
+        let r = pf_rules(&full(allow()));
         let lines: Vec<&str> = r.lines().collect();
         let t = "{ 198.51.100.10, 2001:db8::10, 10.20.0.0/16, fd00:1::/64 }";
         assert_eq!(
@@ -2135,14 +2428,14 @@ mod tests {
             ]
         );
         // pf mixes families in one table, so IPv6 servers stay reachable.
-        let none = pf_rules(&[]);
+        let none = pf_rules(&Allow::default());
         assert_eq!(none, "set skip on lo0\nblock drop all\n");
     }
 
     #[test]
     fn netsh_rules_allow_the_servers_in_and_out() {
         let a = vec!["198.51.100.10".to_string(), "2001:db8::10".to_string()];
-        let cmds = joined(&netsh_allow_cmds(&a));
+        let cmds = joined(&netsh_allow_cmds(&full(a)));
         assert_eq!(
             cmds,
             vec![
@@ -2150,7 +2443,10 @@ mod tests {
                 "advfirewall firewall add rule name=TripvexIsolateIn dir=in action=allow remoteip=198.51.100.10,2001:db8::10",
             ]
         );
-        assert!(netsh_allow_cmds(&[]).is_empty(), "no empty remoteip= rule");
+        assert!(
+            netsh_allow_cmds(&Allow::default()).is_empty(),
+            "no empty remoteip= rule"
+        );
         let block = joined(&netsh_block_cmds());
         assert_eq!(
             block,
@@ -2218,7 +2514,7 @@ mod tests {
                 assert!(known || link.iter().any(|l| r.contains(l)), "{}", r);
             }
         }
-        let n = nft_script(&[], &servers);
+        let n = nft_script(&Allow::default(), &servers);
         let line = |c: &str| n.lines().find(|l| l.contains(c)).unwrap().to_string();
         assert!(!line("chain tvx_fwd").contains("accept"));
         for (chain, word) in [("chain tvx_in", "addr"), ("chain tvx_out", "addr")] {

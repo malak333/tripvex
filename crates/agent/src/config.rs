@@ -73,8 +73,13 @@ pub struct ResponseCfg {
     pub shutdown_mode: String,
     /// After a response fires, do not fire again for this long (boot-loop guard).
     pub cooldown_secs: u64,
-    /// Extra IPs / CIDRs that stay reachable while isolated (e.g. a jump host).
+    /// Extra IPs / CIDRs that stay reachable while isolated (e.g. a jump host),
+    /// on the ports of `isolate_allow_ports` only.
     pub isolate_allow: Vec<String>,
+    /// Local TCP ports the `isolate_allow` hosts can still connect to while
+    /// isolated (default SSH only). Everything else from them is cut, so an
+    /// attacker on a jump host cannot keep using a hole in a web app.
+    pub isolate_allow_ports: Vec<u16>,
     /// Before isolating or shutting down, ask the server for its AI review
     /// (a second opinion; the server's `[ai]` settings decide whether it can
     /// hold the containment).
@@ -238,6 +243,7 @@ impl Default for ResponseCfg {
             shutdown_mode: "poweroff".to_string(),
             cooldown_secs: 900,
             isolate_allow: Vec::new(),
+            isolate_allow_ports: vec![22],
             ai_review: true,
             review_timeout_secs: 20,
             review_unreachable: "proceed".to_string(),
@@ -322,6 +328,16 @@ impl Config {
                 ));
             }
         }
+        if cfg.response.isolate_allow_ports.is_empty()
+            || cfg.response.isolate_allow_ports.contains(&0)
+        {
+            return Err(
+                "response.isolate_allow_ports must list TCP ports from 1 to 65535 (default [22])"
+                    .to_string(),
+            );
+        }
+        cfg.response.isolate_allow_ports.sort_unstable();
+        cfg.response.isolate_allow_ports.dedup();
         for u in &cfg.server.urls {
             tripvex_common::http::parse_url(u).map_err(|e| format!("server.urls: {}", e))?;
         }
@@ -463,6 +479,22 @@ mod tests {
         assert!(
             Config::parse("[response]\nisolate_allow = [\"10.0.0.0/24\", \"fd00::1\"]").is_ok()
         );
+        // Allowed hosts reach SSH only, unless other ports are named.
+        assert_eq!(
+            Config::parse("").unwrap().response.isolate_allow_ports,
+            vec![22]
+        );
+        assert_eq!(
+            Config::parse("[response]\nisolate_allow_ports = [443, 22, 443]")
+                .unwrap()
+                .response
+                .isolate_allow_ports,
+            vec![22, 443]
+        );
+        for bad in ["[]", "[0]", "[70000]", "[\"all\"]"] {
+            let t = format!("[response]\nisolate_allow_ports = {}", bad);
+            assert!(Config::parse(&t).is_err(), "{}", bad);
+        }
         for bad in [
             "deadbeef",
             "10.0.0.0/33",

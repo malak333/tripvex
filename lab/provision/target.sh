@@ -35,8 +35,9 @@ dry_run = false
 cooldown_secs = 3
 ai_review = false
 lock_account = false
-# Keep the operator's mgmt NIC and the monitor reachable through containment;
-# everything else on the segment (the attacker, the other target) is cut off.
+# Keep the operator's mgmt NIC and the monitor able to SSH in through
+# containment (isolate_allow_ports defaults to [22]); everything else on the
+# segment (the attacker, the other target), and every other port, is cut off.
 isolate_allow = ["$OPNET", "$MONIP/32"]
 [honeytokens]
 enabled = true

@@ -97,7 +97,7 @@ dry_run = false           # true = log what would happen, do nothing
 
 | Action | What happens |
 |---|---|
-| `isolate` | **Default.** All network traffic is blocked except loopback, the Tripvex server, and `isolate_allow`. The agent keeps reporting. |
+| `isolate` | **Default.** All network traffic is blocked except loopback and the Tripvex server. `isolate_allow` hosts can still connect to the TCP ports in `isolate_allow_ports` (default `[22]`, SSH) and nothing else. The agent keeps reporting. |
 | `shutdown` | The machine powers off (`shutdown_mode = "poweroff"` is immediate; `"graceful"` runs a normal OS shutdown) |
 | `alert` | Alerts only, never contains |
 
