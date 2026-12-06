@@ -246,7 +246,11 @@ verify` proves nothing before them was changed.
 ## 8. Network
 
 - Agents need outbound HTTPS to the server only. During isolation only the
-  server (and `response.isolate_allow`) stays reachable.
+  server stays reachable, plus inbound connections from
+  `response.isolate_allow` hosts to the local TCP ports in
+  `response.isolate_allow_ports` (default `[22]`). A jump host gets SSH, not
+  the host's web apps: an attacker who reaches the host through it cannot
+  keep using the hole they came in by.
 - The server needs outbound HTTPS to the notifiers, identity providers, and
   the Claude API if `[ai]` is on (or an HTTP proxy: `ai.proxy`).
 - The canary DNS responder needs UDP/53 inbound and the

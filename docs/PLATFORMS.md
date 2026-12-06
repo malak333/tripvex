@@ -65,6 +65,14 @@ kernels, emulated CPUs.
 
 Defects that surfaced and are fixed:
 
+- **An `isolate_allow` host could reach every port of an isolated host.** In
+  the Hyper-V lab a scanner run through the lab host (10.77.0.1, on the
+  allow-list for management) kept hitting a vulnerable PHP page on web1 for
+  half an hour after web1 was isolated. Allowed hosts now reach only the TCP
+  ports in `response.isolate_allow_ports` (default `[22]`), with iptables,
+  nftables, pf and the Windows firewall alike. Isolating an already isolated
+  host also no longer adds another copy of the iptables jump each time.
+
 - **Isolation with iptables let traffic through when the host's own address
   was inside an `isolate_allow` network** (for example `10.0.0.0/8` as a
   management range): the allow rules matched on source or destination in a
