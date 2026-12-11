@@ -2549,3 +2549,173 @@ async fn admin_networks_keep_the_admin_api_private() {
         200
     );
 }
+
+/// A responder reconnects an isolated host from the dashboard: the host gets
+/// a signed release in its next heartbeat answer and its report is shown
+/// with the incident.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_isolated_host_is_released_from_the_dashboard() {
+    let (base, _state) = spawn_server("").await;
+    let k: tripvex_common::AgentKey =
+        serde_json::from_str(&enroll_agent(&base, "web-01").await.body).unwrap();
+    let mut act = sample(Phase::Action);
+    act.agent.id = "web-01".into();
+    act.action = Some(Action {
+        response: ResponseKind::Isolate,
+        ..Action::default()
+    });
+    let r = post_as_agent(
+        &base,
+        API_EVENTS,
+        "web-01",
+        &k.key,
+        serde_json::to_vec(&act).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let path = "/api/v1/incidents/inc-0123456789abcdef/release-host";
+
+    // Viewers cannot; unknown options and incidents are refused.
+    let viewer = create_key(&base, "dashboard-tv", "viewer").await;
+    assert_eq!(
+        admin_send("POST", &base, path, &viewer, json!({}))
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        admin_send(
+            "POST",
+            &base,
+            path,
+            ADMIN_TOKEN,
+            json!({"everything": true})
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(
+        admin_send(
+            "POST",
+            &base,
+            "/api/v1/incidents/inc-nope/release-host",
+            ADMIN_TOKEN,
+            json!({})
+        )
+        .await
+        .status,
+        404
+    );
+
+    let responder = create_key(&base, "alice", "responder").await;
+    let r = admin_send(
+        "POST",
+        &base,
+        path,
+        &responder,
+        json!({"keep_accounts": true}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(json_of(&r)["agent"], "web-01");
+    let again = admin_send("POST", &base, path, &responder, Value::Null).await;
+    assert_eq!(again.status, 409, "one at a time: {}", again.body);
+
+    let detail = || async {
+        json_of(&admin_get(&base, "/api/v1/incidents/inc-0123456789abcdef", ADMIN_TOKEN).await)
+    };
+    assert_eq!(detail().await["host_releases"][0]["status"], "pending");
+
+    let mut got = None;
+    for _ in 0..300 {
+        let v = json_of(
+            &post_as_agent(
+                &base,
+                API_HEARTBEAT,
+                "web-01",
+                &k.key,
+                heartbeat_for("web-01", false),
+            )
+            .await,
+        );
+        if let Some(c) = v["commands"].as_array().and_then(|a| a.first()).cloned() {
+            got = Some(serde_json::from_value::<tripvex_common::Command>(c).unwrap());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let c = got.expect("web-01 received the release");
+    assert_eq!(
+        (c.kind.as_str(), c.arg.as_str()),
+        ("release_host", "keep_accounts")
+    );
+    assert_eq!(
+        c.sig,
+        sign::hmac_hex(k.key.as_bytes(), c.payload().as_bytes()),
+        "signed with web-01's own key"
+    );
+
+    let mut a = sample(Phase::Detected).agent;
+    a.id = "web-01".into();
+    let report = serde_json::to_vec(&tripvex_common::CommandResult {
+        agent: a,
+        id: c.id,
+        status: "done".into(),
+        result: "removed iptables isolation chain\naccount 'deploy' stays locked".into(),
+    })
+    .unwrap();
+    let r = post_as_agent(
+        &base,
+        tripvex_common::API_COMMAND_RESULT,
+        "web-01",
+        &k.key,
+        report,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let d = detail().await;
+    let rel = &d["host_releases"][0];
+    assert_eq!(rel["status"], "done", "{}", d);
+    assert_eq!(rel["keep_accounts"], true);
+    assert!(rel["result"].as_str().unwrap().contains("stays locked"));
+    assert!(
+        d["fleet_commands"]["counts"]
+            .as_object()
+            .is_some_and(|m| m.is_empty()),
+        "not counted as an account lockout: {}",
+        d
+    );
+    // Answered: it can be asked again (a release that went wrong).
+    let r = admin_send("POST", &base, path, &responder, json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let audit = json_of(&admin_get(&base, "/api/v1/audit", ADMIN_TOKEN).await).to_string();
+    assert!(audit.contains("host.release.requested") && audit.contains("\"host.release\""));
+}
+
+/// A host on the shared token cannot take commands: say so instead of
+/// queuing something it will never get.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_without_its_own_key_is_released_on_its_console() {
+    let (base, _state) = spawn_server("").await;
+    let r = post_signed(
+        &base,
+        API_EVENTS,
+        AGENT_TOKEN,
+        serde_json::to_vec(&sample(Phase::Action)).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let r = admin_send(
+        "POST",
+        &base,
+        "/api/v1/incidents/inc-0123456789abcdef/release-host",
+        ADMIN_TOKEN,
+        json!({}),
+    )
+    .await;
+    assert_eq!(r.status, 409);
+    assert!(r.body.contains("tripvex-agent release"), "{}", r.body);
+}

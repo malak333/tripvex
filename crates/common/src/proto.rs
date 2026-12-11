@@ -382,7 +382,9 @@ pub struct ReviewDecision {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Command {
     pub id: i64,
-    /// "lock_account" or "unlock_account".
+    /// "lock_account", "unlock_account" or "release_host" (arg
+    /// "unlock_accounts" or "keep_accounts", as `tripvex-agent release`
+    /// without and with `--keep-accounts`).
     pub kind: String,
     pub arg: String,
     pub incident_id: String,

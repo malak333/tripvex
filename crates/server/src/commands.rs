@@ -1,7 +1,8 @@
 //! Commands for agents, delivered in heartbeat answers.
 //!
-//! Used for fleet-wide local account lockout (directory type `fleet`): when
-//! an account is cut off on one host, the same local account is locked on
+//! Used to release an isolated host from the dashboard (`release_host`, as
+//! `tripvex-agent release` on its console), and for fleet-wide local account
+//! lockout (directory type `fleet`): when an account is cut off on one host, the same local account is locked on
 //! every other host, because an attacker who has its password or SSH key can
 //! use it wherever it exists. Accounts that live in no directory need this
 //! to be cut off "everywhere".
@@ -20,6 +21,11 @@ use tripvex_common::Command;
 
 pub const LOCK: &str = "lock_account";
 pub const UNLOCK: &str = "unlock_account";
+pub const RELEASE: &str = "release_host";
+/// `release_host` arguments: as `tripvex-agent release`, without and with
+/// `--keep-accounts`.
+pub const UNLOCK_ACCOUNTS: &str = "unlock_accounts";
+pub const KEEP_ACCOUNTS: &str = "keep_accounts";
 const RESEND_SECS: u64 = 600;
 
 /// Marker that changes whenever commands are queued, so servers know when
@@ -92,6 +98,81 @@ pub fn cancel_locks(tx: &mut dyn Tx, incident: &str, now: u64) -> Result<u64, St
     )
 }
 
+/// Why a release could not be queued.
+#[derive(Debug, PartialEq)]
+pub enum NoRelease {
+    NoIncident,
+    /// The host's agent has no key of its own, so cannot take commands.
+    NoKey,
+    Blocked,
+    /// One is already on its way to this host.
+    Waiting,
+}
+
+/// Ask the host of `incident` to undo its isolation. Returns its agent id.
+pub fn queue_release(
+    tx: &mut dyn Tx,
+    incident: &str,
+    keep_accounts: bool,
+    now: u64,
+) -> Result<Result<String, NoRelease>, String> {
+    // Two responders at once: the second one sees the first one's release.
+    tx.lock(crate::store::locks::RELEASE)?;
+    let Some(r) = tx.one(
+        "SELECT i.agent_id, a.status, EXISTS (SELECT 1 FROM agent_keys k WHERE k.agent_id = i.agent_id)
+         FROM incidents i LEFT JOIN agents a ON a.id = i.agent_id WHERE i.incident_id = $1",
+        p![incident],
+    )?
+    else {
+        return Ok(Err(NoRelease::NoIncident));
+    };
+    let agent = r.text(0);
+    if r.text(1) == "blocked" {
+        return Ok(Err(NoRelease::Blocked));
+    }
+    if !r.boolean(2) {
+        return Ok(Err(NoRelease::NoKey));
+    }
+    if tx
+        .one(
+            "SELECT 1 FROM agent_commands WHERE agent_id = $1 AND kind = $2 AND status IN ('pending', 'sent')",
+            p![&agent, RELEASE],
+        )?
+        .is_some()
+    {
+        return Ok(Err(NoRelease::Waiting));
+    }
+    let arg = if keep_accounts {
+        KEEP_ACCOUNTS
+    } else {
+        UNLOCK_ACCOUNTS
+    };
+    tx.exec(
+        "INSERT INTO agent_commands(agent_id, kind, arg, incident_id, status, created_ts)
+         VALUES($1, $2, $3, $4, 'pending', $5)",
+        p![&agent, RELEASE, arg, incident, now],
+    )?;
+    bump(tx)?;
+    Ok(Ok(agent))
+}
+
+/// The releases asked for from this incident, newest first.
+pub fn releases_for(tx: &mut dyn Tx, incident: &str) -> Result<Vec<Value>, String> {
+    Ok(tx
+        .query(
+            "SELECT c.agent_id, a.hostname, c.arg, c.status, c.result, c.created_ts, c.done_ts FROM agent_commands c
+             LEFT JOIN agents a ON a.id = c.agent_id
+             WHERE c.incident_id = $1 AND c.kind = $2 ORDER BY c.id DESC LIMIT 20",
+            p![incident, RELEASE],
+        )?
+        .iter()
+        .map(|r| {
+            json!({"agent_id": r.text(0), "hostname": r.text(1), "keep_accounts": r.text(2) == KEEP_ACCOUNTS,
+                   "status": r.text(3), "result": r.text(4), "created_ts": r.int(5), "done_ts": r.int(6)})
+        })
+        .collect())
+}
+
 /// Agents with commands waiting (for the heartbeat fast path).
 pub fn agents_with_work(tx: &mut dyn Tx, now: u64) -> Result<Vec<String>, String> {
     Ok(tx
@@ -137,6 +218,7 @@ pub fn sign(key: &str, id: i64, kind: &str, arg: &str, incident: &str) -> Comman
 }
 
 /// Record an agent's result. Only the agent the command was for can.
+/// Returns the command's kind, if it was found.
 pub fn finish(
     tx: &mut dyn Tx,
     agent: &str,
@@ -144,18 +226,22 @@ pub fn finish(
     status: &str,
     result: &str,
     now: u64,
-) -> Result<bool, String> {
-    Ok(tx.exec(
-        "UPDATE agent_commands SET status = $3, result = $4, done_ts = $5 WHERE id = $1 AND agent_id = $2 AND status IN ('sent', 'recalled')",
-        p![id, agent, status, crate::util::trunc(result, 500), now],
-    )? > 0)
+) -> Result<Option<String>, String> {
+    Ok(tx
+        .one(
+            "UPDATE agent_commands SET status = $3, result = $4, done_ts = $5 WHERE id = $1 AND agent_id = $2 AND status IN ('sent', 'recalled')
+             RETURNING kind",
+            // A release reports a line per interface, route and account.
+            p![id, agent, status, crate::util::trunc(result, 2000), now],
+        )?
+        .map(|r| r.text(0)))
 }
 
 pub fn summary_for(tx: &mut dyn Tx, incident: &str) -> Result<Value, String> {
     let counts: serde_json::Map<String, Value> = tx
         .query(
-            "SELECT kind || ':' || status, COUNT(*) FROM agent_commands WHERE incident_id = $1 GROUP BY kind, status",
-            p![incident],
+            "SELECT kind || ':' || status, COUNT(*) FROM agent_commands WHERE incident_id = $1 AND kind <> $2 GROUP BY kind, status",
+            p![incident, RELEASE],
         )?
         .iter()
         .map(|r| (r.text(0), json!(r.int(1))))
@@ -164,8 +250,8 @@ pub fn summary_for(tx: &mut dyn Tx, incident: &str) -> Result<Value, String> {
         .query(
             "SELECT c.agent_id, a.hostname, c.kind, c.arg, c.status, c.result, c.done_ts FROM agent_commands c
              LEFT JOIN agents a ON a.id = c.agent_id
-             WHERE c.incident_id = $1 AND c.status IN ('done', 'failed') ORDER BY c.id LIMIT 200",
-            p![incident],
+             WHERE c.incident_id = $1 AND c.kind <> $2 AND c.status IN ('done', 'failed') ORDER BY c.id LIMIT 200",
+            p![incident, RELEASE],
         )?
         .iter()
         .map(|r| {
@@ -231,10 +317,13 @@ mod tests {
                 "...and again if never acknowledged"
             );
             assert!(
-                !finish(tx, "db-01", got[0].0, "done", "x", 103)?,
+                finish(tx, "db-01", got[0].0, "done", "x", 103)?.is_none(),
                 "only the addressee can finish it"
             );
-            assert!(finish(tx, "web-02", got[0].0, "done", "locked", 103)?);
+            assert_eq!(
+                finish(tx, "web-02", got[0].0, "done", "locked", 103)?.as_deref(),
+                Some(LOCK)
+            );
             let d = take(tx, "db-01", 104)?;
             finish(tx, "db-01", d[0].0, "skipped", "no such account", 104)?;
             // Restored while one lock is unanswered and one not yet fetched.
@@ -272,6 +361,35 @@ mod tests {
             let s = summary_for(tx, "inc-1")?;
             assert_eq!(s["counts"]["lock_account:done"], 1);
             assert_eq!(s["counts"]["unlock_account:pending"], 1);
+            // A release goes to the incident's own host, once at a time,
+            // and is not an account lockout.
+            tx.exec(
+                "INSERT INTO incidents(incident_id, agent_id, first_ts, last_ts, severity, sev_rank)
+                 VALUES('inc-r', 'web-01', 1, 1, 'critical', 4), ('inc-l', 'legacy', 1, 1, 'critical', 4),
+                       ('inc-b', 'bad', 1, 1, 'critical', 4)",
+                p![],
+            )?;
+            assert_eq!(
+                queue_release(tx, "inc-r", true, 500)?,
+                Ok("web-01".to_string())
+            );
+            assert_eq!(queue_release(tx, "inc-r", false, 501)?, Err(NoRelease::Waiting));
+            assert_eq!(queue_release(tx, "inc-l", false, 501)?, Err(NoRelease::NoKey));
+            assert_eq!(queue_release(tx, "inc-b", false, 501)?, Err(NoRelease::Blocked));
+            assert_eq!(queue_release(tx, "nope", false, 501)?, Err(NoRelease::NoIncident));
+            let r = take(tx, "web-01", 502)?;
+            assert_eq!(r.len(), 1);
+            assert_eq!((r[0].1.as_str(), r[0].2.as_str()), (RELEASE, KEEP_ACCOUNTS));
+            assert_eq!(
+                finish(tx, "web-01", r[0].0, "done", "ok", 503)?.as_deref(),
+                Some(RELEASE)
+            );
+            assert!(queue_release(tx, "inc-r", false, 504)?.is_ok(), "answered");
+            let rel = releases_for(tx, "inc-r")?;
+            assert_eq!(rel.len(), 2);
+            assert_eq!((&rel[0]["status"], &rel[0]["keep_accounts"]), (&json!("pending"), &json!(false)));
+            assert_eq!((&rel[1]["status"], &rel[1]["result"]), (&json!("done"), &json!("ok")));
+            assert!(summary_for(tx, "inc-r")?["counts"].as_object().unwrap().is_empty());
             let c = sign("k", 7, LOCK, "deploy", "inc-1");
             assert_eq!(
                 c.sig,

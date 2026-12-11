@@ -66,6 +66,10 @@ review_unreachable = "proceed"
 # Lock local accounts on this host when the server asks, because the same
 # account was compromised on another host (directory type "fleet").
 fleet_lockout = true
+# Carry out a release that a responder sends from the dashboard's incident
+# view ("Release host"): the same as `tripvex-agent release` on the console.
+# false: this host can only be released on its console.
+remote_release = true
 # Local accounts never locked, whoever asks. root and uid 0 are always
 # protected.
 never_lock = []

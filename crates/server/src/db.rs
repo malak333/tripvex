@@ -783,6 +783,7 @@ pub fn get_incident(tx: &mut dyn Tx, id: &str) -> Result<Option<Value>, String> 
     let directory = crate::directory::actions_for(tx, id)?;
     let ai = crate::ai::reviews_for(tx, id)?;
     let fleet = crate::commands::summary_for(tx, id)?;
+    let releases = crate::commands::releases_for(tx, id)?;
     let group = match inc["group_id"].as_str().filter(|g| !g.is_empty()) {
         Some(g) => crate::correlate::get_group(tx, g)?,
         None => None,
@@ -794,6 +795,7 @@ pub fn get_incident(tx: &mut dyn Tx, id: &str) -> Result<Option<Value>, String> 
         "directory_actions": directory,
         "ai_reviews": ai,
         "fleet_commands": fleet,
+        "host_releases": releases,
         "group": group,
     })))
 }
