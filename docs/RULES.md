@@ -138,6 +138,12 @@ it as evidence (`config_management`, `writer`, `writer_exe`,
 in `not_config_management`. Every integrity finding names its writer when the
 kernel reported one.
 
+On Linux the account checks are judged the same way, by the file the change
+was read from: `account.created` and `account.removed` by `/etc/passwd`,
+`account.admin_added` and `account.root_group_added` by `/etc/group`. A
+`user` resource applied by an allowed Puppet run (`useradd` under the run) is
+therefore reported, not contained. `account.uid0` is never excused.
+
 A process is a **run** of the tool when the program the kernel says it runs is
 the tool's interpreter (ruby or python) and its script is the tool's installed
 entry point: `/opt/puppetlabs/puppet/bin/puppet agent|apply` (or
