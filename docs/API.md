@@ -50,7 +50,8 @@ the minute is over. Failed sign-ins and refused actions are audited.
 | `POST /api/v1/ai/test` | manage | Send a made-up incident with the given settings (same body as `PUT`, or those in force): `{"ok", "status", "error", "model", "latency_ms"}` |
 | `GET /api/v1/groups` | read | Attacks seen on several hosts (`min_hosts`, default 2) |
 | `GET /api/v1/groups/{id}` | read | Hosts and incidents of one group |
-| `GET /api/v1/agents` | read | Paged (`limit`, `after`, `status`), with counts per status |
+| `GET /api/v1/agents` | read | Paged (`limit`, `after`, `status`), with counts per status. Each agent has `connected` (still reporting to this server; an isolated host stays connected), `last_incident` (newest non-test incident: severity, summary, response, verdict, `rules` that fired) and `release` (status of its newest release) |
+| `POST /api/v1/agents/{id}/release` | respond | As `POST /api/v1/incidents/{id}/release-host`, for this host: filed under the newest incident that isolated it. 404 for an unknown agent |
 | `POST /api/v1/agents/{id}/block` | manage | Shut a compromised agent out until its key is reset. Rotate `agent_tokens` too: the shared token can still enroll new ids |
 | `POST /api/v1/agents/{id}/reset-key` | manage | Invalidate an agent's key so it enrolls again (with `enrollment = "approval"`, that enrollment waits for approval too) |
 | `GET /api/v1/enrollments` | read | Enrollments waiting for approval: agent id, request id, hostname, OS, address, first and last request, and whether the id already has a key |

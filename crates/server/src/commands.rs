@@ -127,10 +127,63 @@ pub fn queue_release(
         return Ok(Err(NoRelease::NoIncident));
     };
     let agent = r.text(0);
-    if r.text(1) == "blocked" {
+    queue_release_on(
+        tx,
+        agent,
+        &r.text(1),
+        r.boolean(2),
+        incident,
+        keep_accounts,
+        now,
+    )
+}
+
+/// Ask `agent` to undo its isolation, from the Agents tab. The command is
+/// filed under the newest incident that isolated the host, if there is one.
+pub fn queue_release_agent(
+    tx: &mut dyn Tx,
+    agent: &str,
+    keep_accounts: bool,
+    now: u64,
+) -> Result<Result<(String, String), NoRelease>, String> {
+    tx.lock(crate::store::locks::RELEASE)?;
+    let Some(r) = tx.one(
+        "SELECT a.status, EXISTS (SELECT 1 FROM agent_keys k WHERE k.agent_id = a.id),
+                COALESCE((SELECT i.incident_id FROM incidents i WHERE i.agent_id = a.id AND i.test = FALSE
+                            AND i.dry_run = FALSE AND i.response IN ('isolate', 'shutdown')
+                          ORDER BY i.last_ts DESC LIMIT 1), '')
+         FROM agents a WHERE a.id = $1",
+        p![agent],
+    )?
+    else {
+        return Ok(Err(NoRelease::NoIncident));
+    };
+    let incident = r.text(2);
+    Ok(queue_release_on(
+        tx,
+        agent.to_string(),
+        &r.text(0),
+        r.boolean(1),
+        &incident,
+        keep_accounts,
+        now,
+    )?
+    .map(|a| (a, incident)))
+}
+
+fn queue_release_on(
+    tx: &mut dyn Tx,
+    agent: String,
+    status: &str,
+    has_key: bool,
+    incident: &str,
+    keep_accounts: bool,
+    now: u64,
+) -> Result<Result<String, NoRelease>, String> {
+    if status == "blocked" {
         return Ok(Err(NoRelease::Blocked));
     }
-    if !r.boolean(2) {
+    if !has_key {
         return Ok(Err(NoRelease::NoKey));
     }
     if tx

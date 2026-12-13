@@ -159,9 +159,10 @@ tr.filters input.on, tr.filters select.on, .ms.on summary { border-color:var(--a
 
   <section id="tab-agents" hidden>
     <div class="tiles" id="agent-tiles"></div>
+    <div class="muted" style="margin-top:8px">"Server connection" is whether the agent is reporting to this Tripvex server. An isolated host keeps that connection, so it can be watched and released from here.</div>
     <h2>Agents</h2>
     <div class="panel"><table>
-      <thead><tr><th>Host</th><th>Status</th><th>Armed response</th><th>OS</th><th>Agent</th><th>Last seen</th><th></th></tr></thead>
+      <thead><tr><th>Host</th><th>Server connection</th><th>Network</th><th>Last breach</th><th>Armed response</th><th>Agent</th><th></th></tr></thead>
       <tbody id="agents"></tbody>
     </table></div>
   </section>
@@ -588,24 +589,80 @@ async function loadGroups() {
 
 async function loadAgents() {
   const d = await api("/api/v1/agents?limit=1000");
+  const agents = d.agents;
+  const isolated = (g) => g.status === "contained";
+  const breached = (g) => g.last_incident && !["false_positive", "benign"].includes(g.last_incident.verdict);
   const tiles = $("agent-tiles"); tiles.replaceChildren();
-  for (const s of ["online", "offline", "contained", "stopped"]) {
-    const t = el("div", undefined, "tile"); t.append(el("div", d.counts[s] || 0, "v" + (s === "offline" && d.counts[s] ? " sev-critical" : "")), el("div", s, "k")); tiles.append(t);
-  }
+  const tile = (n, k, bad) => { const t = el("div", undefined, "tile"); t.append(el("div", n, "v" + (bad && n ? " sev-critical" : "")), el("div", k, "k")); tiles.append(t); };
+  tile(agents.filter((g) => g.connected).length, "connected to server");
+  tile(agents.filter((g) => !g.connected && g.status !== "stopped").length, "lost contact with server", true);
+  tile(agents.filter(isolated).length, "network isolated", true);
+  tile(agents.filter((g) => isolated(g) && breached(g)).length, "breached and isolated now", true);
+  tile(agents.filter((g) => g.status === "stopped").length, "agent stopped");
   const at = $("agents"); at.replaceChildren();
-  for (const g of d.agents) {
+  const releaseStates = { pending: "release waiting for the host's next heartbeat", sent: "release sent, waiting for the host",
+                          done: "released", failed: "release failed", skipped: "release refused by the host" };
+  for (const g of agents) {
     const tr = el("tr");
-    const td = el("td");
+    const host = g.hostname || g.id;
+
+    // Server connection: is the agent still reporting to this server?
+    const conn = el("td");
+    if (g.status === "blocked") conn.append(el("div", "blocked (key revoked)", "sev sev-critical"));
+    else if (g.status === "stopped") conn.append(el("div", "agent stopped", "muted"));
+    else if (g.connected) conn.append(el("div", "connected", "good"));
+    else conn.append(el("div", "lost contact", "sev sev-critical"));
+    conn.append(el("div", "last report " + when(g.last_seen), "muted"));
+
+    // Network: has the agent cut the host off?
+    const net = el("td"); net.style.whiteSpace = "normal"; net.style.minWidth = "150px";
+    const rel = g.release;
+    if (isolated(g)) {
+      net.append(el("div", "ISOLATED", "sev sev-critical"));
+      net.append(el("div", "only the Tripvex server is reachable", "muted"));
+    } else {
+      net.append(el("div", "normal"));
+    }
+    if (rel && (isolated(g) || rel.status === "pending" || rel.status === "sent"))
+      net.append(el("div", releaseStates[rel.status] || rel.status, rel.status === "failed" || rel.status === "skipped" ? "sev sev-critical" : "muted"));
+
+    // Last breach: the newest real incident on this host and the rules that fired.
+    const br = el("td", undefined, "wrap");
+    const li = g.last_incident;
+    if (!li) br.append(el("span", "none", "muted"));
+    else {
+      const head = el("div");
+      head.append(el("span", li.severity, sevClass(li.severity)), el("span", " · " + when(li.last_ts), "muted"));
+      if (li.verdict) head.append(el("span", " · " + (verdictNames[li.verdict] || li.verdict), "muted"));
+      br.append(head);
+      if (li.rules && li.rules.length) br.append(el("div", "Rules fired: " + li.rules.join(", ")));
+      else if (li.summary) br.append(el("div", li.summary));
+      br.append(el("div", "Response: " + responseText(li), "muted"));
+      const open = btn("Open incident", () => { switchTab("incidents"); detail(li.incident_id); });
+      br.append(open);
+    }
+
+    const td = el("td"); td.style.whiteSpace = "normal"; td.style.minWidth = "130px";
+    if (isolated(g) && can("respond")) {
+      const waiting = rel && (rel.status === "pending" || rel.status === "sent");
+      const keep = el("label"); const kb = el("input"); kb.type = "checkbox"; keep.append(kb, el("span", " keep accounts locked"));
+      const b = btn("Release host", async () => {
+        if (!confirm("Reconnect " + host + " to the network" + (kb.checked ? " and leave its locked accounts locked?" : " and unlock the accounts Tripvex locked there?"))) return;
+        try { const q = await api("/api/v1/agents/" + encodeURIComponent(g.id) + "/release", { method: "POST", body: { keep_accounts: kb.checked } });
+          $("status").textContent = "Release sent to " + q.agent + ": it acts on its next heartbeat."; await loadAgents(); } catch (e) { problem(e); }
+      });
+      b.disabled = !!waiting;
+      td.append(b, el("br"), keep, el("br"));
+    }
     if (can("manage")) td.append(btn("Reset key", async () => {
-      if (!confirm("Invalidate " + (g.hostname || g.id) + "'s key? It must enroll again.")) return;
+      if (!confirm("Invalidate " + host + "'s key? It must enroll again.")) return;
       try { await api("/api/v1/agents/" + encodeURIComponent(g.id) + "/reset-key", { method: "POST" }); $("status").textContent = "Key reset for " + g.id; } catch (e) { problem(e); }
     }));
-    tr.append(el("td", g.hostname || g.id), el("td", g.status, g.status === "offline" ? "sev sev-critical" : ""),
-      el("td", g.response || "unknown"), el("td", [g.os, g.os_version, g.arch].filter(Boolean).join(" ")),
-      el("td", g.version), el("td", when(g.last_seen)), td);
+    const hc = el("td"); hc.append(el("div", host), el("div", [g.os_version || g.os, g.arch].filter(Boolean).join(" "), "muted"));
+    tr.append(hc, conn, net, br, el("td", g.response || "unknown"), el("td", g.version), td);
     at.append(tr);
   }
-  if (!d.agents.length) empty(at, 7, "No agents have reported yet.");
+  if (!agents.length) empty(at, 7, "No agents have reported yet.");
   if (d.next) empty(at, 7, "Showing the first 1000 agents.");
 }
 

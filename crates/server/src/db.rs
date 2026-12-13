@@ -859,19 +859,61 @@ pub fn list_agents(
     f: &AgentFilter,
 ) -> Result<(Vec<Value>, Option<String>), String> {
     let limit = f.limit.clamp(1, 5000);
+    // Each agent's newest real (not test) incident, and its newest release.
     let rows = tx.query(
-        "SELECT id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status FROM agents
-         WHERE ($1 IS NULL OR status = $1) AND id > $2 ORDER BY id LIMIT $3",
-        p![f.status.clone(), f.after.clone().unwrap_or_default(), limit],
+        "SELECT a.id, a.hostname, a.os, a.os_version, a.arch, a.version, a.first_seen, a.last_seen, a.response, a.status,
+                i.incident_id, i.severity, i.summary, i.first_ts, i.last_ts, i.response, i.dry_run, i.verdict,
+                (SELECT c.status FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
+                (SELECT c.done_ts FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1)
+         FROM agents a
+         LEFT JOIN incidents i ON i.incident_id = (SELECT x.incident_id FROM incidents x
+                                                   WHERE x.agent_id = a.id AND x.test = FALSE ORDER BY x.last_ts DESC LIMIT 1)
+         WHERE ($1 IS NULL OR a.status = $1) AND a.id > $2 ORDER BY a.id LIMIT $3",
+        p![f.status.clone(), f.after.clone().unwrap_or_default(), limit, crate::commands::RELEASE],
     )?;
     let next = if rows.len() as u32 == limit {
         rows.last().map(|r| r.text(0))
     } else {
         None
     };
+    // The rules that fired in those incidents.
+    let ids: Vec<Val> = rows
+        .iter()
+        .map(|r| r.text(10))
+        .filter(|i| !i.is_empty())
+        .map(Val::from)
+        .collect();
+    let mut rules: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for chunk in ids.chunks(500) {
+        let marks: Vec<String> = (1..=chunk.len()).map(|i| format!("${}", i)).collect();
+        for r in tx.query(
+            &format!(
+                "SELECT incident_id, rule FROM incident_rules WHERE incident_id IN ({}) ORDER BY incident_id, ts, rule",
+                marks.join(", ")
+            ),
+            chunk,
+        )? {
+            rules.entry(r.text(0)).or_default().push(r.text(1));
+        }
+    }
     let list = rows
         .iter()
         .map(|r| {
+            let incident = r.text(10);
+            let breach = (!incident.is_empty()).then(|| {
+                json!({
+                    "incident_id": incident,
+                    "severity": r.text(11),
+                    "summary": r.text(12),
+                    "first_ts": r.int(13),
+                    "last_ts": r.int(14),
+                    "response": r.text(15),
+                    "dry_run": r.boolean(16),
+                    "verdict": r.text(17),
+                    "rules": rules.get(&incident).cloned().unwrap_or_default(),
+                })
+            });
+            let release = r.text(18);
             json!({
                 "id": r.text(0),
                 "hostname": r.text(1),
@@ -883,6 +925,8 @@ pub fn list_agents(
                 "last_seen": r.int(7),
                 "response": r.text(8),
                 "status": r.text(9),
+                "last_incident": breach,
+                "release": (!release.is_empty()).then(|| json!({"status": release, "done_ts": r.int(19)})),
             })
         })
         .collect();

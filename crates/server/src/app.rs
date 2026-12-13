@@ -1905,6 +1905,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/groups", get(admin::list_groups))
         .route("/api/v1/groups/{id}", get(admin::get_group))
         .route("/api/v1/agents", get(admin::list_agents))
+        .route("/api/v1/agents/{id}/release", post(admin::release_agent))
         .route("/api/v1/decoys", get(admin::list_decoys))
         .route("/api/v1/stats/false-alarms", get(admin::false_alarms))
         .route(
