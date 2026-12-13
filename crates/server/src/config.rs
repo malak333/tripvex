@@ -343,10 +343,13 @@ pub struct AwsKeyCfg {
 #[serde(deny_unknown_fields, default)]
 pub struct AiCfg {
     pub enabled: bool,
+    /// "anthropic" (Claude, default) or "openai" (ChatGPT).
+    pub provider: String,
     pub api_key: String,
+    /// Empty: the provider's default model.
     pub model: String,
     /// API base URL: an internal gateway or proxy endpoint if direct access
-    /// is not allowed.
+    /// is not allowed. Empty: the provider's public API.
     pub base_url: String,
     /// HTTP(S) proxy for outbound calls, e.g. "http://proxy.internal:3128".
     pub proxy: String,
@@ -372,9 +375,10 @@ impl Default for AiCfg {
     fn default() -> Self {
         AiCfg {
             enabled: false,
+            provider: "anthropic".into(),
             api_key: String::new(),
-            model: "claude-sonnet-5-5".into(),
-            base_url: "https://api.anthropic.com".into(),
+            model: String::new(),
+            base_url: String::new(),
             proxy: String::new(),
             review_incidents: true,
             min_severity: "high".into(),
@@ -771,21 +775,21 @@ impl Config {
         if a.enabled && a.gate_timeout_secs >= self.server.request_timeout_secs {
             return Err("ai.gate_timeout_secs must be below server.request_timeout_secs".into());
         }
-        if a.enabled {
-            if a.api_key.trim().is_empty() {
-                return Err(
-                    "ai.api_key is required when ai.enabled = true (use \"env:ANTHROPIC_API_KEY\")"
-                        .into(),
-                );
-            }
+        if !crate::ai::PROVIDERS.contains(&a.provider.as_str()) {
+            return Err("ai.provider must be \"anthropic\" or \"openai\"".into());
+        }
+        // The proxy and endpoint also serve a key saved from the dashboard.
+        if !a.base_url.trim().is_empty() {
             parse_url(&a.base_url).map_err(|e| format!("ai.base_url: {}", e))?;
-            if !a.proxy.is_empty() {
-                tripvex_common::http::Proxy::parse(&a.proxy)
-                    .map_err(|e| format!("ai.proxy: {}", e))?;
-            }
-            if a.model.trim().is_empty() {
-                return Err("ai.model must not be empty".into());
-            }
+        }
+        if !a.proxy.is_empty() {
+            tripvex_common::http::Proxy::parse(&a.proxy).map_err(|e| format!("ai.proxy: {}", e))?;
+        }
+        if a.enabled && a.api_key.trim().is_empty() {
+            return Err(
+                "ai.api_key is required when ai.enabled = true (use \"env:ANTHROPIC_API_KEY\" or \"env:OPENAI_API_KEY\"), or add the key in the dashboard instead"
+                    .into(),
+            );
         }
 
         let c = &mut self.correlation;
