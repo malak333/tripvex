@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tripvex</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f1319'/%3E%3Cg transform='translate(8 9) scale(.75)'%3E%3Cpath d='M6 42H24L28 49M58 42H40L36 35' stroke='%23e6e9ef' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='32' cy='22' r='4.5' fill='%23ea580c'/%3E%3Cpath d='M32 7V12M19 13L22.5 16.5M45 13L41.5 16.5M15 25H20M49 25H44' stroke='%23ea580c' stroke-width='3.5' stroke-linecap='round'/%3E%3C/g%3E%3C/svg%3E">
 <style>
 :root { --bg:#f6f7f9; --panel:#fff; --text:#1c2330; --muted:#667085; --line:#dfe3ea; --accent:#2f5fd0;
   --critical:#b42318; --high:#c4520a; --medium:#a87900; --low:#3b7a57; --info:#667085; --ok:#2e7d4f; }
@@ -14,7 +15,8 @@
 * { box-sizing: border-box; }
 body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; }
 header { display:flex; align-items:center; gap:12px; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
-header h1 { font-size:16px; margin:0; }
+header h1 { font-size:16px; margin:0; display:flex; align-items:center; gap:8px; }
+header h1 svg { width:24px; height:24px; flex:none; }
 nav { display:flex; gap:4px; flex:1; flex-wrap:wrap; }
 nav button { border:0; background:none; padding:6px 10px; border-radius:6px; }
 nav button.on { background:var(--bg); font-weight:600; }
@@ -70,7 +72,7 @@ tr.filters input.on, tr.filters select.on, .ms.on summary { border-color:var(--a
 </head>
 <body>
 <header>
-  <h1>Tripvex</h1>
+  <h1><svg viewBox="0 0 64 64" fill="none" aria-hidden="true"><path d="M6 42H24L28 49M58 42H40L36 35" stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="32" cy="22" r="4.5" fill="#ea580c"/><path d="M32 7V12M19 13L22.5 16.5M45 13L41.5 16.5M15 25H20M49 25H44" stroke="#ea580c" stroke-width="3.5" stroke-linecap="round"/></svg>Tripvex</h1>
   <nav id="tabs" hidden>
     <button data-tab="incidents" class="on">Incidents</button>
     <button data-tab="groups">Grouped attacks</button>
