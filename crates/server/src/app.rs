@@ -951,16 +951,23 @@ async fn command_result(
     let found = state
         .tx(move |tx| {
             let now = tripvex_common::now();
-            let found =
+            let kind =
                 crate::commands::finish(tx, &rr.agent.id, rr.id, &rr.status, &rr.result, now)?;
-            if found && rr.status != "skipped" {
+            let found = kind.is_some();
+            // A release is recorded whatever came of it, skipped included.
+            let release = kind.as_deref() == Some(crate::commands::RELEASE);
+            if found && (rr.status != "skipped" || release) {
                 audit::append(
                     tx,
                     key.as_deref(),
                     &Entry::new(
                         &format!("agent:{}", rr.agent.id),
                         "agent",
-                        "fleet.command",
+                        if release {
+                            "host.release"
+                        } else {
+                            "fleet.command"
+                        },
                         &rr.id.to_string(),
                     )
                     .outcome(if rr.status == "done" { "ok" } else { "failed" })
@@ -1810,6 +1817,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/incidents/{id}/restore-accounts",
             post(admin::restore_accounts),
+        )
+        .route(
+            "/api/v1/incidents/{id}/release-host",
+            post(admin::release_host),
         )
         .route("/api/v1/groups", get(admin::list_groups))
         .route("/api/v1/groups/{id}", get(admin::get_group))

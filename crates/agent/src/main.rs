@@ -18,12 +18,28 @@ use state::State;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tripvex_common::{Action, Envelope, Finding, Heartbeat, Phase, ResponseKind, Severity};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Whether the host is isolated, for heartbeats: 0 not known yet, 1 no, 2 yes.
+static ISOLATED: AtomicU8 = AtomicU8::new(0);
+
+fn note_isolation(state: &State) {
+    ISOLATED.store(
+        if state.isolation.is_empty() { 1 } else { 2 },
+        Ordering::Relaxed,
+    );
+}
+
+fn isolated() -> Option<bool> {
+    match ISOLATED.load(Ordering::Relaxed) {
+        0 => None,
+        v => Some(v == 2),
+    }
+}
 
 const USAGE: &str = "\
 tripvex-agent - host breach detection and response
@@ -385,6 +401,7 @@ fn handle_incident(
     };
     engine.handled_these(&plain_findings);
     let failed = respond::execute(cfg, &mut engine.state, &action, &keep, &lock);
+    note_isolation(&engine.state);
     if failed.is_empty() {
         return;
     }
@@ -535,6 +552,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             alert_only_until,
             findings_total: total.load(Ordering::Relaxed),
             stopping,
+            isolated: isolated(),
         };
     // Commands from heartbeat answers are carried out by the main loop,
     // which owns the agent's state.
@@ -603,6 +621,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     // Before anything on the network: a rebooted host is isolated again.
     serve_release(&cfg, &mut engine.state);
     respond::maintain(&cfg, &mut engine.state);
+    note_isolation(&engine.state);
     remember_servers(
         &mut engine.state,
         &disp.server_ips_within(Duration::from_secs(5)),
@@ -678,6 +697,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
                 }
             });
         }
+        note_isolation(&engine.state);
         startup = false;
         if last_flush.elapsed() >= Duration::from_secs(60) {
             last_flush = Instant::now();

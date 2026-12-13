@@ -129,6 +129,15 @@ reconnects the network and unlocks the accounts the agent locked, and prints
 what it did (`--keep-accounts` leaves them locked; removing the package does
 the same).
 
+The same is a **Release host** button in the dashboard's incident view (with
+a "keep accounts locked" option). The server stays reachable while a host is
+isolated, so the agent picks up the release in its next heartbeat answer,
+signed with its own key, and its report (what was reconnected and unlocked,
+or what could not be) is shown with the incident. Hosts on the shared token
+without a key of their own, and hosts whose isolation took their network
+interfaces down, have to be released on the console. `response.remote_release
+= false` on a host turns the button off for it.
+
 Safety rails that apply to `isolate` and `shutdown`:
 
 1. Findings from the scan the agent runs at start-up never trigger them.

@@ -152,6 +152,8 @@ pub trait Tx {
 pub mod locks {
     pub const MIGRATE: i64 = 0x7472_6970_0001;
     pub const AUDIT: i64 = 0x7472_6970_0002;
+    /// Queuing a host release: one waiting per host, however many click.
+    pub const RELEASE: i64 = 0x7472_6970_0003;
 }
 
 #[derive(Clone)]

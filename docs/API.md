@@ -42,6 +42,7 @@ the minute is over. Failed sign-ins and refused actions are audited.
 | `GET /api/v1/incidents/{id}` | read | Calls, notifications, AI reviews, directory and fleet lockouts, group |
 | `POST /api/v1/incidents/{id}/verdict` | respond | `{"verdict": "true_positive" \| "benign" \| "false_positive" \| "undetermined", "note": "...", "apply_to_group": false}` |
 | `POST /api/v1/incidents/{id}/restore-accounts` | respond | Re-enable every account this incident disabled (directories and fleet) |
+| `POST /api/v1/incidents/{id}/release-host` | respond | Undo the isolation of this incident's host, as `tripvex-agent release` on it would: `{"keep_accounts": false}` (`true`: as `--keep-accounts`). Delivered in the host's next heartbeat answer; its report is in the incident's `host_releases`. 409 if one is already on its way, or if the host cannot take commands (no key of its own, or blocked) |
 | `GET /api/v1/groups` | read | Attacks seen on several hosts (`min_hosts`, default 2) |
 | `GET /api/v1/groups/{id}` | read | Hosts and incidents of one group |
 | `GET /api/v1/agents` | read | Paged (`limit`, `after`, `status`), with counts per status |

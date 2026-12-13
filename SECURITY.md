@@ -41,6 +41,10 @@ to reproduce.
   `audit chain head` log lines in an external log store as anchors.
 - **Directory and fleet lockouts** are limited by `protect`, `max_per_hour`,
   the agents' own `never_lock` lists and, never, root / uid 0 / Administrator.
+- **Release from the dashboard** needs the `respond` permission, is audited
+  (`host.release.requested`, then the host's `host.release` report), reaches
+  only the incident's own host, signed with that host's key, and can be
+  turned off per host with `response.remote_release = false`.
 - **AI review**: incident data is untrusted and given to the model as data;
   answers come through a fixed schema; a veto never applies to decoy rules or
   when the model suspects manipulation; the default mode never changes what
