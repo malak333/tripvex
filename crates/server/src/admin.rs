@@ -374,6 +374,70 @@ pub async fn release_host(
     }
 }
 
+/// Ask an isolated host to reconnect, from the Agents tab.
+pub async fn release_agent(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    raw: Bytes,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Respond).await?;
+    let b: ReleaseBody = if raw.iter().all(|c| c.is_ascii_whitespace()) {
+        ReleaseBody::default()
+    } else {
+        body(&raw)?
+    };
+    let key = state.audit_key.clone();
+    let (actor, role, ipstr, aid, keep) = (
+        p.actor.clone(),
+        p.role,
+        p.ip.clone(),
+        id.clone(),
+        b.keep_accounts,
+    );
+    let queued = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            let q = crate::commands::queue_release_agent(tx, &aid, keep, now)?;
+            if let Ok((agent, incident)) = &q {
+                audit::append(
+                    tx,
+                    key.as_deref(),
+                    &Entry::new(&actor, role.as_str(), "host.release.requested", agent)
+                        .ip(&ipstr)
+                        .details(
+                            json!({ "agent": agent, "incident": incident, "keep_accounts": keep }),
+                        ),
+                    now,
+                )?;
+            }
+            Ok(q)
+        })
+        .await
+        .map_err(internal)?;
+    use crate::commands::NoRelease;
+    match queued {
+        Ok((agent, incident)) => Ok(Json(
+            json!({ "ok": true, "agent": agent, "incident": incident, "keep_accounts": keep }),
+        )
+        .into_response()),
+        Err(NoRelease::NoIncident) => Err(fail(StatusCode::NOT_FOUND, "no such agent")),
+        Err(NoRelease::NoKey) => Err(fail(
+            StatusCode::CONFLICT,
+            "this host's agent has no key of its own, so it cannot take commands: run `tripvex-agent release` on the host",
+        )),
+        Err(NoRelease::Blocked) => Err(fail(
+            StatusCode::CONFLICT,
+            "this host's agent is blocked: run `tripvex-agent release` on the host",
+        )),
+        Err(NoRelease::Waiting) => Err(fail(
+            StatusCode::CONFLICT,
+            "a release is already on its way to this host",
+        )),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct GroupQuery {
     min_hosts: Option<i64>,
@@ -440,6 +504,20 @@ pub async fn list_agents(
         .map_err(internal)?;
     let counts: serde_json::Map<String, Value> =
         counts.into_iter().map(|(s, n)| (s, json!(n))).collect();
+    // Whether the agent is still in touch with this server. An isolated host
+    // keeps its route to the server, so "contained" is not "disconnected".
+    let (now, after) = (tripvex_common::now(), state.cfg.server.offline_after_secs);
+    let rows: Vec<Value> = rows
+        .into_iter()
+        .map(|mut a| {
+            let seen = a["last_seen"].as_u64().unwrap_or(0);
+            let status = a["status"].as_str().unwrap_or("");
+            let connected = !matches!(status, "offline" | "stopped" | "blocked")
+                && now.saturating_sub(seen) <= after;
+            a["connected"] = json!(connected);
+            a
+        })
+        .collect();
     Ok(Json(json!({
         "agents": rows,
         "next": next,
