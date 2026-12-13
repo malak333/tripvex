@@ -5,7 +5,7 @@ members = ["crates/common", "crates/agent", "crates/server", "crates/loadgen"]
 [workspace.package]
 version = "0.4.1"
 edition = "2021"
-license = "UNLICENSED"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [profile.release]

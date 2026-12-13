@@ -14,7 +14,7 @@ description: |
   audit log. SQLite or PostgreSQL. One static binary.
 vendor: Tripvex
 homepage: https://github.com/malak333/tripvex
-license: Proprietary
+license: MIT OR Apache-2.0
 contents:
   - src: pkgbin/tripvex-server
     dst: /usr/bin/tripvex-server
