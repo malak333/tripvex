@@ -116,10 +116,16 @@ impl AppState {
         )?;
         let http = HttpClient::new(None, Duration::from_secs(10))?;
         let audit_key = cfg.server.audit_key.as_ref().map(|k| k.as_bytes().to_vec());
-        let saved = store.tx(crate::ai::load_saved).unwrap_or_else(|e| {
-            crate::error!("cannot read the saved AI settings: {}", e);
-            None
-        });
+        // On a plain thread: the synchronous PostgreSQL driver must not run
+        // on an async worker thread (tests build the state on one).
+        let s2 = store.clone();
+        let saved = std::thread::spawn(move || s2.tx(crate::ai::load_saved))
+            .join()
+            .unwrap_or_else(|_| Err("thread panicked".into()))
+            .unwrap_or_else(|e| {
+                crate::error!("cannot read the saved AI settings: {}", e);
+                None
+            });
         let ai = crate::ai::effective(&cfg.ai, saved.as_ref(), cfg.server.request_timeout_secs);
         let reviewer = if ai.enabled {
             Some(Arc::new(crate::ai::Reviewer::new(&ai)?))
