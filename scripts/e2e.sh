@@ -193,6 +193,6 @@ api "/api/v1/incidents" | json "[i['summary'] for i in d['incidents']]" | grep -
 step "audit trail verifies"
 api "/api/v1/audit/verify" | json "d['ok']" | grep -q True || fail "audit chain does not verify"
 api "/api/v1/audit?action=agent" | json "[e['action'] for e in d['entries']]" | grep -q agent.enroll || fail "enrollment not audited"
-curl -fsS "$URL/metrics" | grep -q '^tripvex_events_received_total' || fail "metrics missing"
+api "/metrics" | grep -q '^tripvex_events_received_total' || fail "metrics missing"
 
 echo "PASS: agent and server end to end"

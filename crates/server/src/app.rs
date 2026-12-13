@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::store::{Options, Store, Tx};
 use crate::util::ct_eq;
 use crate::{admin, canary, db, pipeline};
-use axum::body::Bytes;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -18,6 +18,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -90,6 +91,10 @@ pub struct AppState {
     ready: Arc<tokio::sync::Mutex<Option<(std::time::Instant, bool)>>>,
     /// (sender, agent id) -> window start, re-checks after a refused signature.
     rechecked: Mutex<HashMap<(IpAddr, String), (u64, u32)>>,
+    /// One per request being handled (`max_concurrent_requests`).
+    slots: Arc<tokio::sync::Semaphore>,
+    /// Request bodies that have no slot yet.
+    uploads: Mutex<Uploads>,
 }
 
 impl AppState {
@@ -112,6 +117,9 @@ impl AppState {
         } else {
             None
         };
+        let slots = Arc::new(tokio::sync::Semaphore::new(
+            cfg.server.max_concurrent_requests,
+        ));
         Ok(Arc::new(AppState {
             cfg,
             store,
@@ -139,6 +147,11 @@ impl AppState {
             denied_enroll: Mutex::new(HashMap::new()),
             metrics_page: Mutex::new(None),
             ready: Default::default(),
+            slots,
+            uploads: Mutex::new(Uploads {
+                budget: UPLOAD_BUDGET,
+                ..Default::default()
+            }),
         }))
     }
 
@@ -743,6 +756,11 @@ pub async fn bind_agent(
     who: &AgentIdentity,
     claimed: &str,
 ) -> Result<(), ApiError> {
+    // Checked here so that no handler can skip it: the id is looked up and
+    // kept in the key cache below, and a body may name one of any length.
+    if !valid_id(claimed) {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid agent id"));
+    }
     match who {
         AgentIdentity::Key(id) if id == claimed => Ok(()),
         AgentIdentity::Key(id) => {
@@ -1578,16 +1596,32 @@ pub fn render_metrics(snap: &db::MetricsSnapshot, fa: Option<&Value>) -> String 
     out
 }
 
-async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult {
+async fn metrics(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+) -> ApiResult {
+    let now = tripvex_common::now();
     if let Some(expected) = &state.cfg.server.metrics_token {
+        // The right token always gets in, whatever others at that address do.
         if !bearer(&headers).is_some_and(|t| ct_eq(t, expected)) {
+            if state.admin_throttle.blocked(ip, now) {
+                return Err(fail(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many failed attempts",
+                ));
+            }
+            state.admin_throttle.fail(ip, now);
             return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
         }
+    } else if state.cfg.server.admin_nets.is_empty() {
+        // Never open to every network: with no metrics token and no
+        // `admin_networks` to keep strangers out (see `edge`), the page takes
+        // an API key (any role) or the admin token, like the admin API.
+        authorize(&state, &headers, ip, Perm::Read).await?;
     }
     let limit = state.cfg.server.metrics_agent_series_limit;
-    let now = tripvex_common::now();
-    // Rendered at most every few seconds: the page is expensive, and open
-    // unless `metrics_token` is set.
+    // Rendered at most every few seconds: the page is expensive.
     let cached = state
         .metrics_page
         .lock()
@@ -1622,23 +1656,131 @@ const METRICS_CACHE_SECS: u64 = if cfg!(test) { 2 } else { 5 };
 /// How long a request waits for a free slot before it is turned away.
 const SLOT_WAIT: Duration = Duration::from_secs(5);
 
+/// Memory for the request bodies that have no slot yet, all clients together
+/// (the largest body, 32 times). Nobody has proved who they are by then.
+const UPLOAD_BUDGET: usize = 32 * BODY_LIMIT;
+
+/// The request bodies that have no slot yet: arriving, or waiting for one.
+#[derive(Default)]
+struct Uploads {
+    budget: usize,
+    bytes: usize,
+    next: u64,
+    /// Oldest first: (bytes buffered, how the request learns it was dropped).
+    held: BTreeMap<u64, (usize, Arc<Notify>)>,
+}
+
+/// One request's share of `Uploads`, given back when this goes away.
+struct Upload<'a> {
+    all: &'a Mutex<Uploads>,
+    id: Option<u64>,
+    dropped: Arc<Notify>,
+}
+
+impl Upload<'_> {
+    /// Count `n` more bytes for this request. Over the budget, the requests
+    /// that have been here longest are dropped until the rest fits: whoever
+    /// sends a body slowly makes room for those who do not. False when this
+    /// request is not (or no longer) among those kept.
+    fn grow(&mut self, n: usize) -> bool {
+        let mut g = self.all.lock().unwrap_or_else(|p| p.into_inner());
+        let id = match self.id {
+            Some(id) => id,
+            None => {
+                g.next += 1;
+                let id = g.next;
+                g.held.insert(id, (0, self.dropped.clone()));
+                self.id = Some(id);
+                id
+            }
+        };
+        let Some(mine) = g.held.get_mut(&id) else {
+            return false;
+        };
+        mine.0 += n;
+        g.bytes += n;
+        while g.bytes > g.budget {
+            let Some((_, (held, dropped))) = g.held.pop_first() else {
+                break;
+            };
+            g.bytes -= held;
+            dropped.notify_one();
+        }
+        g.held.contains_key(&id)
+    }
+}
+
+impl Drop for Upload<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            let mut g = self.all.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((held, _)) = g.held.remove(&id) {
+                g.bytes -= held;
+            }
+        }
+    }
+}
+
 /// At most `max_concurrent_requests` at once; the rest wait a little and are
 /// then told to come back, instead of queueing without end.
+///
+/// A request gets its slot when its body is here, not before: a client that
+/// sends one slowly, or never finishes, holds no slot, only a share of
+/// `UPLOAD_BUDGET`.
 async fn limit_concurrency(
-    State(slots): State<Arc<tokio::sync::Semaphore>>,
+    State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
-    match tokio::time::timeout(SLOT_WAIT, slots.acquire_owned()).await {
+    let busy = || fail(StatusCode::SERVICE_UNAVAILABLE, "busy, try again").into_response();
+    let mut upload = Upload {
+        all: &state.uploads,
+        id: None,
+        dropped: Arc::new(Notify::new()),
+    };
+    let (parts, mut body) = req.into_parts();
+    let mut buf = Vec::new();
+    loop {
+        let arrived = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx));
+        let frame = tokio::select! {
+            biased;
+            f = arrived => f,
+            _ = upload.dropped.notified() => return busy(),
+        };
+        let data = match frame {
+            None => break,
+            // (Trailers are not data.)
+            Some(Ok(f)) => f.into_data().unwrap_or_default(),
+            Some(Err(_)) => {
+                return fail(StatusCode::BAD_REQUEST, "incomplete request body").into_response()
+            }
+        };
+        if data.is_empty() {
+            continue;
+        }
+        if buf.len() + data.len() > BODY_LIMIT {
+            return fail(StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
+        }
+        buf.extend_from_slice(&data);
+        if !upload.grow(data.len()) {
+            return busy();
+        }
+    }
+    let req = Request::from_parts(parts, Body::from(buf));
+    let slot = tokio::select! {
+        biased;
+        s = tokio::time::timeout(SLOT_WAIT, state.slots.clone().acquire_owned()) => s,
+        _ = upload.dropped.notified() => return busy(),
+    };
+    drop(upload);
+    match slot {
         Ok(Ok(_slot)) => next.run(req).await,
-        _ => fail(StatusCode::SERVICE_UNAVAILABLE, "busy, try again").into_response(),
+        _ => busy(),
     }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
     let timeout = Duration::from_secs(state.cfg.server.request_timeout_secs);
-    let max = state.cfg.server.max_concurrent_requests;
-    let slots = Arc::new(tokio::sync::Semaphore::new(max));
     let limited = Router::new()
         .route(API_EVENTS, post(ingest_event))
         .route(API_HEARTBEAT, post(ingest_heartbeat))
@@ -1688,7 +1830,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(metrics))
         .route("/", get(dashboard))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .layer(middleware::from_fn_with_state(slots, limit_concurrency));
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            limit_concurrency,
+        ));
     Router::new()
         // Never behind the limit: a flood of requests must not make the
         // server look dead to its load balancer or service manager.

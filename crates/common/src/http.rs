@@ -191,11 +191,12 @@ impl HttpClient {
     ) -> Result<Response, String> {
         let u = parse_url(url)?;
         let deadline = Instant::now() + self.timeout;
-        let mut tcp = match &self.proxy {
+        let tcp = match &self.proxy {
             Some(p) => connect(&p.host, p.port, self.timeout)
                 .map_err(|e| format!("proxy {}:{}: {}", p.host, p.port, e))?,
             None => connect(&u.host, u.port, self.timeout)?,
         };
+        let mut tcp = Bounded { tcp, deadline };
         if let (Some(p), true) = (&self.proxy, u.https) {
             tunnel(&mut tcp, p, &u.host, u.port, deadline)?;
         }
@@ -365,9 +366,82 @@ fn connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String
     Err(last)
 }
 
+/// The connection of one request, held to the request's deadline. The
+/// socket's own timeouts start again with every read and write, so a peer
+/// that sends or takes a byte at a time (in the TLS handshake, or while the
+/// request is written) could otherwise keep a request, and whoever waits for
+/// it, busy for as long as it likes.
+struct Bounded {
+    tcp: TcpStream,
+    deadline: Instant,
+}
+
+impl Bounded {
+    /// The time left to wait for the peer.
+    fn left(&self) -> std::io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            // Not WouldBlock, which the TLS layer takes for "try again".
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(left)
+    }
+
+    /// One write. The socket's timeout cannot hold it to the deadline: on
+    /// some systems (macOS, for one) it starts again, inside a single
+    /// blocking write, each time the peer takes a little. So nothing waits
+    /// in the write itself; the wait for room is here.
+    fn put(
+        &mut self,
+        mut write: impl FnMut(&mut TcpStream) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        self.tcp.set_nonblocking(true)?;
+        let mut pause = Duration::from_millis(1);
+        let done = loop {
+            let left = match self.left() {
+                Ok(left) => left,
+                Err(late) => break Err(late),
+            };
+            match write(&mut self.tcp) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(pause.min(left));
+                    pause = (pause * 2).min(Duration::from_millis(20));
+                }
+                done => break done,
+            }
+        };
+        self.tcp.set_nonblocking(false)?;
+        done
+    }
+}
+
+impl Read for Bounded {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // A read returns with the first bytes, so its timeout does hold it.
+        // Should it not be set (macOS refuses once the peer has reset the
+        // connection), the earlier, longer one stays in force.
+        let _ = self.tcp.set_read_timeout(Some(self.left()?));
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for Bounded {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.put(|tcp| tcp.write(buf))
+    }
+
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        self.put(|tcp| tcp.write_vectored(bufs))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
 /// Open a CONNECT tunnel to host:port through the proxy.
 fn tunnel(
-    tcp: &mut TcpStream,
+    tcp: &mut Bounded,
     p: &Proxy,
     host: &str,
     port: u16,
@@ -592,6 +666,73 @@ mod tests {
         let t = Duration::from_secs(10);
         assert_eq!(share(t, 2), Duration::from_secs(5));
         assert_eq!(share(Duration::from_secs(5), 1), Duration::from_secs(5));
+    }
+
+    /// A loopback peer for one connection: runs `step` on it every 50 ms,
+    /// for ten seconds unless the client goes away or the test ends first
+    /// (the sender is dropped).
+    fn slow_peer(
+        mut step: impl FnMut(&mut TcpStream) -> bool + Send + 'static,
+    ) -> (
+        u16,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.set_nodelay(true);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+            for _ in 0..200 {
+                let wait = stopped.recv_timeout(Duration::from_millis(50));
+                if !step(&mut s) || wait != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+        });
+        (port, stop, peer)
+    }
+
+    #[test]
+    fn a_peer_that_takes_the_request_slowly_cannot_outlast_the_deadline() {
+        // Every write gets a little further, which starts the socket's own
+        // timeout again: only the deadline ends the request.
+        let (port, stop, peer) = slow_peer(|s| {
+            let mut some = [0u8; 65536];
+            matches!(s.read(&mut some), Ok(n) if n > 0)
+        });
+        let client = HttpClient::new(None, Duration::from_millis(500)).unwrap();
+        let body = vec![0u8; 32 << 20];
+        let start = Instant::now();
+        let r = client.request("POST", &format!("http://127.0.0.1:{}/", port), &[], &body);
+        let took = start.elapsed();
+        let e = r.unwrap_err();
+        assert!(!e.starts_with("connect"), "{}", e);
+        assert!(took < Duration::from_secs(5), "gave up after {:?}", took);
+        drop(stop);
+        peer.join().unwrap();
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_trickled_tls_handshake_cannot_outlast_the_deadline() {
+        // The start of a TLS record that never ends, a byte at a time: no
+        // certificate is needed to keep a handshake waiting.
+        let mut record = [0x16u8, 3, 3, 0x10, 0]
+            .into_iter()
+            .chain(std::iter::repeat(0));
+        let (port, stop, peer) = slow_peer(move |s| s.write_all(&[record.next().unwrap()]).is_ok());
+        let client = HttpClient::new(None, Duration::from_millis(500)).unwrap();
+        let start = Instant::now();
+        let r = client.request("POST", &format!("https://127.0.0.1:{}/", port), &[], b"{}");
+        let took = start.elapsed();
+        let e = r.unwrap_err();
+        assert!(e.starts_with("write: "), "{}", e);
+        assert!(took < Duration::from_secs(5), "gave up after {:?}", took);
+        drop(stop);
+        peer.join().unwrap();
     }
 
     #[test]

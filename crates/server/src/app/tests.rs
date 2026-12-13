@@ -474,7 +474,7 @@ async fn three_phase_incident_end_to_end() {
     assert_eq!(v["counts"]["contained"], 1);
 
     // Metrics, health, readiness and the dashboard are served.
-    let m = call("GET", format!("{}/metrics", base), vec![], vec![]).await;
+    let m = admin_get(&base, "/metrics", ADMIN_TOKEN).await;
     assert!(m.body.contains("tripvex_events_received_total 3"));
     assert!(m
         .body
@@ -629,6 +629,43 @@ async fn metrics_token_and_body_limit() {
     .await
     .unwrap();
     assert!(res.map_or(true, |r| r.status == 413));
+}
+
+/// Without a metrics token, and without `admin_networks` to keep strangers
+/// out, /metrics is only for those who can sign in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_are_not_open_to_everyone() {
+    let (base, _state) = spawn_server("").await;
+    let anon = call("GET", format!("{}/metrics", base), vec![], vec![]).await;
+    assert_eq!(anon.status, 401);
+    assert!(!anon.body.contains("tripvex_"), "{}", anon.body);
+    let viewer = create_key(&base, "prometheus", "viewer").await;
+    let m = admin_get(&base, "/metrics", &viewer).await;
+    assert_eq!(m.status, 200);
+    assert!(m.body.contains("tripvex_build_info"));
+    assert_eq!(admin_get(&base, "/metrics", ADMIN_TOKEN).await.status, 200);
+    // Wrong credentials count as failed sign-ins; a good key still gets in.
+    for _ in 0..25 {
+        admin_get(&base, "/metrics", "tvx_000000000000_0000").await;
+    }
+    let r = admin_get(&base, "/metrics", "tvx_000000000000_0000").await;
+    assert_eq!(r.status, 429);
+    assert_eq!(admin_get(&base, "/metrics", &viewer).await.status, 200);
+
+    // `admin_networks` alone: those networks need no credential.
+    let (base, _state) = spawn_server("admin_networks = [\"127.0.0.1\"]\n").await;
+    let m = call("GET", format!("{}/metrics", base), vec![], vec![]).await;
+    assert_eq!(m.status, 200);
+    assert!(m.body.contains("tripvex_build_info"));
+
+    // Wrong metrics tokens are throttled too; the right one never is.
+    let (base, _state) = spawn_server("metrics_token = \"metrics-token-0123456789abcdef\"\n").await;
+    for _ in 0..25 {
+        admin_get(&base, "/metrics", "wrong").await;
+    }
+    assert_eq!(admin_get(&base, "/metrics", "wrong").await.status, 429);
+    let ok = admin_get(&base, "/metrics", "metrics-token-0123456789abcdef").await;
+    assert_eq!(ok.status, 200);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -961,7 +998,7 @@ async fn one_attack_on_many_hosts_pages_once() {
     assert_eq!(groups["groups"][0]["host_count"], 3);
     let g = json_of(&admin_get(&base, "/api/v1/groups/inc-web-01", ADMIN_TOKEN).await);
     assert_eq!(g["incidents"].as_array().unwrap().len(), 3);
-    let m = call("GET", format!("{}/metrics", base), vec![], vec![]).await;
+    let m = admin_get(&base, "/metrics", ADMIN_TOKEN).await;
     assert!(
         m.body
             .contains("tripvex_notifications_grouped_total{phase=\"detected\"} 2"),
@@ -1928,15 +1965,9 @@ async fn a_valid_cloudtrail_token_is_never_throttled() {
 /// away instead of queueing without end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_checks_answer_under_load() {
-    let (base, _state) = spawn_server("max_concurrent_requests = 1\n").await;
-    // A client that never finishes its request body holds the only slot.
-    let addr = base.trim_start_matches("http://").to_string();
-    let mut hog = std::net::TcpStream::connect(&addr).unwrap();
-    hog.write_all(
-        b"POST /api/v1/events HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\npartial",
-    )
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (base, state) = spawn_server("max_concurrent_requests = 1\n").await;
+    // A request that is being handled holds the only slot.
+    let _held = state.slots.clone().acquire_owned().await.unwrap();
     let t = std::time::Instant::now();
     for p in ["/healthz", "/readyz"] {
         let r = call("GET", format!("{}{}", base, p), vec![], vec![]).await;
@@ -1955,13 +1986,140 @@ async fn health_checks_answer_under_load() {
     .await
     .unwrap();
     assert_eq!(r.status, 503, "{}", r.body);
+}
+
+/// Starts a POST with a body of `total` bytes and sends only `sent` of them.
+async fn unfinished_post(addr: &str, sent: usize, total: usize) -> std::net::TcpStream {
+    let addr = addr.to_string();
+    tokio::task::spawn_blocking(move || {
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        let head = format!(
+            "POST /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+            total
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(&vec![b'a'; sent]).unwrap();
+        s
+    })
+    .await
+    .unwrap()
+}
+
+/// Waits until the bodies that have no slot yet hold `bytes` together.
+async fn wait_for_uploads(state: &AppState, bytes: usize) {
+    for _ in 0..500 {
+        if state.uploads.lock().unwrap().bytes == bytes {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "expected {} bytes waiting, got {}",
+        bytes,
+        state.uploads.lock().unwrap().bytes
+    );
+}
+
+/// A client that never finishes its request body holds no slot: the others
+/// are served as if it were not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unfinished_body_holds_no_slot() {
+    let (base, state) = spawn_server("max_concurrent_requests = 1\n").await;
+    let addr = base.trim_start_matches("http://").to_string();
+    let hog = unfinished_post(&addr, 7, 1000).await;
+    wait_for_uploads(&state, 7).await;
+    assert_eq!(state.slots.available_permits(), 1);
+    let t = std::time::Instant::now();
+    let r = post_signed(
+        &base,
+        API_EVENTS,
+        AGENT_TOKEN,
+        serde_json::to_vec(&sample(Phase::Detected)).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = admin_get(&base, "/api/v1/whoami", ADMIN_TOKEN).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(t.elapsed() < Duration::from_secs(2));
+    // Still there, and still without a slot.
+    assert_eq!(state.uploads.lock().unwrap().bytes, 7);
+    assert_eq!(state.slots.available_permits(), 1);
     drop(hog);
+    wait_for_uploads(&state, 0).await;
+}
+
+/// Unfinished bodies get a fixed amount of memory between them. When it is
+/// full, the one that has been arriving longest is dropped for the newer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unfinished_bodies_share_a_budget() {
+    let (base, state) = spawn_server("").await;
+    state.uploads.lock().unwrap().budget = 100_000;
+    let addr = base.trim_start_matches("http://").to_string();
+    let mut first = unfinished_post(&addr, 40_000, 50_000).await;
+    wait_for_uploads(&state, 40_000).await;
+    let second = unfinished_post(&addr, 40_000, 50_000).await;
+    wait_for_uploads(&state, 80_000).await;
+    // A third does not fit: the first is told to come back, at once.
+    let third = unfinished_post(&addr, 40_000, 50_000).await;
+    let answer = tokio::task::spawn_blocking(move || {
+        first
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut status = [0u8; 12];
+        first.read_exact(&mut status).unwrap();
+        status
+    })
+    .await
+    .unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 503");
+    wait_for_uploads(&state, 80_000).await;
+    // Whoever sends a whole request is served meanwhile.
+    let r = post_signed(
+        &base,
+        API_EVENTS,
+        AGENT_TOKEN,
+        serde_json::to_vec(&sample(Phase::Detected)).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(state.uploads.lock().unwrap().bytes, 80_000);
+    drop((second, third));
+    wait_for_uploads(&state, 0).await;
+}
+
+#[test]
+fn the_oldest_upload_makes_room() {
+    let all = Mutex::new(Uploads {
+        budget: 10,
+        ..Default::default()
+    });
+    let upload = || Upload {
+        all: &all,
+        id: None,
+        dropped: Arc::new(Notify::new()),
+    };
+    let held = || all.lock().unwrap().bytes;
+    let (mut a, mut b, mut c) = (upload(), upload(), upload());
+    assert!(b.grow(4));
+    assert!(a.grow(4));
+    assert!(a.grow(2), "exactly the budget fits");
+    // The order is that of the first byte: `b` goes, not `a`.
+    assert!(c.grow(3));
+    assert!(!b.grow(1), "dropped for good");
+    assert_eq!((held(), all.lock().unwrap().held.len()), (9, 2));
+    drop(b);
+    assert_eq!(held(), 9, "counted once");
+    drop(a);
+    assert_eq!(held(), 3);
+    // One that is over the budget on its own is dropped itself.
+    assert!(!c.grow(8));
+    assert_eq!((held(), all.lock().unwrap().held.len()), (0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_metrics_page_is_rendered_once_in_a_while() {
     let (base, state) = spawn_server("").await;
-    let get = || call("GET", format!("{}/metrics", base), vec![], vec![]);
+    let get = || admin_get(&base, "/metrics", ADMIN_TOKEN);
     assert!(get().await.body.contains("tripvex_build_info"));
     let soon = tripvex_common::now() + 1;
     *state.metrics_page.lock().unwrap() = Some((soon, "cached".into()));
@@ -2053,6 +2211,69 @@ async fn junk_does_not_disturb_the_key_cache() {
     }
     // (Version checks may move it once; junk must not.)
     assert!(epoch() <= before + 1, "{} -> {}", before, epoch());
+}
+
+/// What a review request and a command result signed with the shared token
+/// are answered when their body names agent `id`. (The handlers are called
+/// directly: nothing listens, nothing connects.)
+async fn review_and_result_for(state: &Arc<AppState>, id: &str) -> (StatusCode, StatusCode) {
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let signed = |body: &[u8]| signed_headers(AGENT_TOKEN, tripvex_common::now(), body);
+    let status = |r: ApiResult| match r {
+        Ok(answer) => answer.status(),
+        Err((code, _)) => code,
+    };
+    let mut agent = sample(Phase::Detected).agent;
+    agent.id = id.into();
+    let body = serde_json::to_vec(&tripvex_common::ReviewRequest {
+        agent: agent.clone(),
+        incident_id: "inc-0123456789abcdef".into(),
+        action: Action::default(),
+    })
+    .unwrap();
+    let reviewed = review(State(state.clone()), Caller(ip), signed(&body), body.into()).await;
+    let body = serde_json::to_vec(&tripvex_common::CommandResult {
+        agent,
+        id: 1,
+        status: "done".into(),
+        result: "r".into(),
+    })
+    .unwrap();
+    let reported =
+        command_result(State(state.clone()), Caller(ip), signed(&body), body.into()).await;
+    (status(reviewed), status(reported))
+}
+
+/// The agent id in a body is looked up and remembered in the key cache: one
+/// that the other endpoints refuse (too long, empty, control characters)
+/// must be refused here too, before it gets that far.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_agent_id_is_not_looked_up_or_cached() {
+    let cfg = Config::parse(&format!("{}{}", base(), db_line())).unwrap();
+    let state = AppState::build(cfg, 10, 20).unwrap();
+    let refused = (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST);
+    for id in [
+        "x".repeat(129),
+        "x".repeat(BODY_LIMIT / 2),
+        String::new(),
+        "web\n01".to_string(),
+    ] {
+        assert_eq!(
+            review_and_result_for(&state, &id).await,
+            refused,
+            "an id of {} bytes",
+            id.len()
+        );
+        assert!(state.key_cache.lock().unwrap().is_empty());
+    }
+    // The longest id the other endpoints take is answered as before: no
+    // reviewer is configured, and no such command exists.
+    let id = "x".repeat(128);
+    assert_eq!(
+        review_and_result_for(&state, &id).await,
+        (StatusCode::OK, StatusCode::NOT_FOUND)
+    );
+    assert!(state.key_cache.lock().unwrap().contains_key(&id));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

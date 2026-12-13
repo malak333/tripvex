@@ -183,7 +183,7 @@ answer" while they wait, and then enroll normally.
 |---|---|
 | `GET /healthz` | Process is up |
 | `GET /readyz` | Database answers (503 otherwise); use for load balancers |
-| `GET /metrics` | Prometheus; `metrics_token` if set |
+| `GET /metrics` | Prometheus; bearer `metrics_token` if set, otherwise an API key (any role) or the admin token. With `admin_networks` set and no `metrics_token`, those networks need no credential |
 
 With `server.admin_networks` set, only those networks reach the dashboard,
 the admin API and `/metrics` (anyone else gets 404). The agent endpoints,
