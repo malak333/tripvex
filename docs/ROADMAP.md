@@ -13,7 +13,7 @@ Where the product plan stands against what is in this repository.
 | Steps in every alert: what happened, what was blocked, what to check | Built into every notifier |
 | Account cut-off | Built: on the host; in Okta, Entra ID and Active Directory; and the same local account on every other host (`fleet`), with protected accounts, an hourly cap and one-call restore. [DIRECTORY.md](DIRECTORY.md) |
 | One command per machine | Built: `tripvex-agent install --server <url> --token <token>`, plus `.deb` / `.rpm` packages |
-| Recovery | Built: `tripvex-agent release` on the host; `restore-accounts` for directories and the fleet |
+| Recovery | Built: `tripvex-agent release` on the host, or "Release host" in the dashboard; `restore-accounts` for directories and the fleet |
 | Audit-ready server | Built: hash-chained (HMAC) audit log of every change, sign-in failure, recovery and automatic action; verification and export; retention; named API keys with four roles. [API.md](API.md) |
 | Published false-alarm rate | Built: verdicts per incident, per-rule rates with 95% Wilson intervals and review coverage, in the API, dashboard and Prometheus, and optionally public |
 | Scale beyond a few thousand agents | Built: PostgreSQL with any number of servers, durable notification queue, coalesced heartbeats. Measured 100,000 enrolled simulated agents on one server process. [OPERATIONS.md](OPERATIONS.md) |

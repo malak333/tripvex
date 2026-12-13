@@ -93,6 +93,10 @@ pub struct ResponseCfg {
     /// Carry out account lockouts the server sends for incidents on other
     /// hosts (the same local account locked fleet-wide).
     pub fleet_lockout: bool,
+    /// Carry out a release (reconnect the network, and unlock accounts
+    /// unless asked to keep them locked) that a responder sends from the
+    /// server's dashboard. false: only `tripvex-agent release` on the host.
+    pub remote_release: bool,
     /// Local accounts never locked, whoever asks (root and uid 0 are
     /// always protected).
     pub never_lock: Vec<String>,
@@ -248,6 +252,7 @@ impl Default for ResponseCfg {
             review_timeout_secs: 20,
             review_unreachable: "proceed".to_string(),
             fleet_lockout: true,
+            remote_release: true,
             never_lock: Vec::new(),
         }
     }

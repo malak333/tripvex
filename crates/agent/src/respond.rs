@@ -1519,6 +1519,13 @@ pub fn maintain(cfg: &Config, state: &mut State) -> bool {
     }
 }
 
+/// Whether `release` left something undone (from its notes).
+pub fn release_incomplete(notes: &[String]) -> bool {
+    notes
+        .iter()
+        .any(|n| n.contains("could not") || n.starts_with("no saved firewall policy"))
+}
+
 /// Undo isolation (`tripvex-agent release`). Returns human-readable notes.
 /// `keep_accounts`: reconnect the host, but leave locked accounts locked.
 pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bool) -> Vec<String> {

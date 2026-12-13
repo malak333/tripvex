@@ -292,6 +292,10 @@ pub struct Heartbeat {
     /// True on the final heartbeat of a clean stop (service stop / uninstall).
     #[serde(default)]
     pub stopping: bool,
+    /// Whether this agent holds the host isolated right now. `None` from
+    /// agents before 0.3.2, and before the agent has looked at its state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
 }
 
 /// One decoy credential planted on a host. `token` is the value that shows
@@ -382,7 +386,9 @@ pub struct ReviewDecision {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Command {
     pub id: i64,
-    /// "lock_account" or "unlock_account".
+    /// "lock_account", "unlock_account" or "release_host" (arg
+    /// "unlock_accounts" or "keep_accounts", as `tripvex-agent release`
+    /// without and with `--keep-accounts`).
     pub kind: String,
     pub arg: String,
     pub incident_id: String,

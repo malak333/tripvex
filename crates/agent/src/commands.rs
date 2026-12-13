@@ -1,15 +1,20 @@
-//! Commands from the server (fleet-wide local account lockout).
+//! Commands from the server: fleet-wide local account lockout, and a
+//! release sent from the dashboard.
 //!
 //! Commands arrive in heartbeat answers, signed with this agent's own key
 //! (checked in `alert::Dispatcher::heartbeat`). Whatever the server asks,
 //! the agent applies its own rules: it never locks root, uid 0 accounts,
 //! Administrator or anything in `response.never_lock`, only locks accounts
-//! that exist here, and only unlocks accounts that it locked itself.
+//! that exist here, and only unlocks accounts that it locked itself. A
+//! release does what `tripvex-agent release` does on the console, unless
+//! `response.remote_release` is off.
 
 use crate::config::Config;
 use crate::state::State;
 use std::collections::BTreeMap;
 use tripvex_common::Command;
+
+pub const RELEASE: &str = "release_host";
 
 /// What the agent does with a command: (status, plain-language result).
 pub fn decide(
@@ -18,6 +23,18 @@ pub fn decide(
     accounts: Option<&BTreeMap<String, u32>>,
     c: &Command,
 ) -> Result<(), (&'static str, String)> {
+    if c.kind == RELEASE {
+        if !cfg.response.remote_release {
+            return Err((
+                "skipped",
+                "release from the server is disabled on this host (response.remote_release): run `tripvex-agent release` on its console".into(),
+            ));
+        }
+        return match c.arg.as_str() {
+            "unlock_accounts" | "keep_accounts" => Ok(()),
+            _ => Err(("failed", "refused: unknown release option".into())),
+        };
+    }
     // Undoing a lock is always allowed; only locking needs permission.
     if c.kind == "lock_account" && cfg.response.action == tripvex_common::ResponseKind::Alert {
         return Err((
@@ -173,6 +190,9 @@ fn run_once(
     if let Err(out) = decide(cfg, state, accounts, c) {
         return out;
     }
+    if c.kind == RELEASE {
+        return release(cfg, state, c);
+    }
     let u = c.arg.clone();
     if c.kind == "lock_account" {
         if let Some(out) = also_for(state, &u, &c.incident_id) {
@@ -205,6 +225,24 @@ fn run_once(
     } else {
         ("failed", "the unlock command failed on this host".into())
     }
+}
+
+/// Undo isolation as `tripvex-agent release` would (`keep_accounts`: as
+/// with `--keep-accounts`).
+fn release(cfg: &Config, state: &mut State, c: &Command) -> (&'static str, String) {
+    let keep = c.arg == "keep_accounts";
+    let notes = crate::respond::release(state, &cfg.agent.state_dir, keep);
+    crate::warn!(
+        "released on request of the server (incident {}): {}",
+        c.incident_id,
+        notes.join("; ")
+    );
+    let status = if crate::respond::release_incomplete(&notes) {
+        "failed"
+    } else {
+        "done"
+    };
+    (status, notes.join("\n"))
 }
 
 #[cfg(test)]
@@ -397,6 +435,40 @@ mod tests {
         cfg.response.action = tripvex_common::ResponseKind::Alert;
         let e = decide(&cfg, &st, Some(&acc), &cmd("lock_account", "deploy")).unwrap_err();
         assert!(e.1.contains("only alerts"), "{}", e.1);
+    }
+
+    #[test]
+    fn a_release_needs_a_known_option_and_can_be_turned_off() {
+        let mut cfg = Config::default();
+        let st = State::default();
+        // Allowed whatever the host's response settings: it only undoes.
+        cfg.response.action = tripvex_common::ResponseKind::Alert;
+        cfg.response.dry_run = true;
+        for arg in ["unlock_accounts", "keep_accounts"] {
+            assert!(
+                decide(&cfg, &st, None, &cmd(RELEASE, arg)).is_ok(),
+                "{}",
+                arg
+            );
+        }
+        for arg in ["", "everything", "deploy"] {
+            let e = decide(&cfg, &st, None, &cmd(RELEASE, arg)).unwrap_err();
+            assert_eq!(e.0, "failed", "{}", arg);
+        }
+        cfg.response.remote_release = false;
+        let e = decide(&cfg, &st, None, &cmd(RELEASE, "keep_accounts")).unwrap_err();
+        assert!(
+            e.0 == "skipped" && e.1.contains("remote_release"),
+            "{:?}",
+            e
+        );
+        let mut st = State::default();
+        st.locked_accounts = vec!["tvx-no-such-user".into()];
+        assert_eq!(
+            run_once(&cfg, &mut st, None, &cmd(RELEASE, "unlock_accounts")).0,
+            "skipped"
+        );
+        assert_eq!(st.locked_accounts, ["tvx-no-such-user"], "nothing undone");
     }
 
     #[test]

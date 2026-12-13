@@ -306,6 +306,74 @@ pub async fn restore_accounts(
     Ok(Json(json!({ "ok": true, "queued": queued })).into_response())
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ReleaseBody {
+    /// As `tripvex-agent release --keep-accounts`: reconnect, unlock nobody.
+    #[serde(default)]
+    keep_accounts: bool,
+}
+
+/// Ask the incident's host to undo its isolation, as `tripvex-agent
+/// release` on its console would. Sent signed in its next heartbeat answer.
+pub async fn release_host(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    raw: Bytes,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Respond).await?;
+    let b: ReleaseBody = if raw.iter().all(|c| c.is_ascii_whitespace()) {
+        ReleaseBody::default()
+    } else {
+        body(&raw)?
+    };
+    let key = state.audit_key.clone();
+    let (actor, role, ipstr, iid, keep) = (
+        p.actor.clone(),
+        p.role,
+        p.ip.clone(),
+        id.clone(),
+        b.keep_accounts,
+    );
+    let queued = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            let q = crate::commands::queue_release(tx, &iid, keep, now)?;
+            if let Ok(agent) = &q {
+                audit::append(
+                    tx,
+                    key.as_deref(),
+                    &Entry::new(&actor, role.as_str(), "host.release.requested", &iid)
+                        .ip(&ipstr)
+                        .details(json!({ "agent": agent, "keep_accounts": keep })),
+                    now,
+                )?;
+            }
+            Ok(q)
+        })
+        .await
+        .map_err(internal)?;
+    use crate::commands::NoRelease;
+    match queued {
+        Ok(agent) => Ok(Json(json!({ "ok": true, "agent": agent, "keep_accounts": keep })).into_response()),
+        Err(NoRelease::NoIncident) => Err(fail(StatusCode::NOT_FOUND, "no such incident")),
+        Err(NoRelease::NoKey) => Err(fail(
+            StatusCode::CONFLICT,
+            "this host's agent has no key of its own, so it cannot take commands: run `tripvex-agent release` on the host",
+        )),
+        Err(NoRelease::Blocked) => Err(fail(
+            StatusCode::CONFLICT,
+            "this host's agent is blocked: run `tripvex-agent release` on the host",
+        )),
+        Err(NoRelease::Waiting) => Err(fail(
+            StatusCode::CONFLICT,
+            "a release is already on its way to this host",
+        )),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct GroupQuery {
     min_hosts: Option<i64>,

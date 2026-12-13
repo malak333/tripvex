@@ -398,6 +398,23 @@ async function loadIncidents(more) {
   $("inc-count").textContent = (total === 1 ? "1 incident" : total + " incidents") + (filtered() ? " match" : "") + (shown < total ? " · showing " + shown : "");
 }
 
+// Re-read the incident until its host has answered the release (2 minutes at most).
+let releaseWatch = null;
+function followRelease(id) {
+  clearTimeout(releaseWatch);
+  const until = Date.now() + 120000;
+  const tick = async () => {
+    if ($("detailwrap").hidden || shownIncident !== id || Date.now() > until) return;
+    try {
+      const d = await api("/api/v1/incidents/" + encodeURIComponent(id));
+      const waiting = (d.host_releases || []).some((x) => x.status === "pending" || x.status === "sent");
+      if (!waiting) { await detail(id); return; }
+    } catch (e) { return; }
+    releaseWatch = setTimeout(tick, 5000);
+  };
+  releaseWatch = setTimeout(tick, 5000);
+}
+
 let shownIncident = null;
 let analysisTimer = null;
 // Re-read the incident until its AI analysis is in (a minute or two at most).
@@ -490,6 +507,33 @@ async function detail(id) {
     }
     const act = d.events.find((e) => e.envelope && e.envelope.phase === "action" && e.envelope.action);
     if (act) { box.append(el("strong", "Agent decision")); box.append(el("div", act.envelope.action.reason)); }
+
+    // Undo isolation from here, as `tripvex-agent release` on the host would.
+    const rel = d.host_releases || [];
+    if (((i.response === "isolate" || i.response === "shutdown") && !i.dry_run) || rel.length) {
+      box.append(el("strong", "Host release"));
+      const states = { pending: "waiting for the host's next heartbeat", sent: "sent, waiting for the host's answer",
+                       done: "done", failed: "failed", skipped: "refused by the host" };
+      if (rel.some((x) => x.status === "pending" || x.status === "sent")) followRelease(id);
+      if (!rel.length) box.append(el("div", "Not released from here. Investigate before reconnecting the host.", "muted"));
+      for (const x of rel) {
+        box.append(el("div", (x.hostname || x.agent_id) + ": release" + (x.keep_accounts ? ", accounts kept locked" : "") +
+          " — " + (states[x.status] || x.status) + " (" + when(x.done_ts || x.created_ts) + ")",
+          x.status === "failed" || x.status === "skipped" ? "sev sev-critical" : ""));
+        for (const line of (x.result || "").split("\n").filter(Boolean)) box.append(el("div", "• " + line, "muted"));
+      }
+      if (can("respond")) {
+        const r = el("div", undefined, "row");
+        const keep = el("label"); const kb = el("input"); kb.type = "checkbox"; keep.append(kb, el("span", " keep accounts locked"));
+        r.append(btn("Release host", async () => {
+          const host = i.hostname || i.agent_id;
+          if (!confirm("Reconnect " + host + " to the network" + (kb.checked ? " and leave its locked accounts locked?" : " and unlock the accounts Tripvex locked there?"))) return;
+          try { const q = await api("/api/v1/incidents/" + encodeURIComponent(id) + "/release-host", { method: "POST", body: { keep_accounts: kb.checked } });
+            $("status").textContent = "Release sent to " + q.agent + ": it acts on its next heartbeat."; await detail(id); } catch (e) { problem(e); }
+        }), keep);
+        box.append(r);
+      }
+    }
 
     if ((d.directory_actions || []).length) {
       box.append(el("strong", "Account lockouts"));
