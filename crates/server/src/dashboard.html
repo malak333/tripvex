@@ -78,6 +78,7 @@ tr.filters input.on, tr.filters select.on, .ms.on summary { border-color:var(--a
     <button data-tab="quality">False alarms</button>
     <button data-tab="audit" data-perm="audit">Audit log</button>
     <button data-tab="keys" data-perm="manage">API keys</button>
+    <button data-tab="ai" data-perm="manage">AI analysis</button>
   </nav>
   <span id="who" class="muted"></span>
   <span id="status" class="muted"></span>
@@ -197,6 +198,39 @@ tr.filters input.on, tr.filters select.on, .ms.on summary { border-color:var(--a
       <tbody id="keys"></tbody>
     </table></div>
   </section>
+
+  <section id="tab-ai" hidden>
+    <div class="panel detail">
+      <strong>AI analysis of incidents and attacks</strong>
+      <div class="muted">With an API key for Claude (Anthropic) or ChatGPT (OpenAI), Tripvex asks the model to assess incidents:
+        what most likely happened, how sure it is, the ATT&amp;CK techniques involved, what else may be affected and what to check next.
+        Incidents at or above the configured severity are analyzed automatically; responders can analyze any incident from its detail view.
+        Findings and host snapshots are sent to the provider you choose.</div>
+      <dl id="ai-state" style="margin-top:12px"></dl>
+      <div class="row">
+        <label for="ai-provider">Provider</label>
+        <select id="ai-provider"><option value="anthropic">Claude (Anthropic)</option><option value="openai">ChatGPT (OpenAI)</option></select>
+        <label><input id="ai-enabled" type="checkbox" checked> enabled</label>
+      </div>
+      <div class="row">
+        <label for="ai-key">API key</label>
+        <input id="ai-key" type="password" autocomplete="off" style="min-width:340px">
+      </div>
+      <div class="row">
+        <label for="ai-model">Model</label>
+        <input id="ai-model" autocomplete="off" style="min-width:240px">
+        <span class="muted">blank: the provider's default</span>
+      </div>
+      <div class="row">
+        <button id="ai-save" class="primary">Save</button>
+        <button id="ai-test">Test connection</button>
+        <button id="ai-remove">Remove saved settings</button>
+        <span id="ai-msg"></span>
+      </div>
+      <div class="muted">The key is kept in the server's database and never shown again; only its last four characters are.
+        Other <code>[ai]</code> options (severity threshold, containment double-check, proxy) still come from the configuration file.</div>
+    </div>
+  </section>
 </main>
 <script>
 "use strict";
@@ -209,6 +243,7 @@ let token = store.get();
 let me = null;
 let tab = "incidents";
 let cursor = null;
+let aiInfo = null; // GET /api/v1/ai: whether AI analysis is on
 
 function el(tag, text, cls) {
   const e = document.createElement(tag);
@@ -255,6 +290,7 @@ async function signIn() {
     $("who").textContent = me.actor + " · " + me.role;
     for (const b of document.querySelectorAll("nav button[data-perm]")) b.hidden = !can(b.dataset.perm);
     show(true);
+    aiInfo = await api("/api/v1/ai").catch(() => null);
     await load();
   } catch (e) { problem(e); }
 }
@@ -267,6 +303,7 @@ async function load() {
     if (tab === "quality") await loadQuality();
     if (tab === "audit") await loadAudit();
     if (tab === "keys") await loadKeys();
+    if (tab === "ai") await loadAi();
     $("status").textContent = "Updated " + new Date().toLocaleTimeString();
   } catch (e) { problem(e); }
 }
@@ -379,6 +416,23 @@ function followRelease(id) {
 }
 
 let shownIncident = null;
+let analysisTimer = null;
+// Re-read the incident until its AI analysis is in (a minute or two at most).
+function followAnalysis(id) {
+  if (analysisTimer && analysisTimer.id === id) return;
+  if (analysisTimer) clearTimeout(analysisTimer.t);
+  let left = 60;
+  const tick = async () => {
+    if (shownIncident !== id || --left < 0) { analysisTimer = null; return; }
+    try {
+      const d = await api("/api/v1/incidents/" + encodeURIComponent(id));
+      const a = (d.ai_reviews || []).find((x) => x.purpose === "advisory");
+      if (!a || a.status !== "pending") { analysisTimer = null; if (shownIncident === id) await detail(id); return; }
+    } catch (e) { analysisTimer = null; return; }
+    analysisTimer = { id, t: setTimeout(tick, 3000) };
+  };
+  analysisTimer = { id, t: setTimeout(tick, 3000) };
+}
 async function detail(id) {
   shownIncident = id;
   try {
@@ -408,18 +462,35 @@ async function detail(id) {
       box.append(r);
     }
 
-    for (const a of d.ai_reviews || []) {
+    const reviews = d.ai_reviews || [];
+    for (const a of reviews) {
       const div = el("div", undefined, "ai");
-      const head = a.purpose === "gate" ? "AI double-check before containment" : "AI review";
+      const head = (a.purpose === "gate" ? "AI double-check before containment" : "AI analysis") + (a.model ? " · " + a.model : "");
       if (a.status === "ok") {
         div.append(el("strong", head + ": " + a.verdict.replace("_", " ") + " (" + Math.round(a.confidence * 100) + "% confident)"),
           el("div", a.summary));
-        for (const s of (a.detail && a.detail.next_steps) || []) div.append(el("div", "• " + s, "muted"));
+        const det = a.detail || {};
+        if (det.scope) div.append(el("div", "Scope: " + det.scope));
+        if ((det.techniques || []).length) div.append(el("div", "Techniques: " + det.techniques.join(", "), "muted"));
+        if (det.reasoning) { const r = el("details"); r.append(el("summary", "Reasoning"), el("div", det.reasoning, "muted")); div.append(r); }
+        for (const s of det.next_steps || []) div.append(el("div", "• " + s, "muted"));
         if (a.detail && a.detail.manipulation_suspected) div.append(el("div", "The evidence appears to contain instructions aimed at the reviewer: treated as hostile.", "sev sev-critical"));
       } else if (a.status !== "pending") {
         div.append(el("strong", head + ": " + a.status), el("div", a.error, "muted"));
       } else { div.append(el("span", head + ": running…", "muted")); }
       box.append(div);
+    }
+    const advisory = reviews.find((a) => a.purpose === "advisory");
+    if (advisory && advisory.status === "pending") followAnalysis(id);
+    if (aiInfo && aiInfo.can_analyze && !(advisory && advisory.status === "pending")) {
+      const r = el("div", undefined, "row");
+      r.append(btn(advisory ? "Analyze again with " + aiInfo.provider_label : "Analyze with " + aiInfo.provider_label, async (ev) => {
+        ev.target.disabled = true;
+        try { await api("/api/v1/incidents/" + encodeURIComponent(id) + "/analyze", { method: "POST" });
+          $("status").textContent = "AI analysis started"; await detail(id); } catch (e) { ev.target.disabled = false; problem(e); }
+      }));
+      if (d.group && d.group.host_count > 1) r.append(el("span", "includes the other " + (d.group.host_count - 1) + " host(s) in this attack", "muted"));
+      box.append(r);
     }
 
     const first = d.events.find((e) => e.envelope && e.envelope.findings && e.envelope.findings.length);
@@ -585,6 +656,55 @@ async function loadKeys() {
   }
   if (!d.keys.length) empty(t, 8, "No API keys yet.");
 }
+
+async function loadAi() {
+  const a = await api("/api/v1/ai");
+  aiInfo = a;
+  const dl = $("ai-state"); dl.replaceChildren();
+  const row = (k, v, cls) => { dl.append(el("dt", k), el("dd", v, cls)); };
+  const sources = { dashboard: "saved from this dashboard", config: "the configuration file ([ai])", none: "not set up" };
+  row("Status", a.enabled ? "on: " + a.provider_label + ", model " + a.model : "off", a.enabled ? "good" : "muted");
+  row("Settings from", sources[a.source] || a.source);
+  if (a.has_key) row("Key in use", a.key_hint || "(set)");
+  if (a.updated_by) row("Last changed", a.updated_by + ", " + when(a.updated_ts));
+  row("Automatic analysis", a.review_incidents ? "incidents at or above " + a.min_severity : "off (on request only)");
+  row("Double-check before containment", a.gate);
+  $("ai-provider").value = a.provider;
+  $("ai-enabled").checked = a.source === "none" ? true : a.enabled;
+  $("ai-key").value = "";
+  $("ai-key").placeholder = a.has_key ? "saved key " + a.key_hint + " (leave blank to keep it)" : (a.provider === "openai" ? "sk-..." : "sk-ant-...");
+  $("ai-model").value = a.source === "dashboard" ? a.model : "";
+  $("ai-model").placeholder = (a.default_models || {})[a.provider] || "";
+  $("ai-remove").hidden = a.source !== "dashboard";
+}
+function aiForm() {
+  const b = { provider: $("ai-provider").value, enabled: $("ai-enabled").checked, model: $("ai-model").value.trim() };
+  const k = $("ai-key").value.trim(); if (k) b.api_key = k;
+  return b;
+}
+$("ai-provider").addEventListener("change", () => {
+  const p = $("ai-provider").value;
+  $("ai-model").placeholder = ((aiInfo && aiInfo.default_models) || {})[p] || "";
+  if (aiInfo && p !== aiInfo.provider) { $("ai-model").value = ""; $("ai-key").placeholder = p === "openai" ? "sk-... (OpenAI key)" : "sk-ant-... (Anthropic key)"; }
+});
+$("ai-save").addEventListener("click", async () => {
+  $("ai-msg").textContent = ""; $("ai-msg").className = "";
+  try { await api("/api/v1/ai", { method: "PUT", body: aiForm() }); await loadAi(); $("ai-msg").textContent = "Saved."; $("ai-msg").className = "good"; }
+  catch (e) { $("ai-msg").textContent = e.message; $("ai-msg").className = "sev sev-critical"; }
+});
+$("ai-test").addEventListener("click", async () => {
+  $("ai-msg").textContent = "Testing…"; $("ai-msg").className = "muted"; $("ai-test").disabled = true;
+  try { const r = await api("/api/v1/ai/test", { method: "POST", body: aiForm() });
+    $("ai-msg").textContent = r.ok ? "Works: " + r.model + " answered in " + (r.latency_ms / 1000).toFixed(1) + " s." : "Failed (" + r.status + "): " + r.error;
+    $("ai-msg").className = r.ok ? "good" : "sev sev-critical"; }
+  catch (e) { $("ai-msg").textContent = e.message; $("ai-msg").className = "sev sev-critical"; }
+  finally { $("ai-test").disabled = false; }
+});
+$("ai-remove").addEventListener("click", async () => {
+  if (!confirm("Remove the AI settings saved here? The configuration file's [ai] section applies again (AI analysis is off if it has none).")) return;
+  try { await api("/api/v1/ai", { method: "DELETE" }); await loadAi(); $("ai-msg").textContent = "Removed."; $("ai-msg").className = ""; }
+  catch (e) { problem(e); }
+});
 
 function switchTab(name) {
   tab = name;

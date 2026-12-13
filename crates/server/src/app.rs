@@ -32,6 +32,7 @@ pub const BODY_LIMIT: usize = 2 * 1024 * 1024;
 const DASHBOARD: &str = include_str!("dashboard.html");
 
 const AI_REVIEWS_PER_AGENT_HOUR: u32 = 10;
+const AI_MANUAL_PER_HOUR: u32 = 30;
 
 /// Which agents have commands waiting, as this server last read it.
 #[derive(Default)]
@@ -67,8 +68,11 @@ pub struct AppState {
     break_glass_seen: Mutex<HashMap<IpAddr, u64>>,
     /// Agents with commands waiting, and when that was last read.
     pending_commands: Mutex<PendingCommands>,
-    /// Claude reviewer, when `[ai] enabled = true`.
-    pub reviewer: Option<Arc<crate::ai::Reviewer>>,
+    /// AI reviewer (Claude or ChatGPT), when one is set up in `[ai]` or
+    /// from the dashboard. Replaced when the saved settings change.
+    reviewer: std::sync::RwLock<Option<Arc<crate::ai::Reviewer>>>,
+    /// The saved AI settings the reviewer was built from.
+    ai_saved: Mutex<Option<crate::ai::Saved>>,
     /// Advisory reviews running at once, and double-checks running at once.
     ai_slots: Arc<tokio::sync::Semaphore>,
     gate_slots: Arc<tokio::sync::Semaphore>,
@@ -112,8 +116,19 @@ impl AppState {
         )?;
         let http = HttpClient::new(None, Duration::from_secs(10))?;
         let audit_key = cfg.server.audit_key.as_ref().map(|k| k.as_bytes().to_vec());
-        let reviewer = if cfg.ai.enabled {
-            Some(Arc::new(crate::ai::Reviewer::new(&cfg.ai)?))
+        // On a plain thread: the synchronous PostgreSQL driver must not run
+        // on an async worker thread (tests build the state on one).
+        let s2 = store.clone();
+        let saved = std::thread::spawn(move || s2.tx(crate::ai::load_saved))
+            .join()
+            .unwrap_or_else(|_| Err("thread panicked".into()))
+            .unwrap_or_else(|e| {
+                crate::error!("cannot read the saved AI settings: {}", e);
+                None
+            });
+        let ai = crate::ai::effective(&cfg.ai, saved.as_ref(), cfg.server.request_timeout_secs);
+        let reviewer = if ai.enabled {
+            Some(Arc::new(crate::ai::Reviewer::new(&ai)?))
         } else {
             None
         };
@@ -134,7 +149,8 @@ impl AppState {
             canary_throttle: Throttle::new(600),
             audit_key,
             break_glass_seen: Mutex::new(HashMap::new()),
-            reviewer,
+            reviewer: std::sync::RwLock::new(reviewer),
+            ai_saved: Mutex::new(saved),
             ai_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             gate_slots: Arc::new(tokio::sync::Semaphore::new(32)),
             ai_per_agent: Mutex::new(HashMap::new()),
@@ -377,10 +393,46 @@ impl AppState {
         due
     }
 
+    /// The AI reviewer in force, if any.
+    pub fn reviewer(&self) -> Option<Arc<crate::ai::Reviewer>> {
+        self.reviewer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Put saved AI settings (or none: the file's `[ai]` alone) in force.
+    pub fn apply_ai(&self, saved: Option<crate::ai::Saved>) -> Result<(), String> {
+        let ai = crate::ai::effective(
+            &self.cfg.ai,
+            saved.as_ref(),
+            self.cfg.server.request_timeout_secs,
+        );
+        let r = if ai.enabled {
+            Some(Arc::new(crate::ai::Reviewer::new(&ai)?))
+        } else {
+            None
+        };
+        *self.reviewer.write().unwrap_or_else(|p| p.into_inner()) = r;
+        *self.ai_saved.lock().unwrap_or_else(|p| p.into_inner()) = saved;
+        Ok(())
+    }
+
+    /// Pick up AI settings saved by another server.
+    pub async fn refresh_ai(&self) -> Result<(), String> {
+        let saved = self.tx(crate::ai::load_saved).await?;
+        let same = *self.ai_saved.lock().unwrap_or_else(|p| p.into_inner()) == saved;
+        if !same {
+            crate::info!("AI settings changed; applying them");
+            self.apply_ai(saved)?;
+        }
+        Ok(())
+    }
+
     /// Advisory AI review of an incident, in the background. One server
     /// claims each incident; failures are recorded, never retried in a loop.
     pub fn review_in_background(self: &Arc<Self>, env: &Envelope) {
-        let Some(r) = self.reviewer.clone() else {
+        let Some(r) = self.reviewer() else {
             return;
         };
         if !r.cfg.review_incidents
@@ -409,11 +461,27 @@ impl AppState {
         e.1 <= AI_REVIEWS_PER_AGENT_HOUR
     }
 
+    /// Analyses people ask for: up to `AI_MANUAL_PER_HOUR` per person.
+    pub fn may_analyze(&self, actor: &str, hour: u64) -> bool {
+        let mut g = self.ai_per_agent.lock().unwrap_or_else(|p| p.into_inner());
+        g.retain(|_, (h, _)| *h == hour);
+        let e = g
+            .entry(format!("person\u{0}{}", actor))
+            .or_insert((hour, 0));
+        e.1 += 1;
+        e.1 <= AI_MANUAL_PER_HOUR
+    }
+
     /// Run (or resume) the advisory review of one incident in the background.
     pub fn review_incident(self: &Arc<Self>, id: String) {
-        let Some(r) = self.reviewer.clone() else {
-            return;
-        };
+        if let Some(r) = self.reviewer() {
+            self.run_review(r, id, false);
+        }
+    }
+
+    /// Run the advisory review of one incident in the background. `claimed`:
+    /// the caller already marked it pending (a person asked for it).
+    pub fn run_review(self: &Arc<Self>, r: Arc<crate::ai::Reviewer>, id: String, claimed: bool) {
         let st = self.clone();
         tokio::spawn(async move {
             let Ok(_slot) = st.ai_slots.clone().acquire_owned().await else {
@@ -421,23 +489,24 @@ impl AppState {
             };
             let now = tripvex_common::now();
             let iid = id.clone();
-            let events = match st
+            let (events, group) = match st
                 .tx(move |tx| {
-                    if !crate::ai::claim(tx, &iid, now)? {
+                    if !claimed && !crate::ai::claim(tx, &iid, now)? {
                         return Ok(None);
                     }
-                    crate::ai::load_events(tx, &iid).map(Some)
+                    let g = crate::ai::group_of(tx, &iid)?;
+                    crate::ai::load_events(tx, &iid).map(|e| Some((e, g)))
                 })
                 .await
             {
-                Ok(Some(e)) if !e.is_empty() => e,
+                Ok(Some((e, g))) if !e.is_empty() => (e, g),
                 Ok(_) => return,
                 Err(e) => {
                     crate::error!("AI review of {} not started: {}", id, e);
                     return;
                 }
             };
-            let doc = crate::ai::incident_document(&events, None);
+            let doc = crate::ai::incident_document(&events, None, group.as_ref());
             let r2 = r.clone();
             let Ok((out, ms)) = tokio::task::spawn_blocking(move || r2.assess(&doc, false)).await
             else {
@@ -1018,7 +1087,7 @@ async fn review(
         })
         .into_response()
     };
-    let Some(r) = state.reviewer.clone() else {
+    let Some(r) = state.reviewer() else {
         return Ok(disabled("disabled"));
     };
     if r.cfg.gate == "off" || !crate::ai::wants_containment(&req.action) {
@@ -1037,7 +1106,7 @@ async fn review(
         ));
     }
     let rules: Vec<String> = events[0].findings.iter().map(|f| f.rule.clone()).collect();
-    let doc = crate::ai::incident_document(&events, Some(&req.action));
+    let doc = crate::ai::incident_document(&events, Some(&req.action), None);
     let r2 = r.clone();
     // The client's own timeout does not cover name resolution; this does.
     let limit = Duration::from_secs(r.cfg.gate_timeout_secs);
@@ -1814,6 +1883,17 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/incidents", get(admin::list_incidents))
         .route("/api/v1/incidents/{id}", get(admin::get_incident))
         .route("/api/v1/incidents/{id}/verdict", post(admin::set_verdict))
+        .route(
+            "/api/v1/incidents/{id}/analyze",
+            post(admin::analyze_incident),
+        )
+        .route(
+            "/api/v1/ai",
+            get(admin::ai_get)
+                .put(admin::ai_put)
+                .delete(admin::ai_delete),
+        )
+        .route("/api/v1/ai/test", post(admin::ai_test))
         .route(
             "/api/v1/incidents/{id}/restore-accounts",
             post(admin::restore_accounts),

@@ -582,12 +582,27 @@ pub fn spawn_all(state: Arc<AppState>) {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });
-    if state.reviewer.is_some() {
+    {
+        // AI settings saved from the dashboard on another server.
+        let s = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if let Err(e) = s.refresh_ai().await {
+                    crate::error!("cannot apply the saved AI settings: {}", e);
+                }
+            }
+        });
+    }
+    {
         // Resume advisory reviews abandoned by a server that stopped mid-call.
         let s = state.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(crate::ai::STALE_SECS)).await;
+                if s.reviewer().is_none() {
+                    continue;
+                }
                 let now = tripvex_common::now();
                 match s.tx(move |tx| crate::ai::abandoned(tx, now)).await {
                     Ok(ids) => {

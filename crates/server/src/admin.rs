@@ -879,3 +879,356 @@ pub async fn reject_enrollment(
         Err(e) => Err(fail(StatusCode::CONFLICT, &e)),
     }
 }
+
+// ---------------------------------------------------------------------------
+// AI analysis: provider and key from the dashboard, analysis on request.
+
+/// What is in force, without the key. Anyone who can read incidents may
+/// learn whether AI analysis is on; only managers see where it comes from.
+pub async fn ai_get(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Read).await?;
+    let saved = state.tx(crate::ai::load_saved).await.map_err(internal)?;
+    let eff = crate::ai::effective(
+        &state.cfg.ai,
+        saved.as_ref(),
+        state.cfg.server.request_timeout_secs,
+    );
+    let mut v = json!({
+        "enabled": state.reviewer().is_some(),
+        "provider": eff.provider,
+        "provider_label": crate::ai::provider_label(&eff.provider),
+        "model": eff.model,
+        "can_analyze": p.role.allows(Perm::Respond) && state.reviewer().is_some(),
+    });
+    if p.role.allows(Perm::Manage) {
+        v["source"] = json!(if saved.is_some() {
+            "dashboard"
+        } else if state.cfg.ai.enabled {
+            "config"
+        } else {
+            "none"
+        });
+        v["key_hint"] = json!(crate::ai::key_hint(&eff.api_key));
+        v["has_key"] = json!(!eff.api_key.trim().is_empty());
+        v["config_file"] = json!({
+            "enabled": state.cfg.ai.enabled,
+            "provider": state.cfg.ai.provider,
+            "has_key": !state.cfg.ai.api_key.trim().is_empty(),
+        });
+        v["min_severity"] = json!(eff.min_severity);
+        v["review_incidents"] = json!(eff.review_incidents);
+        v["gate"] = json!(eff.gate);
+        v["proxy"] = json!(!eff.proxy.is_empty());
+        v["custom_endpoint"] = json!(!state.cfg.ai.base_url.trim().is_empty());
+        if let Some(s) = &saved {
+            v["updated_by"] = json!(s.updated_by);
+            v["updated_ts"] = json!(s.updated_ts);
+        }
+        v["default_models"] = json!({
+            "anthropic": crate::ai::default_model("anthropic"),
+            "openai": crate::ai::default_model("openai"),
+        });
+    }
+    Ok(Json(v).into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AiBody {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    provider: Option<String>,
+    /// Absent or empty: keep the key in force (if it is for the same provider).
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+/// Settings from a request on top of what is in force. Err is for the caller.
+fn settings_from(
+    b: &AiBody,
+    file: &crate::config::AiCfg,
+    current: Option<&crate::ai::Saved>,
+) -> Result<crate::ai::Saved, String> {
+    let cur_provider = current
+        .map(|s| s.provider.clone())
+        .unwrap_or_else(|| file.provider.clone());
+    let provider = b
+        .provider
+        .clone()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| cur_provider.clone());
+    if !crate::ai::PROVIDERS.contains(&provider.as_str()) {
+        return Err("provider must be \"anthropic\" (Claude) or \"openai\" (ChatGPT)".into());
+    }
+    let key = match b
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        Some(k) => {
+            crate::ai::check_key(k)?;
+            k.to_string()
+        }
+        // A key only carries over to the provider it was made for.
+        None if provider == cur_provider => current
+            .map(|s| s.api_key.clone())
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| file.api_key.clone()),
+        None => String::new(),
+    };
+    let model = b
+        .model
+        .clone()
+        .map(|m| m.trim().to_string())
+        .unwrap_or_else(|| {
+            current
+                .filter(|s| s.provider == provider)
+                .map(|s| s.model.clone())
+                .unwrap_or_default()
+        });
+    if model.len() > 100
+        || !model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._:/@".contains(c))
+    {
+        return Err("model must be a model name such as claude-sonnet-5-5 or gpt-5".into());
+    }
+    let enabled = b
+        .enabled
+        .unwrap_or_else(|| current.is_none_or(|s| s.enabled));
+    if enabled && key.is_empty() {
+        return Err(format!(
+            "an API key for {} is needed to turn AI analysis on",
+            crate::ai::provider_label(&provider)
+        ));
+    }
+    Ok(crate::ai::Saved {
+        enabled,
+        provider,
+        api_key: key,
+        model,
+        ..Default::default()
+    })
+}
+
+pub async fn ai_put(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    raw: Bytes,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Manage).await?;
+    let b: AiBody = body(&raw)?;
+    let current = state.tx(crate::ai::load_saved).await.map_err(internal)?;
+    let mut s = settings_from(&b, &state.cfg.ai, current.as_ref())
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, &e))?;
+    // Check that it builds (proxy, endpoint) before saving.
+    let eff = crate::ai::effective(
+        &state.cfg.ai,
+        Some(&s),
+        state.cfg.server.request_timeout_secs,
+    );
+    if eff.enabled {
+        crate::ai::Reviewer::new(&eff).map_err(|e| fail(StatusCode::BAD_REQUEST, &e))?;
+    }
+    let now = tripvex_common::now();
+    s.updated_by = p.actor.clone();
+    s.updated_ts = now;
+    let key_changed = current.as_ref().map(|c| &c.api_key) != Some(&s.api_key);
+    let key = state.audit_key.clone();
+    let (actor, role, ipstr, s2) = (p.actor.clone(), p.role, p.ip.clone(), s.clone());
+    state
+        .tx(move |tx| {
+            crate::ai::save(tx, &s2)?;
+            audit::append(
+                tx,
+                key.as_deref(),
+                &Entry::new(&actor, role.as_str(), "ai.settings.update", "ai")
+                    .ip(&ipstr)
+                    .details(json!({
+                        "enabled": s2.enabled, "provider": s2.provider, "model": s2.model,
+                        "key_changed": key_changed, "key_hint": crate::ai::key_hint(&s2.api_key),
+                    })),
+                now,
+            )
+        })
+        .await
+        .map_err(internal)?;
+    state.apply_ai(Some(s)).map_err(internal)?;
+    ai_get(State(state), Caller(ip), headers).await
+}
+
+/// Forget the dashboard's settings: the configuration file's `[ai]` applies.
+pub async fn ai_delete(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Manage).await?;
+    let key = state.audit_key.clone();
+    let (actor, role, ipstr) = (p.actor.clone(), p.role, p.ip.clone());
+    state
+        .tx(move |tx| {
+            if crate::ai::forget(tx)? {
+                audit::append(
+                    tx,
+                    key.as_deref(),
+                    &Entry::new(&actor, role.as_str(), "ai.settings.remove", "ai").ip(&ipstr),
+                    tripvex_common::now(),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(internal)?;
+    state.apply_ai(None).map_err(internal)?;
+    ai_get(State(state), Caller(ip), headers).await
+}
+
+/// Try settings (the body's, or those in force) on a made-up incident.
+pub async fn ai_test(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    raw: Bytes,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Manage).await?;
+    let mut b: AiBody = if raw.iter().all(|c| c.is_ascii_whitespace()) {
+        AiBody::default()
+    } else {
+        body(&raw)?
+    };
+    b.enabled = Some(true);
+    let current = state.tx(crate::ai::load_saved).await.map_err(internal)?;
+    let s = settings_from(&b, &state.cfg.ai, current.as_ref())
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, &e))?;
+    let mut eff = crate::ai::effective(
+        &state.cfg.ai,
+        Some(&s),
+        state.cfg.server.request_timeout_secs,
+    );
+    // Answer within the request's own time limit.
+    let limit = state
+        .cfg
+        .server
+        .request_timeout_secs
+        .saturating_sub(3)
+        .max(2);
+    eff.timeout_secs = eff.timeout_secs.min(limit);
+    eff.breaker_secs = 0;
+    let r = crate::ai::Reviewer::new(&eff).map_err(|e| fail(StatusCode::BAD_REQUEST, &e))?;
+    let (out, ms) =
+        tokio::task::spawn_blocking(move || r.assess(&crate::ai::sample_document(), false))
+            .await
+            .map_err(|e| internal(e.to_string()))?;
+    let (msg, verdict) = match &out {
+        crate::ai::Outcome::Ok(a) => (String::new(), a.verdict.clone()),
+        crate::ai::Outcome::Unavailable(e)
+        | crate::ai::Outcome::Error(e)
+        | crate::ai::Outcome::Skipped(e) => (e.clone(), String::new()),
+    };
+    state
+        .audit(
+            Entry::new(&p.actor, p.role.as_str(), "ai.settings.test", "ai")
+                .ip(&p.ip)
+                .outcome(out.status())
+                .details(json!({ "provider": eff.provider, "model": eff.model, "latency_ms": ms })),
+        )
+        .await;
+    Ok(Json(json!({
+        "ok": out.status() == "ok",
+        "status": out.status(),
+        "error": msg,
+        "verdict": verdict,
+        "provider": eff.provider,
+        "model": eff.model,
+        "latency_ms": ms,
+    }))
+    .into_response())
+}
+
+/// Analyze (or analyze again) one incident now, whatever its severity. The
+/// answer is stored as the incident's AI review; the call returns at once.
+pub async fn analyze_incident(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Respond).await?;
+    let Some(r) = state.reviewer() else {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "AI analysis is not set up: an administrator can add a Claude or ChatGPT API key in the dashboard's AI analysis tab",
+        ));
+    };
+    if !state.may_analyze(&p.actor, tripvex_common::now() / 3600) {
+        return Err(fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many AI analyses this hour: try again later",
+        ));
+    }
+    let key = state.audit_key.clone();
+    let (actor, role, ipstr, iid, model) = (
+        p.actor.clone(),
+        p.role,
+        p.ip.clone(),
+        id.clone(),
+        r.cfg.model.clone(),
+    );
+    let provider = r.cfg.provider.clone();
+    let claimed = state
+        .tx(move |tx| {
+            if tx
+                .one(
+                    "SELECT 1 FROM incidents WHERE incident_id = $1",
+                    crate::p![&iid],
+                )?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            let now = tripvex_common::now();
+            let ok = crate::ai::claim_again(tx, &iid, now)?;
+            if ok {
+                audit::append(
+                    tx,
+                    key.as_deref(),
+                    &Entry::new(&actor, role.as_str(), "ai.analyze", &iid)
+                        .ip(&ipstr)
+                        .details(json!({ "provider": provider, "model": model })),
+                    now,
+                )?;
+            }
+            Ok(Some(ok))
+        })
+        .await
+        .map_err(internal)?;
+    match claimed {
+        None => Err(fail(StatusCode::NOT_FOUND, "no such incident")),
+        Some(false) => Err(fail(
+            StatusCode::CONFLICT,
+            "an AI analysis of this incident is already running",
+        )),
+        Some(true) => {
+            state.run_review(r.clone(), id, true);
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "ok": true, "status": "pending",
+                    "provider": r.cfg.provider, "model": r.cfg.model,
+                })),
+            )
+                .into_response())
+        }
+    }
+}

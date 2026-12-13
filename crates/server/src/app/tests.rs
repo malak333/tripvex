@@ -2943,3 +2943,209 @@ async fn a_host_without_its_own_key_is_released_on_its_console() {
     assert_eq!(r.status, 409);
     assert!(r.body.contains("tripvex-agent release"), "{}", r.body);
 }
+
+fn openai_answer(verdict: &str) -> String {
+    let args = json!({"verdict": verdict, "confidence": 0.85, "contain": true,
+        "summary": "A reverse shell to a known scanner.", "next_steps": ["Rotate the web service's credentials"],
+        "manipulation_suspected": false, "techniques": ["T1059.004 Unix Shell"], "scope": "Check the other web hosts."});
+    json!({"id": "chatcmpl-1", "object": "chat.completion", "choices": [{"index": 0, "finish_reason": "tool_calls",
+        "message": {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function",
+            "function": {"name": "record_assessment", "arguments": args.to_string()}}]}}]})
+    .to_string()
+}
+
+/// A key added from the dashboard turns AI analysis on at once, and people
+/// can ask for an analysis of any incident.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_key_from_the_dashboard_and_analysis_on_request() {
+    let (gpt, calls) = crate::directory::tests_support::mock(move |method, path, body| {
+        assert_eq!((method, path), ("POST", "/v1/chat/completions"));
+        assert!(body.contains("<incident>") && body.contains("record_assessment"));
+        (200, openai_answer("malicious"))
+    })
+    .await;
+    // Only the endpoint comes from the file (a mock here); AI is off.
+    let extra = format!(
+        "[ai]\nprovider = \"openai\"\nbase_url = \"{}\"\nmin_severity = \"critical\"\n",
+        gpt
+    );
+    let (base, state) = spawn_server(&extra).await;
+    assert!(state.reviewer().is_none());
+    let mut env = sample(Phase::Detected);
+    env.severity = tripvex_common::Severity::High;
+    post_signed(
+        &base,
+        API_EVENTS,
+        AGENT_TOKEN,
+        serde_json::to_vec(&env).unwrap(),
+    )
+    .await;
+    let iid = env.incident_id.clone();
+    let analyze = format!("/api/v1/incidents/{}/analyze", iid);
+
+    let r = admin_send("POST", &base, &analyze, ADMIN_TOKEN, Value::Null).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    let a = json_of(&admin_get(&base, "/api/v1/ai", ADMIN_TOKEN).await);
+    assert_eq!(
+        (a["enabled"].as_bool(), a["source"].as_str()),
+        (Some(false), Some("none"))
+    );
+
+    // Turning it on needs a key; a key with a line break is refused.
+    let r = admin_send(
+        "PUT",
+        &base,
+        "/api/v1/ai",
+        ADMIN_TOKEN,
+        json!({"provider": "openai", "enabled": true}),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let r = admin_send(
+        "PUT",
+        &base,
+        "/api/v1/ai",
+        ADMIN_TOKEN,
+        json!({"provider": "openai", "api_key": "sk-a\nb"}),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    let r = admin_send(
+        "PUT",
+        &base,
+        "/api/v1/ai",
+        ADMIN_TOKEN,
+        json!({"provider": "openai", "api_key": "sk-proj-secret-1234", "model": "gpt-5-mini"}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        !r.body.contains("secret"),
+        "the key is never sent back: {}",
+        r.body
+    );
+    let a = json_of(&r);
+    assert_eq!(
+        (
+            a["enabled"].as_bool(),
+            a["key_hint"].as_str(),
+            a["model"].as_str()
+        ),
+        (Some(true), Some("…1234"), Some("gpt-5-mini"))
+    );
+    assert!(state.reviewer().is_some());
+
+    // Saving again without a key keeps it.
+    let r = admin_send(
+        "PUT",
+        &base,
+        "/api/v1/ai",
+        ADMIN_TOKEN,
+        json!({"model": "gpt-5"}),
+    )
+    .await;
+    assert_eq!(json_of(&r)["key_hint"], "…1234");
+
+    // The connection test reaches the provider.
+    let t = json_of(&admin_send("POST", &base, "/api/v1/ai/test", ADMIN_TOKEN, Value::Null).await);
+    assert_eq!(t["ok"], true, "{}", t);
+    assert!(calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.body.contains("tripvex-connection-test")));
+
+    // A viewer may not change settings, and sees no key details.
+    let viewer = create_key(&base, "v", "viewer").await;
+    assert_eq!(
+        admin_send(
+            "PUT",
+            &base,
+            "/api/v1/ai",
+            &viewer,
+            json!({"enabled": false})
+        )
+        .await
+        .status,
+        403
+    );
+    let v = json_of(&admin_get(&base, "/api/v1/ai", &viewer).await);
+    assert!(
+        v["key_hint"].is_null() && v["enabled"] == true && v["can_analyze"] == false,
+        "{}",
+        v
+    );
+    assert_eq!(
+        admin_send("POST", &base, &analyze, &viewer, Value::Null)
+            .await
+            .status,
+        403
+    );
+
+    // Below the automatic threshold, but analyzed on request.
+    let r = admin_send("POST", &base, &analyze, ADMIN_TOKEN, Value::Null).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let mut detail = Value::Null;
+    for _ in 0..300 {
+        detail =
+            json_of(&admin_get(&base, &format!("/api/v1/incidents/{}", iid), ADMIN_TOKEN).await);
+        if detail["ai_reviews"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|r| r["status"] == "ok"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let adv = &detail["ai_reviews"][0];
+    assert_eq!(
+        (adv["verdict"].as_str(), adv["model"].as_str()),
+        (Some("malicious"), Some("gpt-5")),
+        "{}",
+        detail
+    );
+    assert_eq!(adv["detail"]["techniques"][0], "T1059.004 Unix Shell");
+    assert_eq!(adv["detail"]["scope"], "Check the other web hosts.");
+    // And again on request.
+    assert_eq!(
+        admin_send("POST", &base, &analyze, ADMIN_TOKEN, Value::Null)
+            .await
+            .status,
+        202
+    );
+    assert_eq!(
+        admin_send(
+            "POST",
+            &base,
+            "/api/v1/incidents/inc-nope/analyze",
+            ADMIN_TOKEN,
+            Value::Null
+        )
+        .await
+        .status,
+        404
+    );
+
+    let audit = json_of(&admin_get(&base, "/api/v1/audit?action=ai", ADMIN_TOKEN).await);
+    let actions: Vec<&str> = audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
+    for want in ["ai.settings.update", "ai.settings.test", "ai.analyze"] {
+        assert!(actions.contains(&want), "{:?}", actions);
+    }
+    assert!(
+        !audit.to_string().contains("secret-1234"),
+        "the key is not in the audit log"
+    );
+
+    // Removing the saved settings falls back to the file: off.
+    let a = json_of(&admin_send("DELETE", &base, "/api/v1/ai", ADMIN_TOKEN, Value::Null).await);
+    assert_eq!(
+        (a["enabled"].as_bool(), a["source"].as_str()),
+        (Some(false), Some("none"))
+    );
+    assert!(state.reviewer().is_none());
+}

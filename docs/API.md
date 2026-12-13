@@ -43,6 +43,11 @@ the minute is over. Failed sign-ins and refused actions are audited.
 | `POST /api/v1/incidents/{id}/verdict` | respond | `{"verdict": "true_positive" \| "benign" \| "false_positive" \| "undetermined", "note": "...", "apply_to_group": false}` |
 | `POST /api/v1/incidents/{id}/restore-accounts` | respond | Re-enable every account this incident disabled (directories and fleet) |
 | `POST /api/v1/incidents/{id}/release-host` | respond | Undo the isolation of this incident's host, as `tripvex-agent release` on it would: `{"keep_accounts": false}` (`true`: as `--keep-accounts`). Delivered in the host's next heartbeat answer; its report is in the incident's `host_releases`. 409 if one is already on its way, or if the host cannot take commands (no key of its own, or blocked) |
+| `POST /api/v1/incidents/{id}/analyze` | respond | Analyze this incident with the AI provider now (any severity; again if it was already analyzed). Answers 202 at once; the result appears in the incident's `ai_reviews` (`purpose` `advisory`). 409 if AI analysis is not set up or one is already running, 429 after 30 an hour per person. See [AI-REVIEW.md](AI-REVIEW.md) |
+| `GET /api/v1/ai` | read | Whether AI analysis is on, the provider and model. With *manage*, also where the settings come from and the key's last four characters (never the key) |
+| `PUT /api/v1/ai` | manage | Save `{"provider": "anthropic"\|"openai", "api_key": "...", "model": "", "enabled": true}`; overrides the configuration file's `[ai]` provider, key and model on every server within 10 s. An absent `api_key` keeps the one in force for that provider |
+| `DELETE /api/v1/ai` | manage | Forget the saved settings: the configuration file's `[ai]` applies again |
+| `POST /api/v1/ai/test` | manage | Send a made-up incident with the given settings (same body as `PUT`, or those in force): `{"ok", "status", "error", "model", "latency_ms"}` |
 | `GET /api/v1/groups` | read | Attacks seen on several hosts (`min_hosts`, default 2) |
 | `GET /api/v1/groups/{id}` | read | Hosts and incidents of one group |
 | `GET /api/v1/agents` | read | Paged (`limit`, `after`, `status`), with counts per status |

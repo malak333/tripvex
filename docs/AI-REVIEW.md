@@ -1,24 +1,56 @@
-# AI review with Claude
+# AI review with Claude or ChatGPT
 
-With `[ai]` enabled, the server asks Claude (Anthropic's API) for a second
-opinion on incidents, in two places.
+With AI analysis on, the server asks Claude (Anthropic's API) or ChatGPT
+(OpenAI's API) for a second opinion on incidents, in two places (and a third
+on request).
 
 1. **Advisory review.** Once an incident's host snapshot arrives (call 2), and
    if it is at or above `ai.min_severity`, the server sends the findings and
    snapshot for an assessment: a verdict (malicious, likely malicious,
    uncertain, likely benign, benign), a confidence, two or three plain
-   sentences on what most likely happened, and next steps. It is stored with
-   the incident and shown in the dashboard. One server reviews each incident.
+   sentences on what most likely happened, the MITRE ATT&CK techniques it
+   matches, what else may be affected, and next steps. When the incident is
+   part of a cross-host group (the same activity on several hosts), the
+   group's hosts are included so the model judges the wider attack. It is
+   stored with the incident and shown in the dashboard. One server reviews
+   each incident.
 2. **Double-check before containment.** Just before an agent isolates or
    shuts down a host, it sends calls 1 and 2, asks the server
    (`POST /api/v1/review`), applies the answer, then sends call 3 with the
    final decision and the reason.
 
+3. **Analysis on request.** A responder (or admin) can press *Analyze with
+   …* in an incident's detail view, or call
+   `POST /api/v1/incidents/{id}/analyze`, to analyze any incident (whatever
+   its severity) or analyze it again. At most 30 per person per hour.
+
+## Turning it on from the dashboard
+
+An administrator opens the **AI analysis** tab, picks *Claude (Anthropic)*
+or *ChatGPT (OpenAI)*, pastes an API key, optionally names a model (blank:
+`claude-sonnet-5-5` or `gpt-5`), and presses *Save*. *Test connection* sends
+a made-up incident to check the key and model. Every server picks the change
+up within 10 seconds; no restart is needed.
+
+- The key is stored in the database (`settings` table) and never sent back:
+  the dashboard and API show only its last four characters. Anyone who can
+  read the database can read it, as with the other secrets kept there.
+- Saved settings override `enabled`, `provider`, `api_key` and `model` from
+  the configuration file. Everything else in `[ai]` (`min_severity`, `gate`,
+  `proxy`, timeouts, ...) still comes from the file. *Remove saved settings*
+  goes back to the file.
+- Changes, tests and analyses on request are in the audit log
+  (`ai.settings.update`, `ai.settings.remove`, `ai.settings.test`,
+  `ai.analyze`); the key is not.
+
+## Or in the configuration file
+
 ```toml
 [ai]
 enabled = true
-api_key = "env:ANTHROPIC_API_KEY"
-model = "claude-sonnet-5-5"
+provider = "anthropic"   # or "openai"
+api_key = "env:ANTHROPIC_API_KEY"   # or "env:OPENAI_API_KEY"
+model = "claude-sonnet-5-5"         # blank: the provider's default
 gate = "advise"          # "advise" | "veto" | "off"
 veto_confidence = 0.9
 on_unavailable = "proceed"
@@ -67,7 +99,10 @@ block the traffic can stop containment.
 
 - `ai.proxy = "http://[user:pass@]proxy.internal:3128"`: HTTPS goes through
   the proxy as a CONNECT tunnel, so TLS stays end to end.
-- `ai.base_url`: an internal gateway that forwards to the Anthropic API.
+- `ai.base_url`: an internal gateway that forwards to the provider's API
+  (Anthropic `/v1/messages`, or OpenAI `/v1/chat/completions`). It is used
+  for the provider set in the file; a key saved from the dashboard for the
+  other provider goes to that provider's public API.
 - Only the server calls the API. Agents never need internet access and never
   hold the API key.
 
@@ -76,7 +111,8 @@ block the traffic can stop containment.
 The incident's findings (rules, evidence, explanations), the host name, OS and
 architecture, and the host snapshot of the evidence call: logged-in sessions,
 up to 150 processes (name, user, command line), listening ports, and the
-proposed response. Values are truncated. No decoy contents, tokens or
+proposed response; for a grouped attack, the other hosts' names, severities,
+responses and verdicts. Values are truncated. No decoy contents, tokens or
 configuration are sent. If command lines on your hosts can contain secrets,
 weigh that before enabling the review, or leave it off for those agents'
 severities.
