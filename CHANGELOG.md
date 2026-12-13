@@ -1,0 +1,107 @@
+# Changelog
+
+All notable changes to Tripvex. Each version links to its GitHub release,
+which has the binaries, packages and `SHA256SUMS`.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and versions follow [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- `install.sh`: one-command install of the agent or server from a GitHub
+  release, checked against its `SHA256SUMS`.
+- `CONTRIBUTING.md`, this changelog, and issue and pull request templates.
+
+## [0.4.2] - 2026-12-13
+
+### Added
+
+- The Tripvex logo in the dashboard header and as its favicon, with brand
+  files in `docs/brand`
+  ([#27](https://github.com/malak333/tripvex/pull/27)).
+
+### Changed
+
+- Licensed under MIT OR Apache-2.0, at your option
+  ([#26](https://github.com/malak333/tripvex/pull/26)).
+
+## [0.4.1] - 2026-12-13
+
+### Added
+
+- Dashboard **Agents** tab: each host's server connection, breach and
+  isolation status, with a release button
+  ([#24](https://github.com/malak333/tripvex/pull/24)).
+
+## [0.4.0] - 2026-12-13
+
+### Added
+
+- **Release host** button in the dashboard's incident view. The isolated
+  agent picks up the signed release in its next heartbeat answer and reports
+  what it reconnected and unlocked
+  ([#19](https://github.com/malak333/tripvex/pull/19)).
+- AI analysis with a Claude or ChatGPT key, set from the dashboard
+  ([#22](https://github.com/malak333/tripvex/pull/22)).
+
+### Changed
+
+- Account changes made by allowed configuration management (Puppet, Chef,
+  Ansible, Salt) are excused like its file changes
+  ([#21](https://github.com/malak333/tripvex/pull/21)).
+
+### Security
+
+- Closed four resource and access findings
+  ([#20](https://github.com/malak333/tripvex/pull/20)).
+
+## [0.3.1] - 2026-12-06
+
+### Changed
+
+- While a host is isolated, `isolate_allow` hosts reach only the TCP ports in
+  `isolate_allow_ports` (default `[22]`, SSH), not every port
+  ([#17](https://github.com/malak333/tripvex/pull/17)).
+- Production hardening for a single server on SQLite, with a GCP deployment
+  ([#16](https://github.com/malak333/tripvex/pull/16)).
+
+## [0.3.0] - 2026-12-04
+
+The first published release.
+
+### Added
+
+- The agent, the server and the shared signed wire protocol, with three API
+  calls per incident (`detected`, `evidence`, `action`)
+  ([#1](https://github.com/malak333/tripvex/pull/1)).
+- Production-ready Linux support: packages, hardened systemd units, isolation
+  with iptables or nftables, shutdown, release
+  ([#3](https://github.com/malak333/tripvex/pull/3)).
+- A multi-VM test lab for breach-response scenarios, with extended rule
+  coverage ([#5](https://github.com/malak333/tripvex/pull/5),
+  [#6](https://github.com/malak333/tripvex/pull/6)).
+- Logins from journald, real-time listeners, module loads and ptrace from
+  kernel audit, and support for old kernels back to 2.6.18
+  ([#8](https://github.com/malak333/tripvex/pull/8),
+  [#10](https://github.com/malak333/tripvex/pull/10)).
+- `allow.config_management`, which tells configuration management's file
+  changes apart from an attacker's
+  ([#11](https://github.com/malak333/tripvex/pull/11)).
+- Enrollment approval and `admin_networks`
+  ([#13](https://github.com/malak333/tripvex/pull/13)).
+
+### Fixed
+
+- Isolation keeps DHCP working, release keeps network cards that appear late,
+  and the DNS decoy listener is tested over UDP
+  ([#7](https://github.com/malak333/tripvex/pull/7),
+  [#9](https://github.com/malak333/tripvex/pull/9)).
+
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/malak333/tripvex/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/malak333/tripvex/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/malak333/tripvex/compare/v0.3.1...v0.4.0
+[0.3.1]: https://github.com/malak333/tripvex/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/malak333/tripvex/releases/tag/v0.3.0

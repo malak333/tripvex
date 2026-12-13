@@ -1,0 +1,36 @@
+name: Detection rule
+description: Propose a new rule, or report a rule that misses an attack or fires on legitimate activity.
+labels: [detection]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - New rule
+        - Missed detection (false negative)
+        - False alarm (false positive)
+    validations:
+      required: true
+  - type: textarea
+    id: attacker
+    attributes:
+      label: What the attacker does
+      description: The technique, ideally with a MITRE ATT&CK id, and a command or tool that reproduces it.
+  - type: textarea
+    id: signal
+    attributes:
+      label: What the agent would see
+      description: Files, processes, log lines, kernel audit events or network state that show it.
+  - type: textarea
+    id: legitimate
+    attributes:
+      label: Legitimate activity that looks the same
+      description: Package managers, configuration management, admins doing their job. This decides whether the rule can be high certainty or belongs in the extended profile.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platforms
+      placeholder: Linux, macOS, Windows
