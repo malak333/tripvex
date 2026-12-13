@@ -227,14 +227,23 @@ pub fn finish(
     result: &str,
     now: u64,
 ) -> Result<Option<String>, String> {
-    Ok(tx
+    let kind = tx
         .one(
             "UPDATE agent_commands SET status = $3, result = $4, done_ts = $5 WHERE id = $1 AND agent_id = $2 AND status IN ('sent', 'recalled')
              RETURNING kind",
             // A release reports a line per interface, route and account.
             p![id, agent, status, crate::util::trunc(result, 2000), now],
         )?
-        .map(|r| r.text(0)))
+        .map(|r| r.text(0));
+    // An agent that does not report isolation in its heartbeats (before
+    // 0.3.2) is contained until this.
+    if kind.as_deref() == Some(RELEASE) && status == "done" {
+        tx.exec(
+            "UPDATE agents SET status = 'online' WHERE id = $1 AND status = 'contained'",
+            p![agent],
+        )?;
+    }
+    Ok(kind)
 }
 
 pub fn summary_for(tx: &mut dyn Tx, incident: &str) -> Result<Value, String> {

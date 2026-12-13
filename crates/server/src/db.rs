@@ -140,11 +140,41 @@ pub fn upsert_agent(
 }
 
 /// Store a batch of heartbeats (coalesced by the server, newest per agent).
+/// An isolated host keeps reporting (its server stays reachable), so a
+/// heartbeat says whether it is still contained. Agents before 0.3.2 do not
+/// say: one stays "contained" until a release from the dashboard is done.
 pub fn heartbeats(tx: &mut dyn Tx, batch: &[(Heartbeat, u64)]) -> Result<(), String> {
+    let silent: Vec<Val> = batch
+        .iter()
+        .filter(|(hb, _)| hb.isolated.is_none())
+        .map(|(hb, _)| hb.agent.id.as_str().into())
+        .collect();
+    let held: std::collections::HashSet<String> = if silent.is_empty() {
+        Default::default()
+    } else {
+        let marks: Vec<String> = (1..=silent.len()).map(|i| format!("${}", i)).collect();
+        tx.query(
+            &format!(
+                "SELECT id FROM agents WHERE status = 'contained' AND id IN ({})",
+                marks.join(", ")
+            ),
+            &silent,
+        )?
+        .iter()
+        .map(|r| r.text(0))
+        .collect()
+    };
     let rows = batch
         .iter()
         .map(|(hb, now)| {
-            let status = if hb.stopping { "stopped" } else { "online" };
+            let contained = hb.isolated.unwrap_or_else(|| held.contains(&hb.agent.id));
+            let status = if hb.stopping {
+                "stopped"
+            } else if contained {
+                "contained"
+            } else {
+                "online"
+            };
             agent_row(&hb.agent, *now, status, hb.response.as_str())
         })
         .collect();
@@ -1428,6 +1458,62 @@ mod tests {
     }
 
     #[test]
+    fn an_isolated_host_stays_contained_while_it_reports() {
+        let s = Store::memory();
+        let status = |tx: &mut dyn Tx, id: &str| -> Result<String, String> {
+            Ok(tx
+                .one("SELECT status FROM agents WHERE id = $1", p![id])?
+                .map(|r| r.text(0))
+                .unwrap_or_default())
+        };
+        let mut act = sample(Phase::Action);
+        act.action = Some(Action {
+            response: ResponseKind::Isolate,
+            ..Action::default()
+        });
+        assert!(ingest(&s, &act, 100));
+        let mut hb = Heartbeat {
+            agent: act.agent.clone(),
+            ts: 100,
+            uptime_secs: 1,
+            response: ResponseKind::Isolate,
+            findings_total: 0,
+            alert_only_until: 0,
+            stopping: false,
+            isolated: None,
+        };
+        let id = hb.agent.id.clone();
+        s.tx(|tx| {
+            // An agent that does not say keeps the containment it was given.
+            heartbeats(tx, &[(hb.clone(), 110)])?;
+            assert_eq!(status(tx, &id)?, "contained");
+            // One that says it was released is online again, and isolated again later.
+            hb.isolated = Some(false);
+            heartbeats(tx, &[(hb.clone(), 120)])?;
+            assert_eq!(status(tx, &id)?, "online");
+            hb.isolated = Some(true);
+            heartbeats(tx, &[(hb.clone(), 130)])?;
+            assert_eq!(status(tx, &id)?, "contained");
+            // Not mistaken for a silent host.
+            assert!(mark_offline(tx, 1000, 1000)?.is_empty());
+            // An agent that does not say is online after a done release.
+            hb.isolated = None;
+            heartbeats(tx, &[(hb.clone(), 140)])?;
+            assert_eq!(status(tx, &id)?, "contained");
+            tx.exec(
+                "INSERT INTO agent_commands(agent_id, kind, arg, incident_id, status, created_ts) VALUES($1, $2, '', '', 'sent', 1)",
+                p![&id, crate::commands::RELEASE],
+            )?;
+            let cid = tx.one("SELECT MAX(id) FROM agent_commands", p![])?.unwrap().int(0);
+            crate::commands::finish(tx, &id, cid, "done", "ok", 150)?;
+            heartbeats(tx, &[(hb.clone(), 160)])?;
+            assert_eq!(status(tx, &id)?, "online");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn deadman_fires_once_and_respects_clean_stop() {
         let s = Store::memory();
         let mut hb = Heartbeat {
@@ -1438,6 +1524,7 @@ mod tests {
             findings_total: 0,
             alert_only_until: 0,
             stopping: false,
+            isolated: None,
         };
         s.tx(|tx| {
             heartbeats(tx, &[(hb.clone(), 100)])?;

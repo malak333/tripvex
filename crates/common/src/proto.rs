@@ -292,6 +292,10 @@ pub struct Heartbeat {
     /// True on the final heartbeat of a clean stop (service stop / uninstall).
     #[serde(default)]
     pub stopping: bool,
+    /// Whether this agent holds the host isolated right now. `None` from
+    /// agents before 0.3.2, and before the agent has looked at its state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
 }
 
 /// One decoy credential planted on a host. `token` is the value that shows
