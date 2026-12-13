@@ -145,23 +145,32 @@ impl Engine {
             self.last_slow = Some(started);
             kevents::clear_fim_dirty();
             let mut changed = self.fim.scan(&mut self.state);
+            // Read in the same window as the files, so that an account
+            // configuration management added (useradd under a Puppet run)
+            // is judged by who wrote /etc/passwd and /etc/group.
+            let mut accts = Vec::new();
+            if let Some(users) = accounts::current() {
+                accts.extend(accounts::scan(&mut self.state, &users));
+            }
+            if let Some(admins) = accounts::current_admins() {
+                accts.extend(accounts::scan_admins(&mut self.state, &admins));
+            }
+            if let Some(members) = accounts::current_root_groups() {
+                accts.extend(accounts::scan_root_groups(&mut self.state, &members));
+            }
+            // Elsewhere accounts are not read from those files.
+            if cfg!(target_os = "linux") {
+                changed.append(&mut accts);
+            }
             if !self.cm.is_empty() {
                 self.judge_writers(&mut changed, started);
             }
             out.extend(changed);
+            out.extend(accts);
             let dirs = self.fim.watch_dirs();
             kevents::watch_dirs(&dirs);
             if !self.cm.is_empty() {
                 audit::watch_writes(&dirs);
-            }
-            if let Some(users) = accounts::current() {
-                out.extend(accounts::scan(&mut self.state, &users));
-            }
-            if let Some(admins) = accounts::current_admins() {
-                out.extend(accounts::scan_admins(&mut self.state, &admins));
-            }
-            if let Some(members) = accounts::current_root_groups() {
-                out.extend(accounts::scan_root_groups(&mut self.state, &members));
             }
             let found = self.kernel_modules(&[]);
             if !found.is_empty() {

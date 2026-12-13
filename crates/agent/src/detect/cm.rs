@@ -219,7 +219,23 @@ fn who(p: &ProcInfo) -> String {
     format!("{} (pid {})", p.name, p.pid)
 }
 
-/// Judge the integrity findings of one pass against the writes the kernel
+/// The watched file a finding's change was read from, if configuration
+/// management may have made it: an integrity finding's own path, or the
+/// account database an account change was read from. A second uid-0
+/// account is never excused: no configuration creates one on purpose.
+fn judged_path(f: &Finding) -> Option<String> {
+    if f.rule.starts_with("fim.") {
+        return f.evidence.get("path").cloned();
+    }
+    let file = match f.rule.as_str() {
+        "account.created" | "account.removed" => "/etc/passwd",
+        "account.admin_added" | "account.root_group_added" => "/etc/group",
+        _ => return None,
+    };
+    Some(file.to_string())
+}
+
+/// Judge the integrity and account findings of one pass against the writes the kernel
 /// reported since the last one. `trusted`: kernel audit ran the whole
 /// window without losing events. Expected changes are capped at high and
 /// marked so they never contain; the others are left as they were, with
@@ -245,10 +261,7 @@ pub fn judge(
             && allowed_run(entries, w).is_none()
     });
     for f in findings.iter_mut() {
-        if !f.rule.starts_with("fim.") {
-            continue;
-        }
-        let Some(path) = f.evidence.get("path").cloned() else {
+        let Some(path) = judged_path(f) else {
             continue;
         };
         let path = host.canonical(&path);
@@ -816,5 +829,70 @@ mod tests {
             assert!(found.iter().all(|f| f.severity == Severity::High));
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A Puppet run adding accounts (useradd writes /etc/passwd and, with
+    /// supplementary groups, /etc/group) is reported, not contained; the
+    /// same accounts added from a shell are not excused.
+    #[test]
+    fn accounts_puppet_added_are_expected() {
+        let svc = entries(&["puppet".into()]);
+        let findings = || {
+            let mut st = State::default();
+            let before = crate::detect::accounts::parse_passwd("root:x:0:0::/root:/bin/sh\n");
+            crate::detect::accounts::scan(&mut st, &before);
+            let after = crate::detect::accounts::parse_passwd(
+                "root:x:0:0::/root:/bin/sh\nops:x:1119:1119::/home/ops:/bin/bash\ntoor:x:0:0::/root:/bin/sh\n",
+            );
+            let mut f = crate::detect::accounts::scan(&mut st, &after);
+            f.push(
+                Finding::new("account.admin_added", Severity::Critical, "a")
+                    .ev("user", "ops")
+                    .ev("group", "wheel"),
+            );
+            f
+        };
+        let useradd = |login: Option<&str>, ancestors: Vec<ProcInfo>| {
+            write(
+                &["/etc/passwd", "/etc/shadow", "/etc/group"],
+                9_900,
+                proc(3000, "/usr/sbin/useradd", "/usr/sbin/useradd -G wheel ops"),
+                ancestors,
+                login,
+            )
+        };
+
+        let mut f = findings();
+        judge(
+            &svc,
+            &mut f,
+            &[useradd(None, vec![puppet_agent()])],
+            true,
+            &HOST,
+        );
+        let by = |f: &[Finding], r: &str| f.iter().find(|x| x.rule == r).cloned().unwrap();
+        for r in ["account.created", "account.admin_added"] {
+            let x = by(&f, r);
+            assert!(x.expected, "{}: {:?}", r, x.evidence);
+            assert!(x.severity <= Severity::High);
+            assert_eq!(x.evidence["config_management"], "puppet");
+            assert!(x.title.contains("by puppet"));
+        }
+        // A second uid-0 account is never excused.
+        let x = by(&f, "account.uid0");
+        assert!(!x.expected);
+        assert_eq!(x.severity, Severity::Critical);
+
+        // The same from a root shell.
+        let mut f = findings();
+        judge(&svc, &mut f, &[useradd(Some("alice"), vec![])], true, &HOST);
+        assert!(f.iter().all(|x| !x.expected));
+        assert!(by(&f, "account.created").evidence["not_config_management"]
+            .contains("useradd (pid 3000) also wrote to it"));
+
+        // No write to the account database reported at all.
+        let mut f = findings();
+        judge(&svc, &mut f, &[], true, &HOST);
+        assert!(f.iter().all(|x| !x.expected));
     }
 }
