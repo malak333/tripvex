@@ -1,0 +1,49 @@
+# cargo-deny: run `cargo deny check` before adding or bumping a dependency.
+# CI runs the same check on every push (the "Dependency audit" job).
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisories: a vulnerable or unmaintained crate fails the check.
+# To accept one, add its ID here with the reason it doesn't affect Tripvex.
+ignore = []
+
+[licenses]
+# Licenses compatible with shipping Tripvex under MIT OR Apache-2.0.
+# Anything else (GPL, AGPL, no license) fails the check.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# The workspace's own crates aren't published; skip them.
+ignore = true
+
+[bans]
+# Two versions of one crate: warn, so it shows up without blocking a PR.
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace crates depend on each other by path; that is not a wildcard.
+allow-wildcard-paths = true
+# OpenSSL stays out: TLS is rustls, so the static musl builds have no
+# system library to link.
+deny = [
+    { name = "openssl" },
+    { name = "openssl-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

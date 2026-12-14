@@ -66,6 +66,28 @@ and Active Directory lockout against a Samba domain controller. See the `e2e`
 job in [.github/workflows/ci.yml](.github/workflows/ci.yml) to run the same
 steps locally with Docker.
 
+### Dependencies
+
+Adding or bumping a crate? Run [cargo-deny](https://github.com/EmbarkStudios/cargo-deny),
+which CI runs too: it fails on known vulnerabilities (RustSec), licenses
+outside the list in [deny.toml](deny.toml), OpenSSL, and crates from outside
+crates.io.
+
+```bash
+cargo deny check
+```
+
+### Other workflows
+
+- **CodeQL** ([codeql.yml](.github/workflows/codeql.yml)) scans the Rust
+  code and the workflows. It is skipped while the repository is private.
+- **Mutation testing** ([mutants.yml](.github/workflows/mutants.yml)) runs
+  weekly with [cargo-mutants](https://mutants.rs) and lists the code
+  changes no test notices. To try one file locally:
+  `cargo mutants -p tripvex-agent --file crates/agent/src/detect/playbook.rs`.
+- **actionlint**: run `actionlint` after editing a workflow; CI checks them
+  too.
+
 ## Testing response actions
 
 Never run isolation or shutdown on your own machine. Use a container, a VM or
@@ -98,6 +120,24 @@ legitimate system almost never does it. Anything noisier goes in the
   anything a user would notice.
 - Update the docs in the same pull request when behavior or configuration
   changes.
+
+## Releasing
+
+Maintainers release from the Actions tab:
+
+1. Make sure `[Unreleased]` in CHANGELOG.md says what changed.
+2. Run the **Release PR** workflow with the new version, for example
+   `0.5.0`. It runs [scripts/release.sh](scripts/release.sh), which bumps
+   the version in `Cargo.toml` and `Cargo.lock`, turns `[Unreleased]` into
+   `[0.5.0] - <date>` and regenerates
+   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), then opens a pull
+   request.
+3. Merge it. **Tag release** tags the merge `v0.5.0`, and CI builds every
+   binary and package and publishes the GitHub release with `SHA256SUMS`,
+   using the CHANGELOG section as its notes.
+
+You can also run `scripts/release.sh 0.5.0` locally and open the pull
+request yourself; merging it tags the release the same way.
 
 ## License
 

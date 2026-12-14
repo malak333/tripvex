@@ -5,6 +5,9 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  # Started by tag-release.yml (on a new tag) and release-pr.yml (on the
+  # release branch): pushes made with the workflow token don't start CI.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,6 +32,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The workflow files themselves (with shellcheck on their scripts).
+      - uses: raven-actions/actionlint@v2
 
   test:
     name: Test (${{ matrix.os }})
@@ -128,10 +133,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2
+      # RustSec advisories (as cargo audit), licenses, banned and duplicate
+      # crates, and crate sources, all set in deny.toml.
+      - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          tool: cargo-audit
-      - run: cargo audit
+          command: check all
 
   build-linux:
     name: Build Linux (${{ matrix.target }})
@@ -338,7 +344,32 @@ jobs:
           # Only the binaries and packages (linux-*, windows-*, macos-*).
           pattern: "{linux,windows,macos}-*"
           merge-multiple: true
-      - run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
-      - env:
+      - uses: actions/checkout@v7
+        with:
+          path: src
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+      - run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      # Release notes: this version's CHANGELOG.md section, then GitHub's
+      # list of merged pull requests.
+      - name: Publish
+        env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --title "${{ github.ref_name }}" --generate-notes
+          TAG: ${{ github.ref_name }}
+        run: |
+          awk -v v="${TAG#v}" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on && /^\[[^]]*\]: / { exit }
+            on { print }' src/CHANGELOG.md > notes.md
+          if [ -s notes.md ] && grep -q '[^[:space:]]' notes.md; then
+            notes=(--notes-file notes.md)
+          else
+            notes=()
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+              --verify-tag --generate-notes "${notes[@]}"
+          fi

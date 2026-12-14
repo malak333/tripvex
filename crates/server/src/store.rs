@@ -381,6 +381,8 @@ mod pg {
 
 /// TLS settings for PostgreSQL: public CAs plus an optional private CA.
 fn pg_tls(ca_file: Option<&Path>) -> Result<tokio_postgres_rustls::MakeRustlsConnect, String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -388,7 +390,7 @@ fn pg_tls(ca_file: Option<&Path>) -> Result<tokio_postgres_rustls::MakeRustlsCon
         let pem =
             std::fs::read(path).map_err(|e| format!("db_ca_file {}: {}", path.display(), e))?;
         let mut added = 0;
-        for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+        for cert in CertificateDer::pem_slice_iter(&pem) {
             let cert = cert.map_err(|e| format!("db_ca_file {}: {}", path.display(), e))?;
             roots
                 .add(cert)
@@ -740,6 +742,30 @@ pub fn test_location() -> Location {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A throwaway self-signed CA, only for parsing.
+    const TEST_CA: &str = "-----BEGIN CERTIFICATE-----\nMIIBajCCARCgAwIBAgIUAYzJeU5twHGGLVtJGZH7yqADlJMwCgYIKoZIzj0EAwIw\nGjEYMBYGA1UEAwwPVHJpcHZleCB0ZXN0IENBMCAXDTI2MTIxNDAwMjQyMFoYDzIx\nMjYxMTIwMDAyNDIwWjAaMRgwFgYDVQQDDA9UcmlwdmV4IHRlc3QgQ0EwWTATBgcq\nhkjOPQIBBggqhkjOPQMBBwNCAATepHNVxT6g8IRNHJZwvZATlvMRCTpHLDNu7v03\nM6dZqJ/jlxg0RKVXHU9nYPqwzzlc4S0RmVWd8e9HEkWDDwZaozIwMDAdBgNVHQ4E\nFgQU9WeVXOuLsd0nfv6rx5Te4RMDTvEwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjO\nPQQDAgNIADBFAiA4KKRfrETIGcMcOG0n52v+Jk/QmFLqWeYye7/P8aYbMwIhAL74\n54RrW0VO2CVwfQwUUYRf52sCb4MxcKRFEyhiJtEU\n-----END CERTIFICATE-----";
+    const TEST_PUBKEY: &str = "-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE3qRzVcU+oPCETRyWcL2QE5bzEQk6
+Rywzbu79NzOnWaif45cYNESlVx1PZ2D6sM85XOEtEZlVnfHvRxJFgw8GWg==
+-----END PUBLIC KEY-----";
+
+    #[test]
+    fn db_ca_file_reads_certificates_and_skips_other_blocks() {
+        let dir = std::env::temp_dir().join(format!("tvx-pg-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mixed = dir.join("mixed.pem");
+        std::fs::write(&mixed, format!("{TEST_PUBKEY}\n{TEST_CA}\n")).unwrap();
+        assert!(pg_tls(Some(&mixed)).is_ok());
+
+        let pubkey_only = dir.join("pubkey.pem");
+        std::fs::write(&pubkey_only, TEST_PUBKEY).unwrap();
+        let err = pg_tls(Some(&pubkey_only)).err().unwrap();
+        assert!(err.contains("no certificates found"), "{err}");
+
+        assert!(pg_tls(Some(&dir.join("missing.pem"))).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn placeholders_and_locations() {
