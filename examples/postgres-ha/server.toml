@@ -1,0 +1,50 @@
+# The same file on every server. Run two or more behind a TCP or HTTP load
+# balancer health-checked on /readyz; they share the database and its work
+# queues, so any server can take any agent's calls.
+
+[server]
+listen = "0.0.0.0:8443"
+public_url = "https://tripvex.example.com"
+
+database_url = "env:TRIPVEX_DATABASE_URL"   # postgres://tripvex:...@db.internal:5432/tripvex?sslmode=require
+db_pool_size = 16
+# db_ca_file = "/etc/tripvex/tls/db-ca.pem" # private CA for the database
+
+# TLS ends at the load balancer; trust its X-Forwarded-For.
+trusted_proxies = ["10.0.0.0/8"]
+
+agent_tokens = ["file:/etc/tripvex/agent-token"]
+# No break-glass token: people use named API keys with roles
+# (tripvex-server api-key create --name alice --role responder).
+admin_token = ""
+audit_key = "file:/etc/tripvex/audit.key"
+agent_key_secret = "file:/etc/tripvex/agent-key-secret"
+
+# New agents wait for an administrator: tripvex-server agent pending / approve.
+enrollment = "approval"
+metrics_token = "file:/etc/tripvex/metrics-token"
+
+offline_after_secs = 180
+retention_days = 180
+
+[correlation]
+enabled = true
+window_secs = 1800
+notify_at_hosts = [2, 5, 10, 25, 50, 100]
+
+[[directory]]
+type = "fleet"
+name = "all-hosts"
+max_per_hour = 10
+
+[[notifier]]
+type = "pagerduty"
+name = "pagerduty-oncall"
+min_severity = "critical"
+routing_key = "env:TRIPVEX_PAGERDUTY_KEY"
+
+[[notifier]]
+type = "slack"
+name = "security-channel"
+min_severity = "high"
+url = "env:TRIPVEX_SLACK_WEBHOOK"

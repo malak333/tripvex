@@ -1,0 +1,30 @@
+# A cautious rollout, in three stages. Change the marked lines as you go.
+#
+# Stage 1, weeks 1-2: alerts only. Every incident reaches the dashboard and
+#   your notifiers; nothing is contained. Mark each one true positive,
+#   benign or false positive, and add allow-list entries for the benign ones.
+# Stage 2: rehearse. dry_run = true logs exactly what would have been done
+#   ("network isolated (dry run)" on the dashboard) without doing it.
+# Stage 3: arm. dry_run = false; keep alert_only_days for new hosts.
+#
+# The dashboard's "False alarms" tab shows the rate per rule as you go.
+
+[server]
+urls = ["https://tripvex.example.com:8443"]
+token = "CHANGE-ME"
+
+[alert]
+min_severity = "medium"
+
+[response]
+action = "isolate"
+min_severity = "critical"
+alert_only_days = 14   # stage 1: alerts only for 14 days after first start
+dry_run = true         # stage 2: rehearse; set to false to arm (stage 3)
+lock_account = true
+
+[allow]
+# Benign findings from stage 1 go here, for example:
+# process_names = ["backup-agent"]
+# listen_ports = [9100]
+# login_sources = ["10.20.0.0/16"]

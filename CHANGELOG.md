@@ -20,6 +20,14 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - CI checks dependencies with cargo-deny (advisories, licenses, banned
   crates, sources); CodeQL and weekly mutation testing workflows.
 
+- README showcases: five real runs (code run through a web app, a fleet-wide
+  account lockout, a backdoor grouped across three hosts, a stolen decoy AWS
+  key, and release from the Agents tab).
+- `examples/`: configurations for a small fleet, PostgreSQL HA and an
+  alert-only rollout, and agent deployment with Puppet and Ansible.
+- `docs/GETTING-STARTED.md`, `docs/FAQ.md`, `DISCLAIMER.md` and `AGENTS.md`
+  (instructions for coding agents).
+
 ### Changed
 
 - The server reads PEM CA files with `rustls-pki-types` instead of the

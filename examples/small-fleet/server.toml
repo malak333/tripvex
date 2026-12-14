@@ -1,0 +1,35 @@
+# One Tripvex server on SQLite: suits up to a few thousand agents.
+# /etc/tripvex/server.toml, readable only by the tripvex user (chmod 600).
+
+[server]
+listen = "0.0.0.0:8443"
+db_path = "/var/lib/tripvex-server/tripvex.db"
+public_url = "https://tripvex.example.com:8443"
+
+# Built-in TLS. Without it, put the server behind a TLS-terminating proxy.
+tls_cert = "/etc/tripvex/tls/fullchain.pem"
+tls_key = "/etc/tripvex/tls/privkey.pem"
+
+# Secrets kept outside this file (tripvex-server gen-token > the file).
+agent_tokens = ["file:/etc/tripvex/agent-token"]
+admin_token = "file:/etc/tripvex/admin-token"
+audit_key = "file:/etc/tripvex/audit.key"
+agent_key_secret = "file:/etc/tripvex/agent-key-secret"
+
+# New agents wait for an administrator: tripvex-server agent pending / approve.
+enrollment = "approval"
+
+offline_after_secs = 180
+retention_days = 90
+
+# Lock an account on every host once it is caught misbehaving on one.
+[[directory]]
+type = "fleet"
+name = "all-hosts"
+max_per_hour = 5
+
+[[notifier]]
+type = "slack"
+name = "security-channel"
+min_severity = "high"
+url = "env:TRIPVEX_SLACK_WEBHOOK"

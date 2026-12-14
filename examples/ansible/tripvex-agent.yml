@@ -1,0 +1,68 @@
+# Ansible: install the Tripvex agent, manage its config and keep it running.
+#
+#   ansible-playbook -i inventory tripvex-agent.yml
+#
+# Variables (group_vars, or --extra-vars):
+#   tripvex_server_url    https://tripvex.example.com:8443
+#   tripvex_token         the agent token, from Ansible Vault
+#   tripvex_binary_url    where you host tripvex-agent-<target>
+#   tripvex_sha256        that file's line in the release SHA256SUMS
+#   tripvex_ssh_user      the user Ansible logs in as (for config_management)
+- name: Tripvex agent
+  hosts: all
+  become: true
+  vars:
+    tripvex_action: isolate
+    tripvex_alert_only_days: 14
+    tripvex_dry_run: false
+  tasks:
+    - name: Config directory
+      ansible.builtin.file:
+        path: /etc/tripvex
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Agent binary, checked against the release checksum
+      ansible.builtin.get_url:
+        url: "{{ tripvex_binary_url }}"
+        dest: /usr/sbin/tripvex-agent
+        checksum: "sha256:{{ tripvex_sha256 }}"
+        owner: root
+        group: root
+        mode: "0755"
+      notify: Restart tripvex-agent
+
+    - name: Agent config
+      ansible.builtin.template:
+        src: templates/agent.toml.j2
+        dest: /etc/tripvex/agent.toml
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true   # it holds the token
+      notify: Restart tripvex-agent
+
+    - name: systemd unit (packaging/tripvex-agent.service in the Tripvex repository)
+      ansible.builtin.copy:
+        src: files/tripvex-agent.service
+        dest: /etc/systemd/system/tripvex-agent.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart tripvex-agent
+
+    - name: Agent running and enabled
+      ansible.builtin.systemd_service:
+        name: tripvex-agent
+        state: started
+        enabled: true
+        daemon_reload: true
+
+  handlers:
+    - name: Restart tripvex-agent
+      ansible.builtin.systemd_service:
+        name: tripvex-agent
+        state: restarted
+        daemon_reload: true
