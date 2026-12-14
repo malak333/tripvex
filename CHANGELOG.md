@@ -13,6 +13,17 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `install.sh`: one-command install of the agent or server from a GitHub
   release, checked against its `SHA256SUMS`.
 - `CONTRIBUTING.md`, this changelog, and issue and pull request templates.
+- Release automation: the Release PR workflow (`scripts/release.sh`)
+  bumps the version and rolls this changelog forward, and merging it tags
+  and publishes the release, with this changelog's section as its notes.
+- `THIRD_PARTY_NOTICES.md`: the licenses of every crate in the binaries.
+- CI checks dependencies with cargo-deny (advisories, licenses, banned
+  crates, sources); CodeQL and weekly mutation testing workflows.
+
+### Changed
+
+- The server reads PEM CA files with `rustls-pki-types` instead of the
+  unmaintained `rustls-pemfile` (RUSTSEC-2025-0134).
 
 ## [0.4.2] - 2026-12-13
 

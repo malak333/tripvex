@@ -1,0 +1,55 @@
+name: Release PR
+
+# Run from the Actions tab: "Release PR" -> Run workflow -> version.
+# Opens a pull request that bumps the version, rolls CHANGELOG.md's
+# [Unreleased] section into it and regenerates THIRD_PARTY_NOTICES.md
+# (scripts/release.sh). Merging it tags the release (tag-release.yml), and
+# CI then builds and publishes it.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, without the v (for example 0.5.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  release-pr:
+    name: Open the release pull request
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      BRANCH: release-${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - run: scripts/release.sh "$VERSION"
+      - name: Commit, push and open the pull request
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -am "Release $VERSION"
+          git push origin "$BRANCH"
+          notes="$(awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on && /^\[[^]]*\]: / { exit }
+            on { print }' CHANGELOG.md)"
+          tick='`'
+          body="Version $VERSION. Merging this tags ${tick}v$VERSION${tick}; CI then builds and publishes the release with these notes:
+          $notes"
+          gh pr create --base "${{ github.ref_name }}" --head "$BRANCH" \
+            --title "Release $VERSION" --body "$body"
+      # A pull request opened with the workflow token doesn't start CI on
+      # its own, so start it on the branch: its checks show on the PR.
+      - run: gh workflow run ci.yml --ref "$BRANCH"

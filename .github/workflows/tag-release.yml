@@ -1,0 +1,44 @@
+name: Tag release
+
+# When a push to main changes the workspace version (a merged release PR),
+# tag that commit vX.Y.Z and start CI on the tag, which builds the binaries
+# and packages and publishes the GitHub release.
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  tag:
+    name: Tag the new version
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Tag if the version is new
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "tripvex-agent") | .version')"
+          tag="v$version"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "$tag already exists; nothing to do."
+            exit 0
+          fi
+          if ! grep -q "^## \[$version\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no [$version] section. Prepare releases with scripts/release.sh."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "Release $version"
+          git push origin "$tag"
+          # A tag pushed with the workflow token doesn't start CI by itself.
+          gh workflow run ci.yml --ref "$tag"
+          echo "Tagged $tag and started CI on it."

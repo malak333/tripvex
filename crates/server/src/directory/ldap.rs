@@ -39,6 +39,8 @@ pub fn next_uac(uac: u32, disable: bool) -> u32 {
 }
 
 fn tls_config(d: &DirectoryCfg) -> Result<Option<Arc<rustls::ClientConfig>>, Fail> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
     let Some(path) = &d.ca_file else {
         return Ok(None);
     };
@@ -47,7 +49,7 @@ fn tls_config(d: &DirectoryCfg) -> Result<Option<Arc<rustls::ClientConfig>>, Fai
         .map_err(|e| Fail::Permanent(format!("ca_file {}: {}", path.display(), e)))?;
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+    for cert in CertificateDer::pem_slice_iter(&pem) {
         let cert = cert.map_err(|e| Fail::Permanent(format!("ca_file: {}", e)))?;
         roots
             .add(cert)

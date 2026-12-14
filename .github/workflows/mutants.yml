@@ -1,0 +1,68 @@
+name: Mutation testing
+
+# cargo-mutants changes the code on purpose (flips a comparison, returns a
+# default) and checks a test fails. A mutant that survives is code the
+# tests don't really check. Too slow for every push, so it runs weekly on
+# the agent (detection rules, response decision) and the common crate
+# (request signing, protocol). Locally, one file at a time:
+#   cargo mutants -p tripvex-agent --file crates/agent/src/detect/playbook.rs
+on:
+  schedule:
+    - cron: "41 5 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  mutants:
+    name: Mutants (${{ matrix.package }} ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: tripvex-common, shard: 0/1 }
+          # The agent has about 3,000 mutants: four shards of ~750.
+          - { package: tripvex-agent, shard: 0/4 }
+          - { package: tripvex-agent, shard: 1/4 }
+          - { package: tripvex-agent, shard: 2/4 }
+          - { package: tripvex-agent, shard: 3/4 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+      # Surviving ("missed") mutants are reported, not failed on: the list
+      # is a to-do for tests, in the run summary and the artifact.
+      - name: Run cargo-mutants
+        run: |
+          cargo mutants --package ${{ matrix.package }} --shard ${{ matrix.shard }} \
+            --no-shuffle --jobs 2 --cargo-arg=--locked || status=$?
+          {
+            echo "### ${{ matrix.package }} shard ${{ matrix.shard }}"
+            echo
+            if [ -s mutants.out/missed.txt ]; then
+              echo "Missed mutants (no test failed):"
+              echo
+              echo '```'
+              cat mutants.out/missed.txt
+              echo '```'
+            else
+              echo "No missed mutants."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          # 2 = missed mutants, 3 = timeouts (both reported); anything else fails.
+          case "${status:-0}" in 0|2|3) ;; *) exit "$status" ;; esac
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutants-${{ matrix.package }}-${{ strategy.job-index }}
+          path: mutants.out
