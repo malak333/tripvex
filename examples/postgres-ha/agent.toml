@@ -1,0 +1,17 @@
+# Agents list the load balancer first, then each server directly, and fail
+# over in order: a broken balancer doesn't silence the fleet.
+
+[server]
+urls = [
+  "https://tripvex.example.com",
+  "https://tripvex-a.internal:8443",
+  "https://tripvex-b.internal:8443",
+]
+token = "CHANGE-ME"
+heartbeat_secs = 60
+
+[response]
+action = "isolate"
+min_severity = "critical"
+alert_only_days = 14
+lock_account = true

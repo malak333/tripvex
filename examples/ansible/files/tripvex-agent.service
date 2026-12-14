@@ -1,0 +1,35 @@
+[Unit]
+Description=Tripvex host intrusion detection agent
+Documentation=https://github.com/malak333/tripvex
+After=network-online.target
+Wants=network-online.target
+# Never stop trying to restart: a monitor that gives up is a gap.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/tripvex-agent run --config /etc/tripvex/agent.toml
+Restart=always
+RestartSec=5
+# Finish an incident under way (calls, second opinion, containment), and the
+# shutdown report, before SIGKILL.
+TimeoutStopSec=120
+KillMode=mixed
+# The agent must survive memory pressure on the host it protects...
+OOMScoreAdjust=-900
+# ...without ever being able to starve that host.
+MemoryHigh=256M
+MemoryMax=512M
+TasksMax=256
+CPUWeight=50
+IOWeight=50
+LimitNOFILE=65536
+# It runs as root by design (it reads every process, changes the firewall,
+# locks accounts and can power off). It never needs to gain more.
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+# Managed by Ansible (tripvex-agent.yml).
+[server]
+urls = ["{{ tripvex_server_url }}"]
+token = "{{ tripvex_token }}"
+
+[response]
+action = "{{ tripvex_action }}"
+min_severity = "critical"
+alert_only_days = {{ tripvex_alert_only_days }}
+dry_run = {{ tripvex_dry_run | bool | lower }}
+lock_account = true
+
+[allow]
+# Changes Ansible makes to watched files are reported, never contained.
+# "ansible" always needs "@<the user it logs in as>".
+config_management = ["ansible@{{ tripvex_ssh_user }}"]

@@ -115,6 +115,59 @@ severity, is in [docs/RULES.md](docs/RULES.md).
 
 <img src="docs/assets/readme/incidents.png" alt="The dashboard's incident list with three critical incidents: a decoy AWS key read on web-02 (network isolated), a decoy password file read on web-01, and an account given administrator rights on db-01 (both isolated in dry run)." width="1000" />
 
+## Showcases
+
+Each of these is a real run of Tripvex 0.4.2: one server and seven agents in
+containers, attacked the way the caption says. Nothing in the screenshots
+was edited beyond cropping.
+
+### Code run through a web app, contained in a second
+
+An internal status page passes its `host` parameter to `ping`. The attacker
+asks it to ping `127.0.0.1; id; uname -a`. Apache's CGI child starts `sh`,
+the agent sees a web server launch a shell, and `web-01` is cut off the
+network before `sleep 14` finishes. The full command line, the service and
+the user are in the evidence.
+
+<img src="docs/assets/readme/showcase/web-shell.png" alt="Incident on web-01: apache2 spawned a shell, sh, pid 106. Response: network isolated. The evidence shows the command line sh -c -- ping -c 1 -W 1 127.0.0.1; id; uname -a; sleep 14, the service /usr/sbin/apache2 -k start, and the user www-data, followed by three next steps." width="1000" />
+
+### One account caught, locked on every host
+
+`mallory` is added to `sudo` on `db-01`. The agent isolates `db-01` and locks
+`mallory` there; the server's fleet directory then sends the lock to the
+other six hosts. `db-02`, which also has a `mallory`, locks it within a
+heartbeat; the five without one report "skipped". "Restore these accounts"
+undoes it everywhere.
+
+<img src="docs/assets/readme/showcase/fleet-lockout.png" alt="Incident on db-01: account mallory was given administrator rights (group sudo). Response: network isolated. Under Account lockouts: all-hosts: disable mallory, done, lock sent to 6 hosts. Fleet: lock_account done 1, skipped 5." width="1000" />
+
+### The same backdoor on three hosts is one attack
+
+A `sysupdate` account with `sudo` appears on `app-01`, then `app-02`, then
+`app-03`. The server groups the incidents by rule and shared indicator, so
+responders are paged once with "3 hosts", not three times.
+
+<img src="docs/assets/readme/showcase/grouped.png" alt="Grouped attacks tab: one critical group of 3 hosts and 3 incidents, rule account.admin_added, shared indicator user=sysupdate. The group lists app-01, app-02 and app-03, each network isolated in dry run." width="1000" />
+
+### A stolen decoy key, tried from the internet
+
+Every host holds a different real, permissionless AWS key as a decoy. When
+`build-01`'s key is used, CloudTrail records the refused call, and the event
+reaches the server: the incident names the host the key was copied from,
+the caller's address and its tools. (In this run the CloudTrail event was
+posted by hand, as an EventBridge rule would post it.)
+
+<img src="docs/assets/readme/showcase/aws-decoy.png" alt="Incident on build-01: honeytoken.used_elsewhere, a decoy AWS access key planted on build-01 was used from 203.0.113.45. Evidence: GetCallerIdentity on sts.amazonaws.com in us-east-1, decoy path /root/.aws/credentials.old, user agent aws-cli/2.17.30. Next steps: treat build-01 as compromised, rotate its real credentials, block the address." width="1000" />
+
+### See the fleet, release a host
+
+The Agents tab shows which hosts are breached and which are isolated right
+now, and an isolated host keeps its connection to the server. After
+investigating, "Release host" reconnects it: `web-01` dropped its isolation
+rules about five seconds later and served pages again.
+
+<img src="docs/assets/readme/showcase/agents.png" alt="Agents tab: 7 connected, 2 network isolated, 2 breached and isolated now. db-01 and web-01 show ISOLATED, only the Tripvex server is reachable, with Release host buttons. The app hosts show account.admin_added in dry run and build-01 shows honeytoken.used_elsewhere." width="1000" />
+
 ## Also in the box
 
 - **One attack, one page.** Incidents across many machines are grouped into a
@@ -206,6 +259,9 @@ Report vulnerabilities privately, as described there.
 - [AI review](docs/AI-REVIEW.md): a second opinion from Claude or ChatGPT.
 - [Server API](docs/API.md): endpoints, API keys and roles.
 - [Platforms](docs/PLATFORMS.md) and [roadmap](docs/ROADMAP.md): what is tested where, and what is planned.
+- [Your first deployment](docs/GETTING-STARTED.md): a step-by-step guide for a first server and agent.
+- [FAQ](docs/FAQ.md): will it cut off production, what it sends, what if the server is down.
+- [Example configurations](examples/): small fleet, PostgreSQL HA, alert-only rollout, Puppet and Ansible.
 - [Changelog](CHANGELOG.md): what changed in each release.
 
 ## Contributing
@@ -214,7 +270,8 @@ Bug reports, detection ideas and pull requests are welcome.
 [Open an issue](https://github.com/malak333/tripvex/issues/new/choose) to report
 a bug or propose a rule, and see [CONTRIBUTING.md](CONTRIBUTING.md) for
 development setup, the checks CI runs, and how to test response actions
-safely.
+safely. Coding agents: read [AGENTS.md](AGENTS.md) first. Before deploying,
+read the [disclaimer](DISCLAIMER.md) on responsible use and Tripvex's limits.
 
 ## License
 

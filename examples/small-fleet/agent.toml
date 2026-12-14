@@ -1,0 +1,18 @@
+# Agent for the small-fleet server. /etc/tripvex/agent.toml (root only).
+# `tripvex-agent install --server URL --token TOKEN` writes a file like this.
+
+[server]
+urls = ["https://tripvex.example.com:8443"]
+token = "CHANGE-ME"
+heartbeat_secs = 60
+
+[alert]
+min_severity = "medium"
+
+[response]
+action = "isolate"          # cut the host off, keep the server reachable
+min_severity = "critical"
+alert_only_days = 14        # alert only for the first two weeks
+lock_account = true
+fleet_lockout = true
+remote_release = true       # allow "Release host" from the dashboard
