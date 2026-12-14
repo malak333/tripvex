@@ -4,3 +4,4 @@
 *.db-shm
 /dist
 .DS_Store
+lab/appliance.sh
