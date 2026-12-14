@@ -1,0 +1,65 @@
+name: Bug report
+description: Something in the agent, server or dashboard does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Found a security vulnerability? Do not open an issue. Follow [SECURITY.md](https://github.com/malak333/tripvex/blob/main/SECURITY.md) instead.
+
+        Remove tokens, API keys and secrets from anything you paste.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Agent
+        - Server
+        - Dashboard
+        - Packaging or install
+        - Notifier
+        - Directory lockout (Okta, Entra ID, AD, fleet)
+        - AI review
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `tripvex-agent version` and/or `tripvex-server version`.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: OS, version and architecture, for example "CentOS 7.6 x86_64" or "Windows Server 2019".
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and config
+      description: Relevant log lines and the config sections involved, with secrets removed.
+      render: text
+  - type: checkboxes
+    id: response
+    attributes:
+      label: Response actions
+      options:
+        - label: This bug isolated, shut down or locked out a machine or account it should not have.
