@@ -14,7 +14,7 @@ the machine reports what happened and why, then cuts itself off the network.
 
 [![CI](https://github.com/malak333/tripvex/actions/workflows/ci.yml/badge.svg)](https://github.com/malak333/tripvex/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-ea580c?style=flat-square)](#license)
-[![Platforms](https://img.shields.io/badge/agent-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-141821?style=flat-square)](#supported-platforms)
+[![Platforms](https://img.shields.io/badge/agent-Linux%20%28stable%29%20%C2%B7%20macOS%20%28alpha%29%20%C2%B7%20Windows%20%28alpha%29-141821?style=flat-square)](#supported-platforms)
 [![Written in Rust](https://img.shields.io/badge/written%20in-Rust-141821?style=flat-square&logo=rust)](Cargo.toml)
 
 <a href="#get-started"><img alt="Get started" src="https://img.shields.io/badge/Get%20started-ea580c?style=for-the-badge" height="40"></a> <a href="#documentation"><img alt="Read the docs" src="https://img.shields.io/badge/Read%20the%20docs-141821?style=for-the-badge" height="40"></a>
@@ -225,10 +225,36 @@ runtime dependencies. Configuration and the safety rails are in
 
 | Platform | Agent binary | Status |
 |---|---|---|
-| Linux x86_64 / i686 / aarch64 (CentOS/RHEL 5 through current, Ubuntu LTS) | static musl | Exercised on real kernels from 2.6.18 (CentOS 5.11) to 6.8 (Ubuntu 24.04), in VMs: detection, kernel audit events, real isolation, release and shutdown |
-| macOS, Apple silicon | native arm64 | Exercised live (response in dry-run) |
-| Windows 10 / 11, Server 2016+ | `x86_64-pc-windows-msvc` | Built, tested and smoke-run in CI. Response actions not yet exercised on a live host |
-| Windows 7 / 8 / Server 2008 R2 | `x86_64-win7-windows-msvc`, `i686-win7-windows-msvc` | Built and smoke-run in CI. Not yet run on a real Windows 7 machine |
+| Linux x86_64 / i686 / aarch64 (CentOS/RHEL 5 through current, Ubuntu LTS, Debian 12 and 13, Fedora, Arch) | static musl | **Stable.** Exercised on real kernels from 2.6.18 (CentOS 5.11) to 7.3 (Arch Linux), in VMs: detection, kernel audit events, real isolation, release and shutdown |
+| macOS, Apple silicon | native arm64 | **Alpha.** Exercised live (response in dry-run) |
+| Windows 10 / 11, Server 2016+ | `x86_64-pc-windows-msvc` | **Alpha.** Built, tested and smoke-run in CI. Response actions not yet exercised on a live host |
+| Windows 7 / 8 / Server 2008 R2 | `x86_64-win7-windows-msvc`, `i686-win7-windows-msvc` | **Alpha.** Built and smoke-run in CI. Not yet run on a real Windows 7 machine |
+
+The Linux agent is stable. The macOS and Windows agents are alpha: try
+them on test machines, not on hosts you depend on.
+
+### Known gaps
+
+- **macOS:** network isolation is not restored after a reboot, so a
+  contained host comes back online when it restarts.
+- **Windows 10 / 11:** response actions (isolation, shutdown, account lock)
+  have never run on a live host.
+- **Windows 7 / 8:** the agent has never run on a real machine.
+- **Windows installer:** it trusts an existing `C:\ProgramData\Tripvex`
+  folder, and registers its scheduled task from a temporary file another
+  local user could replace. Isolation is reported as applied when `netsh`
+  exits successfully, without checking the firewall rules took effect.
+- **Fedora:** its default audit rules (`-a task,never`) switch off the
+  kernel events the agent uses, so ptrace attaches go unseen and very
+  short-lived listeners and kernel modules can be missed. Remove that rule
+  to get them; see [docs/RULES.md](docs/RULES.md).
+- **Not tested against real systems:** Okta and Microsoft Entra ID (tested
+  against mocks of their APIs), and real Puppet, Chef, Salt and Ansible
+  runs (tested with simulated ones). See [docs/PLATFORMS.md](docs/PLATFORMS.md).
+- **Not built yet:** single sign-on for the dashboard (people sign in with
+  API keys today), credential rotation during recovery (recovery re-enables
+  accounts but does not rotate passwords or keys), and multi-tenant hosting
+  (each organisation runs its own server). See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 The server runs on Linux and macOS. Details and caveats:
 [docs/PLATFORMS.md](docs/PLATFORMS.md).

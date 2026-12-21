@@ -16,7 +16,8 @@ sudo grep -q '^Defaults[[:space:]]*secure_path' /etc/sudoers || \
 # Red Hat) would time out against an unreachable resolver and stall each login.
 if ! grep -q '^UseDNS no' /etc/ssh/sshd_config; then
   echo 'UseDNS no' | sudo tee -a /etc/ssh/sshd_config >/dev/null
-  sudo systemctl restart sshd 2>/dev/null || sudo service sshd restart >/dev/null 2>&1 || true
+  sudo systemctl restart sshd 2>/dev/null || sudo systemctl restart ssh 2>/dev/null \
+    || sudo service sshd restart >/dev/null 2>&1 || true   # (Debian's unit is ssh)
 fi
 # Older images don't map their own hostname (sudo then warns on every call).
 H="$(hostname)"

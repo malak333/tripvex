@@ -85,8 +85,12 @@ Operational artifacts (disk overlays, seeds, keys, tokens, console logs) live in
 `TVX_LAB_BACKEND=hyperv` runs the lab as Hyper-V VMs on a Windows machine,
 driven over ssh by `labctl` on another machine (macOS or Linux). The roster in
 `config/topology-hyperv.env` adds a target per distribution next to the
-Ubuntu 24.04 lab: `c5` (CentOS 5.11), `c7` (CentOS 7), `a84`/`a88`
-(AlmaLinux 8.4/8.8) and `u1404` (Ubuntu 14.04).
+Ubuntu 24.04 lab: `c5` (CentOS 5.11), `c6` (CentOS 6.10), `c7` (CentOS 7), `a84`/`a88`
+(AlmaLinux 8.4/8.8), `u1404` (Ubuntu 14.04), `d12`/`d13` (Debian 12 and 13),
+`f45` (Fedora 45) and `arch` (Arch Linux, rolling: whatever was current when
+its base was built). Debian 12 and later, Fedora and Arch have no syslog
+daemon, so their logins and the anti-forensics scenario go through the
+systemd journal.
 
 - Windows needs Hyper-V and OpenSSH Server, and the ssh user must be an
   administrator. `lab/hyperv/hv.ps1` (copied over by `labctl build`) does the
@@ -106,6 +110,11 @@ Ubuntu 24.04 lab: `c5` (CentOS 5.11), `c7` (CentOS 7), `a84`/`a88`
     since 5.11 hands IDE disks to `hv_storvsc`, and it uses the legacy (tulip)
     adapter. The address and key are baked in, so build it with the
     `$TVX_LAB_WORK/vmkey.pub` that `labctl build` made.
+  - **CentOS 6**'s cloud-init (0.7.5) reads no network-config, and the
+    segment has no DHCP: `sudo hyperv/centos6-image.sh
+    CentOS-6-x86_64-GenericCloud.qcow2 centos6.qcow2 10.77.0.56 10.77.0.1
+    1.1.1.1` bakes the address in (one disk per VM). Users and keys still
+    come from the seed ISO.
   - **AlmaLinux 8.4**'s cloud image has a host-only initramfs that finds no
     disk on Hyper-V. Fix it with `sudo hyperv/hv-ready.sh alma84.qcow2`.
 
@@ -116,7 +125,8 @@ Ubuntu 24.04 lab: `c5` (CentOS 5.11), `c7` (CentOS 7), `a84`/`a88`
 - Provisioning evens out the old systems. It gives sudo a `secure_path`
   (CentOS 5 resets PATH to `/usr/bin:/bin`), turns off sshd's `UseDNS` (each
   login would wait on an unreachable resolver), and installs nftables on a
-  target with neither `iptables` nor `nft` (the AlmaLinux 8 cloud images).
+  target with neither `iptables` nor `nft` (the AlmaLinux 8, Debian, Fedora
+  and Arch cloud images).
   Without one of those, isolation takes the network interfaces down, and the
   operator and the monitor are cut off too. `deploy` sets every clock from the
   operator: the segment has no NTP, and CentOS 5 reads Hyper-V's local-time

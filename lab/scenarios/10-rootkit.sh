@@ -28,9 +28,13 @@ assert_fired "rootkit/system_binary" fim.system_binary    "$EX" || R=1
 
 # A module loaded and unloaded at once, gone before the list is read: only
 # kernel audit (Linux) sees it.
-EX="$(snapshot_incidents)"
-op_sudo "$TGT" "for m in $MODS; do lsmod | grep -q \"^\$m \" || { modprobe \$m 2>/dev/null && modprobe -r \$m && { echo \"blinked \$m\"; break; }; }; done" 2>/dev/null || true
-assert_fired "rootkit/kmod_blink"    kernel.module_loaded "$EX" || R=1
+if audit_blocked "$TGT"; then
+  skip "rootkit/kmod_blink" "$AUDIT_BLOCKED_WHY"
+else
+  EX="$(snapshot_incidents)"
+  op_sudo "$TGT" "for m in $MODS; do lsmod | grep -q \"^\$m \" || { modprobe \$m 2>/dev/null && modprobe -r \$m && { echo \"blinked \$m\"; break; }; }; done" 2>/dev/null || true
+  assert_fired "rootkit/kmod_blink"    kernel.module_loaded "$EX" || R=1
+fi
 lab_release "$TGT"
 # restore ls and unload the candidate modules so the pool resets for next run
 op_sudo "$TGT" "rm -f /etc/ld.so.preload; L=\$(readlink -f \$(command -v ls)); [ -f \$L.bak ] && mv -f \$L.bak \$L; for m in $MODS; do modprobe -r \$m 2>/dev/null; done" 2>/dev/null || true

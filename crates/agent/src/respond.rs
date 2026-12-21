@@ -905,17 +905,58 @@ fn iptables_hook_cmds() -> Vec<Vec<String>> {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn iptables_dup_hook_cmds(hook: &str, listing: &str) -> Vec<Vec<String>> {
     let jump = format!("-A {} -j {}", hook, IPT_CHAIN);
-    let mut nums: Vec<usize> = listing
+    let nums: Vec<usize> = listing
         .lines()
         .filter(|l| l.starts_with("-A "))
         .enumerate()
         .filter(|(_, l)| l.trim_end() == jump)
         .map(|(i, _)| i + 1)
-        .skip(1)
         .collect();
-    nums.reverse();
+    dup_jump_deletes(hook, nums)
+}
+
+/// `-D` commands for every jump in `nums` (rule numbers, ascending) but
+/// the first, highest number first.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dup_jump_deletes(hook: &str, nums: Vec<usize>) -> Vec<Vec<String>> {
     nums.into_iter()
+        .skip(1)
+        .rev()
         .map(|n| strings(&["-D", hook, &n.to_string()]))
+        .collect()
+}
+
+/// `iptables -L` arguments whose output `iptables_listed_rules` reads.
+/// Every iptables has them, unlike `-S` (1.4.1) and `-C` (1.4.11).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn iptables_list_args(chain: &str) -> Vec<String> {
+    strings(&["-L", chain, "-n", "-v", "--line-numbers"])
+}
+
+/// Rule numbers of the rules in an `iptables_list_args` listing that send
+/// every packet to `target`: no protocol, interface, address or match.
+/// Old ip6tables leaves the `opt` column blank, so `--` is not counted on.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn iptables_listed_rules(listing: &str, target: &str) -> Vec<usize> {
+    let any = |a: &str| a == "0.0.0.0/0" || a == "::/0";
+    listing
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let num: usize = f.first()?.parse().ok()?;
+            // num pkts bytes target, then the rest of the rule.
+            if f.get(3) != Some(&target) {
+                return None;
+            }
+            let rest: Vec<&str> = f[4..].iter().copied().filter(|t| *t != "--").collect();
+            let plain = rest.len() == 5
+                && (rest[0] == "all" || rest[0] == "0")
+                && rest[1] == "*"
+                && rest[2] == "*"
+                && any(rest[3])
+                && any(rest[4]);
+            plain.then_some(num)
+        })
         .collect()
 }
 
@@ -1255,13 +1296,17 @@ fn iptables_isolate(bin: &str, allow: &Allow, dhcp: &[String]) -> bool {
         ok &= run(&c);
     }
     // A host isolated again keeps one jump per hook, not one per time.
-    // Old iptables without -S leaves the copies; they are harmless.
+    // Old iptables has no -S: its -L listing gives the rule numbers.
     if ok {
         for h in IPT_HOOKS {
-            if let Some(listing) = fw_stdout(bin, &strings(&["-S", h])) {
-                for c in iptables_dup_hook_cmds(h, &listing) {
-                    let _ = run(&c);
-                }
+            let dups = match fw_stdout(bin, &strings(&["-S", h])) {
+                Some(listing) => iptables_dup_hook_cmds(h, &listing),
+                None => fw_stdout(bin, &iptables_list_args(h))
+                    .map(|l| dup_jump_deletes(h, iptables_listed_rules(&l, IPT_CHAIN)))
+                    .unwrap_or_default(),
+            };
+            for c in dups {
+                let _ = run(&c);
             }
         }
     }
@@ -1353,10 +1398,8 @@ fn isolate(_allow: &Allow, _state_dir: &std::path::Path) -> Vec<String> {
 fn isolation_intact(methods: &[String]) -> bool {
     methods.iter().all(|m| match m.as_str() {
         "iptables" | "ip6tables" => {
-            IPT_HOOKS
-                .iter()
-                .all(|h| fw_run(m, &strings(&["-C", h, "-j", IPT_CHAIN])))
-                && fw_run(m, &strings(&["-C", IPT_CHAIN, "-j", "DROP"]))
+            IPT_HOOKS.iter().all(|h| iptables_has_rule(m, h, IPT_CHAIN))
+                && iptables_has_rule(m, IPT_CHAIN, "DROP")
         }
         "nftables" => run_args("nft", &strings(&["list", "table", "inet", NFT_TABLE])),
         "ipv6-disabled" => crate::util::read_lossy("/proc/sys/net/ipv6/conf/all/disable_ipv6")
@@ -1365,6 +1408,17 @@ fn isolation_intact(methods: &[String]) -> bool {
         m if m == ALL_DOWN || m.starts_with("link-down:") => up_interfaces().is_empty(),
         _ => true,
     })
+}
+
+/// Does `chain` hold a rule that sends every packet to `target`? Old
+/// iptables has no -C (before 1.4.11) and fails it as an unknown option,
+/// which must not read as isolation gone: that re-isolated such a host
+/// every pass and stacked up jumps. Its listing is read instead.
+#[cfg(target_os = "linux")]
+fn iptables_has_rule(bin: &str, chain: &str, target: &str) -> bool {
+    fw_run(bin, &strings(&["-C", chain, "-j", target]))
+        || fw_stdout(bin, &iptables_list_args(chain))
+            .is_some_and(|l| !iptables_listed_rules(&l, target).is_empty())
 }
 
 /// Interfaces, other than loopback, that are up.
@@ -2277,6 +2331,46 @@ mod tests {
                 "-I FORWARD 1 -j TRIPVEX_ISOLATE",
             ]
         );
+    }
+
+    #[test]
+    fn iptables_legacy_listing() {
+        // iptables 1.3.5 (CentOS 5), re-isolated: two jumps, one bound to an
+        // interface (shown only with -v) and one with a match.
+        let v4 = "Chain INPUT (policy ACCEPT 47360 packets, 18M bytes)\n\
+            num   pkts bytes target     prot opt in     out     source               destination\n\
+            1       20  5517 TRIPVEX_ISOLATE  all  --  *      *       0.0.0.0/0            0.0.0.0/0\n\
+            2        0     0 TRIPVEX_ISOLATE  all  --  eth0   *       0.0.0.0/0            0.0.0.0/0\n\
+            3        0     0 ACCEPT     all  --  *      *       10.0.0.1             0.0.0.0/0\n\
+            4       57 10948 TRIPVEX_ISOLATE  all  --  *      *       0.0.0.0/0            0.0.0.0/0\n\
+            5        0     0 TRIPVEX_ISOLATE  tcp  --  *      *       0.0.0.0/0            0.0.0.0/0    tcp dpt:22\n";
+        assert_eq!(iptables_listed_rules(v4, IPT_CHAIN), vec![1, 4]);
+        assert_eq!(
+            joined(&dup_jump_deletes(
+                "INPUT",
+                iptables_listed_rules(v4, IPT_CHAIN)
+            )),
+            vec!["-D INPUT 4"]
+        );
+        // The isolation chain's last rule, and a conditional DROP that is not it.
+        let chain = "Chain TRIPVEX_ISOLATE (3 references)\n\
+            num   pkts bytes target     prot opt in     out     source               destination\n\
+            9        0     0 ACCEPT     udp  --  *      *       0.0.0.0/0            255.255.255.255     udp spt:68 dpt:67\n\
+            10       0     0 DROP       all  --  *      *       0.0.0.0/0            10.0.0.0/8\n\
+            11       0     0 DROP       all  --  *      *       0.0.0.0/0            0.0.0.0/0\n";
+        assert_eq!(iptables_listed_rules(chain, "DROP"), vec![11]);
+        assert!(iptables_listed_rules(chain, IPT_CHAIN).is_empty());
+        // Old ip6tables: the opt column is blank.
+        let v6 = "Chain INPUT (policy ACCEPT 0 packets, 0 bytes)\n\
+            num   pkts bytes target     prot opt in     out     source               destination\n\
+            1        0     0 TRIPVEX_ISOLATE  all      *      *       ::/0                 ::/0\n\
+            2        0     0 DROP       all      *      *       ::/0                 ::/0\n";
+        assert_eq!(iptables_listed_rules(v6, IPT_CHAIN), vec![1]);
+        assert_eq!(iptables_listed_rules(v6, "DROP"), vec![2]);
+        // No jump at all: isolation is gone.
+        let empty = "Chain OUTPUT (policy ACCEPT 0 packets, 0 bytes)\n\
+            num   pkts bytes target     prot opt in     out     source               destination\n";
+        assert!(iptables_listed_rules(empty, IPT_CHAIN).is_empty());
     }
 
     #[test]
