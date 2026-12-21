@@ -94,6 +94,11 @@ ATK_SSH="-i /home/lab/.ssh/atk -o StrictHostKeyChecking=no -o UserKnownHostsFile
 # On-host scenarios run against TVX_TARGET (default: their usual host) and only
 # count incidents from that host, so several hosts can be tested at once.
 skip() { printf '  [SKIP] %-26s %s\n' "$1" "$2"; }
+# Fedora's default audit rules start with `-a task,never`: no syscall audit for
+# new processes, so what only kernel audit sees (ptrace, a listener or module
+# that comes and goes between two passes) cannot be caught there.
+audit_blocked() { op_sudo "$1" "auditctl -l 2>/dev/null | grep -q 'never,task'" 2>/dev/null; }
+AUDIT_BLOCKED_WHY="the host's audit rules include -a task,never (Fedora's default)"
 tgt_has() { op_ssh "$1" "command -v $2 >/dev/null 2>&1 || test -e $2"; }    # tgt_has <vm> <cmd|path>
 tgt_first() { local n="$1"; shift; op_ssh "$n" "for f in $*; do [ -e \$f ] && { echo \$f; break; }; done"; }
 

@@ -27,11 +27,15 @@ assert_fired "listener/new_listener"  net.new_listener  "$EX" || R=1
 
 # A listener open for half a second, between two passes: only kernel audit
 # (Linux) sees it, as it opens.
-EX="$(snapshot_incidents)"
-SP=$BP; while [ "$SP" = "$BP" ]; do SP=${BDP[$((RANDOM % ${#BDP[@]}))]}; done
-op_sudo "$TGT" "/opt/tvx/tvxhelp listen $SP 500" 2>/dev/null || true
-echo "  on-host: tcp/$SP listened on for 0.5 s"
-assert_fired "listener/short_lived"   net.backdoor_port "$EX" || R=1
+if audit_blocked "$TGT"; then
+  skip "listener/short_lived" "$AUDIT_BLOCKED_WHY"
+else
+  EX="$(snapshot_incidents)"
+  SP=$BP; while [ "$SP" = "$BP" ]; do SP=${BDP[$((RANDOM % ${#BDP[@]}))]}; done
+  op_sudo "$TGT" "/opt/tvx/tvxhelp listen $SP 500" 2>/dev/null || true
+  echo "  on-host: tcp/$SP listened on for 0.5 s"
+  assert_fired "listener/short_lived"   net.backdoor_port "$EX" || R=1
+fi
 lab_release "$TGT"
 op_sudo "$TGT" "pkill -f 'tvxhelp listen'" 2>/dev/null || true
 exit $R
