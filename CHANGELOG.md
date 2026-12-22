@@ -41,6 +41,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
   to remove it.
 - The server reads PEM CA files with `rustls-pki-types` instead of the
   unmaintained `rustls-pemfile` (RUSTSEC-2025-0134).
+- Dependencies: rustls 0.23.49, tokio 1.54.2, serde 1.0.230 and postgres
+  0.19.15. TLS still uses the ring crypto provider, which rustls now marks
+  deprecated because it has no post-quantum key exchange; nothing changes on
+  the wire.
 
 ## [0.4.2] - 2026-12-13
 
