@@ -53,15 +53,20 @@ fim_interval_secs = 3
 files = ["/root/.tvx-watched"]
 canaries = ["/root/.tvx-canary"]
 TOML
-# Isolation needs iptables or nft. Without either (AlmaLinux 8 cloud images) the
-# agent's last resort takes the NICs down, which also cuts the monitor and the
-# operator; a real server would have firewalld (and so nft).
+# Isolation needs iptables or nft. Without either (the AlmaLinux 8, Debian,
+# Fedora and Arch cloud images) the agent's last resort takes the NICs down,
+# which also cuts the monitor and the operator; a real server would have a
+# firewall package (and so nft).
 if ! command -v iptables >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1 \
    && ! [ -x /sbin/iptables ] && ! [ -x /usr/sbin/nft ]; then
   # (AlmaLinux rotated its signing key in 2024; older images carry only the old one)
   [ -f /etc/almalinux-release ] && sudo rpm --import https://repo.almalinux.org/almalinux/RPM-GPG-KEY-AlmaLinux
-  { command -v dnf >/dev/null 2>&1 && sudo dnf install -y -q nftables; } \
-    || sudo yum install -y -q nftables || sudo apt-get install -y -q nftables
+  if command -v dnf >/dev/null 2>&1; then sudo dnf install -y -q nftables
+  elif command -v yum >/dev/null 2>&1; then sudo yum install -y -q nftables
+  elif command -v pacman >/dev/null 2>&1; then sudo pacman -Sy --noconfirm --needed nftables >/dev/null
+  else sudo DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null
+       sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nftables >/dev/null
+  fi
 fi
 # Baseline content for the watched/canary files (present before the agent's
 # first scan, so a later change is what trips the rule).

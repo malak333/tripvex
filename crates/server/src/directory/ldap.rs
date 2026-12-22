@@ -44,7 +44,6 @@ fn tls_config(d: &DirectoryCfg) -> Result<Option<Arc<rustls::ClientConfig>>, Fai
     let Some(path) = &d.ca_file else {
         return Ok(None);
     };
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let pem = std::fs::read(path)
         .map_err(|e| Fail::Permanent(format!("ca_file {}: {}", path.display(), e)))?;
     let mut roots = rustls::RootCertStore::empty();
@@ -56,7 +55,8 @@ fn tls_config(d: &DirectoryCfg) -> Result<Option<Arc<rustls::ClientConfig>>, Fai
             .map_err(|e| Fail::Permanent(format!("ca_file: {}", e)))?;
     }
     Ok(Some(Arc::new(
-        rustls::ClientConfig::builder()
+        tripvex_common::tls::client_config_builder()
+            .map_err(|e| Fail::Permanent(format!("tls: {}", e)))?
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )))

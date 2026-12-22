@@ -291,6 +291,12 @@ remains true:
   (`auditctl -e 2`), and on an old kernel (before 3.16) where an audit
   daemon other than auditd holds the events. Listeners and modules are then
   polled, and ptrace is not seen.
+- Fedora's default audit rules start with `-a task,never`, which stops
+  syscall auditing for every process started after it. The agent's own
+  test call never arrives, so it polls instead, and ptrace is not seen. The
+  agent leaves the rule alone (it never changes other rules). To get kernel
+  events on Fedora, remove that line from `/etc/audit/rules.d/audit.rules`
+  and run `augenrules --load`.
 - Where the agent had to switch audit on, programs that were already running
   are not audited until they restart: the kernel decides at process start.
   On such hosts (Ubuntu and Debian without auditd), boot with `audit=1`, or

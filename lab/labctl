@@ -117,6 +117,7 @@ hv_fetch_bases(){
   for img in $(for n in $(lab_names); do lab_image "$n"; done | sort -u); do
     hv_ssh "if exist $HVB\\base\\$img.vhdx echo yes" | grep -q yes && continue
     [ "$img" = centos5 ] && die "no base disk for centos5: build it with lab/hyperv/centos5-image.sh (see README) and copy it to $HVB\\base\\centos5.vhdx"
+    [ "$img" = centos6 ] && die "no base disk for centos6: build it with lab/hyperv/centos6-image.sh (see README) and copy it to $HVB\\base\\centos6.vhdx"
     url="$(eval echo "\${IMG_URL_$img:-}")"; [ -n "$url" ] || die "no IMG_URL_$img in the topology"
     mkdir -p "$WORK/img"; log "downloading and converting $img ..."
     curl -fL --retry 3 -o "$WORK/img/$img.src" "$url" || die "download of $img failed"

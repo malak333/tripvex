@@ -109,6 +109,8 @@ attaching to the tracer's own child stayed quiet; 50 load and unload cycles
 | Rocky Linux 9 | 5.14 | multicast, beside auditd | clean stop left no rules; `audit_connect`: a program from `/tmp` reported with the address it connected to; 2,000 connections in 0.37 s against 0.23 s without, nothing lost |
 | Ubuntu 24.04 | 6.8 | multicast (no auditd) | two test modules that unlink themselves at load: from `/proc/modules` only, and from both lists, each reported as `kernel.module_hidden` naming `insmod`; clean stop switched audit back off |
 | Debian 12 arm64 | 6.1 | multicast | the aarch64 call table; a module loaded and unloaded before the list was read still reported |
+| Debian 12 and 13, Arch Linux (Hyper-V lab) | 6.1, 6.12, 7.3 | multicast (no auditd) | the lab's listener, module and ptrace scenarios |
+| Fedora 45 (Hyper-V lab) | 7.2 | none by default: auditd's `-a task,never` stops syscall auditing; multicast once that rule is removed | falls back to polling; ptrace reported once the rule was removed |
 | Ubuntu 24.04 in WSL2 | 5.15 | none: refused outside the initial PID namespace | falls back to polling |
 
 The multi-VM lab (`lab/labctl`) ran all 21 scenarios on the same Windows
@@ -123,6 +125,26 @@ target ran the 14 on-host scenarios (32 checks) as well:
 | CentOS 7.9, AlmaLinux 8.4 and 8.8 | 32 each | |
 | Ubuntu 14.04 | 30 | `memfd` (3.17+), a systemd unit |
 | CentOS 5.11 | 30 | `memfd` (3.17+), a systemd unit |
+| Debian 12 (6.1), Debian 13 (6.12), Arch Linux (7.3) | 32 each | |
+| Fedora 45 (7.2) | 29 | ptrace, the 0.5 s listener and the module loaded and unloaded at once: Fedora's `-a task,never` audit rule (see below) |
+
+Debian 12 and 13, Fedora 45 and Arch Linux (its image of December 2026) were
+added in December 2026 with agent 0.4.2, reporting to the Google Cloud
+server. None of them has a syslog daemon: logins, the brute force and the
+log wipe (a journal vacuum) all came from the systemd journal. Isolation
+used iptables (nf_tables) on Debian and nftables on Fedora and Arch, which
+the lab installs (the cloud images of Fedora and Arch have neither). Three
+things in these systems change what an attacker, or a test, sees:
+
+- OpenSSH 9.8 and later (Debian 13, Fedora, Arch) refuses an address for a
+  while after a few failed logins (`PerSourcePenalties`), and Arch locks an
+  account after three (`pam_faillock`). The brute-force scenario turns both
+  off on its target, or the right password never gets through.
+- Fedora's default audit rules start with `-a task,never`, which stops
+  syscall auditing for every new process. The agent sees its own test call
+  never arrive and polls instead. With that rule removed, ptrace on `sshd`
+  was reported (high) and the host isolated; with it, the lab skips the three
+  checks only kernel audit can pass.
 
 The same tests ran with the server on a Google Cloud VM (`deploy/gcp`: TLS
 from a private CA, agents across the internet, a 180 s offline threshold),

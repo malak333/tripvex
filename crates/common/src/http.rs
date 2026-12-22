@@ -612,9 +612,7 @@ fn tls_config(ca_file: Option<&Path>) -> Result<std::sync::Arc<rustls::ClientCon
             return Err(format!("ca_file {}: no certificates found", p.display()));
         }
     }
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+    let cfg = crate::tls::client_config_builder()
         .map_err(|e| format!("tls: {}", e))?
         .with_root_certificates(roots)
         .with_no_client_auth();

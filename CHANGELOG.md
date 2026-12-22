@@ -27,11 +27,24 @@ and versions follow [Semantic Versioning](https://semver.org/).
   alert-only rollout, and agent deployment with Puppet and Ansible.
 - `docs/GETTING-STARTED.md`, `docs/FAQ.md`, `DISCLAIMER.md` and `AGENTS.md`
   (instructions for coding agents).
+- Test lab: Debian 12 and 13, Fedora 45 and Arch Linux targets on Hyper-V.
+  Agent 0.4.2 passed every on-host scenario on Debian and Arch; on Fedora, the
+  three that need kernel audit are skipped (see below).
 
 ### Changed
 
+- README: the Linux agent is marked stable and the macOS and Windows agents
+  alpha, and a new Known gaps section lists what is untested or not built.
+- Docs: Debian 12 and 13, Fedora and Arch are listed as tested. On Fedora the
+  default audit rule `-a task,never` stops the kernel events the agent uses
+  (ptrace, very short-lived listeners and modules); `docs/RULES.md` says how
+  to remove it.
 - The server reads PEM CA files with `rustls-pki-types` instead of the
   unmaintained `rustls-pemfile` (RUSTSEC-2025-0134).
+- Dependencies: rustls 0.23.49, tokio 1.54.2, serde 1.0.230 and postgres
+  0.19.15. TLS still uses the ring crypto provider, which rustls now marks
+  deprecated because it has no post-quantum key exchange; nothing changes on
+  the wire.
 
 ## [0.4.2] - 2026-12-13
 

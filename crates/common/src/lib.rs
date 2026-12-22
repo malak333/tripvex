@@ -3,6 +3,8 @@
 pub mod http;
 pub mod proto;
 pub mod sign;
+#[cfg(feature = "tls")]
+pub mod tls;
 
 pub use proto::*;
 
