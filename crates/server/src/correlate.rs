@@ -7,15 +7,17 @@
 //! with the same key that arrive within `correlation.window_secs` of the
 //! group's latest one join that group.
 //!
-//! Responders are paged for the first incident of a group as usual. Later
-//! incidents in the group are stored and shown, but only re-notify when the
-//! number of hosts reaches one of `correlation.notify_at_hosts` (2, 5, 10,
-//! ...), with a single summary listing the hosts. The group id is the first
+//! Grouping never silences an incident: the rule and the evidence that make
+//! the key come from the agents, so one compromised host could otherwise open
+//! a group ahead of an attack and keep every other host's alarm quiet. Each
+//! incident notifies as usual. On top of that, a single summary listing the
+//! hosts goes out when their number reaches one of
+//! `correlation.notify_at_hosts` (2, 5, 10, ...). The group id is the first
 //! incident's id, so PagerDuty and Opsgenie fold the summaries into the
 //! alert they already have.
 //!
 //! Every step is a single atomic statement, so any number of servers can
-//! group concurrently without creating duplicate groups or double pages.
+//! group concurrently without creating duplicate groups or summaries.
 
 use crate::config::CorrelationCfg;
 use crate::db::{set_group, sev_rank, severity_from_rank};
@@ -47,14 +49,11 @@ pub fn indicator(f: &Finding) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assignment {
     pub group_id: String,
-    /// This incident opened the group: notify as usual.
+    /// This incident opened the group.
     pub first: bool,
     pub host_count: i64,
     /// The group just reached a `notify_at_hosts` threshold: send a summary.
     pub notify_summary: bool,
-    /// Notify this incident on its own: it opened the group, or its host was
-    /// already in the group (a repeat on one host is news, not spread).
-    pub notify_self: bool,
 }
 
 pub fn assign(
@@ -110,7 +109,6 @@ pub fn assign(
             first: true,
             host_count: 1,
             notify_summary: false,
-            notify_self: true,
         }));
     }
     let new_host = !tx
@@ -127,7 +125,7 @@ pub fn assign(
                host_count = host_count + $3,
                severity = CASE WHEN sev_rank < $4 THEN $5 ELSE severity END,
                sev_rank = CASE WHEN sev_rank < $4 THEN $4 ELSE sev_rank END
-             WHERE group_id = $1 RETURNING host_count, notified_hosts, notified_rank",
+             WHERE group_id = $1 RETURNING host_count, notified_hosts",
             p![&gid, now, new_host as i64, rank, env.severity.as_str()],
         )?
         .ok_or("grouping: group row missing")?;
@@ -155,9 +153,6 @@ pub fn assign(
         first: false,
         host_count: hosts,
         notify_summary,
-        // Never folded into a group that has not paged for this severity:
-        // harmless incidents must not be able to swallow a critical one.
-        notify_self: !new_host || rank > row.int(2),
     }))
 }
 
@@ -249,15 +244,6 @@ pub fn summary_envelope(
     }))
 }
 
-/// Remember that this group has paged at `rank`.
-pub fn paged(tx: &mut dyn Tx, group_id: &str, rank: i64) -> Result<(), String> {
-    tx.exec(
-        "UPDATE incident_groups SET notified_rank = $2 WHERE group_id = $1 AND notified_rank < $2",
-        p![group_id, rank],
-    )?;
-    Ok(())
-}
-
 pub fn get_group(tx: &mut dyn Tx, group_id: &str) -> Result<Option<Value>, String> {
     let Some(g) = tx.one(
         "SELECT group_id, rule, indicator, title, first_ts, last_ts, severity, host_count, incident_count FROM incident_groups WHERE group_id = $1",
@@ -335,15 +321,10 @@ mod tests {
         e
     }
 
-    /// As the pipeline does it: what pages is remembered by the group.
     fn run(s: &Store, cfg: &CorrelationCfg, e: &Envelope, now: u64) -> Assignment {
         s.tx(|tx| {
             store_event(tx, e, "{}", now, true)?;
-            let a = assign(tx, cfg, e, now)?;
-            if let Some(a) = a.as_ref().filter(|a| a.notify_self) {
-                paged(tx, &a.group_id, sev_rank(e.severity))?;
-            }
-            Ok(a)
+            assign(tx, cfg, e, now)
         })
         .unwrap()
         .unwrap()
@@ -361,17 +342,9 @@ mod tests {
         assert_eq!(a.group_id, "i1");
         let b = run(&s, &cfg, &incident("i2", "web-02", "203.0.113.9"), 1100);
         assert_eq!((b.first, b.host_count, b.notify_summary), (false, 2, true));
-        assert!(
-            !b.notify_self,
-            "spread to a new host folds into the summary"
-        );
-        // Same host again: grouped, no summary, but it pages on its own
-        // (a repeat on one host is news, not spread).
+        // Same host again: grouped, no summary.
         let c = run(&s, &cfg, &incident("i3", "web-02", "203.0.113.9"), 1200);
-        assert_eq!(
-            (c.host_count, c.notify_summary, c.notify_self),
-            (2, false, true)
-        );
+        assert_eq!((c.host_count, c.notify_summary), (2, false));
         let d = run(&s, &cfg, &incident("i4", "web-03", "203.0.113.9"), 1300);
         assert_eq!(
             (d.group_id.as_str(), d.host_count, d.notify_summary),

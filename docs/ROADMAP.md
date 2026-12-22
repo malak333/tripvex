@@ -17,7 +17,7 @@ Where the product plan stands against what is in this repository.
 | Audit-ready server | Built: hash-chained (HMAC) audit log of every change, sign-in failure, recovery and automatic action; verification and export; retention; named API keys with four roles. [API.md](API.md) |
 | Published false-alarm rate | Built: verdicts per incident, per-rule rates with 95% Wilson intervals and review coverage, in the API, dashboard and Prometheus, and optionally public |
 | Scale beyond a few thousand agents | Built: PostgreSQL with any number of servers, durable notification queue, coalesced heartbeats. Measured 100,000 enrolled simulated agents on one server process. [OPERATIONS.md](OPERATIONS.md) |
-| Grouped incidents with duplicate removal | Built: one group per rule and indicator across hosts; one page, then summaries at 2, 5, 10, ... hosts |
+| Grouped incidents | Built: one group per rule and indicator across hosts; every host still pages, plus summaries at 2, 5, 10, ... hosts |
 | Per-host credentials | Built: per-agent keys; one host cannot speak for another |
 | Approval of new agents before they may enroll | Built: `enrollment = "approval"`; each key is tied to the installation an administrator approved. [API.md](API.md#agent-endpoints) |
 | Admin API off the internet | Built: `admin_networks` keeps the dashboard, admin API and metrics to named networks while agents connect from anywhere |

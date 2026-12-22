@@ -579,6 +579,7 @@ pub const HIGH_CERTAINTY: &[&str] = &[
     "account.uid0",
     "account.admin_added",
     "log.cleared",
+    "log.clear_attempt",
     "log.truncated",
     "proc.service_shell",
     "proc.socket_shell",

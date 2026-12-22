@@ -42,6 +42,29 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - The server reads PEM CA files with `rustls-pki-types` instead of the
   unmaintained `rustls-pemfile` (RUSTSEC-2025-0134).
 
+### Removed
+
+- The `tripvex_notifications_grouped_total` metric: grouping no longer holds
+  back notifications, so there is nothing to count. Remove it from Prometheus
+  alerts and dashboards.
+
+### Security
+
+- Agent: `log.cleared` no longer contains a host because of words on a command
+  line. Any local user, or a remote client of a service that shows client text
+  in its process title (PostgreSQL), could cut a host off the network on any
+  OS. It now fires only on the events Windows writes when a log was really
+  cleared. The commands themselves raise the new `log.clear_attempt` (high:
+  alert only), and only from `wevtutil`, `cmd` or PowerShell.
+- Agent: `proc.ransomware_prep` (extended profile) had the same flaw. It is
+  critical only when the Windows tool itself runs from its system folder, high
+  when a Windows shell has the command on its command line, and ignores the
+  words in any other program.
+- Server: every incident now notifies, even when it joins a cross-host group.
+  One compromised agent could open a group first and keep the alerts of other
+  hosts under attack from being sent. Expect one alert per host, plus the
+  summaries at `correlation.notify_at_hosts`, during an attack on many hosts.
+
 ## [0.4.2] - 2026-12-13
 
 ### Added
