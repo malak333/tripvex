@@ -45,6 +45,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
   0.19.15. TLS still uses the ring crypto provider, which rustls now marks
   deprecated because it has no post-quantum key exchange; nothing changes on
   the wire.
+- Dependencies: sha2 0.11 and hmac 0.13. Request signatures and file hashes
+  are the same as before, so old and new agents and servers work together.
 
 ## [0.4.2] - 2026-12-13
 

@@ -1,6 +1,6 @@
 //! Request signing: HMAC-SHA256 over "<timestamp>.<body>" keyed by the token.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 pub const HDR_TIMESTAMP: &str = "X-Tripvex-Timestamp";
@@ -12,7 +12,7 @@ pub const HDR_AGENT: &str = "X-Tripvex-Agent";
 pub const MAX_SKEW_SECS: u64 = 600;
 
 fn mac(token: &str, ts: u64, body: &[u8]) -> Hmac<Sha256> {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(token.as_bytes()).expect("hmac key");
+    let mut m = Hmac::<Sha256>::new_from_slice(token.as_bytes()).expect("hmac key");
     m.update(ts.to_string().as_bytes());
     m.update(b".");
     m.update(body);
@@ -34,7 +34,7 @@ pub fn verify(token: &str, ts: u64, body: &[u8], sig_hex: &str) -> bool {
 
 /// HMAC-SHA256 of `data` under `key`, hex encoded.
 pub fn hmac_hex(key: &[u8], data: &[u8]) -> String {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac key");
+    let mut m = Hmac::<Sha256>::new_from_slice(key).expect("hmac key");
     m.update(data);
     crate::hex(&m.finalize().into_bytes())
 }
@@ -63,5 +63,26 @@ mod tests {
         assert!(!verify("secret", 1700000000, b"{\"a\":1}", "zz"));
         assert_eq!(hmac_hex(b"k", b"d").len(), 64);
         assert_ne!(hmac_hex(b"k", b"d"), hmac_hex(b"k2", b"d"));
+    }
+
+    /// Agents and servers of different versions talk to each other, so the
+    /// signature must not change with the crates that compute it.
+    #[test]
+    fn known_answers() {
+        let sig = "49f24e537407743fa4a0242bb63b94b9a47ee99cbbe071ccd8a22550ae411686";
+        assert_eq!(sign("secret", 1700000000, b"{\"a\":1}"), sig);
+        assert!(verify("secret", 1700000000, b"{\"a\":1}", sig));
+        // RFC 4231, test cases 2 and 6 (a key longer than the block).
+        assert_eq!(
+            hmac_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(
+            hmac_hex(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
     }
 }
