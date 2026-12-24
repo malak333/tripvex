@@ -520,6 +520,119 @@ fn finding(wt: &Watch, path: &str, old: &str, new: &str) -> Finding {
         .ev("new_mode", mode_of(split_fp(new).1).map(|m| format!("{:o}", m & 0o7777)).unwrap_or_default())
 }
 
+/// Does sudo skip a file of this name in an include directory? It does so
+/// because of the temporary files package managers and editors leave there.
+fn sudo_skips(name: &str) -> bool {
+    name.contains('.') || name.ends_with('~')
+}
+
+const MAX_SUDOERS_BYTES: u64 = 1024 * 1024;
+
+/// Could sudo read `name` in the include directory `dir` after all, because
+/// an `@include` names it? Looks at the sudoers file next to the directory
+/// and at everything in it. Yes when in doubt: an include that leads
+/// elsewhere, or a file that cannot be read.
+fn sudo_may_include(dir: &Path, name: &str) -> bool {
+    let main = dir.with_file_name("sudoers");
+    let mut files = vec![main.clone()];
+    match std::fs::read_dir(dir) {
+        Ok(rd) => {
+            for (n, e) in rd.enumerate() {
+                match e {
+                    Ok(e) if n < MAX_DIR_ENTRIES => files.push(e.path()),
+                    _ => return true,
+                }
+            }
+        }
+        Err(e) if gone(&e) => {}
+        Err(_) => return true,
+    }
+    files.iter().any(|f| {
+        let text = match open_regular(f) {
+            Ok(Some(r)) => {
+                let mut b = Vec::new();
+                match r.take(MAX_SUDOERS_BYTES + 1).read_to_end(&mut b) {
+                    Ok(n) if n as u64 <= MAX_SUDOERS_BYTES => {
+                        String::from_utf8_lossy(&b).into_owned()
+                    }
+                    _ => return true,
+                }
+            }
+            // Gone since it was listed: the next pass's to judge.
+            Err(e) if *f != main && gone(&e) => return false,
+            // A directory in the directory is not read by sudo.
+            _ => return *f == main || !f.is_dir(),
+        };
+        text.lines().any(|l| include_may_reach(l, f, dir, name))
+    })
+}
+
+/// Could this sudoers line make sudo read `dir`/`name`, directly or through
+/// a file that is not in `dir`?
+fn include_may_reach(line: &str, file: &Path, dir: &Path, name: &str) -> bool {
+    let Some(l) = line.trim_start().strip_prefix(['@', '#']) else {
+        return false;
+    };
+    let (of_dir, arg) = if let Some(a) = l.strip_prefix("includedir") {
+        (true, a)
+    } else if let Some(a) = l.strip_prefix("include") {
+        (false, a)
+    } else {
+        return false;
+    };
+    if arg.starts_with(|c: char| c.is_alphanumeric()) {
+        return false; // "#includes ..." is a comment
+    }
+    // Quoted, escaped, a list (a:b), with the host name in it (%h) or anything
+    // else out of the ordinary: not worked out here.
+    let path = arg.trim_matches([' ', '\t', '\r']);
+    let path = path.split([' ', '\t']).next().unwrap_or("");
+    if path.is_empty()
+        || !path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-~+@".contains(c))
+    {
+        return true;
+    }
+    let path = file.parent().unwrap_or(Path::new("/")).join(path);
+    if of_dir {
+        return !same_dir(&path, dir);
+    }
+    let in_dir = path.parent().is_some_and(|p| same_dir(p, dir));
+    // (macOS file names ignore case.)
+    !in_dir
+        || path
+            .file_name()
+            .is_none_or(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+}
+
+/// The same directory, also through a link: macOS's sudoers says
+/// /private/etc/sudoers.d.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+/// The finding for an entry of a watched directory.
+fn entry_finding(wt: &Watch, dir: &Path, path: &str, old: &str, new: &str) -> Finding {
+    let mut f = finding(wt, path, old, new);
+    let name = Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if wt.rule == "fim.sudoers" && sudo_skips(&name) && !sudo_may_include(dir, &name) {
+        f.severity = f.severity.min(Severity::Medium);
+        f.detail = format!(
+            "{} sudo does not read this file: it skips names that contain a dot or end in '~', which package upgrades and editors use for temporary files. It would take effect if it were renamed or included.",
+            f.detail
+        );
+    }
+    f
+}
+
 pub struct Fim {
     watches: Vec<Watch>,
     canaries: Vec<Watch>,
@@ -783,14 +896,14 @@ fn check_dir(wt: &Watch, dir: &Path, state: &mut State, out: &mut Vec<Finding>) 
                     state.touch();
                 }
                 Some(old) if *old != new => {
-                    out.push(finding(wt, &key, old, &new));
+                    out.push(entry_finding(wt, dir, &key, old, &new));
                     state.files.insert(key, new);
                     state.touch();
                 }
                 Some(_) => {}
                 None => {
                     if learned {
-                        out.push(finding(wt, &key, ABSENT, &new));
+                        out.push(entry_finding(wt, dir, &key, ABSENT, &new));
                     }
                     state.files.insert(key, new);
                     state.touch();
@@ -819,7 +932,7 @@ fn check_dir(wt: &Watch, dir: &Path, state: &mut State, out: &mut Vec<Finding>) 
         .collect();
     for key in gone {
         let old = state.files.remove(&key).unwrap_or_default();
-        out.push(finding(wt, &key, &old, ABSENT));
+        out.push(entry_finding(wt, dir, &key, &old, ABSENT));
         state.touch();
     }
 }
@@ -1107,6 +1220,126 @@ mod tests {
         // From now on it is a learned directory.
         std::fs::remove_file(sudoers_d.join("99-backdoor")).unwrap();
         assert_eq!(pass(&wt, &mut st)[0].evidence["change"], "deleted");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// dpkg unpacks `README.dpkg-new` into /etc/sudoers.d and renames it into
+    /// place; sudo never reads it.
+    #[test]
+    fn sudoers_files_that_sudo_skips_do_not_contain() {
+        let d = tmpdir("sudoskip");
+        let dir = d.join("sudoers.d");
+        std::fs::create_dir(&dir).unwrap();
+        let main = d.join("sudoers");
+        let standard = format!(
+            "# See the man page\n#includes are described there\nroot ALL=(ALL:ALL) ALL\n@includedir {}\n",
+            dir.display()
+        );
+        std::fs::write(&main, &standard).unwrap();
+        std::fs::write(dir.join("README"), "# v1\n").unwrap();
+        let wt = watch(&dir, "fim.sudoers", Severity::Critical);
+        let mut st = State::default();
+        assert!(pass(&wt, &mut st).is_empty());
+        let mut severity_of = |act: &dyn Fn()| {
+            act();
+            let out = pass(&wt, &mut st);
+            assert!(!out.is_empty(), "always reported");
+            out.iter().map(|f| f.severity).max().unwrap()
+        };
+        let evil = "mallory ALL=(ALL) NOPASSWD: ALL\n";
+        for name in ["README.dpkg-new", "ops.rpmsave", "ops.tmp", "ops~"] {
+            let f = dir.join(name);
+            assert_eq!(
+                severity_of(&|| std::fs::write(&f, evil).unwrap()),
+                Severity::Medium,
+                "{name} created"
+            );
+            assert_eq!(
+                severity_of(&|| std::fs::remove_file(&f).unwrap()),
+                Severity::Medium,
+                "{name} deleted"
+            );
+        }
+        // Renamed to a name sudo reads, or linked to from one.
+        let staged = dir.join("x.conf");
+        std::fs::write(&staged, evil).unwrap();
+        severity_of(&|| ());
+        assert_eq!(
+            severity_of(&|| std::fs::rename(&staged, dir.join("x")).unwrap()),
+            Severity::Critical
+        );
+        // Named by an include: sudo reads it after all.
+        let by_name = format!("{standard}@include {}/y.conf\n", dir.display());
+        let elsewhere = format!("{standard}#include /etc/sudoers.local\n");
+        let relative = format!("{standard}  @include sudoers.d/y.conf\n");
+        let quoted = format!("{standard}@include \"{}/y.conf\"\n", dir.display());
+        let host = format!("{standard}@include {}/%h.conf\n", dir.display());
+        let list = format!("{standard}@include {}/y.conf:z\n", dir.display());
+        let nul = format!("{standard}@include {}/y.conf\0z\n", dir.display());
+        let case = format!("{standard}@include {}/Y.CONF # ours\n", dir.display());
+        for (n, text) in [by_name, elsewhere, relative, quoted, host, list, nul, case]
+            .iter()
+            .enumerate()
+        {
+            std::fs::write(&main, text).unwrap();
+            assert_eq!(
+                severity_of(&|| std::fs::write(dir.join("y.conf"), format!("{evil}#{n}")).unwrap()),
+                Severity::Critical,
+                "{text}"
+            );
+        }
+        std::fs::write(&main, &standard).unwrap();
+        assert_eq!(
+            severity_of(&|| std::fs::write(dir.join("z"), "@include y.conf\n").unwrap()),
+            Severity::Critical
+        );
+        assert_eq!(
+            severity_of(&|| std::fs::write(dir.join("y.conf"), evil).unwrap()),
+            Severity::Critical,
+            "included by another drop-in"
+        );
+        std::fs::remove_file(dir.join("z")).unwrap();
+        severity_of(&|| ());
+        // No sudoers file to say what is read.
+        std::fs::remove_file(&main).unwrap();
+        assert_eq!(
+            severity_of(&|| std::fs::write(dir.join("y.conf"), "#").unwrap()),
+            Severity::Critical
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// macOS: /etc is a link, and sudoers names the real directory.
+    #[cfg(unix)]
+    #[test]
+    fn sudoers_include_directory_through_a_link() {
+        let d = tmpdir("sudolink");
+        std::fs::create_dir_all(d.join("real/sudoers.d")).unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("etc")).unwrap();
+        let real = d.join("real/sudoers.d");
+        std::fs::write(
+            d.join("real/sudoers"),
+            format!("#includedir {}\n", real.display()),
+        )
+        .unwrap();
+        let wt = watch(&d.join("etc/sudoers.d"), "fim.sudoers", Severity::Critical);
+        let mut st = State::default();
+        assert!(pass(&wt, &mut st).is_empty());
+        std::fs::write(real.join("ops.tmp"), "x").unwrap();
+        assert_eq!(pass(&wt, &mut st)[0].severity, Severity::Medium);
+        std::fs::write(real.join("ops"), "x").unwrap();
+        assert_eq!(pass(&wt, &mut st)[0].severity, Severity::Critical);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_sudoers_skips_names_with_a_dot() {
+        let d = tmpdir("pamdot");
+        let wt = watch(&d, "fim.pam", Severity::High);
+        let mut st = State::default();
+        assert!(pass(&wt, &mut st).is_empty());
+        std::fs::write(d.join("sshd.x"), "auth sufficient pam_permit.so").unwrap();
+        assert_eq!(pass(&wt, &mut st)[0].severity, Severity::High);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -107,6 +107,24 @@ fn is_shell(name: &str) -> bool {
     SHELLS.contains(&name)
 }
 
+/// Is this a script run by a shell? Such a process is named after the script,
+/// not after what it runs: `nginx-common.postinst`, which a package upgrade
+/// runs, is no web server. Judged by the program the kernel says it runs; not
+/// known (an empty path) is not a yes.
+fn is_shell_script(p: &ProcInfo) -> bool {
+    let exe = p
+        .exe
+        .trim_end_matches(" (deleted)")
+        .trim_end_matches(".dpkg-tmp");
+    let program = norm_name(basename(exe));
+    if program == "busybox" {
+        // One program for everything, its own web server included.
+        let argv0 = p.cmdline.split_whitespace().next().unwrap_or("");
+        return is_shell(&norm_name(basename(argv0)));
+    }
+    is_shell(&program)
+}
+
 /// Java web servers run as `java` (or Commons Daemon's `jsvc`), so the
 /// "tomcat" entry in `WEB_SERVICES` only matches on Windows (Tomcat9.exe).
 /// Recognise Tomcat on Unix by its main class.
@@ -309,8 +327,10 @@ pub fn evaluate(p: &ProcInfo, ancestors: &[&ProcInfo], cfg: &Config) -> Vec<Find
             let extra = cfg.detect.service_names.iter().any(|s| norm_name(s) == an);
             let web =
                 extra || matches_any(&an, WEB_SERVICES) || is_java_web_server(&an, &a.cmdline);
-            // Anyone can name a program of their own "nginx".
-            if !extra && user_writable_exe(&a.exe) {
+            // Anyone can name a program of their own "nginx", and package
+            // scripts are named after the service they belong to. (Whatever
+            // started the script is still looked at.)
+            if !extra && (user_writable_exe(&a.exe) || is_shell_script(a)) {
                 continue;
             }
             if web || matches_any(&an, OTHER_SERVICES) {
@@ -1801,6 +1821,71 @@ mod tests {
             assert_eq!(f[0].evidence["service"], parent.name);
             assert_eq!(f[0].evidence["service_pid"], "50");
         }
+    }
+
+    /// `nginx-common.postinst` during an unattended upgrade: the kernel cuts
+    /// its name to "nginx-common.po", and it starts shells of its own.
+    #[test]
+    fn package_scripts_named_after_a_service_are_not_the_service() {
+        let mut cfg = Config::default();
+        let sh = p(
+            12,
+            11,
+            "sh",
+            "/usr/bin/dash",
+            "sh -c systemctl --system is-enabled -- 'nginx.service'",
+        );
+        let helper = p(
+            11,
+            10,
+            "deb-systemd-hel",
+            "/usr/bin/perl",
+            "/usr/bin/perl /usr/bin/deb-systemd-helper",
+        );
+        let script = |name: &str, exe: &str, cmd: &str| p(10, 1, name, exe, cmd);
+        let postinst = "/bin/sh /var/lib/dpkg/info/nginx-common.postinst configure 1.24.0";
+        for s in [
+            script("nginx-common.po", "/usr/bin/dash", postinst),
+            script("nginx-common.po", "/usr/bin/dash (deleted)", postinst),
+            script(
+                "nginx-common.po",
+                "/usr/bin/dash.dpkg-tmp (deleted)",
+                postinst,
+            ),
+            script(
+                "nginx-1.24.0-r1",
+                "/bin/busybox",
+                "/bin/sh lib/apk/exec/nginx-1.24.0-r15.post-install",
+            ),
+            script("mysqld_safe", "/bin/bash", "/bin/bash /usr/bin/mysqld_safe"),
+        ] {
+            let f = evaluate(&sh, &[&helper, &s], &cfg);
+            assert!(f.is_empty(), "{} {}: {:?}", s.name, s.exe, rules(&f));
+        }
+        // The web server itself, however its script is called or it is run.
+        let cgi = p(11, 10, "nginx-status.sh", "/bin/bash", "/bin/bash /srv/x");
+        let real = script("nginx", "/usr/sbin/nginx", "nginx: worker process");
+        assert_eq!(
+            evaluate(&sh, &[&cgi, &real], &cfg)[0].evidence["service_pid"],
+            "10"
+        );
+        for s in [
+            script("httpd", "/bin/busybox", "httpd -f -p 80"),
+            script(
+                "nginx",
+                "/usr/sbin/nginx (deleted)",
+                "nginx: worker process",
+            ),
+            // Its program could not be read: no reason to excuse it.
+            script("nginx-common.po", "", postinst),
+        ] {
+            let f = evaluate(&sh, &[&helper, &s], &cfg);
+            assert_eq!(rules(&f), ["proc.service_shell"], "{} {}", s.name, s.exe);
+        }
+        // A service the admin named may well be a script.
+        cfg.detect.service_names = vec!["myapp".into()];
+        let app = script("myapp", "/bin/bash", "/bin/bash /opt/myapp");
+        assert_eq!(rules(&evaluate(&sh, &[&app], &cfg)), ["proc.service_shell"]);
     }
 
     #[test]
