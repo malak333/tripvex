@@ -1225,6 +1225,7 @@ mod tests {
 
     /// dpkg unpacks `README.dpkg-new` into /etc/sudoers.d and renames it into
     /// place; sudo never reads it.
+    #[cfg(unix)] // paths as sudo writes them
     #[test]
     fn sudoers_files_that_sudo_skips_do_not_contain() {
         let d = tmpdir("sudoskip");
