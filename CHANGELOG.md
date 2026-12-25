@@ -41,6 +41,28 @@ and versions follow [Semantic Versioning](https://semver.org/).
   to remove it.
 - The server reads PEM CA files with `rustls-pki-types` instead of the
   unmaintained `rustls-pemfile` (RUSTSEC-2025-0134).
+- Dependencies: rustls 0.23.49, tokio 1.54.2, serde 1.0.230 and postgres
+  0.19.15. TLS still uses the ring crypto provider, which rustls now marks
+  deprecated because it has no post-quantum key exchange; nothing changes on
+  the wire.
+- Dependencies: sha2 0.11 and hmac 0.13. Request signatures and file hashes
+  are the same as before, so old and new agents and servers work together.
+
+### Fixed
+
+- A package upgrade could cut a host off the network with the default
+  settings. Two causes:
+  - `fim.sudoers` was critical for the temporary files dpkg puts in
+    `/etc/sudoers.d` for a moment (`README.dpkg-new`). sudo does not read files
+    whose names contain a dot or end in `~` (also `.rpmnew`, `.rpmsave` and
+    editor backups); they are now reported at medium, unless an `@include`
+    could make sudo read them.
+  - `proc.service_shell` took a package's own script for the web server it is
+    named after (`nginx-common.postinst`). Shell scripts are no longer counted
+    as the service, unless listed in `detect.service_names`.
+- `log.truncated` no longer reports a deleted journal when journald archives a
+  file on btrfs (the default on Fedora, common on Arch), where it replaces the
+  file with a complete copy.
 
 ### Removed
 

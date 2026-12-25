@@ -383,7 +383,6 @@ mod pg {
 fn pg_tls(ca_file: Option<&Path>) -> Result<tokio_postgres_rustls::MakeRustlsConnect, String> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::CertificateDer;
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = ca_file {
@@ -404,7 +403,8 @@ fn pg_tls(ca_file: Option<&Path>) -> Result<tokio_postgres_rustls::MakeRustlsCon
             ));
         }
     }
-    let cfg = rustls::ClientConfig::builder()
+    let cfg = tripvex_common::tls::client_config_builder()
+        .map_err(|e| format!("tls: {}", e))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(tokio_postgres_rustls::MakeRustlsConnect::new(cfg))

@@ -475,7 +475,7 @@ async fn shutdown_signal() {
 
 async fn run(cfg: Config) -> Result<(), String> {
     util::set_json_logs(cfg.server.log_format == "json");
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    tripvex_common::tls::install_default_provider();
     let addr = cfg.listen_addr()?;
     let tls = cfg.tls().map(|(c, k)| (c.to_string(), k.to_string()));
     let state = tokio::task::spawn_blocking(move || app::AppState::new(cfg))

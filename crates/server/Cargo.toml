@@ -10,14 +10,14 @@ publish.workspace = true
 tripvex-common = { path = "../common" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1.2"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 getrandom = "0.2"
-tower-http = { version = "0.6", features = ["timeout"] }
+tower-http = { version = "0.7", features = ["timeout"] }
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 postgres = "0.19"
 r2d2 = "0.8"
