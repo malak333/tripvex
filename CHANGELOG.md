@@ -87,16 +87,22 @@ and versions follow [Semantic Versioning](https://semver.org/).
   line. Any local user, or a remote client of a service that shows client text
   in its process title (PostgreSQL), could cut a host off the network on any
   OS. It now fires only on the events Windows writes when a log was really
-  cleared. The commands themselves raise the new `log.clear_attempt` (high:
-  alert only), and only from `wevtutil`, `cmd` or PowerShell.
+  cleared. The commands themselves raise the new `log.clear_attempt`, only on
+  Windows and only from `wevtutil`, `wmic`, `cmd` or PowerShell. It is high, so
+  it contains a host only if you lowered `response.min_severity` to high. If
+  you have an override for `log.cleared`, add the same one for
+  `log.clear_attempt` before upgrading.
 - Agent: `proc.ransomware_prep` (extended profile) had the same flaw. It is
   critical only when the Windows tool itself runs from its system folder, high
   when a Windows shell has the command on its command line, and ignores the
-  words in any other program.
+  words in any other program. It now applies only on Windows.
 - Server: every incident now notifies, even when it joins a cross-host group.
   One compromised agent could open a group first and keep the alerts of other
-  hosts under attack from being sent. Expect one alert per host, plus the
+  hosts under attack from being sent. Expect alerts from every host, plus the
   summaries at `correlation.notify_at_hosts`, during an attack on many hosts.
+  Restarting or upgrading agents does the same: each host reports
+  `agent.stopped` (medium), which is two messages per host with the default
+  notifier settings. See `docs/OPERATIONS.md`, section 6.
 
 ## [0.4.2] - 2026-12-13
 

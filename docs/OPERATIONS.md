@@ -220,7 +220,11 @@ Agents also accept several `server.urls` and fail over in order.
    first server that starts do it; migrations are serialised and run once).
 2. Restart servers one at a time behind the load balancer.
 3. Roll agents with the package manager; an upgrade is a clean stop and
-   start, reported as such.
+   start, reported as such. Each host raises its own medium `agent.stopped`
+   incident, and since 0.4.3 each one is notified: with the default notifier
+   settings that is two messages per host, plus the group summaries. Before
+   upgrading many hosts, warn whoever is on call, or set
+   `min_severity = "high"` on notifiers that page.
 
 Rolling back is safe as long as the database schema version did not change;
 otherwise restore the backup taken before the upgrade.
