@@ -151,7 +151,7 @@ tr.filters input.on, tr.filters select.on, .ms.on summary { border-color:var(--a
   </section>
 
   <section id="tab-groups" hidden>
-    <div class="muted">One attack seen on several hosts. Responders are paged for the first host and when the group grows.</div>
+    <div class="muted">One attack seen on several hosts. Each host's incident alerts on its own, and a summary is sent when the group grows.</div>
     <div class="panel"><table>
       <thead><tr><th>Last seen</th><th>Severity</th><th>Hosts</th><th>Incidents</th><th>Rule</th><th>Shared indicator</th></tr></thead>
       <tbody id="groups"></tbody>
@@ -552,7 +552,7 @@ async function detail(id) {
     }
 
     box.append(el("strong", "Notifications"));
-    if (!d.deliveries.length) box.append(el("div", d.group && d.group.group_id !== i.incident_id ? "Folded into the group's alert." : "None sent.", "muted"));
+    if (!d.deliveries.length) box.append(el("div", "None delivered so far. An alert still queued or being retried is not listed here.", "muted"));
     for (const n of d.deliveries) box.append(el("div", n.notifier + " / " + n.phase + ": " + n.status + " after " + n.attempts + " attempt(s)" + (n.last_error ? " - " + n.last_error : ""), n.status === "ok" ? "" : "sev sev-critical"));
     box.append(el("strong", "Raw events"));
     box.append(el("pre", JSON.stringify(d.events, null, 2)));

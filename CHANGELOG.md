@@ -8,6 +8,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-25
+
 ### Added
 
 - `install.sh`: one-command install of the agent or server from a GitHub
@@ -19,7 +21,6 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `THIRD_PARTY_NOTICES.md`: the licenses of every crate in the binaries.
 - CI checks dependencies with cargo-deny (advisories, licenses, banned
   crates, sources); CodeQL and weekly mutation testing workflows.
-
 - README showcases: five real runs (code run through a web app, a fleet-wide
   account lockout, a backdoor grouped across three hosts, a stolen decoy AWS
   key, and release from the Agents tab).
@@ -43,10 +44,15 @@ and versions follow [Semantic Versioning](https://semver.org/).
   unmaintained `rustls-pemfile` (RUSTSEC-2025-0134).
 - Dependencies: rustls 0.23.49, tokio 1.54.2, serde 1.0.230 and postgres
   0.19.15. TLS still uses the ring crypto provider, which rustls now marks
-  deprecated because it has no post-quantum key exchange; nothing changes on
-  the wire.
+  deprecated because it has no post-quantum key exchange. TLS connections now
+  agree their keys with P-384 instead of X25519. Agents and servers on 0.4.2
+  and 0.4.3 still connect to each other; a 0.4.2 agent takes one more round
+  trip per connection to a 0.4.3 server.
 - Dependencies: sha2 0.11 and hmac 0.13. Request signatures and file hashes
   are the same as before, so old and new agents and servers work together.
+- Dependencies: toml 1.2 (existing configuration files read the same),
+  tower-http 0.7 and, on Windows, windows-sys 0.61. The server container image
+  is built with Rust 1.99.
 
 ### Fixed
 
@@ -63,6 +69,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `log.truncated` no longer reports a deleted journal when journald archives a
   file on btrfs (the default on Fedora, common on Arch), where it replaces the
   file with a complete copy.
+- On hosts with an old iptables (before 1.4.11, such as CentOS 5 and 6) an
+  isolated host was isolated again on every pass, adding another copy of the
+  same firewall rule each time. The agent now reads the rule listing that every
+  iptables has, and removes the copies
+  ([#12](https://github.com/malak333/tripvex/pull/12)).
 
 ### Removed
 
@@ -76,16 +87,22 @@ and versions follow [Semantic Versioning](https://semver.org/).
   line. Any local user, or a remote client of a service that shows client text
   in its process title (PostgreSQL), could cut a host off the network on any
   OS. It now fires only on the events Windows writes when a log was really
-  cleared. The commands themselves raise the new `log.clear_attempt` (high:
-  alert only), and only from `wevtutil`, `cmd` or PowerShell.
+  cleared. The commands themselves raise the new `log.clear_attempt`, only on
+  Windows and only from `wevtutil`, `wmic`, `cmd` or PowerShell. It is high, so
+  it contains a host only if you lowered `response.min_severity` to high. If
+  you have an override for `log.cleared`, add the same one for
+  `log.clear_attempt` before upgrading.
 - Agent: `proc.ransomware_prep` (extended profile) had the same flaw. It is
   critical only when the Windows tool itself runs from its system folder, high
   when a Windows shell has the command on its command line, and ignores the
-  words in any other program.
+  words in any other program. It now applies only on Windows.
 - Server: every incident now notifies, even when it joins a cross-host group.
   One compromised agent could open a group first and keep the alerts of other
-  hosts under attack from being sent. Expect one alert per host, plus the
+  hosts under attack from being sent. Expect alerts from every host, plus the
   summaries at `correlation.notify_at_hosts`, during an attack on many hosts.
+  Restarting or upgrading agents does the same: each host reports
+  `agent.stopped` (medium), which is two messages per host with the default
+  notifier settings. See `docs/OPERATIONS.md`, section 6.
 
 ## [0.4.2] - 2026-12-13
 
@@ -172,7 +189,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/malak333/tripvex/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/malak333/tripvex/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/malak333/tripvex/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/malak333/tripvex/compare/v0.3.1...v0.4.0

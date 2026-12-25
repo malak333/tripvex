@@ -121,9 +121,9 @@ retention_days = 90
 ## Cross-host grouping
 ##
 ## Incidents on different hosts with the same rule and the same indicator
-## (source address, account, program, file) become one group. Responders are
-## paged for the first one; the rest are recorded and summarised when the
-## group reaches the host counts below.
+## (source address, account, program, file) become one group. Every incident
+## still alerts on its own; a summary is also sent when the group reaches the
+## host counts below.
 ## ---------------------------------------------------------------------------
 [correlation]
 enabled = true
