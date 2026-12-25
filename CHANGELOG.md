@@ -44,10 +44,15 @@ and versions follow [Semantic Versioning](https://semver.org/).
   unmaintained `rustls-pemfile` (RUSTSEC-2025-0134).
 - Dependencies: rustls 0.23.49, tokio 1.54.2, serde 1.0.230 and postgres
   0.19.15. TLS still uses the ring crypto provider, which rustls now marks
-  deprecated because it has no post-quantum key exchange; nothing changes on
-  the wire.
+  deprecated because it has no post-quantum key exchange. TLS connections now
+  agree their keys with P-384 instead of X25519. Agents and servers on 0.4.2
+  and 0.4.3 still connect to each other; a 0.4.2 agent takes one more round
+  trip per connection to a 0.4.3 server.
 - Dependencies: sha2 0.11 and hmac 0.13. Request signatures and file hashes
   are the same as before, so old and new agents and servers work together.
+- Dependencies: toml 1.2 (existing configuration files read the same),
+  tower-http 0.7 and, on Windows, windows-sys 0.61. The server container image
+  is built with Rust 1.99.
 
 ### Fixed
 
