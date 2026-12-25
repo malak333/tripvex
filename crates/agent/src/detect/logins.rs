@@ -737,6 +737,40 @@ struct JFile {
     mtime: u64,
     /// Entries in the file, from its header; u64::MAX when unreadable.
     entries: u64,
+    /// The random id journald gives each file it creates, from its header.
+    /// A copy of the file keeps it.
+    id: Option<[u8; 16]>,
+}
+
+/// The file id in a journal file header (file_id at 24).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_id(header: &[u8]) -> Option<[u8; 16]> {
+    if header.len() < 160 || &header[..8] != b"LPKSHHRH" {
+        return None;
+    }
+    let id: [u8; 16] = header[24..40].try_into().ok()?;
+    (id != [0; 16]).then_some(id)
+}
+
+/// journald allocates its files in steps of 8 MiB, and gives back what is
+/// unused when it archives one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const JOURNAL_STEP: u64 = 8 << 20;
+
+/// Is `new` the archived copy of `old`, with everything still in it? On btrfs
+/// journald replaces a file it archives with a copy (to turn copy-on-write
+/// back on), so the file it wrote is deleted.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_copy_of(old: &JFile, new: &JFile) -> bool {
+    let dir = |f: &JFile| f.path.rsplit_once('/').map(|(d, _)| d.to_string());
+    !journal_active(&new.path)
+        && dir(old) == dir(new)
+        && old.id.is_some()
+        && old.id == new.id
+        && old.entries != u64::MAX
+        && new.entries != u64::MAX
+        && new.entries >= old.entries
+        && new.size.saturating_add(JOURNAL_STEP) >= old.size
 }
 
 /// The entry count in a journal file header ("LPKSHHRH", n_entries at 152).
@@ -794,6 +828,10 @@ fn journal_wipes(
     let persistent = now
         .values()
         .any(|f| f.path.starts_with("/var/log/journal/") && journal_active(&f.path));
+    let copied = |old: &JFile| {
+        now.iter()
+            .any(|(i, f)| !prev.contains_key(i) && journal_copy_of(old, f))
+    };
     let mut out = Vec::new();
     for (ino, old) in prev {
         match now.get(ino) {
@@ -807,6 +845,22 @@ fn journal_wipes(
                 // journald deletes, rather than archives, a file it rotates
                 // with nothing in it (a user's journal, typically).
                 if old.entries == 0 {
+                    continue;
+                }
+                // Unless the other archives went too: asked to go on after its
+                // files were deleted, journald writes the one it still has
+                // open back as an archive.
+                let d = dir(&old.path);
+                let mut others = prev
+                    .iter()
+                    .filter(|(i, f)| {
+                        *i != ino && !journal_active(&f.path) && f.entries != 0 && dir(&f.path) == d
+                    })
+                    .peekable();
+                if copied(old)
+                    && (others.peek().is_none()
+                        || others.any(|(i, f)| now.contains_key(i) || copied(f)))
+                {
                     continue;
                 }
                 if old.path.starts_with("/run/log/journal/") && persistent {
@@ -857,16 +911,15 @@ impl JournalFiles {
                         continue;
                     }
                     if let Ok(m) = std::fs::symlink_metadata(f.path()) {
-                        let entries = crate::util::read_capped(f.path(), 160)
-                            .map(|h| journal_entries(&h))
-                            .unwrap_or(u64::MAX);
+                        let header = crate::util::read_capped(f.path(), 160).unwrap_or_default();
                         out.insert(
                             m.ino(),
                             JFile {
                                 path,
                                 size: m.len(),
                                 mtime: m.mtime().max(0) as u64,
-                                entries,
+                                entries: journal_entries(&header),
+                                id: journal_id(&header),
                             },
                         );
                     }
@@ -1941,6 +1994,7 @@ mod journal_tests {
             size,
             mtime,
             entries: 10,
+            id: None,
         }
     }
 
@@ -1992,6 +2046,101 @@ mod journal_tests {
         )]);
         let after = HashMap::from([(10, jf(&format!("{}/system.journal", D), 2 << 20, NOW))]);
         assert!(journal_wipes(&run, &after, NOW).is_empty());
+    }
+
+    /// Arch and Fedora on btrfs: the archived file is a copy, so the inode
+    /// journald wrote to disappears.
+    #[test]
+    fn an_archive_copied_by_journald_is_not_a_deletion() {
+        let active = format!("{}/system.journal", D);
+        let archive = arch(NOW - 3 * 86_400);
+        let id = Some([7u8; 16]);
+        let f = |path: &str, size: u64, entries: u64, id| JFile {
+            entries,
+            id,
+            ..jf(path, size, NOW - 1)
+        };
+        let old_archive = jf(&arch(NOW - 90 * 86_400), 64 << 20, NOW - 60 * 86_400);
+        let fresh = f(&active, 8 << 20, 1, Some([9; 16]));
+        // Seen between the renaming and the copying, or only before both.
+        for before in [&archive, &active] {
+            let prev =
+                HashMap::from([(1, f(before, 58 << 20, 1000, id)), (2, old_archive.clone())]);
+            let with = |copy: JFile| {
+                let now = HashMap::from([(2, old_archive.clone()), (3, copy), (4, fresh.clone())]);
+                journal_wipes(&prev, &now, NOW)
+            };
+            assert!(with(f(&archive, 58 << 20, 1000, id)).is_empty(), "{before}");
+            assert!(with(f(&archive, 51 << 20, 1003, id)).is_empty(), "{before}");
+            // Not a copy: another file, entries or contents missing, no
+            // header, still being written, or put somewhere else.
+            for (why, no) in [
+                ("another file", f(&archive, 58 << 20, 1000, Some([8; 16]))),
+                ("entries missing", f(&archive, 58 << 20, 999, id)),
+                ("contents missing", f(&archive, 4096, 1000, id)),
+                ("no header", f(&archive, 58 << 20, u64::MAX, None)),
+                (
+                    "active",
+                    f(&format!("{D}/user-1.journal"), 58 << 20, 1000, id),
+                ),
+                (
+                    "elsewhere",
+                    f("/run/log/journal/x/system@1.journal", 58 << 20, 1000, id),
+                ),
+            ] {
+                let w = with(no);
+                assert_eq!(w, vec![(before.clone(), "deleted")], "{before}: {why}");
+            }
+        }
+        // rm /var/log/journal/*/*.journal, then --rotate: journald writes the
+        // file it still has open back as an archive; the others are gone.
+        let copy = f(&archive, 58 << 20, 1001, id);
+        let prev = HashMap::from([
+            (1, f(&active, 58 << 20, 1000, id)),
+            (2, old_archive.clone()),
+            (5, jf(&arch(NOW - 60 * 86_400), 64 << 20, NOW - 30 * 86_400)),
+        ]);
+        let wiped = HashMap::from([(3, copy.clone()), (4, fresh.clone())]);
+        assert_eq!(
+            journal_wipes(&prev, &wiped, NOW),
+            vec![(active.clone(), "deleted")]
+        );
+        // The oldest archive making room during the rotation is housekeeping,
+        // and so is a first rotation, with no other archive yet.
+        let mut vacuumed = prev.clone();
+        vacuumed.remove(&1);
+        vacuumed.remove(&2);
+        vacuumed.extend(wiped.clone());
+        assert!(journal_wipes(&prev, &vacuumed, NOW).is_empty());
+        let first = HashMap::from([(1, f(&active, 58 << 20, 1000, id))]);
+        assert!(journal_wipes(&first, &wiped, NOW).is_empty());
+        // The system's and a user's journal rotated and copied together.
+        let user = f(&format!("{D}/user-1000.journal"), 8 << 20, 5, Some([5; 16]));
+        let user_copy = f(
+            &format!("{D}/user-1000@a-1-1.journal"),
+            1 << 20,
+            5,
+            Some([5; 16]),
+        );
+        let both = HashMap::from([(1, f(&archive, 58 << 20, 1000, id)), (6, user)]);
+        let mut after = wiped.clone();
+        after.insert(7, user_copy);
+        assert!(journal_wipes(&both, &after, NOW).is_empty());
+        // A copy that was there all along does not cover for the original.
+        let prev = HashMap::from([
+            (1, f(&active, 58 << 20, 1000, id)),
+            (3, f(&archive, 58 << 20, 1000, id)),
+        ]);
+        let mut now = prev.clone();
+        now.remove(&1);
+        assert_eq!(journal_wipes(&prev, &now, NOW), vec![(active, "deleted")]);
+        // The header fields.
+        let mut h = b"LPKSHHRH".to_vec();
+        h.resize(160, 0);
+        assert_eq!(journal_id(&h), None);
+        h[24..40].copy_from_slice(&[7; 16]);
+        assert_eq!(journal_id(&h), id);
+        assert_eq!(journal_id(&h[..100]), None);
     }
 
     #[test]
