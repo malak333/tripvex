@@ -3,8 +3,8 @@
 //! 1. store the call and update the incident (duplicates stop here),
 //! 2. on the incident's first call, group it with matching incidents on
 //!    other hosts,
-//! 3. queue notifications: for the incident that opened its group, as
-//!    configured per notifier; for later members, only a group summary when
+//! 3. queue notifications: for the incident itself, as configured per
+//!    notifier, whether or not it joined a group; plus a group summary when
 //!    the group reaches a host-count threshold,
 //! 4. queue directory lockouts for accounts the agent locked.
 //!
@@ -25,8 +25,6 @@ pub struct Outcome {
     pub group: Option<Assignment>,
     /// Notifications queued (summaries included).
     pub queued: usize,
-    /// True when this call's own notifications were folded into its group.
-    pub suppressed: bool,
     pub directory_queued: usize,
 }
 
@@ -54,45 +52,24 @@ pub fn ingest(
         ..Outcome::default()
     };
     let mut summary_of = None;
-    let lead = if stored.new_incident {
-        match correlate::assign(tx, &cfg.correlation, env, now)? {
-            Some(a) => {
-                if a.notify_summary {
-                    summary_of = Some(a.group_id.clone());
-                }
-                let notify = a.notify_self;
-                if !notify {
-                    db::set_notify_self(tx, &env.incident_id, false)?;
-                }
-                out.group = Some(a);
-                notify
-            }
-            None => true,
-        }
-    } else {
-        stored.notify_self
-    };
-    let ms = now_ms();
-    if lead {
-        for n in cfg
-            .notifiers
-            .iter()
-            .filter(|n| n.wants(env.severity, env.phase))
-        {
-            outbox::enqueue(tx, &n.name, &env.incident_id, env.phase.as_str(), raw, ms)?;
-            out.queued += 1;
-        }
-    } else {
-        out.suppressed = true;
-        db::bump(tx, &["notifications_grouped", env.phase.as_str()])?;
+    if stored.new_incident {
+        out.group = correlate::assign(tx, &cfg.correlation, env, now)?;
+        summary_of = out
+            .group
+            .as_ref()
+            .filter(|a| a.notify_summary)
+            .map(|a| a.group_id.clone());
     }
-    // Whichever call it was that paged (a notifier may want only "action").
-    let gid = out
-        .group
-        .as_ref()
-        .map_or(stored.group_id.as_str(), |g| g.group_id.as_str());
-    if out.queued > 0 && !gid.is_empty() {
-        correlate::paged(tx, gid, db::sev_rank(env.severity))?;
+    let ms = now_ms();
+    // Grouped or not: what a group contains is up to the agents, so being in
+    // one must never keep an incident quiet.
+    for n in cfg
+        .notifiers
+        .iter()
+        .filter(|n| n.wants(env.severity, env.phase))
+    {
+        outbox::enqueue(tx, &n.name, &env.incident_id, env.phase.as_str(), raw, ms)?;
+        out.queued += 1;
     }
     if let Some(gid) = summary_of {
         if let Some(senv) = correlate::summary_envelope(tx, &gid, now)? {
@@ -183,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn first_incident_pages_and_later_hosts_fold_into_the_group() {
+    fn every_host_pages_and_a_summary_is_added() {
         let s = Store::memory();
         let c = cfg();
         let run = |e: &Envelope| s.tx(|tx| ingest(tx, &c, e, "{}", 1000, true)).unwrap();
@@ -191,25 +168,21 @@ mod tests {
         let det = sample(Phase::Detected);
         let o = run(&det);
         // webhook takes every phase, pagerduty detected + action.
-        assert_eq!((o.fresh, o.queued, o.suppressed), (true, 2, false));
+        assert_eq!((o.fresh, o.queued), (true, 2));
         assert!(!run(&det).fresh, "a retried call queues nothing");
         assert_eq!(run(&sample(Phase::Evidence)).queued, 1);
         assert_eq!(run(&sample(Phase::Action)).queued, 2);
 
-        // The same attack on a second host: grouped, summary only.
+        // The same attack on a second host: its own pages and one summary
+        // per notifier.
         let o = run(&on_host(&det, "inc-b", "web-02"));
-        assert!(o.suppressed);
         assert_eq!(o.group.as_ref().unwrap().host_count, 2);
-        assert_eq!(o.queued, 2, "one summary per notifier");
+        assert_eq!(o.queued, 4);
         let o = run(&on_host(&sample(Phase::Action), "inc-b", "web-02"));
-        assert_eq!((o.queued, o.suppressed), (0, true));
+        assert_eq!(o.queued, 2, "its containment pages too");
 
-        // A later incident on a host already in the group is news: it pages,
-        // and so do its later calls.
-        let o = run(&on_host(&det, "inc-c", "web-02"));
-        assert_eq!((o.suppressed, o.queued), (false, 2));
-        let o = run(&on_host(&sample(Phase::Action), "inc-c", "web-02"));
-        assert_eq!((o.suppressed, o.queued), (false, 2));
+        // Again on a host already in the group: no summary, still pages.
+        assert_eq!(run(&on_host(&det, "inc-c", "web-02")).queued, 2);
 
         let q = queued(&s);
         let summaries: Vec<_> = q.iter().filter(|(_, _, p)| p == "group").collect();
@@ -217,39 +190,34 @@ mod tests {
         assert!(summaries
             .iter()
             .all(|(_, id, _)| id == "inc-0123456789abcdef"));
-        assert_eq!(
-            q.len(),
-            11,
-            "7 before, plus inc-c's own detected and action pages"
-        );
     }
 
-    /// Paged by its third call only: that still counts as having paged.
+    /// One agent opens the group first, at the top severity, and fills it
+    /// with made-up hosts past every summary threshold. The real attack on
+    /// another host must still page, containment included.
     #[test]
-    fn a_group_paged_by_a_later_call_is_not_paged_again() {
+    fn a_seeded_group_cannot_silence_another_host() {
         let s = Store::memory();
-        let c = Config::parse(&format!(
-            "{}[[notifier]]\ntype = \"webhook\"\nurl = \"http://127.0.0.1:1/x\"\nphases = [\"action\"]\n",
-            base()
-        ))
-        .unwrap();
-        let rank = || {
-            s.tx(|tx| {
-                Ok(tx
-                    .one("SELECT MAX(notified_rank) FROM incident_groups", p![])?
-                    .map(|r| r.int(0)))
-            })
-            .unwrap()
-        };
+        let c = cfg();
         let run = |e: &Envelope| s.tx(|tx| ingest(tx, &c, e, "{}", 1000, true)).unwrap();
-        assert_eq!(run(&sample(Phase::Detected)).queued, 0);
-        assert_eq!(rank(), Some(-1), "nobody paged yet");
-        assert_eq!(run(&sample(Phase::Action)).queued, 1);
-        assert_eq!(rank(), Some(db::sev_rank(sample(Phase::Action).severity)));
+        run(&on_host(&sample(Phase::Detected), "seed", "evil"));
+        let mut quiet = sample(Phase::Detected);
+        quiet.severity = tripvex_common::Severity::Info;
+        quiet.findings[0].severity = tripvex_common::Severity::Info;
+        let last = c.correlation.notify_at_hosts.iter().max().copied().unwrap();
+        for i in 0..last {
+            run(&on_host(&quiet, &format!("f{}", i), &format!("fake-{}", i)));
+        }
+        let o = run(&on_host(&sample(Phase::Detected), "real", "web-01"));
+        let g = o.group.as_ref().unwrap();
+        assert_eq!((g.group_id.as_str(), g.notify_summary), ("seed", false));
+        assert_eq!(o.queued, 2);
+        let o = run(&on_host(&sample(Phase::Action), "real", "web-01"));
+        assert_eq!(o.queued, 2);
     }
 
     #[test]
-    fn agents_and_decoys_are_never_folded_together() {
+    fn agents_and_decoys_are_never_grouped() {
         let s = Store::memory();
         let c = cfg();
         for rule in [
@@ -261,7 +229,7 @@ mod tests {
                 let mut e = on_host(&sample(Phase::Detected), &format!("{}-{}", rule, h), h);
                 e.findings[0].rule = rule.into();
                 let o = s.tx(|tx| ingest(tx, &c, &e, "{}", 1000, true)).unwrap();
-                assert!(o.queued > 0 && !o.suppressed, "{} on {}", rule, h);
+                assert!(o.queued > 0 && o.group.is_none(), "{} on {}", rule, h);
             }
         }
     }
@@ -277,9 +245,9 @@ mod tests {
         assert_eq!(run(&on_host(&quiet, "q1", "h1")).queued, 0);
         assert_eq!(run(&on_host(&quiet, "q2", "h2")).queued, 0);
         let o = run(&on_host(&sample(Phase::Detected), "real", "h3"));
-        assert!(!o.suppressed && o.queued >= 2, "{:?}", o);
+        assert!(o.queued >= 2, "{:?}", o);
         let o = run(&on_host(&sample(Phase::Action), "real", "h3"));
-        assert!(!o.suppressed, "its containment pages too");
+        assert_eq!(o.queued, 2, "its containment pages too");
     }
 
     #[test]

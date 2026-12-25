@@ -90,7 +90,6 @@ fn metrics_rendering_escapes_labels() {
                 2,
             ),
             (vec!["notifications".into(), "pd".into(), "ok".into()], 4),
-            (vec!["notifications_grouped".into(), "detected".into()], 5),
         ],
         agents_by_status: vec![("online".into(), 1)],
         agents: vec![("a\"1".into(), "online".into(), 42)],
@@ -104,7 +103,6 @@ fn metrics_rendering_escapes_labels() {
     assert!(text.contains("tripvex_incidents_total{severity=\"critical\"} 1\n"));
     assert!(text.contains("tripvex_findings_total{rule=\"evil\\\"rule\\n\",severity=\"high\"} 2\n"));
     assert!(text.contains("tripvex_notifications_total{notifier=\"pd\",status=\"ok\"} 4\n"));
-    assert!(text.contains("tripvex_notifications_grouped_total{phase=\"detected\"} 5\n"));
     assert!(text.contains("tripvex_agents{status=\"online\"} 1\n"));
     assert!(text.contains("tripvex_agents{status=\"offline\"} 0\n"));
     assert!(text.contains("tripvex_agent_last_seen_timestamp_seconds{agent=\"a\\\"1\"} 42\n"));
@@ -955,7 +953,7 @@ async fn decoys_report_their_use_from_anywhere() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn one_attack_on_many_hosts_pages_once() {
+async fn one_attack_on_many_hosts_is_one_group() {
     let (hook_url, got) = spawn_receiver().await;
     let (base, _state) = spawn_server(&hook(&hook_url).replace(
         "min_severity = \"low\"",
@@ -976,12 +974,11 @@ async fn one_attack_on_many_hosts_pages_once() {
         .await;
         assert_eq!(r.status, 200);
     }
-    // First host's page plus the "2 hosts" summary; the third host is
-    // recorded but stays quiet until the next threshold (5).
-    wait_for(&got, 2).await;
+    // A page for each host plus the "2 hosts" summary.
+    wait_for(&got, 4).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let got = got.lock().unwrap().clone();
-    assert_eq!(got.len(), 2);
+    assert_eq!(got.len(), 4);
     // Arrival order varies: the receiver fails its first request on purpose.
     let summary = got
         .iter()
@@ -991,22 +988,19 @@ async fn one_attack_on_many_hosts_pages_once() {
         summary["envelope"]["incident_id"], "inc-web-01",
         "summary folds into the first alert"
     );
-    assert!(got
-        .iter()
-        .any(|n| n["envelope"]["incident_id"] == "inc-web-01"
-            && n["envelope"]["findings"][0]["rule"] == "proc.reverse_shell"));
+    for id in ["inc-web-01", "inc-web-02", "inc-web-03"] {
+        assert!(
+            got.iter().any(|n| n["envelope"]["incident_id"] == id
+                && n["envelope"]["findings"][0]["rule"] == "proc.reverse_shell"),
+            "{} pages",
+            id
+        );
+    }
 
     let groups = json_of(&admin_get(&base, "/api/v1/groups", ADMIN_TOKEN).await);
     assert_eq!(groups["groups"][0]["host_count"], 3);
     let g = json_of(&admin_get(&base, "/api/v1/groups/inc-web-01", ADMIN_TOKEN).await);
     assert_eq!(g["incidents"].as_array().unwrap().len(), 3);
-    let m = admin_get(&base, "/metrics", ADMIN_TOKEN).await;
-    assert!(
-        m.body
-            .contains("tripvex_notifications_grouped_total{phase=\"detected\"} 2"),
-        "{}",
-        m.body
-    );
 }
 
 /// Two servers behind a load balancer, one PostgreSQL database: the same
@@ -1073,7 +1067,7 @@ async fn two_servers_share_one_database() {
         let s = c.await.unwrap();
         assert!(s == 200 || s == 201, "status {}", s);
     }
-    // One first page plus summaries at 2, 5 and 10 hosts. Concurrent
+    // One page per host plus summaries at 2, 5 and 10 hosts. Concurrent
     // arrivals can skip a threshold (two hosts joining at once), but no
     // page may ever go out twice.
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -1093,7 +1087,7 @@ async fn two_servers_share_one_database() {
                 .unwrap()
         })
         .collect();
-    assert_eq!(firsts, 1, "exactly one host pages normally: {:?}", got);
+    assert_eq!(firsts, 10, "every host pages exactly once: {:?}", got);
     assert!(
         (1..=3).contains(&summaries.len()),
         "summaries: {:?}",

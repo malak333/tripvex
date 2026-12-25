@@ -145,7 +145,8 @@ undoes it everywhere.
 
 A `sysupdate` account with `sudo` appears on `app-01`, then `app-02`, then
 `app-03`. The server groups the incidents by rule and shared indicator, so
-responders are paged once with "3 hosts", not three times.
+responders see one attack on 3 hosts. Each host still raises its own alert:
+no host can keep another one's quiet.
 
 <img src="docs/assets/readme/showcase/grouped.png" alt="Grouped attacks tab: one critical group of 3 hosts and 3 incidents, rule account.admin_added, shared indicator user=sysupdate. The group lists app-01, app-02 and app-03, each network isolated in dry run." width="1000" />
 
@@ -170,8 +171,9 @@ rules about five seconds later and served pages again.
 
 ## Also in the box
 
-- **One attack, one page.** Incidents across many machines are grouped into a
-  single attack, so responders are paged once, not once per host.
+- **One attack, one group.** Incidents across many machines are grouped into a
+  single attack, with a summary each time it reaches more hosts (2, 5, 10,
+  ...) on top of each host's own alert.
 - **Lock the account everywhere.** The account behind a breach is locked in
   Okta, Entra ID or Active Directory, and as a local account on every other
   host, with protected accounts and an hourly cap

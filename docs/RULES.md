@@ -42,7 +42,7 @@ enabled = true   # add one extended rule to the high-certainty profile
 | `proc.socket_shell` **HC** | critical | A shell (`sh`, `bash`, `dash`, ...) has a TCP connection it made to another machine as its standard input, output or error. Catches reverse shells however they were started, including `bash -i >& /dev/tcp/...` (whose redirection never appears in a command line), `nc -e`, and python/perl/php one-liners that hand a socket to `/bin/sh`. Connections accepted on a port this host listens on (inetd, socket-activated services) and connections to the host itself are not counted | Linux |
 | `proc.service_shell` **HC** | critical (web tier), high (databases and other daemons) | A shell is started by a network service (nginx, apache, php-fpm, IIS `w3wp`, tomcat, ... or mysqld, postgres, redis, ...). A shell script that is only named after a service, such as the `nginx-common.postinst` a package upgrade runs, is not counted as one. Extend with `detect.service_names` | all |
 | `proc.attack_tool` | critical (miners, mimikatz, implants), high (other offensive tools) | Process name matches a known tool, or the command line contains a `stratum+tcp://` mining URL. Extend with `detect.bad_process_names` | all |
-| `proc.ransomware_prep` | critical | Shadow copies or the backup catalog are being deleted, or Windows recovery is being disabled | Windows |
+| `proc.ransomware_prep` | critical / high | Shadow copies or the backup catalog are being deleted, or Windows recovery is being disabled. Critical when the Windows tool itself runs from its system folder (`vssadmin`, `wmic`, `wbadmin`, `bcdedit`); high when `cmd` or PowerShell has the command on its command line, or a program of that name runs from elsewhere | Windows |
 | `proc.lolbin` | high | Built-in tools abused to fetch or run code: encoded PowerShell, `certutil -urlcache`, `mshta http`, `regsvr32 /i:http`, `bitsadmin /transfer`, `curl ... \| sh` | all |
 | `proc.fileless` | high | A process runs from an anonymous in-memory file (`memfd`) | Linux |
 | `proc.deleted_exe` | high | A process runs from a binary that was deleted, outside system directories; checked on every pass, so a program that deletes itself after starting is caught too | Linux |
@@ -182,14 +182,15 @@ rename is then seen once, finished. Canaries are never excused.
 
 | Rule | Default | Fires when |
 |---|---|---|
-| `log.cleared` **HC** | critical | A Windows event log is cleared (events 1102 / 104, or `wevtutil cl`) |
+| `log.cleared` **HC** | critical | A Windows event log was cleared (events 1102 / 104, which Windows writes only when it really happened) |
+| `log.clear_attempt` **HC** | high | `wevtutil`, `cmd` or PowerShell runs a command that clears an event log (`wevtutil cl`, `Clear-EventLog`, `Remove-EventLog`). Anyone can run the command and it fails without administrator rights, so it alerts but does not contain the host; if it succeeds, `log.cleared` does |
 | `log.truncated` **HC** | high | The auth log shrinks without being rotated, or systemd journal files are deleted or emptied in a way journald itself never does: the file being written disappears, a recent archive is deleted while older ones are kept, or a file is truncated (Linux). On btrfs, journald replaces a file it archives with a copy; a complete copy is not reported, unless the other archives disappeared with it |
 | `kernel.module_hidden` | critical | Linux, with kernel audit: the kernel reported a module load, but `/proc/modules` or `/sys/module` never listed it, or a module left one of those lists without being unloaded. A module that takes itself off the list is how kernel rootkits hide (Diamorphine and its many copies). Loads followed by unloads, parallel loads and audit losses are accounted for: the books are reset, not judged, after any loss. Not in the high-certainty profile yet |
 | `kernel.module_loaded` | low | A kernel module is loaded after the agent started (Linux). With kernel audit it is reported as it happens, names the process that loaded it (and its parent and login uid), and is reported even if the module was unloaded again before the list was read (on kernels before 4.x, which do not name the module in the audit record, as loaded and unloaded by its loader) |
 | `agent.stopped` **HC** | medium | The agent received a termination signal (sent by the agent on its way out) |
 | `agent.offline` | high | Raised by the **server** when an agent stops sending heartbeats without a clean stop or an announced containment |
 | `honeytoken.used_elsewhere` | critical | Raised by the **server** when a canary decoy planted on a host is used from anywhere (DNS lookup, HTTPS request, or a CloudTrail call with a decoy AWS key). See [HONEYTOKENS.md](HONEYTOKENS.md) |
-| `correlation.multi_host` | as the group | Raised by the **server** as a summary when the same rule and indicator have fired on 2, 5, 10, ... hosts within `correlation.window_secs` |
+| `correlation.multi_host` | as the group | Raised by the **server** as a summary when the same rule and indicator have fired on 2, 5, 10, ... hosts within `correlation.window_secs`. It is sent in addition to each host's own alert, never instead of it |
 
 ## Honeytokens
 
