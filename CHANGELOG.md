@@ -8,6 +8,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-25
+
 ### Added
 
 - `install.sh`: one-command install of the agent or server from a GitHub
@@ -19,7 +21,6 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `THIRD_PARTY_NOTICES.md`: the licenses of every crate in the binaries.
 - CI checks dependencies with cargo-deny (advisories, licenses, banned
   crates, sources); CodeQL and weekly mutation testing workflows.
-
 - README showcases: five real runs (code run through a web app, a fleet-wide
   account lockout, a backdoor grouped across three hosts, a stolen decoy AWS
   key, and release from the Agents tab).
@@ -63,6 +64,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `log.truncated` no longer reports a deleted journal when journald archives a
   file on btrfs (the default on Fedora, common on Arch), where it replaces the
   file with a complete copy.
+- On hosts with an old iptables (before 1.4.11, such as CentOS 5 and 6) an
+  isolated host was isolated again on every pass, adding another copy of the
+  same firewall rule each time. The agent now reads the rule listing that every
+  iptables has, and removes the copies
+  ([#12](https://github.com/malak333/tripvex/pull/12)).
 
 ## [0.4.2] - 2026-12-13
 
@@ -149,7 +155,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/malak333/tripvex/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/malak333/tripvex/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/malak333/tripvex/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/malak333/tripvex/compare/v0.3.1...v0.4.0
