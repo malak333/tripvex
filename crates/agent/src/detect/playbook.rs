@@ -20,6 +20,11 @@ fn steps(rule: &str) -> &'static [&'static str] {
             "Treat everything before the clearing as unknown: check for new accounts, services and scheduled tasks.",
             "Pull the logs your central log system already holds for this host.",
         ],
+        "log.clear_attempt" => &[
+            "Check whether log.cleared was also raised for this host: that means the log really was cleared.",
+            "Ask the user in the evidence whether they ran this command, and why.",
+            "If nobody can explain it, look at what that account and the parent process did just before.",
+        ],
         "proc.socket_shell" => &[
             "Treat the host as compromised: the remote address in the evidence is controlling a shell on it.",
             "Block the remote address at the perimeter and look for it in other hosts' connections and logs.",

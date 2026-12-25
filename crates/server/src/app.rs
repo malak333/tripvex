@@ -1556,7 +1556,6 @@ pub fn render_metrics(snap: &db::MetricsSnapshot, fa: Option<&Value>) -> String 
     let mut incidents = String::new();
     let mut findings = String::new();
     let mut notifications = String::new();
-    let mut grouped = String::new();
     let mut directory = String::new();
     let mut events = 0;
     for (key, value) in &snap.counters {
@@ -1587,11 +1586,6 @@ pub fn render_metrics(snap: &db::MetricsSnapshot, fa: Option<&Value>) -> String 
                 label(status),
                 value
             )),
-            ["notifications_grouped", phase] => grouped.push_str(&format!(
-                "tripvex_notifications_grouped_total{{phase=\"{}\"}} {}\n",
-                label(phase),
-                value
-            )),
             _ => {}
         }
     }
@@ -1606,8 +1600,6 @@ pub fn render_metrics(snap: &db::MetricsSnapshot, fa: Option<&Value>) -> String 
     out.push_str(&findings);
     out.push_str("# HELP tripvex_notifications_total Notifier deliveries, by notifier and final status.\n# TYPE tripvex_notifications_total counter\n");
     out.push_str(&notifications);
-    out.push_str("# HELP tripvex_notifications_grouped_total Incident calls not notified separately because their incident joined an existing cross-host group.\n# TYPE tripvex_notifications_grouped_total counter\n");
-    out.push_str(&grouped);
     out.push_str("# HELP tripvex_events_received_total Agent API calls stored (three per incident).\n# TYPE tripvex_events_received_total counter\n");
     out.push_str(&format!("tripvex_events_received_total {}\n", events));
     out.push_str("# HELP tripvex_outbox_pending Notifications queued and not yet delivered.\n# TYPE tripvex_outbox_pending gauge\n");

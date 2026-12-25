@@ -266,16 +266,15 @@ impl NotifierCfg {
 }
 
 /// Cross-host grouping: incidents with the same rule and indicator (source
-/// address, account, program, file) on different hosts become one group,
-/// and responders are paged once per group instead of once per host.
+/// address, account, program, file) on different hosts become one group.
+/// Every host still pages; summaries say how far the attack has spread.
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields, default)]
 pub struct CorrelationCfg {
     pub enabled: bool,
     /// An incident joins a group whose latest incident is at most this old.
     pub window_secs: u64,
-    /// After the first host, notify again when the group reaches these
-    /// host counts.
+    /// Send a summary when the group reaches these host counts.
     pub notify_at_hosts: Vec<u64>,
 }
 

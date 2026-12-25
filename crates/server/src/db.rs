@@ -223,8 +223,6 @@ pub struct Stored {
     pub new_incident: bool,
     /// The incident's group ('' until grouped).
     pub group_id: String,
-    /// Whether this incident is notified on its own (see correlate).
-    pub notify_self: bool,
 }
 
 /// Store one envelope and update its incident. `from_agent` is false for
@@ -275,13 +273,12 @@ pub fn store_event(
     }
 
     let existing = tx.one(
-        "SELECT sev_rank, phases, group_id, notify_self FROM incidents WHERE incident_id = $1",
+        "SELECT sev_rank, phases, group_id FROM incidents WHERE incident_id = $1",
         p![&env.incident_id],
     )?;
     let rank = sev_rank(env.severity);
     let mut out = Stored {
         fresh: true,
-        notify_self: true,
         ..Stored::default()
     };
     match existing {
@@ -309,7 +306,6 @@ pub fn store_event(
         }
         Some(row) => {
             out.group_id = row.text(2);
-            out.notify_self = row.boolean(3);
             let phases = format!("{},{}", row.text(1), env.phase.as_str());
             tx.exec(
                 "UPDATE incidents SET last_ts = $2, phases = $3 WHERE incident_id = $1",
@@ -357,14 +353,6 @@ pub fn store_event(
         }
     }
     Ok(out)
-}
-
-pub fn set_notify_self(tx: &mut dyn Tx, incident_id: &str, on: bool) -> Result<(), String> {
-    tx.exec(
-        "UPDATE incidents SET notify_self = $2 WHERE incident_id = $1",
-        p![incident_id, on],
-    )?;
-    Ok(())
 }
 
 pub fn set_group(tx: &mut dyn Tx, incident_id: &str, group_id: &str) -> Result<(), String> {
