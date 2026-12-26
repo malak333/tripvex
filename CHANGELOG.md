@@ -8,6 +8,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The Windows agent did not start on a Windows without the Visual C++ runtime,
+  such as a fresh install: it exited with 0xC0000135 and no message, and so
+  did `install`. The runtime is now built into the `.exe`.
+
 ## [0.4.3] - 2026-12-25
 
 ### Added

@@ -14,7 +14,8 @@
 
 The Linux binaries are fully static (musl): no glibc, no OpenSSL, nothing to
 install. TLS uses rustls with its own root certificates, so HTTPS works on
-systems whose own TLS stack is long obsolete.
+systems whose own TLS stack is long obsolete. The Windows binaries have the C
+runtime built in and need no Visual C++ redistributable.
 
 The Windows 7 targets are Rust tier-3 targets. They are built on a nightly
 toolchain with the standard library compiled from source
