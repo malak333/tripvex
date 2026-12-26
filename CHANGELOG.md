@@ -8,6 +8,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-26
+
 ### Fixed
 
 - `fim.pam` was high for the temporary files package tools put in `/etc/pam.d`
@@ -224,7 +226,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/malak333/tripvex/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/malak333/tripvex/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/malak333/tripvex/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/malak333/tripvex/compare/v0.4.0...v0.4.1
