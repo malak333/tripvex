@@ -462,7 +462,7 @@ fn isolate_now(cfg: &Config, state: &mut State, keep: &[IpAddr], failed: &mut Ve
         allow.port_list(),
         allow.limited
     );
-    let methods = isolate(&allow, &cfg.agent.state_dir);
+    let methods = isolate(&allow, &cfg.agent.state_dir, !state.isolation.is_empty());
     if methods.is_empty() {
         crate::error!(
             "network isolation FAILED: no supported firewall and interfaces could not be disabled"
@@ -1165,6 +1165,144 @@ fn netsh_block_cmds() -> Vec<Vec<String>> {
     ]
 }
 
+/// The firewall policy from before isolation, for `release`.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WFW_BACKUP: &str = "firewall-backup.wfw";
+
+/// What to do about `WFW_BACKUP` before isolating.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum WfwBackup {
+    /// Save the policy in force, in place of any older backup.
+    Save,
+    /// The host is isolated already: the backup has the policy from before.
+    Keep,
+    /// The host is isolated already and its backup is gone. The policy in
+    /// force is the isolated one, so there is nothing worth saving.
+    Lost,
+}
+
+/// `ours`: the isolation rules are in the firewall. `already`: isolation is
+/// recorded in the state. Pure.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wfw_backup(ours: bool, already: bool, exists: bool) -> WfwBackup {
+    match (ours, already, exists) {
+        (true, _, true) | (_, true, true) => WfwBackup::Keep,
+        (true, _, false) => WfwBackup::Lost,
+        (false, _, _) => WfwBackup::Save,
+    }
+}
+
+/// Are the isolation rules in the Windows firewall? (`show rule` fails when
+/// no rule has the name; it finds disabled rules as well.)
+#[cfg_attr(not(windows), allow(dead_code))]
+fn netsh_ours(netsh: &mut dyn FnMut(&[String]) -> bool) -> bool {
+    ["TripvexIsolateOut", "TripvexIsolateJumpHosts"]
+        .iter()
+        .any(|n| {
+            let mut a = strings(&["advfirewall", "firewall", "show", "rule"]);
+            a.push(format!("name={}", n));
+            netsh(&a)
+        })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn netsh_file(verb: &str, file: &std::path::Path) -> Vec<String> {
+    let mut a = strings(&["advfirewall", verb]);
+    a.push(file.to_string_lossy().into_owned());
+    a
+}
+
+/// Isolate with the Windows firewall. `netsh` runs one command.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn netsh_isolate(
+    allow: &Allow,
+    state_dir: &std::path::Path,
+    already: bool,
+    netsh: &mut dyn FnMut(&[String]) -> bool,
+) -> Vec<String> {
+    let backup = state_dir.join(WFW_BACKUP);
+    let plan = wfw_backup(netsh_ours(netsh), already, backup.exists());
+    match plan {
+        WfwBackup::Save => {
+            // Under a temp name: an export that is cut short must not pass
+            // for a backup. netsh does not overwrite a file.
+            let tmp = state_dir.join("firewall-backup.new.wfw");
+            let _ = std::fs::remove_file(&tmp);
+            if !netsh(&netsh_file("export", &tmp)) || std::fs::rename(&tmp, &backup).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                crate::error!("could not back up the firewall policy; refusing to modify it");
+                return Vec::new();
+            }
+        }
+        WfwBackup::Keep => {}
+        WfwBackup::Lost => crate::error!(
+            "this host is isolated, but the firewall policy from before is gone ({}): `release` will not be able to restore it",
+            backup.display()
+        ),
+    }
+    let _ = netsh(&strings(&[
+        "advfirewall",
+        "firewall",
+        "set",
+        "rule",
+        "name=all",
+        "new",
+        "enable=no",
+    ]));
+    for c in netsh_allow_cmds(allow) {
+        let _ = netsh(&c);
+    }
+    if netsh_block_cmds().iter().all(|c| netsh(c)) {
+        return vec!["windows-firewall".to_string()];
+    }
+    // Back to how it was. A host that was isolated before stays so: its
+    // backup would reconnect it.
+    if plan == WfwBackup::Save {
+        if netsh(&netsh_file("import", &backup)) {
+            let _ = std::fs::remove_file(&backup);
+        } else {
+            crate::error!("the firewall policy could not be put back: run `tripvex-agent release`");
+        }
+    }
+    Vec::new()
+}
+
+/// Undo `netsh_isolate`. Returns a note, and whether the host is still
+/// isolated (so that the release can be tried again).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn netsh_release(
+    state_dir: &std::path::Path,
+    netsh: &mut dyn FnMut(&[String]) -> bool,
+) -> (String, bool) {
+    let backup = state_dir.join(WFW_BACKUP);
+    if !backup.exists() {
+        return (
+            "no saved firewall policy could be restored; review Windows Firewall manually".into(),
+            false,
+        );
+    }
+    if !netsh(&netsh_file("import", &backup)) {
+        return (
+            format!(
+                "the saved Windows Firewall policy could not be restored: try the release again, or run `netsh advfirewall import \"{}\"` as Administrator",
+                backup.display()
+            ),
+            true,
+        );
+    }
+    let _ = std::fs::remove_file(&backup);
+    if netsh_ours(netsh) {
+        // Agents up to 0.4.3 saved the isolated policy over the original
+        // when they isolated a host twice.
+        return (
+            "the network could not be reconnected: the saved Windows Firewall policy was itself the isolated one. Import a backup of your own, or run `netsh advfirewall reset` as Administrator (Windows defaults; your own rules are lost)".into(),
+            true,
+        );
+    }
+    ("restored the saved Windows Firewall policy".into(), false)
+}
+
 /// Interfaces that isolation took down ("link-down:<dev>" methods).
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 fn downed_interfaces(methods: &[String]) -> Vec<&str> {
@@ -1198,7 +1336,7 @@ fn fw_run(bin: &str, args: &[String]) -> bool {
 /// Cut the host off the network. Returns the methods that were applied
 /// (empty = nothing worked).
 #[cfg(target_os = "linux")]
-fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
+fn isolate(allow: &Allow, state_dir: &std::path::Path, _already: bool) -> Vec<String> {
     let mut methods = Vec::new();
     let dhcp = dhcp_servers();
     if iptables_isolate("iptables", &allow.family(false), &dhcp) {
@@ -1326,7 +1464,7 @@ fn fw_stdout(bin: &str, args: &[String]) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
+fn isolate(allow: &Allow, state_dir: &std::path::Path, _already: bool) -> Vec<String> {
     let rules = pf_rules(allow);
     let file = state_dir.join("isolate.pf.conf");
     if crate::util::write_private(&file, rules.as_bytes()).is_ok()
@@ -1350,46 +1488,12 @@ fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
-    // Save the current firewall policy so `release` can restore it exactly.
-    let backup = state_dir.join("firewall-backup.wfw");
-    let _ = std::fs::remove_file(&backup);
-    if !cmd_ok(
-        "netsh",
-        &["advfirewall", "export", &backup.to_string_lossy()],
-    ) {
-        crate::error!("could not back up the firewall policy; refusing to modify it");
-        return Vec::new();
-    }
-    let _ = cmd_ok(
-        "netsh",
-        &[
-            "advfirewall",
-            "firewall",
-            "set",
-            "rule",
-            "name=all",
-            "new",
-            "enable=no",
-        ],
-    );
-    for c in netsh_allow_cmds(allow) {
-        let _ = run_args("netsh", &c);
-    }
-    let ok = netsh_block_cmds().iter().all(|c| run_args("netsh", c));
-    if ok {
-        vec!["windows-firewall".to_string()]
-    } else {
-        let _ = cmd_ok(
-            "netsh",
-            &["advfirewall", "import", &backup.to_string_lossy()],
-        );
-        Vec::new()
-    }
+fn isolate(allow: &Allow, state_dir: &std::path::Path, already: bool) -> Vec<String> {
+    netsh_isolate(allow, state_dir, already, &mut |a| run_args("netsh", a))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn isolate(_allow: &Allow, _state_dir: &std::path::Path) -> Vec<String> {
+fn isolate(_allow: &Allow, _state_dir: &std::path::Path, _already: bool) -> Vec<String> {
     Vec::new()
 }
 
@@ -1556,7 +1660,7 @@ pub fn maintain(cfg: &Config, state: &mut State) -> bool {
         }
         let allow = Allow::new(state.server_ips.clone(), cfg);
         crate::warn!("isolation is no longer in force: applying it again");
-        let methods = isolate(&allow, &cfg.agent.state_dir);
+        let methods = isolate(&allow, &cfg.agent.state_dir, true);
         if methods.is_empty() {
             crate::error!("isolation could NOT be re-applied");
             return false;
@@ -1674,22 +1778,12 @@ pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bo
     }
     #[cfg(windows)]
     {
-        let backup = state_dir.join("firewall-backup.wfw");
-        if backup.exists()
-            && cmd_ok(
-                "netsh",
-                &["advfirewall", "import", &backup.to_string_lossy()],
-            )
-        {
-            notes.push("restored the saved Windows Firewall policy".to_string());
-            let _ = std::fs::remove_file(&backup);
-        } else {
-            notes.push(
-                "no saved firewall policy could be restored; review Windows Firewall manually"
-                    .to_string(),
-            );
+        let (note, still) = netsh_release(state_dir, &mut |a| run_args("netsh", a));
+        notes.push(note);
+        if still && !methods.is_empty() {
+            state.isolation = methods;
+            state.isolation_managed = true;
         }
-        let _ = &methods;
     }
     state.touch();
     state.save();
@@ -2556,6 +2650,117 @@ mod tests {
                 "advfirewall set allprofiles firewallpolicy blockinbound,blockoutbound",
             ]
         );
+    }
+
+    /// A Windows firewall: the policy in force, and commands that fail.
+    struct FakeWfw {
+        policy: String,
+        fail: &'static str,
+    }
+
+    impl FakeWfw {
+        fn run(&mut self, a: &[String]) -> bool {
+            let line = a.join(" ");
+            if !self.fail.is_empty() && line.contains(self.fail) {
+                return false;
+            }
+            let file = std::path::Path::new(a.last().unwrap());
+            if line.starts_with("advfirewall export") {
+                // Like netsh: never over an existing file.
+                !file.exists() && std::fs::write(file, &self.policy).is_ok()
+            } else if line.starts_with("advfirewall import") {
+                self.policy = std::fs::read_to_string(file).unwrap();
+                true
+            } else if line.contains("show rule") {
+                self.policy.contains(a.last().unwrap().as_str())
+            } else {
+                self.policy.push_str(&format!("\n{}", line));
+                true
+            }
+        }
+    }
+
+    fn wfw(name: &str) -> (std::path::PathBuf, Allow, FakeWfw) {
+        let d = std::env::temp_dir().join(format!("tripvex-wfw-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let fw = FakeWfw {
+            policy: "the user's own rules".into(),
+            fail: "",
+        };
+        (d, full(vec!["198.51.100.10".to_string()]), fw)
+    }
+
+    #[test]
+    fn windows_backup_is_only_taken_of_a_policy_that_is_not_ours() {
+        use WfwBackup::*;
+        assert_eq!(wfw_backup(false, false, false), Save, "first isolation");
+        assert_eq!(wfw_backup(false, false, true), Save, "stale backup");
+        assert_eq!(wfw_backup(true, true, true), Keep, "isolated again");
+        assert_eq!(wfw_backup(true, false, true), Keep, "killed before saving");
+        assert_eq!(wfw_backup(false, true, true), Keep, "no rules to go by");
+        assert_eq!(wfw_backup(true, true, false), Lost);
+        assert_eq!(wfw_backup(true, false, false), Lost);
+        assert_eq!(wfw_backup(false, true, false), Save, "reset by hand");
+    }
+
+    #[test]
+    fn windows_isolated_twice_is_still_released() {
+        // Also when the agent was killed before it recorded the isolation.
+        for already in [true, false] {
+            let (d, allow, mut fw) = wfw(&format!("twice-{}", already));
+            std::fs::write(d.join(WFW_BACKUP), "a stale policy").unwrap();
+            assert!(!netsh_isolate(&allow, &d, false, &mut |a| fw.run(a)).is_empty());
+            assert!(fw.policy.contains("blockoutbound"));
+            assert!(!netsh_isolate(&allow, &d, already, &mut |a| fw.run(a)).is_empty());
+            let (note, still) = netsh_release(&d, &mut |a| fw.run(a));
+            assert_eq!(fw.policy, "the user's own rules");
+            assert!(!still && !release_incomplete(&[note]));
+            assert!(!d.join(WFW_BACKUP).exists());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    #[test]
+    fn windows_isolation_that_fails_leaves_the_host_as_it_was() {
+        let (d, allow, mut fw) = wfw("fails");
+        fw.fail = "export";
+        assert!(netsh_isolate(&allow, &d, false, &mut |a| fw.run(a)).is_empty());
+        assert_eq!(fw.policy, "the user's own rules", "no backup, no change");
+        fw.fail = "firewallpolicy";
+        assert!(netsh_isolate(&allow, &d, false, &mut |a| fw.run(a)).is_empty());
+        assert_eq!(fw.policy, "the user's own rules");
+        assert!(!d.join(WFW_BACKUP).exists());
+        // Isolated before: it stays isolated, and can still be released.
+        fw.fail = "";
+        assert!(!netsh_isolate(&allow, &d, false, &mut |a| fw.run(a)).is_empty());
+        fw.fail = "firewallpolicy";
+        assert!(netsh_isolate(&allow, &d, true, &mut |a| fw.run(a)).is_empty());
+        assert!(fw.policy.contains("blockoutbound"));
+        fw.fail = "";
+        netsh_release(&d, &mut |a| fw.run(a));
+        assert_eq!(fw.policy, "the user's own rules");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn windows_release_that_fails_can_be_tried_again() {
+        let (d, allow, mut fw) = wfw("retry");
+        netsh_isolate(&allow, &d, false, &mut |a| fw.run(a));
+        fw.fail = "import";
+        let (note, still) = netsh_release(&d, &mut |a| fw.run(a));
+        assert!(still && release_incomplete(&[note]));
+        fw.fail = "";
+        let (_, still) = netsh_release(&d, &mut |a| fw.run(a));
+        assert!(!still);
+        assert_eq!(fw.policy, "the user's own rules");
+        // A backup that an older version overwrote is not called a success.
+        netsh_isolate(&allow, &d, false, &mut |a| fw.run(a));
+        std::fs::write(d.join(WFW_BACKUP), &fw.policy).unwrap();
+        let (note, still) = netsh_release(&d, &mut |a| fw.run(a));
+        assert!(still && note.contains("advfirewall reset"));
+        assert!(release_incomplete(&[note]));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

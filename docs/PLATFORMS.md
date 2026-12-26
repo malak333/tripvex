@@ -233,7 +233,10 @@ them, the agent logs it, and changes under directories are not excused.
 - **macOS isolation** loads a `pf` ruleset; `release` reloads `/etc/pf.conf`.
 - **Windows isolation** exports the firewall policy, disables existing rules,
   and sets block-in / block-out with an allow rule for the server; `release`
-  re-imports the saved policy.
+  re-imports the saved policy. Isolating an isolated host again keeps the first
+  export. If `release` says the saved policy was itself the isolated one (a
+  host isolated twice by 0.4.3 or older), import a backup of your own or run
+  `netsh advfirewall reset`, which returns the firewall to Windows defaults.
 - **Windows event-log rules** need the default Security auditing of logon
   events. Account lock on Windows disables the account but does not log off
   an existing session; isolation cuts its network path.
