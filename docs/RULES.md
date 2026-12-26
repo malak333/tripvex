@@ -87,7 +87,7 @@ goes in between is missed.
 |---|---|---|
 | `honeytoken.tripped` **HC** | critical | A decoy credential file planted by the agent was read, changed or deleted |
 | `canary.tripped` **HC** | critical | Paths listed in `watch.canaries`: created, modified or deleted |
-| `fim.ld_preload` | critical (`/etc/ld.so.preload`), high (`ld.so.conf*`) | Dynamic linker hooks (Linux) |
+| `fim.ld_preload` | critical (`/etc/ld.so.preload`), high (`ld.so.conf*`); medium for files the linker skips | Dynamic linker hooks (Linux). The linker reads only the files in `/etc/ld.so.conf.d` that an `include` in `ld.so.conf` matches, normally `*.conf`. Others, such as the `.dpkg-new` files of a libc upgrade, are reported at medium |
 | `fim.authorized_keys` **HC** | critical (root), high (other users) | SSH authorized keys (`authorized_keys`, `authorized_keys2`) of root and of every user who can log in, wherever the home is. Users change their own keys, so theirs page but do not contain the host; set `[rules."fim.authorized_keys"] severity = "critical"` to contain for everyone. A home that appears with keys in it is reported too |
 | `fim.sudoers` **HC** | critical; medium for files sudo skips | `/etc/sudoers`, `/etc/sudoers.d`. sudo does not read files in `sudoers.d` whose names contain a dot or end in `~`, which package upgrades and editors use for temporary files (`README.dpkg-new`): those are reported but do not contain the host, unless an `@include` could make sudo read them or there is no `/etc/sudoers` to tell |
 | `fim.sshd_config` | high | SSH daemon configuration |

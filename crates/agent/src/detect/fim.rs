@@ -607,6 +607,76 @@ fn include_may_reach(line: &str, file: &Path, dir: &Path, name: &str) -> bool {
             .is_none_or(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
 }
 
+const MAX_LD_CONF_BYTES: u64 = 256 * 1024;
+
+/// Could the dynamic linker's configuration make it read `name` in the
+/// directory `dir`? Nothing in there is read by itself, only what an `include`
+/// in the ld.so.conf next to it names, normally `*.conf`. Looks at that file
+/// and at everything in the directory. Yes when in doubt, as for sudo.
+fn ld_may_include(dir: &Path, name: &str) -> bool {
+    let mut files = vec![dir.with_file_name("ld.so.conf")];
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    for (n, e) in rd.enumerate() {
+        match e {
+            Ok(e) if n < MAX_DIR_ENTRIES => files.push(e.path()),
+            _ => return true,
+        }
+    }
+    files.iter().enumerate().any(|(n, f)| {
+        let mut b = Vec::new();
+        match open_regular(f) {
+            Ok(Some(r)) => match r.take(MAX_LD_CONF_BYTES + 1).read_to_end(&mut b) {
+                Ok(len) if len as u64 <= MAX_LD_CONF_BYTES => {}
+                _ => return true,
+            },
+            // Gone since it was listed: the next pass's to judge.
+            Err(e) if n > 0 && gone(&e) => return false,
+            _ => return n == 0 || !f.is_dir(),
+        }
+        String::from_utf8_lossy(&b)
+            .lines()
+            .any(|l| ld_include_may_reach(l, dir, name))
+    })
+}
+
+/// Could this ld.so.conf line make the linker read `dir`/`name`, directly or
+/// through a file that is not in `dir`? (Relative patterns start at the
+/// directory of the file they are in: ld.so.conf's, or `dir` itself.)
+fn ld_include_may_reach(line: &str, dir: &Path, name: &str) -> bool {
+    let line = line.split('#').next().unwrap_or("").trim_start();
+    let Some(patterns) = line
+        .strip_prefix("include")
+        .filter(|p| p.starts_with([' ', '\t']))
+    else {
+        return false;
+    };
+    patterns.split_whitespace().any(|p| {
+        let (parent, file) = p.rsplit_once('/').unwrap_or(("", p));
+        // Only "*" in the file name is worked out here.
+        if p.contains(['?', '[', '\\']) || parent.contains('*') {
+            return true;
+        }
+        let up = dir.parent().unwrap_or(Path::new("/"));
+        if ![up, dir]
+            .iter()
+            .any(|base| same_dir(&base.join(parent), dir))
+        {
+            return true;
+        }
+        match file.split_once('*') {
+            None => file == name,
+            Some((_, end)) if end.contains('*') => true,
+            Some((start, end)) => {
+                name.len() >= start.len() + end.len()
+                    && name.starts_with(start)
+                    && name.ends_with(end)
+            }
+        }
+    })
+}
+
 /// The same directory, also through a link: macOS's sudoers says
 /// /private/etc/sudoers.d.
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -693,6 +763,13 @@ fn entry_finding(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    if wt.rule == "fim.ld_preload" && !ld_may_include(dir, &name) {
+        f.severity = f.severity.min(Severity::Medium);
+        f.detail = format!(
+            "{} The dynamic linker does not read this file: no include in ld.so.conf matches its name. Package upgrades use such names for temporary files. It would take effect if it were renamed or included.",
+            f.detail
+        );
+    }
     if wt.rule == "fim.sudoers" && sudo_skips(&name) && !sudo_may_include(dir, &name) {
         f.severity = f.severity.min(Severity::Medium);
         f.detail = format!(
@@ -1523,6 +1600,96 @@ mod tests {
         severity_of(&|| ());
         assert_eq!(
             severity_of(&|| std::fs::write(d.join("su.dpkg-new"), evil).unwrap()),
+            Severity::High
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A libc6 upgrade unpacks `x86_64-linux-gnu.conf.dpkg-new` into
+    /// /etc/ld.so.conf.d; ld.so.conf includes only `*.conf`.
+    #[cfg(unix)]
+    #[test]
+    fn linker_files_that_no_include_matches_do_not_contain() {
+        let d = tmpdir("ldconf");
+        let dir = d.join("ld.so.conf.d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let main = d.join("ld.so.conf");
+        let debian = format!("include {}/*.conf\n\n", dir.display());
+        std::fs::write(&main, &debian).unwrap();
+        std::fs::write(dir.join("libc.conf"), "# libc\n/usr/local/lib\n").unwrap();
+        let wt = watch(&dir, "fim.ld_preload", Severity::High);
+        let mut st = State::default();
+        assert!(pass(&wt, &mut st).is_empty());
+        let mut severity_of = |act: &dyn Fn()| {
+            act();
+            let out = pass(&wt, &mut st);
+            assert!(!out.is_empty(), "always reported");
+            out.iter().map(|f| f.severity).max().unwrap()
+        };
+        let evil = "/tmp/evil\n";
+        let staged = dir.join("libc.conf.dpkg-new");
+        // As Debian, Fedora and a commented file write it.
+        for text in [
+            debian.clone(),
+            "include ld.so.conf.d/*.conf\n".into(),
+            format!("{debian}# include ld.so.conf.d/*\n/opt/lib # include x\nincludes *\n"),
+        ] {
+            std::fs::write(&main, &text).unwrap();
+            assert_eq!(
+                severity_of(&|| std::fs::write(&staged, evil).unwrap()),
+                Severity::Medium,
+                "created: {text}"
+            );
+            assert_eq!(
+                severity_of(&|| std::fs::remove_file(&staged).unwrap()),
+                Severity::Medium,
+                "deleted: {text}"
+            );
+        }
+        // Put in place, or created under a name that is read.
+        severity_of(&|| std::fs::write(&staged, evil).unwrap());
+        assert_eq!(
+            severity_of(&|| std::fs::rename(&staged, dir.join("libc.conf")).unwrap()),
+            Severity::High
+        );
+        assert_eq!(
+            severity_of(&|| std::fs::write(dir.join("x.conf"), evil).unwrap()),
+            Severity::High
+        );
+        // Included after all, or too unusual to tell.
+        for (n, line) in [
+            "include ld.so.conf.d/*",
+            "include\tld.so.conf.d/*.conf ld.so.conf.d/libc.conf.dpkg-new",
+            "  include ld.so.conf.d/libc*new",
+            "include ld.so.conf.d/*.dpkg-???",
+            "include ld.so.conf.d/*.conf*",
+            "include ld.so.conf.d/*c*new",
+            "include ld.so.conf.*/*.conf",
+            "include /etc/ld-elsewhere.conf",
+        ]
+        .iter()
+        .enumerate()
+        {
+            std::fs::write(&main, line).unwrap();
+            assert_eq!(
+                severity_of(&|| std::fs::write(&staged, format!("{evil}#{n}")).unwrap()),
+                Severity::High,
+                "{line}"
+            );
+        }
+        // Included by a file in the directory.
+        std::fs::write(&main, &debian).unwrap();
+        severity_of(&|| std::fs::write(dir.join("x.conf"), "include *.dpkg-new\n").unwrap());
+        assert_eq!(
+            severity_of(&|| std::fs::write(&staged, evil).unwrap()),
+            Severity::High
+        );
+        severity_of(&|| std::fs::remove_file(dir.join("x.conf")).unwrap());
+        // Nothing to tell by.
+        std::fs::remove_file(&main).unwrap();
+        assert_eq!(
+            severity_of(&|| std::fs::write(&staged, "/tmp/other\n").unwrap()),
             Severity::High
         );
         let _ = std::fs::remove_dir_all(&d);
