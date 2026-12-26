@@ -324,6 +324,16 @@ jobs:
           cp target/${{ matrix.target }}/release/tripvex-agent.exe dist/tripvex-agent-${{ matrix.target }}.exe
           dist/tripvex-agent-${{ matrix.target }}.exe version
           dist/tripvex-agent-${{ matrix.target }}.exe check
+      # These runners have the Visual C++ runtime, a clean Windows does not: an
+      # agent that needs it starts here and not there (see .cargo/config.toml).
+      - name: Needs no Visual C++ runtime
+        shell: bash
+        run: |
+          exe=dist/tripvex-agent-${{ matrix.target }}.exe
+          grep -aqi 'kernel32\.dll' "$exe" || { echo "::error::no import names found in $exe"; exit 1; }
+          if dlls=$(grep -aoiE '(vcruntime|msvcp|msvcr|ucrtbase|api-ms-win-crt)[a-z0-9_-]*\.dll' "$exe" | sort -u); then
+            echo "::error::$exe needs ${dlls//$'\n'/, }"; exit 1
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: windows-${{ matrix.target }}

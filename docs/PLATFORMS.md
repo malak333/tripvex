@@ -14,7 +14,8 @@
 
 The Linux binaries are fully static (musl): no glibc, no OpenSSL, nothing to
 install. TLS uses rustls with its own root certificates, so HTTPS works on
-systems whose own TLS stack is long obsolete.
+systems whose own TLS stack is long obsolete. The Windows binaries have the C
+runtime built in and need no Visual C++ redistributable.
 
 The Windows 7 targets are Rust tier-3 targets. They are built on a nightly
 toolchain with the standard library compiled from source
@@ -233,7 +234,10 @@ them, the agent logs it, and changes under directories are not excused.
 - **macOS isolation** loads a `pf` ruleset; `release` reloads `/etc/pf.conf`.
 - **Windows isolation** exports the firewall policy, disables existing rules,
   and sets block-in / block-out with an allow rule for the server; `release`
-  re-imports the saved policy.
+  re-imports the saved policy. Isolating an isolated host again keeps the first
+  export. If `release` says the saved policy was itself the isolated one (a
+  host isolated twice by 0.4.3 or older), import a backup of your own or run
+  `netsh advfirewall reset`, which returns the firewall to Windows defaults.
 - **Windows event-log rules** need the default Security auditing of logon
   events. Account lock on Windows disables the account but does not log off
   an existing session; isolation cuts its network path.

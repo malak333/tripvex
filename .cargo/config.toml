@@ -1,0 +1,5 @@
+# Windows: build the C runtime into the executable. Otherwise it needs
+# VCRUNTIME140.dll, which a clean Windows does not have, and the agent does not
+# start there. CI checks that the released .exe files need no such DLL.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

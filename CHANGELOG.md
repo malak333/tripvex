@@ -8,6 +8,43 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-26
+
+### Fixed
+
+- `fim.pam` was high for the temporary files package tools put in `/etc/pam.d`
+  for a moment (`sudo.dpkg-new`, and `common-auth.pam-new` from Debian's
+  `pam-auth-update`), so a routine `sudo` update isolated hosts set to contain
+  at high. Those files, and the versions package tools set aside (`.rpmnew`,
+  `.pacnew`), are now reported at medium, unless another file in the directory
+  mentions them. A changed PAM file is still high.
+- `kernel.module_hidden` (extended profile) took modules unloaded while auditd
+  was stopped for hidden ones, where the agent reads auditd's log (CentOS 6
+  and 7). Shutting down CentOS 6 stops auditd and then unloads the firewall's
+  modules, so the host was isolated at its next start. A module that goes
+  missing while audit is interrupted is now reported at medium; otherwise it
+  is still critical.
+- On macOS, `install` left `/usr/local/sbin/tripvex-agent` owned by the user
+  who had downloaded it, although root runs it: any program of that user could
+  replace it and become root. The installed binary now always belongs to root,
+  and `install` stops if it cannot make it so. On a Mac with an earlier
+  version, run `sudo chown root:wheel /usr/local/sbin/tripvex-agent` or
+  install again.
+- On Windows, a host isolated a second time before it was released (a new
+  critical finding after `response.cooldown_secs`) saved the isolated firewall
+  policy over the original, so `release` reported success and left the host
+  cut off. The original policy is now kept until it is restored. A release that
+  could not restore it says so and can be tried again; for a backup that an
+  earlier version overwrote, it says how to reconnect the host.
+- The Windows agent did not start on a Windows without the Visual C++ runtime,
+  such as a fresh install: it exited with 0xC0000135 and no message, and so
+  did `install`. The runtime is now built into the `.exe`.
+- `fim.ld_preload` was high for the temporary file a libc upgrade puts in
+  `/etc/ld.so.conf.d` for a moment (`x86_64-linux-gnu.conf.dpkg-new`), so a
+  routine `apt upgrade` isolated hosts set to contain at high. Files there
+  that no `include` in `ld.so.conf` matches are now reported at medium: the
+  linker does not read them. A file it does read is still high.
+
 ## [0.4.3] - 2026-12-25
 
 ### Added
@@ -189,7 +226,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/malak333/tripvex/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/malak333/tripvex/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/malak333/tripvex/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/malak333/tripvex/compare/v0.4.0...v0.4.1
