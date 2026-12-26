@@ -114,10 +114,11 @@ hv_fetch_bases(){
   hv_put "$LAB_DIR/hyperv/hv.ps1" "C:/tvx/hvlab/hv.ps1" || die "could not copy hv.ps1"
   hv setup || die "hv.ps1 setup failed (run ssh as an administrator?)"
   local img url
-  for img in $(for n in $(lab_names); do lab_image "$n"; done | sort -u); do
+  for img in $(for n in $(hv_names); do lab_image "$n"; done | sort -u); do
     hv_ssh "if exist $HVB\\base\\$img.vhdx echo yes" | grep -q yes && continue
     [ "$img" = centos5 ] && die "no base disk for centos5: build it with lab/hyperv/centos5-image.sh (see README) and copy it to $HVB\\base\\centos5.vhdx"
     [ "$img" = centos6 ] && die "no base disk for centos6: build it with lab/hyperv/centos6-image.sh (see README) and copy it to $HVB\\base\\centos6.vhdx"
+    [ "$img" = win11 ] && die "no base disk for win11: build it on the Windows host with lab/hyperv/win-image.ps1 (see README)"
     url="$(eval echo "\${IMG_URL_$img:-}")"; [ -n "$url" ] || die "no IMG_URL_$img in the topology"
     mkdir -p "$WORK/img"; log "downloading and converting $img ..."
     curl -fL --retry 3 -o "$WORK/img/$img.src" "$url" || die "download of $img failed"
@@ -133,9 +134,23 @@ hv_make_vms(){
   pub="$(cat "$WORK/vmkey.pub")"
   local have; have="$(hv state)"
   for n in $(lab_names); do
+    if is_mac "$n"; then macvm create "$n" || die "could not create the macOS VM $n"; continue; fi
     # an existing VM keeps its disk and seed (`labctl clean` removes them)
     printf '%s\n' "$have" | grep -q "^tvx-$n " && { echo "tvx-$n exists"; continue; }
     img="$(lab_image "$n")"; ip="$(seg_ip "$n")"; mac="$(seg_mac "$n" | tr -d : | tr a-f A-F)"
+    if is_win "$n"; then
+      # The administrator's password: only for the console and `hv.ps1 guest`.
+      [ -f "$WORK/$n.password" ] || (umask 077; echo "Tvx-$(openssl rand -hex 12)" > "$WORK/$n.password")
+      sd="$WORK/seed/$n"; rm -rf "$sd"; (umask 077; mkdir -p "$sd")
+      for f in unattend.xml setup.ps1; do
+        sed -e "s/__NAME__/$n/g" -e "s#__PUBKEY__#$pub#" -e "s/__IP__/$ip/g" -e "s/__GW__/$SEG_GW/g" \
+            -e "s/__DNS__/$SEG_DNS/g" -e "s/__PASSWORD__/$(cat "$WORK/$n.password")/" "$LAB_DIR/hyperv/win/$f.tmpl" > "$sd/$f"
+      done
+      hv_ssh "if not exist $HVB\\seeds\\$n mkdir $HVB\\seeds\\$n" >/dev/null
+      hv_put "$sd/unattend.xml" "C:/tvx/hvlab/seeds/$n/unattend.xml" && hv_put "$sd/setup.ps1" "C:/tvx/hvlab/seeds/$n/setup.ps1" || die "seed upload failed for $n"
+      hv createwin "$n" "$HVB\\base\\$img.vhdx" "$HVB\\seeds\\$n" "$(ram_mb "$n")" "$mac" || die "could not create $n"
+      continue
+    fi
     legacy=0; seed=none   # (a bare "-" is mangled by powershell -File)
     if [ "$img" = centos5 ]; then
       legacy=1   # CentOS 5's kernel predates Hyper-V's synthetic adapter; its disk is preconfigured
@@ -178,14 +193,16 @@ cmd_up(){
   done
   for n in $(lab_names); do
     printf '   waiting for ssh on %-9s' "$n"
-    if wait_ssh "$n"; then echo "ok"; else echo "TIMEOUT"; die "$n did not come up (see $WORK/$n-console.log)"; fi
+    # (a Windows VM installs its ssh server on the first boot)
+    if wait_ssh "$n" "$(is_win "$n" && echo 600)"; then echo "ok"; else echo "TIMEOUT"; die "$n did not come up (see $WORK/$n-console.log)"; fi
   done
 }
 shutdown_all(){
   if [ "$LAB_BACKEND" = hyperv ]; then
-    for n in $(lab_names); do op_ssh "$n" "sudo /sbin/poweroff" >/dev/null 2>&1 & done; wait
+    for n in $(lab_names); do is_linux "$n" && op_ssh "$n" "sudo /sbin/poweroff" >/dev/null 2>&1 & done; wait
+    for n in $(lab_names); do is_mac "$n" && macvm stop "$n" >/dev/null; done
     # shellcheck disable=SC2046
-    hv stop $(lab_names) >/dev/null; return
+    hv stop $(hv_names) >/dev/null; return
   fi
   for n in $(lab_names); do op_ssh "$n" "sudo systemctl poweroff" >/dev/null 2>&1 || true; done
   for n in $(lab_names); do
@@ -199,7 +216,7 @@ cmd_down(){ log "powering off lab ..."; shutdown_all; stop_switch; log "down"; }
 
 cmd_provision(){
   log "provisioning (segment IPs) ..."
-  for n in $(lab_names); do op_ssh "$n" "bash -s $(seg_ip "$n")" < "$PROV/common.sh" || die "common.sh failed on $n"; done
+  for n in $(lab_names); do is_linux "$n" || continue; op_ssh "$n" "bash -s $(seg_ip "$n")" < "$PROV/common.sh" || die "common.sh failed on $n"; done
 
   log "provisioning monitor ..."
   op_scp "$WORK/bin/tripvex-server" monitor /tmp/tripvex-server
@@ -224,17 +241,41 @@ cmd_provision(){
         op_scp "$WORK/atk" attacker /tmp/atk
         op_ssh attacker "bash -s" < "$PROV/attacker.sh" || die "attacker.sh failed"
         ;;
+      wintarget)
+        [ -f "$WORK/bin/tripvex-agent.exe" ] || die "put the x86_64-pc-windows-msvc agent in $WORK/bin/tripvex-agent.exe (CI builds it)"
+        log "provisioning Windows target $n ..."
+        win_provision "$n" "http://$MONIP:$MON_API" "$WORK/agent.token" || die "target-win.ps1 failed on $n"
+        ;;
+      mactarget) log "$n: not on the segment, so it needs a server outside the lab (TVX_API_URL, see deploy)" ;;
     esac
   done
   log "provision done; powering off so the test boot starts air-gapped"
   shutdown_all
 }
 
+# win_provision <vm> <server url> <token file> [ca.pem]: (re)install the agent there
+win_provision(){
+  local n="$1" ca=""
+  op_scp "$WORK/bin/${TVX_WIN_AGENT:-tripvex-agent.exe}" "$n" C:/tvx/tripvex-agent.exe && op_scp "$3" "$n" C:/tvx/agent.token || return 1
+  [ -n "${4:-}" ] && { op_scp "$4" "$n" C:/tvx/ca.pem || return 1; ca='C:\tvx\ca.pem'; }
+  win_ps "$n" "$PROV/target-win.ps1" "$n" "$2" "$OPERATOR_NET" $ca
+}
+
+# mac_provision <vm> <server url> <token file> [ca.pem]: (re)install the agent there
+mac_provision(){
+  local n="$1" ca=0
+  op_ssh "$n" "umask 077; rm -rf /tmp/tvx; mkdir /tmp/tvx" && op_scp "$WORK/bin/${TVX_MAC_AGENT:-tripvex-agent-macos}" "$n" /tmp/tvx/tripvex-agent \
+    && op_scp "$3" "$n" /tmp/tvx/agent.token || return 1
+  [ -n "${4:-}" ] && { op_scp "$4" "$n" /tmp/tvx/ca.pem || return 1; ca=1; }
+  # The gateway of the VM's network is this Mac.
+  op_ssh "$n" "chmod 755 /tmp/tvx/tripvex-agent; sudo bash -s $n $2 \$(route -n get default | awk '/gateway/{print \$2}')/32 $ca" < "$PROV/target-mac.sh"
+}
+
 cmd_deploy(){
   if [ "$LAB_BACKEND" = hyperv ]; then
     # Air-gapped, no NTP; and Hyper-V's RTC is local time, which CentOS 5 reads as UTC.
     # Enrollment is signed with a timestamp, so set every clock from the operator.
-    local v; for v in $(lab_names); do op_ssh "$v" "sudo date -u -s @$(date +%s) >/dev/null" & done; wait
+    local v; for v in $(lab_names); do is_linux "$v" && op_ssh "$v" "sudo date -u -s @$(date +%s) >/dev/null" & done; wait
   fi
   if [ -n "${TVX_AGENT_TOKEN_FILE:-}" ]; then deploy_outside; return; fi
   log "starting monitor server ..."
@@ -284,6 +325,13 @@ deploy_outside(){
       local i; for i in $(seq 1 90); do [ "$(agent_status "$n")" = online ] && break; sleep 2; done
       printf '   %-9s %s\n' "$n" "$(agent_status "$n")"
     ) &
+  done
+  for n in $(lab_names); do
+    if is_win "$n"; then win_provision "$n" "$TVX_API_URL" "$TVX_AGENT_TOKEN_FILE" "${TVX_API_CA:-}" || echo "   $n: failed"
+    elif is_mac "$n"; then mac_provision "$n" "$TVX_API_URL" "$TVX_AGENT_TOKEN_FILE" "${TVX_API_CA:-}" || echo "   $n: failed"
+    else continue; fi
+    local i; for i in $(seq 1 60); do [ "$(agent_status "$n")" = online ] && break; sleep 2; done
+    printf '   %-9s %s\n' "$n" "$(agent_status "$n")"
   done
   wait
 }
@@ -338,7 +386,7 @@ cmd_status(){
   echo "work dir: $WORK"
   for n in $(lab_names); do
     printf '  %-9s role=%-8s seg=%-11s mgmt=:%s  ' "$n" "$(lab_role "$n")" "$(seg_ip "$n")" "$(mgmt_port "$n")"
-    if op_ssh "$n" true 2>/dev/null; then echo "UP"; else echo "down"; fi
+    if op_ssh "$n" "exit 0" 2>/dev/null; then echo "UP"; else echo "down"; fi
   done
   if curl -fsS "http://127.0.0.1:$MON_API/readyz" >/dev/null 2>&1; then
     echo "  monitor API: ready"
@@ -355,7 +403,7 @@ for a in json.load(sys.stdin).get("agents",[]): print("   agent",a.get("id"),a.g
 cmd_clean(){ cmd_down
   if [ "$LAB_BACKEND" = hyperv ]; then
     # shellcheck disable=SC2046
-    hv remove $(lab_names); hv nat off >/dev/null
+    hv remove $(hv_names); for n in $(lab_names); do is_mac "$n" && macvm remove "$n"; done; hv nat off >/dev/null
     rm -rf "$WORK/seed" "$WORK"/*-seed.iso "$WORK/admin.token" "$WORK/agent.token"; log "clean (base disks kept)"; return
   fi
   log "removing overlays/seeds/vars ..."

@@ -120,6 +120,28 @@ systemd journal.
 
   Convert each with `qemu-img convert -O vhdx -o subformat=dynamic` and
   place it in `C:\tvx\hvlab\base\<image>.vhdx`.
+- **Windows 11** (`win11`, role `wintarget`): download Microsoft's evaluation ISO
+  (<https://www.microsoft.com/evalcenter>) on the Windows host and run, as an
+  administrator, `win-image.ps1 <iso> C:\tvx\hvlab\base\win11.vhdx`. It applies
+  the image without an interactive setup; the answer file accepts the
+  evaluation license, so read it first. Put the Windows agent in
+  `$TVX_LAB_WORK/bin/tripvex-agent.exe`. The first boot needs the NAT on
+  (`labctl up provision`): OpenSSH Server comes from Windows Update, which takes
+  10 minutes or more. This is a clean Windows, without the Visual C++ runtime:
+  an agent that needs `VCRUNTIME140.dll` (0.4.3 does) fails to install there.
+  `hv.ps1 guest win11 C:\tvx\hvlab\seeds\win11 <script.ps1>` runs a script in
+  the VM without a network, also while it is isolated. The evaluation stops
+  after a while: remove the VM and its base, and build them from a new ISO.
+- **macOS 27** (`mac27`, role `mactarget`) runs on the operator's Apple silicon
+  Mac under [Tart](https://github.com/openai/tart), because macOS may only be
+  virtualized on Apple hardware. Check a release's `tart.tar.gz` against its
+  digest and unpack `tart.app` into `$TVX_LAB_WORK/mac/`, and put the macOS
+  agent in `$TVX_LAB_WORK/bin/tripvex-agent-macos`. `labctl build` then clones
+  the image pinned in `tools/macvm.sh` (30 GB; prebuilt by Cirrus Labs;
+  using it accepts Apple's macOS license) and turns its public default
+  password off for ssh. It has its own NAT network, so it cannot reach the
+  monitor: it needs an outside server (`TVX_API_URL`). Without `tart.app`, or
+  on Linux, the lab leaves it out.
 - `hv.ps1 log <name> <seconds> [restart]` reads a VM's serial console (COM1),
   which is where these images print their boot.
 - Provisioning evens out the old systems. It gives sudo a `secure_path`
@@ -199,6 +221,7 @@ signal is what must be validated.
 |---|----------|--------|
 | 90 | Benign activity | **no** new incident (false-positive gate) |
 | 91 | Threat present at agent start | alerts but does **not** isolate (startup suppression) |
+| 92 | Windows and macOS: isolated twice, released on the console and from the server | the firewall is exactly as before, the network is back (`win11`, `mac27`) |
 
 ## Extending the lab
 

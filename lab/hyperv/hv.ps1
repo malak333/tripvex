@@ -3,12 +3,18 @@
 #   hv.ps1 setup                              internal switch tvx-lab + host address 10.77.0.1/24
 #   hv.ps1 nat on|off                         internet for the lab (provisioning) or none (tests)
 #   hv.ps1 create <name> <base.vhdx> <seed.iso|none> <memMB> <mac> <legacy:0|1>
+#   hv.ps1 createwin <name> <base.vhdx> <seed dir> <memMB> <mac>
+#                                             a Windows VM (Generation 2); the seed dir holds
+#                                             unattend.xml and setup.ps1, see win-image.ps1
+#   hv.ps1 guest <name> <seed dir> <script.ps1>
+#                                             run a script in a Windows VM through Hyper-V
+#                                             itself: works without a network
 #   hv.ps1 start|stop|kill|remove <name>...
 #   hv.ps1 state
 #   hv.ps1 log <name> <seconds> [restart]   read the serial console (COM1) for a
 #                                             while, optionally from a fresh boot
 #
-# VMs are named tvx-<name>, Generation 1 (BIOS: every distribution down to
+# Linux VMs are named tvx-<name>, Generation 1 (BIOS: every distribution down to
 # CentOS 5 boots), static memory, no automatic checkpoints, one network
 # adapter on tvx-lab. A legacy adapter (DEC 21140) is for kernels without
 # Hyper-V drivers. Disks are differencing disks on <base.vhdx>, under
@@ -57,6 +63,37 @@ switch ($Cmd) {
     if ($seed -and $seed -ne 'none') { Set-VMDvdDrive -VMName $vm -ControllerNumber 1 -ControllerLocation 0 -Path $seed }
     "$vm created"
   }
+  'createwin' {
+    $name, $base, $seed, $mem, $mac = $Rest
+    $vm = VmName $name
+    if (Get-VM -Name $vm -ErrorAction SilentlyContinue) { "$vm exists"; break }
+    $disk = "$Root\vms\$name.vhdx"
+    if (Test-Path $disk) { Remove-Item $disk -Force }
+    New-VHD -Path $disk -ParentPath $base -Differencing | Out-Null
+    $d = Mount-VHD -Path $disk -PassThru | Get-Disk
+    try {
+      $part = Get-Partition -DiskNumber $d.Number | Sort-Object Size | Select-Object -Last 1
+      if (-not $part.DriveLetter -or $part.DriveLetter -eq [char]0) { $part | Add-PartitionAccessPath -AssignDriveLetter; $part = Get-Partition -DiskNumber $d.Number -PartitionNumber $part.PartitionNumber }
+      $w = "$($part.DriveLetter):\Windows"
+      New-Item -ItemType Directory -Force "$w\Panther", "$w\Setup\Scripts" | Out-Null
+      Copy-Item "$seed\unattend.xml" "$w\Panther\unattend.xml"
+      Copy-Item "$seed\setup.ps1" "$w\Setup\Scripts\setup.ps1"
+      Set-Content -Encoding ascii "$w\Setup\Scripts\SetupComplete.cmd" 'powershell -NoProfile -ExecutionPolicy Bypass -File %WINDIR%\Setup\Scripts\setup.ps1'
+    } finally { Dismount-VHD -Path $disk }
+    New-VM -Name $vm -Generation 2 -MemoryStartupBytes ([int64]$mem * 1MB) -VHDPath $disk -Path "$Root\vms" | Out-Null
+    Set-VM -Name $vm -ProcessorCount 4 -StaticMemory -AutomaticCheckpointsEnabled $false `
+      -AutomaticStartAction Nothing -AutomaticStopAction TurnOff -CheckpointType Disabled
+    Get-VMNetworkAdapter -VMName $vm | Remove-VMNetworkAdapter
+    Add-VMNetworkAdapter -VMName $vm -SwitchName $SwName -StaticMacAddress $mac
+    "$vm created"
+  }
+  'guest' {
+    $name, $seed, $script = $Rest
+    $x = [xml](Get-Content "$seed\unattend.xml")
+    $a = $x.unattend.settings.component.UserAccounts.LocalAccounts.LocalAccount
+    $pw = ConvertTo-SecureString $a.Password.Value -AsPlainText -Force
+    Invoke-Command -VMName (VmName $name) -Credential (New-Object pscredential($a.Name, $pw)) -FilePath $script | Out-String -Width 200
+  }
   'start' { foreach ($n in $Rest) { Start-VM -Name (VmName $n) -ErrorAction SilentlyContinue; "$(VmName $n) started" } }
   'stop' {
     # A guest without Hyper-V shutdown support is turned off after 60 s.
@@ -76,7 +113,7 @@ switch ($Cmd) {
         Stop-VM -Name $vm -TurnOff -Force -ErrorAction SilentlyContinue
         Remove-VM -Name $vm -Force
       }
-      Remove-Item "$Root\vms\$n.vhdx", "$Root\seeds\$n.iso" -Force -ErrorAction SilentlyContinue
+      Remove-Item "$Root\vms\$n.vhdx", "$Root\seeds\$n.iso", "$Root\seeds\$n" -Recurse -Force -ErrorAction SilentlyContinue
       Remove-Item "$Root\vms\$vm" -Recurse -Force -ErrorAction SilentlyContinue
       "$vm removed"
     }
