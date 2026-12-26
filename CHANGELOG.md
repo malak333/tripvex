@@ -8,6 +8,15 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS, `install` left `/usr/local/sbin/tripvex-agent` owned by the user
+  who had downloaded it, although root runs it: any program of that user could
+  replace it and become root. The installed binary now always belongs to root,
+  and `install` stops if it cannot make it so. On a Mac with an earlier
+  version, run `sudo chown root:wheel /usr/local/sbin/tripvex-agent` or
+  install again.
+
 ## [0.4.3] - 2026-12-25
 
 ### Added

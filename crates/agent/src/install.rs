@@ -19,6 +19,59 @@ fn io<T>(what: &str, r: std::io::Result<T>) -> Result<T, String> {
     r.map_err(|e| format!("{}: {}", what, e))
 }
 
+/// Give the installed binary to `owner` (uid and gid), executable by all and
+/// writable by the owner only. Windows takes both from the directory.
+fn own_binary(path: &Path, owner: (u32, u32)) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .and_then(|()| std::os::unix::fs::chown(path, Some(owner.0), Some(owner.1)))
+            .map_err(|e| {
+                format!(
+                    "making root the owner of {} (without that, another user could replace what root runs): {}",
+                    path.display(),
+                    e
+                )
+            })?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, owner);
+    Ok(())
+}
+
+/// Put a copy of `src` at `dest`, belonging to `owner`. It is written under a
+/// temp name and renamed, so a running agent is replaced atomically.
+fn place_binary(src: &Path, dest: &Path, owner: (u32, u32)) -> Result<(), String> {
+    let tmp = dest.with_extension("new");
+    // Left by an install that was interrupted.
+    let _ = std::fs::remove_file(&tmp);
+    let done = (|| {
+        // Not `fs::copy`: on macOS it clones the file, and a clone made by
+        // root keeps the owner of the original.
+        let copied = (|| {
+            let mut from = std::fs::File::open(src)?;
+            let mut to = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            std::io::copy(&mut from, &mut to)?;
+            to.sync_all()
+        })();
+        io("copying the binary", copied)?;
+        own_binary(&tmp, owner)?;
+        if std::fs::rename(&tmp, dest).is_err() {
+            let _ = std::fs::remove_file(dest);
+            io("installing the binary", std::fs::rename(&tmp, dest))?;
+        }
+        Ok(())
+    })();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
 pub fn install(
     config_src: Option<&Path>,
     server: Option<&str>,
@@ -35,22 +88,13 @@ pub fn install(
             std::fs::create_dir_all(dir),
         )?;
     }
+    // Whoever owns the binary can change what root runs. When it is already
+    // in place, an older version may have left it with its first owner.
+    let root = (0, 0);
     if me != dest {
-        // Copy to a temp name and rename so a running agent is replaced atomically.
-        let tmp = dest.with_extension("new");
-        io("copying the binary", std::fs::copy(&me, &tmp))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            io(
-                "setting binary permissions",
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)),
-            )?;
-        }
-        if std::fs::rename(&tmp, &dest).is_err() {
-            let _ = std::fs::remove_file(&dest);
-            io("installing the binary", std::fs::rename(&tmp, &dest))?;
-        }
+        place_binary(&me, &dest, root)?;
+    } else {
+        own_binary(&dest, root)?;
     }
     println!("installed binary: {}", dest.display());
 
@@ -395,5 +439,75 @@ mod unit_tests {
             "ExecStart=/usr/local/sbin/tripvex-agent run --config /etc/tripvex/agent.toml\n"
         ));
         assert!(u.contains("Restart=always") && u.contains("OOMScoreAdjust=-900"));
+    }
+
+    #[cfg(unix)]
+    mod placing {
+        use super::super::{own_binary, place_binary};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::path::PathBuf;
+
+        fn dir(name: &str) -> PathBuf {
+            let d = std::env::temp_dir().join(format!(
+                "tripvex-install-{}-{}",
+                name,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        /// Whoever runs the tests: the only owner they can always set.
+        fn me(d: &std::path::Path) -> (u32, u32) {
+            let probe = d.join("probe");
+            std::fs::write(&probe, b"").unwrap();
+            let m = std::fs::metadata(&probe).unwrap();
+            (m.uid(), m.gid())
+        }
+
+        #[test]
+        fn the_binary_is_a_new_file_that_only_its_owner_can_write() {
+            let d = dir("new-file");
+            let (src, dest) = (d.join("download"), d.join("tripvex-agent"));
+            std::fs::write(&src, b"new version").unwrap();
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o666)).unwrap();
+            std::fs::write(&dest, b"old version").unwrap();
+            // Left behind by an install that was interrupted.
+            std::fs::write(d.join("tripvex-agent.new"), b"half").unwrap();
+            let owner = me(&d);
+            place_binary(&src, &dest, owner).unwrap();
+            let m = std::fs::metadata(&dest).unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), b"new version");
+            assert_eq!(m.mode() & 0o7777, 0o755);
+            assert_eq!((m.uid(), m.gid()), owner);
+            assert!(!d.join("tripvex-agent.new").exists());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        #[test]
+        fn an_owner_that_cannot_be_set_stops_the_install() {
+            let d = dir("owner");
+            let (src, dest) = (d.join("download"), d.join("tripvex-agent"));
+            std::fs::write(&src, b"new version").unwrap();
+            std::fs::write(&dest, b"old version").unwrap();
+            if me(&d).0 == 0 {
+                // Root can: a file of another user's becomes root's.
+                std::os::unix::fs::chown(&src, Some(12345), Some(12345)).unwrap();
+                place_binary(&src, &dest, (0, 0)).unwrap();
+                let m = std::fs::metadata(&dest).unwrap();
+                assert_eq!((m.uid(), m.gid()), (0, 0));
+                std::os::unix::fs::chown(&dest, Some(12345), Some(12345)).unwrap();
+                own_binary(&dest, (0, 0)).unwrap();
+                assert_eq!(std::fs::metadata(&dest).unwrap().uid(), 0);
+            } else {
+                let e = place_binary(&src, &dest, (0, 0)).unwrap_err();
+                assert!(e.contains("making root the owner"), "{}", e);
+                // What was installed is untouched, and nothing is left over.
+                assert_eq!(std::fs::read(&dest).unwrap(), b"old version");
+                assert!(!d.join("tripvex-agent.new").exists());
+            }
+            std::fs::remove_dir_all(&d).unwrap();
+        }
     }
 }
