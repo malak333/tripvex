@@ -37,7 +37,10 @@ MONIP=""   # set below once topology is parsed
 VDE_CTL=/tmp/tvxvde
 
 # ---- topology accessors --------------------------------------------------
-lab_names() { awk 'NF>=7{print $1}' <<<"$TOPOLOGY"; }
+# The macOS host (role mactarget) runs on this machine, so only where that is a
+# Mac with its VM set up; elsewhere it is left out of the lab.
+MACVM_OK=0; [ "$LAB_HOST" = Darwin ] && [ -x "$WORK/mac/tart.app/Contents/MacOS/tart" ] && MACVM_OK=1
+lab_names() { awk -v mac="$MACVM_OK" 'NF>=7 && ($2!="mactarget" || mac==1){print $1}' <<<"$TOPOLOGY"; }
 _row()      { awk -v n="$1" 'NF>=7 && $1==n{print; exit}' <<<"$TOPOLOGY"; }
 _f()        { _row "$1" | awk -v c="$2" '{print $c}'; }
 lab_role()  { _f "$1" 2; }
@@ -46,6 +49,11 @@ seg_mac()   { _f "$1" 4; }
 mgmt_mac()  { _f "$1" 5; }
 mgmt_port() { _f "$1" 6; }
 ram_mb()    { _f "$1" 7; }
+is_win()    { [ "$(lab_role "$1")" = wintarget ]; }
+is_mac()    { [ "$(lab_role "$1")" = mactarget ]; }
+is_linux()  { ! is_win "$1" && ! is_mac "$1"; }
+hv_names()  { local n; for n in $(lab_names); do is_mac "$n" || echo "$n"; done; }   # the VMs on the Windows host
+macvm()     { TVX_LAB_WORK="$WORK" "$LAB_DIR/tools/macvm.sh" "$@"; }
 lab_image() { _f "$1" 8; }   # Hyper-V: base disk name
 seg_udp()   { echo $((SEG_PORT + $(lab_names | grep -nx "$1" | cut -d: -f1))); }  # Linux segment port
 MONIP="$(seg_ip "$SEG_HUB")"
@@ -59,13 +67,21 @@ if [ "$LAB_BACKEND" = hyperv ]; then
   _hvssh=(ssh -o BatchMode=yes -o ConnectTimeout=10)
   [ -n "${TVX_HV_CTL:-}" ] && _hvssh+=(-o "ControlPath=$TVX_HV_CTL")
   _sshopts+=("${_legacy[@]}" -o "ProxyCommand=${_hvssh[*]} -W %h:%p ${TVX_HV_HOST:-}")
-  op_ssh() { local n="$1"; shift; ssh "${_sshopts[@]}" "lab@$(seg_ip "$n")" "$@"; }
-  op_scp() { scp "${_sshopts[@]}" "$1" "lab@$(seg_ip "$2"):$3"; }
+  _macopts=(-i "$WORK/vmkey" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+            -o LogLevel=ERROR -o ConnectTimeout=6 -o BatchMode=yes)
+  op_ssh() { local n="$1"; shift
+             if is_mac "$n"; then ssh "${_macopts[@]}" "admin@$(macvm ip "$n")" "$@"; return; fi
+             ssh "${_sshopts[@]}" "lab@$(seg_ip "$n")" "$@"; }
+  op_scp() { if is_mac "$2"; then scp "${_macopts[@]}" "$1" "admin@$(macvm ip "$2"):$3"; return; fi
+             scp "${_sshopts[@]}" "$1" "lab@$(seg_ip "$2"):$3"; }
   # The Windows host: hv_ssh <cmd>, hv <hv.ps1 args>, hv_put <local> <C:/path>
   hv_ssh() { [ -n "${TVX_HV_HOST:-}" ] || { echo "lib: set TVX_HV_HOST=user@windows-host" >&2; return 1; }
              "${_hvssh[@]}" "$TVX_HV_HOST" "$@"; }
   hv()     { hv_ssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\tvx\\hvlab\\hv.ps1 $*" | tr -d '\r'; }
   hv_put() { scp -q -o BatchMode=yes ${TVX_HV_CTL:+-o ControlPath=$TVX_HV_CTL} "$1" "$TVX_HV_HOST:$2"; }
+  # win_ps <vm> <local.ps1> [args]: run a PowerShell script on a Windows VM.
+  win_ps() { local n="$1" f="$2" r; shift 2; r="C:/tvx/$(basename "$f")"
+             op_scp "$f" "$n" "$r" && op_ssh "$n" "powershell -NoProfile -ExecutionPolicy Bypass -File $r $*" </dev/null | tr -d '\r'; }
   hv_forward() { # the monitor API on the operator's 127.0.0.1:$MON_API
     curl -fsS -m 3 "http://127.0.0.1:$MON_API/readyz" >/dev/null 2>&1 && return 0
     if [ -n "${TVX_HV_CTL:-}" ]; then
@@ -110,6 +126,7 @@ wait_ssh() { # wait_ssh <name> [tries]
 
 # ---- QEMU ------------------------------------------------------------------
 boot_vm() { # boot_vm <name> <provision|test>
+  if is_mac "$1"; then macvm start "$1" >/dev/null; return; fi
   if [ "$LAB_BACKEND" = hyperv ]; then hv start "$1" >/dev/null; return; fi
   local n="$1" mode="$2"
   local port mem mmac smac mgmt segdev
@@ -179,6 +196,7 @@ stop_switch() {
 }
 
 kill_vm() { # kill_vm <name>
+  if is_mac "$1"; then macvm stop "$1" >/dev/null; return; fi
   if [ "$LAB_BACKEND" = hyperv ]; then hv kill "$1" >/dev/null; return; fi
   local n="$1" pf="$WORK/$1.pid"
   [ -f "$pf" ] && kill "$(cat "$pf" 2>/dev/null)" 2>/dev/null
@@ -402,8 +420,14 @@ agent_rebaseline() { # drop learned state and restart so current state becomes
   local i; for i in $(seq 1 20); do [ "$(agent_status "$1")" = online ] && break; sleep 2; done
 }
 
+lab_release_shown() { # release a Windows or macOS target, with what the agent says
+  if is_win "$1"; then op_ssh "$1" '"C:\Program Files\Tripvex\tripvex-agent.exe" release' 2>&1 | tr -d '\r'
+  else op_ssh "$1" "sudo /usr/local/sbin/tripvex-agent release" 2>&1; fi
+}
+
 lab_release() { # undo isolation on a target between scenarios
   local n="$1"
+  if ! is_linux "$n"; then lab_release_shown "$n" >/dev/null; sleep 2; return; fi
   op_sudo "$n" "/opt/tvx/tripvex-agent release --config /opt/tvx/agent.toml" >/dev/null 2>&1 || true
   sleep 2
 }
