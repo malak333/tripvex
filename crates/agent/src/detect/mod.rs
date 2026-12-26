@@ -88,9 +88,10 @@ impl Engine {
         // subsystem reported them.
         let heard = audit::take_events();
         let reliable = audit::events_reliable();
+        let writes_complete = audit::writes_complete();
         audit::maintain();
         if !self.cm.is_empty() {
-            self.collect_writes(reliable);
+            self.collect_writes(reliable && writes_complete);
         }
         // Parents of processes that may be gone by now, for ptrace targets:
         // an event can be read a pass after the start it follows.
@@ -403,25 +404,22 @@ impl Engine {
         let alarms = self
             .ledger
             .tick(Instant::now(), heard, procfs, sysfs, reliable);
+        if audit::new_gap() {
+            self.ledger.drop_credit();
+        }
+        // Asked only when it matters. Passes are judged one later, and rules
+        // that went missing are looked for every 30 seconds.
+        let interrupted = !(alarms.hidden_loads.is_empty() && alarms.vanished.is_empty())
+            && audit::interrupted(Duration::from_secs(30 + 3 * self.cfg.agent.interval_secs));
         for h in alarms.hidden_loads {
             let name = h
                 .name
                 .clone()
                 .or_else(|| h.file.as_deref().map(audit::module_name_of));
             let shown = name.clone().unwrap_or_else(|| "name unknown".into());
-            let lists = h.missing_from.join(" and ");
-            let f = Finding::new(
-                "kernel.module_hidden",
-                Severity::Critical,
-                format!("Kernel module hidden after loading ({}) by {} (pid {})", shown, h.loader.name, h.loader.pid),
-            )
-            .key(format!("{}|{}|{}", h.loader.pid, h.loader.start, shown))
-            .detail(format!(
-                "The kernel reported that {} (pid {}) loaded a kernel module, but {} never listed it. A module that takes itself off the module list is how kernel rootkits hide: treat the kernel as compromised and rebuild the host from known-good media.",
-                h.loader.name, h.loader.pid, lists
-            ))
-            .ev("module", name.unwrap_or_default())
-            .ev("missing_from", &lists);
+            let f = hidden_load_finding(&h, &shown, interrupted)
+                .ev("module", name.unwrap_or_default())
+                .ev("missing_from", h.missing_from.join(" and "));
             let e = audit::Event {
                 kind: audit::Kind::ModuleLoad {
                     name: h.name,
@@ -434,19 +432,68 @@ impl Engine {
             out.push(loader_evidence(f, &e));
         }
         for (m, list) in alarms.vanished {
-            out.push(
-                Finding::new("kernel.module_hidden", Severity::Critical, format!("Kernel module disappeared without being unloaded: {}", m))
-                    .key(format!("gone|{}|{}", m, list))
-                    .detail(format!(
-                        "The module '{}' left {} but no unload (delete_module) was made. Rootkits take themselves off the module list this way after loading: treat the kernel as compromised and rebuild the host from known-good media.",
-                        m, list
-                    ))
-                    .ev("module", &m)
-                    .ev("missing_from", list),
-            );
+            out.push(vanished_module_finding(&m, list, interrupted));
         }
         out
     }
+}
+
+/// Added to what a module list shows when unloads may have gone unrecorded.
+const AUDIT_WAS_INTERRUPTED: &str = "Kernel audit was stopped or restarted, or the agent's audit rules were removed, at about that time, so an ordinary unload would not have been recorded either. A shutdown can do this, and so can restarting auditd and the firewall together. If neither was happening, find out who did it and treat the host as suspect: a rootkit that hides itself looks the same.";
+
+/// A module load that one of the lists never showed. `interrupted`: its
+/// unload may have gone unrecorded.
+fn hidden_load_finding(h: &audit::HiddenLoad, shown: &str, interrupted: bool) -> Finding {
+    let lists = h.missing_from.join(" and ");
+    let (pid, by) = (h.loader.pid, &h.loader.name);
+    let key = format!("{}|{}|{}", pid, h.loader.start, shown);
+    let loaded = format!(
+        "The kernel reported that {} (pid {}) loaded a kernel module, but {} never listed it.",
+        by, pid, lists
+    );
+    if interrupted {
+        return Finding::new(
+            "kernel.module_hidden",
+            Severity::Medium,
+            format!("Kernel module not listed after loading ({}) by {} (pid {}), while audit was interrupted", shown, by, pid),
+        )
+        .key(format!("interrupted|{}", key))
+        .detail(format!("{} {}", loaded, AUDIT_WAS_INTERRUPTED));
+    }
+    Finding::new(
+        "kernel.module_hidden",
+        Severity::Critical,
+        format!("Kernel module hidden after loading ({}) by {} (pid {})", shown, by, pid),
+    )
+    .key(key)
+    .detail(format!(
+        "{} A module that takes itself off the module list is how kernel rootkits hide: treat the kernel as compromised and rebuild the host from known-good media.",
+        loaded
+    ))
+}
+
+/// A module that left a list with no unload on record.
+fn vanished_module_finding(m: &str, list: &str, interrupted: bool) -> Finding {
+    let f = if interrupted {
+        Finding::new(
+            "kernel.module_hidden",
+            Severity::Medium,
+            format!("Kernel module gone while audit was interrupted: {}", m),
+        )
+        .key(format!("interrupted|{}|{}", m, list))
+        .detail(format!(
+            "The module '{}' left {} and no unload (delete_module) was recorded. {}",
+            m, list, AUDIT_WAS_INTERRUPTED
+        ))
+    } else {
+        Finding::new("kernel.module_hidden", Severity::Critical, format!("Kernel module disappeared without being unloaded: {}", m))
+            .key(format!("gone|{}|{}", m, list))
+            .detail(format!(
+                "The module '{}' left {} but no unload (delete_module) was made. Rootkits take themselves off the module list this way after loading: treat the kernel as compromised and rebuild the host from known-good media.",
+                m, list
+            ))
+    };
+    f.ev("module", m).ev("missing_from", list)
 }
 
 /// The host as configuration-management judging sees it.
@@ -620,6 +667,30 @@ pub fn apply_rule_overrides(cfg: &Config, findings: Vec<Finding>) -> Vec<Finding
 mod tests {
     use super::*;
     use crate::config::RuleCfg;
+
+    /// CentOS 6 stops auditd before the firewall, which unloads its modules:
+    /// a shutdown isolated the host.
+    #[test]
+    fn a_module_gone_while_audit_was_interrupted_does_not_contain() {
+        let sure = vanished_module_finding("ip6_tables", "/proc/modules", false);
+        let unsure = vanished_module_finding("ip6_tables", "/proc/modules", true);
+        assert_eq!(sure.severity, Severity::Critical);
+        assert_eq!(unsure.severity, Severity::Medium);
+        let h = audit::HiddenLoad {
+            name: Some("rk".into()),
+            file: None,
+            loader: Default::default(),
+            parent: None,
+            missing_from: vec!["/proc/modules"],
+        };
+        let load = hidden_load_finding(&h, "rk", false);
+        let load_unsure = hidden_load_finding(&h, "rk", true);
+        assert_eq!(load.severity, Severity::Critical);
+        assert_eq!(load_unsure.severity, Severity::Medium);
+        // A certain one that follows is not taken for the same finding.
+        assert_ne!(sure.key, unsure.key);
+        assert_ne!(load.key, load_unsure.key);
+    }
 
     #[test]
     fn overrides() {

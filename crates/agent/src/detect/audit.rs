@@ -188,9 +188,21 @@ pub fn parse_body(rtype: u16, text: &str) -> Option<Record> {
 
 /// The type of one line of auditd's log: `[node=... ]type=SYSCALL msg=...`.
 fn log_type(line: &str) -> Option<u16> {
+    type_number(type_name(line)?)
+}
+
+fn type_name(line: &str) -> Option<&str> {
     let t = line.find("type=")?;
-    let name = line[t + 5..].split(' ').next()?;
-    type_number(name)
+    line[t + 5..].split(' ').next()
+}
+
+/// auditd's own note that it started or stopped: calls made in between are
+/// in no log, and starting or stopping it usually deletes every rule.
+fn daemon_changed(line: &str) -> bool {
+    matches!(
+        type_name(line),
+        Some("DAEMON_START" | "DAEMON_END" | "DAEMON_ABORT")
+    )
 }
 
 /// One line of auditd's log.
@@ -472,6 +484,17 @@ pub fn encode_rule(r: &Rule) -> Vec<u8> {
     out.extend((strings.len() as u32).to_ne_bytes());
     out.extend(strings);
     out
+}
+
+/// Is this rule, as the kernel lists it, a watch on a path? The kernel drops
+/// those by itself when the directory goes, which any user can cause for
+/// their own: a missing one says nothing about the system call rules.
+fn is_watch_rule(data: &[u8]) -> bool {
+    let u = |i: usize| -> Option<u32> {
+        Some(u32::from_ne_bytes(data.get(i..i + 4)?.try_into().ok()?))
+    };
+    let count = u(8).map_or(0, |c| c.min(64) as usize);
+    (0..count).any(|i| matches!(u(12 + 64 * 4 + 4 * i), Some(F_WATCH | F_DIR)))
 }
 
 /// The filter key of a rule as the kernel lists it, if it has one.
@@ -1068,6 +1091,13 @@ pub struct ModuleLedger {
 }
 
 impl ModuleLedger {
+    /// After an interruption: modules that appeared without a load on record
+    /// were loaded during it. They must not excuse a later load that hides.
+    pub fn drop_credit(&mut self) {
+        self.procfs.credit.clear();
+        self.sysfs.credit.clear();
+    }
+
     /// One pass. `reliable` is false when audit or the agent dropped
     /// events since the last pass: the books are then reset, not judged.
     pub fn tick(
@@ -1179,6 +1209,15 @@ mod other {
     pub fn events_reliable_so_far() -> bool {
         true
     }
+    pub fn writes_complete() -> bool {
+        true
+    }
+    pub fn new_gap() -> bool {
+        false
+    }
+    pub fn interrupted(_window: std::time::Duration) -> bool {
+        false
+    }
     pub fn watch_writes(_dirs: &[(std::path::PathBuf, Option<Vec<String>>)]) {}
     pub fn watched_since(_path: &str) -> Option<std::time::Instant> {
         None
@@ -1238,6 +1277,14 @@ mod linux {
     static DROPPED: AtomicU64 = AtomicU64::new(0);
     /// Dropped events or kernel losses since the last pass asked.
     static UNRELIABLE: AtomicBool = AtomicBool::new(false);
+    /// The agent's rules were missing or auditd was stopped since the last
+    /// pass asked: writes to watched files may have gone unseen.
+    static WRITES_MISSED: AtomicBool = AtomicBool::new(false);
+    /// When auditd last started or stopped, or the agent's system call rules
+    /// were last found missing.
+    static LAST_GAP: Mutex<Option<Instant>> = Mutex::new(None);
+    /// The same, since the last pass asked.
+    static NEW_GAP: AtomicBool = AtomicBool::new(false);
     static LOST: AtomicU32 = AtomicU32::new(0);
     static LAST_MAINTAIN: Mutex<Option<Instant>> = Mutex::new(None);
     static CONNECTS: Mutex<Option<HashMap<u32, VecDeque<String>>>> = Mutex::new(None);
@@ -2028,6 +2075,10 @@ mod linux {
                         if let Some(t) = log_type(&line) {
                             let msg = line.find("msg=").map_or(line.as_str(), |i| &line[i..]);
                             feed.record(t, msg, now);
+                        } else if daemon_changed(&line) {
+                            note_gap();
+                            // Look for missing rules on the next pass.
+                            *lock(&LAST_MAINTAIN) = None;
                         }
                     }
                 }
@@ -2304,9 +2355,55 @@ mod linux {
         !UNRELIABLE.swap(false, Ordering::SeqCst)
     }
 
-    /// The same, without resetting it for the next call.
+    /// Were the agent's rules and auditd in place whenever they were looked
+    /// at since the last call?
+    pub fn writes_complete() -> bool {
+        !WRITES_MISSED.swap(false, Ordering::SeqCst)
+    }
+
+    /// Both, without resetting them for the next call.
     pub fn events_reliable_so_far() -> bool {
-        !UNRELIABLE.load(Ordering::SeqCst)
+        !UNRELIABLE.load(Ordering::SeqCst) && !WRITES_MISSED.load(Ordering::SeqCst)
+    }
+
+    fn note_gap() {
+        *lock(&LAST_GAP) = Some(Instant::now());
+        NEW_GAP.store(true, Ordering::SeqCst);
+    }
+
+    /// Was an interruption noticed since the last call?
+    pub fn new_gap() -> bool {
+        NEW_GAP.swap(false, Ordering::SeqCst)
+    }
+
+    /// Is a call missing from the events perhaps only one that was never
+    /// recorded? So when auditd, whose log is read, is not running, or the
+    /// agent's system call rules are gone, now or within `window`; or when
+    /// audit is off now. Asks the kernel: only for a finding that depends
+    /// on it.
+    pub fn interrupted(window: Duration) -> bool {
+        if lock(&LAST_GAP).is_some_and(|t| t.elapsed() <= window) {
+            return true;
+        }
+        let Ok(st) = get_status() else {
+            return true;
+        };
+        // Another daemon took the agent's place as the one that is told.
+        let replaced = MODE.load(Ordering::SeqCst) == DAEMON && st.pid != std::process::id();
+        let want = lock(&RULES).len();
+        auditd_gone(&st)
+            || replaced
+            || st.enabled == 0
+            || list_ours().map_or(true, |have| system_call_rules(&have) < want)
+    }
+
+    /// The agent reads auditd's log, and auditd is not running.
+    fn auditd_gone(st: &Status) -> bool {
+        MODE.load(Ordering::SeqCst) == AUDITD_LOG && (st.pid == 0 || !auditd_running(st.pid))
+    }
+
+    fn system_call_rules(listed: &[Vec<u8>]) -> usize {
+        listed.iter().filter(|d| !is_watch_rule(d)).count()
     }
 
     /// Every 30 seconds: put back rules someone removed (an auditd restart
@@ -2348,15 +2445,35 @@ mod linux {
                     total,
                     back
                 );
-                UNRELIABLE.store(true, Ordering::Relaxed);
+                WRITES_MISSED.store(true, Ordering::Relaxed);
+                // Module lists are still judged, but with less certainty: a
+                // module that hides now must not go unreported.
+                if system_call_rules(&have) < want.len() {
+                    note_gap();
+                }
             }
         }
         let Ok(st) = get_status() else {
             return;
         };
         let before = LOST.swap(st.lost, Ordering::SeqCst);
+        if auditd_gone(&st) {
+            note_gap();
+            WRITES_MISSED.store(true, Ordering::Relaxed);
+        }
         if st.lost > before {
-            UNRELIABLE.store(true, Ordering::Relaxed);
+            // The kernel counts what it cannot deliver while auditd is
+            // stopped. That belongs to the interruption already known of: the
+            // module lists are still judged (see `interrupted`), not started
+            // over. A loss does not prolong the interruption: any user can
+            // cause one. Shorter than the shortest window `interrupted` is
+            // asked for, less the pass a finding waits.
+            let known = lock(&LAST_GAP).is_some_and(|t| t.elapsed() < Duration::from_secs(31));
+            if known {
+                WRITES_MISSED.store(true, Ordering::Relaxed);
+            } else {
+                UNRELIABLE.store(true, Ordering::Relaxed);
+            }
             let lost = st.lost - before;
             if lost > 100 && want.iter().any(|r| r.connect) {
                 for r in want.iter().filter(|r| r.connect) {
@@ -2376,6 +2493,9 @@ mod linux {
             }
         }
         if MODE.load(Ordering::SeqCst) == DAEMON && st.pid != std::process::id() {
+            // Records since the other daemon started went to it alone.
+            note_gap();
+            WRITES_MISSED.store(true, Ordering::Relaxed);
             if st.pid != 0 && auditd_running(st.pid) {
                 match start_log() {
                     Ok(how) => crate::info!("kernel audit: auditd took over; now reading {}", how),
@@ -2834,6 +2954,22 @@ mod tests {
     }
 
     #[test]
+    fn watches_are_told_from_system_call_rules() {
+        for r in rules(&arches_for("x86_64"), true) {
+            assert!(!is_watch_rule(&encode_rule(&r)), "{r:?}");
+        }
+        assert!(is_watch_rule(&encode_rule(&Rule::watch(
+            "/etc/sudoers",
+            false
+        ))));
+        assert!(is_watch_rule(&encode_rule(&Rule::watch(
+            "/etc/cron.d",
+            true
+        ))));
+        assert!(!is_watch_rule(&[1, 2, 3]));
+    }
+
+    #[test]
     fn module_names_from_files() {
         assert_eq!(
             module_name_of("/lib/modules/6.1/kernel/fs/udf/udf.ko.xz"),
@@ -3015,6 +3151,47 @@ mod tests {
         assert!(a.vanished.is_empty(), "judged a pass later");
         let a = l.tick(s(30), &[], set(&[]), sys.clone(), true);
         assert_eq!(a.vanished, vec![("ext4".to_string(), "/proc/modules")]);
+    }
+
+    #[test]
+    fn auditd_starting_and_stopping_is_noticed() {
+        // CentOS 6, at shutdown.
+        let end = "type=DAEMON_END msg=audit(1798242737.850:2334): auditd normal halt, sending auid=0 pid=22783 subj=system_u:system_r:initrc_t:s0 res=success";
+        let start =
+            "node=h type=DAEMON_START msg=audit(1798242737.850:2335): auditd start, ver=2.4.5";
+        assert!(daemon_changed(end));
+        assert!(daemon_changed(start));
+        for other in [
+            "type=SYSCALL msg=audit(1.0:1): arch=c000003e syscall=176 success=yes",
+            "type=CONFIG_CHANGE msg=audit(1.0:1): op=add_rule",
+            // Text a user can get into the log is no record type.
+            "type=USER_CMD msg=audit(1.0:1): cmd=\"type=DAEMON_END\"",
+        ] {
+            assert!(!daemon_changed(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_load_missed_in_an_interruption_does_not_excuse_a_hidden_one() {
+        let hidden = |drop: bool| {
+            let mut l = ModuleLedger::default();
+            let t = Instant::now();
+            let s = |x: u64| t + Duration::from_secs(x);
+            let (one, two) = (set(&["ext4"]), set(&["ext4", "dummy"]));
+            l.tick(s(0), &[], one.clone(), one, true);
+            // Loaded while nothing was recorded.
+            l.tick(s(5), &[], two.clone(), two.clone(), true);
+            if drop {
+                l.drop_credit();
+            }
+            // A kernel that names no modules; this one is in no list.
+            l.tick(s(10), &[load(None)], two.clone(), two.clone(), true);
+            let a = l.tick(s(15), &[], two.clone(), two.clone(), true);
+            assert!(a.vanished.is_empty());
+            a.hidden_loads.len()
+        };
+        assert_eq!(hidden(false), 0);
+        assert_eq!(hidden(true), 1);
     }
 
     #[test]

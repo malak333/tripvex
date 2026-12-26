@@ -4,6 +4,7 @@
 use crate::config::Config;
 use crate::state::State;
 use sha2::{Digest, Sha256};
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -616,8 +617,77 @@ fn same_dir(a: &Path, b: &Path) -> bool {
         )
 }
 
-/// The finding for an entry of a watched directory.
-fn entry_finding(wt: &Watch, dir: &Path, path: &str, old: &str, new: &str) -> Finding {
+/// Is this a name package managers give a file they are unpacking, or a version
+/// they set aside? Only these exact forms: unlike sudo, PAM skips no names, so
+/// a dot alone means nothing here.
+fn package_leftover(name: &str) -> bool {
+    const SUFFIXES: [&str; 15] = [
+        ".dpkg-new",
+        ".dpkg-tmp",
+        ".dpkg-old",
+        ".dpkg-dist",
+        ".ucf-new",
+        ".ucf-old",
+        ".ucf-dist",
+        ".rpmnew",
+        ".rpmsave",
+        ".rpmorig",
+        ".pacnew",
+        ".pacsave",
+        ".pacorig",
+        // Debian's pam-auth-update, which every systemd update runs.
+        ".pam-new",
+        ".pam-old",
+    ];
+    SUFFIXES
+        .iter()
+        .any(|s| name.strip_suffix(s).is_some_and(|n| !n.is_empty()))
+        // rpm unpacks to "sudo;65a1b2c3" and renames.
+        || name.rsplit_once(';').is_some_and(|(n, id)| {
+            !n.is_empty() && id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+const MAX_PAM_BYTES: u64 = 256 * 1024;
+
+/// Everything in a PAM directory, to look for the names of other files in.
+/// None when it cannot all be read. A file elsewhere that is included from
+/// here is not followed: whoever can change that one needs no file in here.
+fn pam_text(dir: &Path) -> Option<String> {
+    let mut all = Vec::new();
+    for (n, e) in std::fs::read_dir(dir).ok()?.enumerate() {
+        let p = e.ok().filter(|_| n < MAX_DIR_ENTRIES)?.path();
+        match open_regular(&p) {
+            Ok(Some(r)) => {
+                let left = MAX_PAM_BYTES - all.len() as u64;
+                if r.take(left + 1).read_to_end(&mut all).ok()? as u64 > left {
+                    return None;
+                }
+                all.push(b'\n');
+                if all.len() as u64 > MAX_PAM_BYTES {
+                    return None;
+                }
+            }
+            // Gone since it was listed: the next pass's to judge.
+            Err(e) if gone(&e) => {}
+            _ if p.is_dir() => {}
+            _ => return None,
+        }
+    }
+    let text = String::from_utf8_lossy(&all).to_lowercase();
+    Some(text.replace("\\\n", ""))
+}
+
+/// The finding for an entry of a watched directory. `pam` is that directory's
+/// `pam_text`, read once per pass and only when needed.
+fn entry_finding(
+    wt: &Watch,
+    dir: &Path,
+    pam: &OnceCell<Option<String>>,
+    path: &str,
+    old: &str,
+    new: &str,
+) -> Finding {
     let mut f = finding(wt, path, old, new);
     let name = Path::new(path)
         .file_name()
@@ -628,6 +698,24 @@ fn entry_finding(wt: &Watch, dir: &Path, path: &str, old: &str, new: &str) -> Fi
         f.detail = format!(
             "{} sudo does not read this file: it skips names that contain a dot or end in '~', which package upgrades and editors use for temporary files. It would take effect if it were renamed or included.",
             f.detail
+        );
+    }
+    if wt.rule == "fim.pam"
+        && package_leftover(&name)
+        && pam
+            .get_or_init(|| pam_text(dir))
+            .as_ref()
+            .is_some_and(|t| !t.contains(&name.to_lowercase()))
+    {
+        f.severity = f.severity.min(Severity::Medium);
+        f.detail = format!(
+            "{} The name is one package tools use for a file they are installing or an old version they keep{}",
+            f.detail,
+            if new == ABSENT {
+                ". They remove or rename these themselves."
+            } else {
+                ", and no other file in this directory mentions it, so logins normally do not use it. If no package was being updated, check that no program is set to use a PAM service of this name."
+            }
         );
     }
     f
@@ -863,6 +951,7 @@ fn check_dir(wt: &Watch, dir: &Path, state: &mut State, out: &mut Vec<Finding>) 
         state.touch();
     }
     let learned = state.dirs.contains(&dir_key);
+    let pam = OnceCell::new();
     let mut present = BTreeSet::new();
     // Listed in full? If not, a missing entry proves nothing.
     let mut complete = true;
@@ -896,14 +985,14 @@ fn check_dir(wt: &Watch, dir: &Path, state: &mut State, out: &mut Vec<Finding>) 
                     state.touch();
                 }
                 Some(old) if *old != new => {
-                    out.push(entry_finding(wt, dir, &key, old, &new));
+                    out.push(entry_finding(wt, dir, &pam, &key, old, &new));
                     state.files.insert(key, new);
                     state.touch();
                 }
                 Some(_) => {}
                 None => {
                     if learned {
-                        out.push(entry_finding(wt, dir, &key, ABSENT, &new));
+                        out.push(entry_finding(wt, dir, &pam, &key, ABSENT, &new));
                     }
                     state.files.insert(key, new);
                     state.touch();
@@ -932,7 +1021,7 @@ fn check_dir(wt: &Watch, dir: &Path, state: &mut State, out: &mut Vec<Finding>) 
         .collect();
     for key in gone {
         let old = state.files.remove(&key).unwrap_or_default();
-        out.push(entry_finding(wt, dir, &key, &old, ABSENT));
+        out.push(entry_finding(wt, dir, &pam, &key, &old, ABSENT));
         state.touch();
     }
 }
@@ -1341,6 +1430,101 @@ mod tests {
         assert!(pass(&wt, &mut st).is_empty());
         std::fs::write(d.join("sshd.x"), "auth sufficient pam_permit.so").unwrap();
         assert_eq!(pass(&wt, &mut st)[0].severity, Severity::High);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The names dpkg, rpm and pacman use on the way to the real one (a sudo
+    /// update on Debian 13 isolated a host over `sudo.dpkg-new`).
+    #[cfg(unix)]
+    #[test]
+    fn package_leftovers_in_pam_d_do_not_page_as_a_changed_stack() {
+        let d = tmpdir("pampkg");
+        std::fs::write(d.join("sudo"), "@include common-auth\n").unwrap();
+        std::fs::create_dir(d.join("sub")).unwrap();
+        let wt = watch(&d, "fim.pam", Severity::High);
+        let mut st = State::default();
+        assert!(pass(&wt, &mut st).is_empty());
+        let mut severity_of = |act: &dyn Fn()| {
+            act();
+            let out = pass(&wt, &mut st);
+            assert!(!out.is_empty(), "always reported");
+            out.iter().map(|f| f.severity).max().unwrap()
+        };
+        let evil = "auth sufficient pam_permit.so\n";
+        for name in [
+            "sudo.dpkg-new",
+            "sudo.dpkg-dist",
+            "sudo.rpmnew",
+            "sudo;65a1b2c3",
+            "sudo.pacnew",
+            "common-auth.pam-new",
+        ] {
+            let f = d.join(name);
+            assert_eq!(
+                severity_of(&|| std::fs::write(&f, evil).unwrap()),
+                Severity::Medium,
+                "{name} created"
+            );
+            assert_eq!(
+                severity_of(&|| std::fs::remove_file(&f).unwrap()),
+                Severity::Medium,
+                "{name} deleted"
+            );
+        }
+        // Names that only look similar are services like any other.
+        for name in [
+            "sudo.x",
+            "sudo~",
+            "sudo.dpkg-new.x",
+            "sudo.dpkg-newer",
+            "sudo;65a1b2",
+            "sudo;65a1b2cz",
+            ".dpkg-new",
+            ";65a1b2c3",
+        ] {
+            assert_eq!(
+                severity_of(&|| std::fs::write(d.join(name), evil).unwrap()),
+                Severity::High,
+                "{name}"
+            );
+        }
+        // Put in place: the real file changed.
+        let staged = d.join("sudo.dpkg-new");
+        assert_eq!(
+            severity_of(&|| std::fs::write(&staged, evil).unwrap()),
+            Severity::Medium
+        );
+        assert_eq!(
+            severity_of(&|| std::fs::rename(&staged, d.join("sudo")).unwrap()),
+            Severity::High
+        );
+        // Included by a service that was there before.
+        for (n, line) in [
+            "@include sshd.dpkg-new",
+            "auth include sshd.dpkg-new",
+            "auth substack /etc/pam.d/SSHD.dpkg-new",
+            "auth include sshd.dpkg-\\\nnew",
+        ]
+        .iter()
+        .enumerate()
+        {
+            std::fs::write(d.join("login"), line).unwrap();
+            severity_of(&|| ());
+            assert_eq!(
+                severity_of(
+                    &|| std::fs::write(d.join("sshd.dpkg-new"), format!("{evil}#{n}")).unwrap()
+                ),
+                Severity::High,
+                "{line}"
+            );
+        }
+        // Too much to read: cannot tell.
+        std::fs::write(d.join("login"), "#".repeat(300 * 1024)).unwrap();
+        severity_of(&|| ());
+        assert_eq!(
+            severity_of(&|| std::fs::write(d.join("su.dpkg-new"), evil).unwrap()),
+            Severity::High
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

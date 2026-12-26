@@ -8,6 +8,21 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `fim.pam` was high for the temporary files package tools put in `/etc/pam.d`
+  for a moment (`sudo.dpkg-new`, and `common-auth.pam-new` from Debian's
+  `pam-auth-update`), so a routine `sudo` update isolated hosts set to contain
+  at high. Those files, and the versions package tools set aside (`.rpmnew`,
+  `.pacnew`), are now reported at medium, unless another file in the directory
+  mentions them. A changed PAM file is still high.
+- `kernel.module_hidden` (extended profile) took modules unloaded while auditd
+  was stopped for hidden ones, where the agent reads auditd's log (CentOS 6
+  and 7). Shutting down CentOS 6 stops auditd and then unloads the firewall's
+  modules, so the host was isolated at its next start. A module that goes
+  missing while audit is interrupted is now reported at medium; otherwise it
+  is still critical.
+
 ## [0.4.3] - 2026-12-25
 
 ### Added
