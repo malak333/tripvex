@@ -8,6 +8,15 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, a host isolated a second time before it was released (a new
+  critical finding after `response.cooldown_secs`) saved the isolated firewall
+  policy over the original, so `release` reported success and left the host
+  cut off. The original policy is now kept until it is restored. A release that
+  could not restore it says so and can be tried again; for a backup that an
+  earlier version overwrote, it says how to reconnect the host.
+
 ## [0.4.3] - 2026-12-25
 
 ### Added
