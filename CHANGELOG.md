@@ -8,6 +8,14 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `fim.ld_preload` was high for the temporary file a libc upgrade puts in
+  `/etc/ld.so.conf.d` for a moment (`x86_64-linux-gnu.conf.dpkg-new`), so a
+  routine `apt upgrade` isolated hosts set to contain at high. Files there
+  that no `include` in `ld.so.conf` matches are now reported at medium: the
+  linker does not read them. A file it does read is still high.
+
 ## [0.4.3] - 2026-12-25
 
 ### Added
