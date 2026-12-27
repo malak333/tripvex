@@ -1837,7 +1837,9 @@ mod key_tests {
     #[test]
     fn a_full_spool_keeps_the_critical_calls() {
         use Severity::{Critical, Low};
-        let (down, d) = agent("full", "http://127.0.0.1:1", true);
+        let (mut down, d) = agent("full", "http://127.0.0.1:1", true);
+        // Nobody to ask: Windows takes two seconds to refuse a connection.
+        down.urls.clear();
         for i in 0..(SPOOL_MAX_FILES as u64 + 20) {
             let sev = if i < 10 { Critical } else { Low };
             down.send_envelope(&call(&down, &format!("{:04x}", i), i, 1, sev));

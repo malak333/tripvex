@@ -393,6 +393,10 @@ mod tests {
 
     #[test]
     fn a_server_installed_by_root_counts() {
+        // (Only used on Linux; "/usr" is not an absolute path on Windows.)
+        if cfg!(windows) {
+            return;
+        }
         let file = (0, 0o100755);
         for link in [
             "/usr/bin/tripvex-server",

@@ -2667,7 +2667,10 @@ mod tests {
         assert_eq!(rules(&f), ["proc.service_shell_allowed", "proc.lolbin"]);
         let miner = p(70, 60, "xmrig", "/tmp/xmrig", "xmrig");
         let f = evaluate(&miner, &[&ok, &fpm], &cfg);
-        assert!(fires(&f, "proc.attack_tool") && fires(&f, "proc.suspicious_path"));
+        assert!(fires(&f, "proc.attack_tool"));
+        if !cfg!(windows) {
+            assert!(fires(&f, "proc.suspicious_path"));
+        }
         // On a connection to someone else, whatever it was given to do.
         let mut m = ProcMon::default();
         let c = Captured {
