@@ -10,6 +10,8 @@ if systemctl is-active --quiet tripvex-agent; then
 elif grep -q 'token = "CHANGE-ME"' /etc/tripvex/agent.toml 2>/dev/null; then
     echo "tripvex-agent: set server.urls and server.token in /etc/tripvex/agent.toml,"
     echo "  then run: systemctl enable --now tripvex-agent"
+    echo "  It only alerts at first. Once you have reviewed its alerts, let it act on"
+    echo "  a breach with: tripvex-agent arm"
 elif [ "$1" = 1 ] || [ -e /var/lib/tripvex/.package-removed ] || { [ "$1" = configure ] && [ -z "$2" ]; }; then
     rm -f /var/lib/tripvex/.package-removed
     # First install only: an agent an admin disabled stays disabled.

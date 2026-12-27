@@ -7,6 +7,18 @@
 #     sha256     => '<the line for that file in the release SHA256SUMS>',
 #   }
 #
+# $arming needs agent 0.5: roll out the binary first.
+#
+# With $arming => 'manual' every new host only alerts until an administrator
+# runs `tripvex-agent arm` on it. 'auto' arms each host $alert_only_days after
+# its agent first ran, without anyone looking. Choose it on purpose, for
+# example for a node group whose alerts you have reviewed:
+#
+#   class { 'tripvex_agent': arming => 'auto', ... }
+#
+# Use $action => 'alert' on the load balancer and database hosts of the
+# Tripvex server: isolating those cuts off every host.
+#
 # Host the binary yourself (an artifact server or a Puppet file mount) and
 # pin its checksum: the agent runs as root on every host.
 class tripvex_agent (
@@ -15,6 +27,7 @@ class tripvex_agent (
   String              $binary_url,
   String              $sha256,
   String              $action           = 'isolate',
+  Enum['manual', 'auto'] $arming        = 'manual',
   Integer             $alert_only_days  = 14,
   Boolean             $dry_run          = false,
 ) {
@@ -51,6 +64,7 @@ class tripvex_agent (
       [response]
       action = "${action}"
       min_severity = "critical"
+      arming = "${arming}"
       alert_only_days = ${alert_only_days}
       dry_run = ${dry_run}
       lock_account = true

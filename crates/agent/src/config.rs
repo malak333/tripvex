@@ -512,6 +512,28 @@ mod tests {
         assert_eq!(c.response.action, ResponseKind::Isolate);
     }
 
+    /// A setting that is renamed or misspelt there would stop an agent.
+    #[test]
+    fn the_example_configurations_are_valid() {
+        for (name, text) in [
+            (
+                "small-fleet",
+                include_str!("../../../examples/small-fleet/agent.toml"),
+            ),
+            (
+                "postgres-ha",
+                include_str!("../../../examples/postgres-ha/agent.toml"),
+            ),
+            (
+                "alert-only-rollout",
+                include_str!("../../../examples/alert-only-rollout/agent.toml"),
+            ),
+        ] {
+            let c = Config::parse(text).unwrap_or_else(|e| panic!("{}: {}", name, e));
+            assert_eq!(c.response.arming, ArmingMode::Manual, "{}", name);
+        }
+    }
+
     #[test]
     fn arming_is_manual_unless_asked() {
         let mode = |t: &str| Config::parse(t).map(|c| c.response.arming);

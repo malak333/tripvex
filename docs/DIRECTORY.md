@@ -16,7 +16,7 @@ lives.
 ## When it fires
 
 Only for an `action` call whose containment really ran: response `isolate` or
-`shutdown`, not a dry run, not a test, after the agent's alert-only period,
+`shutdown`, not a dry run, not a test, from a host that is armed,
 and at or above the directory's `min_severity` (default `critical`). The
 accounts are the ones the agent itself locked (`response.lock_account`),
 never root, Administrator or uid 0 accounts.

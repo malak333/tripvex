@@ -6,7 +6,7 @@ Where the product plan stands against what is in this repository.
 
 | Plan item | Status |
 |---|---|
-| Configurable response: network cut-off by default, shutdown as an option, alert-only for the first weeks | Built. `response.action`, `response.alert_only_days` (default 14) |
+| Configurable response: network cut-off by default, shutdown as an option, alert-only until an administrator arms the host | Built. `response.action`, `tripvex-agent arm`, `response.arming` |
 | High-certainty detections only | Built as the default `detect.profile = "high_certainty"`; the wider rule set is opt-in |
 | Honeytokens planted automatically | Built: local decoys (read / change / delete) |
 | Honeytokens that alert when used elsewhere | Built: canary hostnames (DNS and HTTPS callbacks) and real permissionless AWS keys reported through CloudTrail. [HONEYTOKENS.md](HONEYTOKENS.md) |

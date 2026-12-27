@@ -10,8 +10,12 @@ urls = [
 token = "CHANGE-ME"
 heartbeat_secs = 60
 
+# On the load balancer and the PostgreSQL hosts set action = "alert": isolating
+# one of those cuts every agent off from the servers. The servers' own machines
+# are recognised and never isolated.
 [response]
 action = "isolate"
 min_severity = "critical"
+arming = "manual"          # only alert until someone runs `tripvex-agent arm`
 alert_only_days = 14
 lock_account = true
