@@ -42,9 +42,9 @@ fields within a major version. Both sides ignore fields they don't know.
   setting must not pass unseen. So **going back** to an older version means
   taking out the settings that are newer than it. `tripvex-server
   check-config` and `tripvex-agent check` name them.
-- Upgrades never change your config files. Packages put a new example next to
-  yours (`.dpkg-dist`, `.rpmnew`). `dpkg` asks first; in scripts, tell it to
-  keep yours: see [RESPONSE.md](RESPONSE.md#installing-again).
+- Upgrades never change your config files, and ask nothing. The new example is
+  next to yours as `.rpmnew` (rpm), or in `/usr/share/tripvex-agent` and
+  `/usr/share/tripvex-server` (deb).
 
 ## HTTP API
 

@@ -28,8 +28,17 @@ contents:
   - src: crates/agent/agent.example.toml
     dst: /etc/tripvex/agent.toml
     type: config|noreplace
+    packager: rpm
     file_info:
       mode: 0600
+  # A conffile on Debian would have dpkg ask, or stop half way without a
+  # terminal, at every upgrade whose example differs from an edited config.
+  # So the package brings the example, and its postinst the first config.
+  - src: crates/agent/agent.example.toml
+    dst: /usr/share/tripvex-agent/agent.example.toml
+    packager: deb
+    file_info:
+      mode: 0644
   - dst: /etc/tripvex
     type: dir
     file_info:
@@ -41,3 +50,4 @@ contents:
 scripts:
   postinstall: packaging/scripts/agent-postinstall.sh
   preremove: packaging/scripts/agent-preremove.sh
+  postremove: packaging/scripts/agent-postremove.sh

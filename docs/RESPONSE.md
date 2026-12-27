@@ -187,6 +187,13 @@ server, which can ask Claude. By default the assessment is only recorded; with
 server cannot be reached, containment proceeds. See
 [AI-REVIEW.md](AI-REVIEW.md).
 
+The same question goes to the server's [fleet brake](API.md#fleet-brake): when a
+routine kind of change (a new administrator, a sudoers file, an SSH key) has
+already cut off several hosts within the hour, the server holds the next ones.
+They alert but stay connected, and one critical `fleet.containment_held` alarm
+lists them. With `response.ai_review = false` the agent asks neither, so the
+brake doesn't cover that host.
+
 The server judges the incident as it was reported to it, so what matters is
 what became of the first call:
 
@@ -206,16 +213,14 @@ other setting back at its default; the old file stays beside it as
 `agent.toml.bak-<unix time>`, readable by root only. `--config <file>` installs
 that file, with the same backup when it differs.
 
-The packages keep a changed `agent.toml` too. But when the example in the new
-package differs from the old one, `dpkg` asks what to do, and without a
-terminal it stops half way: the old agent keeps running and the package is
-left unconfigured. In scripts, upgrade with
+The packages keep your `agent.toml` too, and ask nothing. The new example is in
+`/usr/share/tripvex-agent` (deb) or beside your file as `agent.toml.rpmnew`
+(rpm). Only going back to a `.deb` from before 0.5 makes `dpkg` ask about the
+file; without a terminal, answer in advance:
 
 ```bash
-apt-get install -y -o Dpkg::Options::=--force-confold ./tripvex-agent_*.deb
+apt-get install -y --allow-downgrades -o Dpkg::Options::=--force-confold ./tripvex-agent_<old version>_amd64.deb
 ```
-
-If it has already stopped, `dpkg --configure -a --force-confold` finishes it.
 
 For a server with a certificate of your own making, add `--ca-file <pem>`: it
 is copied to `server-ca.pem` beside the config. A new config for a server on

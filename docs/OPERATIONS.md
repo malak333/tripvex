@@ -191,6 +191,10 @@ target/release/tripvex-loadgen --url https://tripvex:8443 --token <agent token> 
     --per-agent 1 --agents 100000 --heartbeat-secs 60 --incidents 10 --secs 130
 ```
 
+On a server set up for this test only, turn the hourly limits off first
+(`incidents_per_hour`, `bytes_per_hour` and `new_hosts_incidents_per_hour` in
+`[limits]` at 0), or it refuses what the load generator sends.
+
 What makes this scale:
 
 - Heartbeats are coalesced in memory and written in one transaction every
@@ -234,6 +238,12 @@ several `server.urls` and fail over in order.
   that follows the primary. `/readyz` fails on a server whose database takes no
   writes, and after a failover the server replaces connections that ended up on
   a read-only standby by itself.
+- **Replicate synchronously.** With an asynchronous standby, incidents the old
+  primary had stored but not yet passed on are lost when it dies, although the
+  agents were told that they arrived. With `synchronous_standby_names` set, none
+  is lost.
+- When a server dies, the notifications it was just sending go out up to two
+  minutes later, from another one.
 - Set `trusted_proxies` to the balancer's addresses, if it is an HTTP balancer:
   audit entries, sign-in throttling, `admin_networks` and the limits on
   enrollments then see real client addresses, and the balancer is exempt from
@@ -358,7 +368,7 @@ If it did change the layout:
 sudo systemctl stop tripvex-server
 ls /var/lib/tripvex-server/tripvex.db.before-v*
 sudo tripvex-server restore --from <that file>     # with the NEW version still installed
-sudo apt install ./tripvex-server_<old version>_amd64.deb
+sudo apt install --allow-downgrades -o Dpkg::Options::=--force-confold ./tripvex-server_<old version>_amd64.deb
 sudo systemctl start tripvex-server
 ```
 

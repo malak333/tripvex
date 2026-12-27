@@ -1,6 +1,11 @@
 #!/bin/sh
 # Runs after the agent package is installed or upgraded (deb and rpm).
 set -e
+# deb: the first config. One that is there is never touched.
+example=/usr/share/tripvex-agent/agent.example.toml
+if [ -e "$example" ] && [ ! -e /etc/tripvex/agent.toml ] && [ ! -L /etc/tripvex/agent.toml ]; then
+    install -m 0600 "$example" /etc/tripvex/agent.toml
+fi
 command -v systemctl >/dev/null 2>&1 || exit 0
 [ -d /run/systemd/system ] || exit 0
 systemctl daemon-reload || true

@@ -386,8 +386,8 @@ fi
 case "$pkg" in
     *.deb)
         # An edited server.toml stays as it is, without dpkg asking: there is
-        # nobody at this end of the pipe to answer. The new example is put
-        # next to it as server.toml.dpkg-dist.
+        # nobody at this end of the pipe to answer. (Packages from before 0.5
+        # make it ask.)
         chmod 755 "$tmp"
         if command -v apt-get >/dev/null 2>&1; then
             # Going back is fine when that version was asked for by name.

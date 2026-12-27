@@ -29,6 +29,14 @@ a backup of the database and `/etc/tripvex` before you start.
 - The database moves to schema version 9. A copy of a SQLite database is made
   first, so leave room for it. On PostgreSQL take a `pg_dump`: it is the only
   way back.
+- With `enrollment = "open"`, look through the Agents tab for hosts you don't
+  know: they count towards the fleet brake after a day. Better, set
+  `enrollment = "approval"`.
+- On Linux hosts without systemd, run the installer again to get the corrected
+  init script, then check with `/etc/init.d/tripvex-agent status`. Stopping or
+  restarting can take two minutes while the server is away.
+- Running an old install command again for an `http://` server on another
+  machine now needs `--allow-http`.
 - If `/readyz` is your container's liveness probe, use `/healthz` instead:
   `/readyz` now also fails on a full disk.
 - To go back to 0.4, see [Compatibility](docs/COMPATIBILITY.md). 0.4 refuses
@@ -56,6 +64,8 @@ a backup of the database and `/etc/tripvex` before you start.
   hour. The agent keeps what is refused and sends it again, part of each limit
   is kept for high and critical incidents, and one `agent.flooding` alarm an
   hour names the host.
+- `agent.alerts_dropped` (high) says how many alerts an agent had to give up
+  because more than 500 were waiting. It never contains the host.
 - `tripvex-server restore --from <file>` puts a SQLite backup back. It refuses
   while a server is running, checks the backup, and keeps the database it
   replaces.
@@ -70,6 +80,9 @@ a backup of the database and `/etc/tripvex` before you start.
   mandatory. [SECURITY.md](SECURITY.md) shows how to verify by hand.
 - The server's container image can be pulled without signing in, is published
   for arm64 as well as amd64, and is tagged both `vX.Y.Z` and `X.Y.Z`.
+- End-to-end tests of upgrading from the last release and going back, on SQLite
+  and PostgreSQL, and of losing one of two servers or the PostgreSQL primary.
+  They run on every change, and a release waits for them.
 - [What stays compatible](docs/COMPATIBILITY.md) between versions, and
   [the soak](docs/SOAK.md): how to measure false alarms on real hosts. The soak
   has not been run yet.
@@ -83,9 +96,17 @@ a backup of the database and `/etc/tripvex` before you start.
   `agent_auth = "per_agent"`. Existing files keep their meaning; a server with
   open enrollment warns at start. After `agent-key reset`, the host's next
   enrollment always waits for `tripvex-server agent approve`.
-- Notifications take turns by host, so a host with thousands waiting stands
-  behind the first alerts of every other host. Every incident still notifies on
-  its own.
+- Notifications take turns by host, so a host with thousands waiting delays the
+  alerts of others by a few places at most. Every incident still notifies on its
+  own.
+- Alerts waiting on a host are sent most severe first. An agent that has to give
+  some up gives up the least severe, not the oldest. When the server refuses its
+  calls for being too many, it waits as long as the server asks and still sends
+  the more severe ones.
+- A report the server refuses for that reason no longer holds containment, also
+  with `review_unreachable = "hold"`.
+- For agents on the shared token, the limits count per agent and address, so
+  someone else with the token can't use up a real host's budget.
 - A notifier that answers 429 is left alone for as long as it asks, without
   using up delivery attempts or holding up others. After a whole day of
   refusals, notifications older than a day are recorded as failed.
@@ -94,9 +115,19 @@ a backup of the database and `/etc/tripvex` before you start.
 - Where the kernel reports no process events, the agent learns of process
   starts from fanotify. It sees short-lived processes it missed before, so
   expect more findings on such hosts.
-- A shell that ended before its command could be read is high instead of
-  critical when the service has `allow.service_shells` entries, or when the
-  shell ran only the system's mail program under PHP or Apache.
+- A shell that ended before its command could be read is judged by the programs
+  it ran, and the alert shows them. It is high instead of critical when those
+  are all named in the service's `allow.service_shells` entries, or are only the
+  mail program under PHP or Apache. Kernels before 5.0 don't report programs:
+  there it is high when PHP or Apache started it, or the service has entries.
+- The `.deb` packages no longer make `dpkg` ask about an edited `agent.toml` or
+  `server.toml`, which stopped unattended upgrades half way. The example is now
+  in `/usr/share/tripvex-agent` and `/usr/share/tripvex-server`.
+- GCP deployment: at most 10 backups are kept, on the VM and in the bucket: the
+  latest 3, and one a day for the 7 days before. For an existing deployment run
+  `deploy/gcp/backup-retention.sh`. The VM still can't delete backups.
+- A fix released for an older version isn't marked as the latest release, so
+  `install.sh` doesn't take newer installations back to it.
 - The first-deployment guide uses TLS from the first step, approves each agent,
   and arms by hand. New configurations for an `http://` server on another
   machine need `--allow-http`.
@@ -112,6 +143,25 @@ a backup of the database and `/etc/tripvex` before you start.
   undone by a leftover `-wal` file or damage the database. Use
   `tripvex-server restore`.
 - PHP's `mail()` isolated an armed web server.
+- Web shells of services with a private `/tmp` (Apache on Debian) were missed
+  where the agent relies on fanotify alone.
+- One very large entry in the systemd journal stopped the login checks for good.
+- A wrong clock at start could arm a host too early, leave an armed one waiting,
+  or suppress containment.
+- A damaged or deleted state file is reported even if the agent is stopped
+  first.
+- One alert the server can't take no longer blocks the others waiting on that
+  host.
+- After a database outage of some minutes, the server could report every agent
+  as offline.
+- Linux hosts without systemd: an upgrade could leave the host without a running
+  agent although the installer reported success.
+- macOS: the agent starts at every boot, and installing over an unfinished
+  config no longer stops the running one.
+- `install.sh` works where `/tmp` is mounted `noexec`, and
+  `sudo tripvex-agent` works on RHEL, Rocky and AlmaLinux.
+- A backup on a file system that can't sync a directory no longer reports a
+  failure after writing the file.
 - The agent on the Tripvex server's own machine could isolate it, which cut off
   every other host.
 - After a PostgreSQL failover, connections to the old, now read-only, database
@@ -135,6 +185,11 @@ a backup of the database and `/etc/tripvex` before you start.
   the server.
 - Whoever has the agent token can no longer take over an agent id after its key
   was reset, or fill the list of waiting enrollments.
+- A local user can't switch containment off by starting the installed
+  `tripvex-server`, nor can someone who controls DNS or DHCP by pointing the
+  server's address at the host.
+- A local user could keep the agent busy for minutes with a shell that had a
+  huge environment.
 - The agent's memory for failed logins, process starts and audit events is
   bounded, and password guessing is still reported during a flood.
 - A damaged state file leaves a host unarmed and is reported to the server.
