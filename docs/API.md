@@ -53,7 +53,7 @@ the minute is over. Failed sign-ins and refused actions are audited.
 | `GET /api/v1/agents` | read | Paged (`limit`, `after`, `status`), with counts per status. Each agent has `connected` (still reporting to this server; an isolated host stays connected), `last_incident` (newest non-test incident: severity, summary, response, verdict, `rules` that fired) and `release` (status of its newest release) |
 | `POST /api/v1/agents/{id}/release` | respond | As `POST /api/v1/incidents/{id}/release-host`, for this host: filed under the newest incident that isolated it. 404 for an unknown agent |
 | `POST /api/v1/agents/{id}/block` | manage | Shut a compromised agent out until its key is reset. Rotate `agent_tokens` too: the shared token can still enroll new ids |
-| `POST /api/v1/agents/{id}/reset-key` | manage | Invalidate an agent's key so it enrolls again (with `enrollment = "approval"`, that enrollment waits for approval too) |
+| `POST /api/v1/agents/{id}/reset-key` | manage | Invalidate an agent's key. The next enrollment of that id waits for approval, whatever `enrollment` says |
 | `GET /api/v1/enrollments` | read | Enrollments waiting for approval: agent id, request id, hostname, OS, address, first and last request, and whether the id already has a key |
 | `POST /api/v1/enrollments/{id}/approve` | manage | Approve the waiting enrollment of agent `{id}`. When several installations ask for the same id, name one: `{"request": "<request id>"}`. The installation receives its key the next time it asks (within ten minutes) |
 | `POST /api/v1/enrollments/{id}/reject` | manage | Remove waiting enrollments of `{id}` (all, or `{"request": "..."}`); they may ask again |
@@ -165,9 +165,11 @@ clean stop, an incident, a review request or a command result for another.
 - `per_agent`: the shared token only enrolls.
 - `shared`: no per-agent keys (not recommended).
 
-**Enrollment approval.** By default the first installation to enroll an
-agent id gets its key. With `server.enrollment = "approval"`, nobody does
-until an administrator approves it:
+**Enrollment approval.** With `server.enrollment = "approval"` (what the
+packaged `server.toml` sets), nobody gets a key until an administrator approves
+it. Without the setting (`"open"`), the first installation to enroll a new
+agent id gets its key at once; an id whose key was reset waits for approval
+there too:
 
 1. The agent asks with the shared token and a random proof of its own
    installation. The server records the request (`agent.enroll_requested` in
@@ -180,8 +182,11 @@ until an administrator approves it:
 3. The agent asks again (every minute without a key, every ten minutes with
    a refused one), receives its key and delivers what it spooled.
 
-A key reset, a fresh database or a second host claiming an id all go through
-the same approval. Agents older than 0.3.0 log "unreadable enrollment
+An id that has a key is refused (409) to any other installation until its key is
+reset; the server log then names the two commands to run, and
+`tripvex_enrollments_refused_total{reason="taken"}` counts it. At most 1,000
+requests per address (IPv6: per /64) and 10,000 in all wait at once; beyond
+that the answer is 503 and the agent asks again later. Agents older than 0.3.0 log "unreadable enrollment
 answer" while they wait, and then enroll normally.
 
 ## Other endpoints

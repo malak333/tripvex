@@ -6,8 +6,10 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-# The server signals readiness only once its database answers, and keeps
-# pinging the watchdog while it does: systemd restarts it if it wedges.
+# The server signals readiness only once its database is open, and keeps
+# pinging the watchdog while its database checks come to an end: systemd
+# restarts it if it wedges. A check that fails (full disk, database away) is
+# no reason to restart: /readyz reports that.
 Type=notify
 NotifyAccess=main
 WatchdogSec=60

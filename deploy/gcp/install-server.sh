@@ -5,10 +5,28 @@
 #   tripvex-server.service  tripvex-server.sysusers  tripvex-server-gcp.conf
 #   tripvex-secrets.service  fetch-secrets.sh  ops-agent.yaml
 #   tripvex-backup.service  tripvex-backup.timer  tripvex-backup.sh
-# Idempotent: re-running it with a new binary is an upgrade (migrate, restart).
+# Idempotent: re-running it with a new binary is an upgrade (backup, migrate,
+# restart). SKIP_BACKUP=1 upgrades without the backup.
 set -eu
 S=/tmp/tvx
 cd "$S"
+
+# An upgrade: a copy of the database first, while nothing has changed yet. The
+# new binary takes it (`backup` changes nothing in the database, and the
+# running server does not mind). Without it, no upgrade.
+DB=/var/lib/tripvex-server/tripvex.db
+if [ -f "$DB" ] && [ "${SKIP_BACKUP:-0}" != 1 ]; then
+  B=/var/backups/tripvex
+  F=$B/before-upgrade-$(date -u +%Y%m%dT%H%M%SZ).db
+  install -d -m 0700 "$B"
+  chmod 0755 ./tripvex-server
+  (umask 077 && ./tripvex-server backup --config /etc/tripvex/server.toml --to "$F") || {
+    echo "The backup failed, so nothing was upgraded. SKIP_BACKUP=1 upgrades without one." >&2
+    exit 1
+  }
+  # Keep the last three.
+  ls -1 "$B"/before-upgrade-*.db | sort | head -n -3 | xargs -r rm -f --
+fi
 
 install -m 0644 tripvex-server.sysusers /usr/lib/sysusers.d/tripvex-server.conf
 systemd-sysusers

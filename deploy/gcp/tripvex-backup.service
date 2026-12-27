@@ -1,11 +1,12 @@
 [Unit]
 Description=Tripvex server: SQLite backup to Cloud Storage
+# Not Requires=tripvex-server.service: that would start a server which was
+# stopped on purpose, for a restore. A backup needs no running server.
 After=tripvex-server.service
-Requires=tripvex-server.service
 
 [Service]
 Type=oneshot
-# Root: it reads the server's credentials (the config names them) and uses
-# the VM's service account for the upload.
+# Root: it reads the database and backup.env, and uses the VM's service
+# account for the upload.
 ExecStart=/usr/local/sbin/tripvex-backup
 UMask=0077

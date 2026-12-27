@@ -115,8 +115,9 @@ P=my-gcp-project PUBLIC_IP=203.0.113.10 ADMIN_NETWORKS='"203.0.113.7/32"' \
     deploy/gcp/deploy.sh ./tripvex-server-x86_64-unknown-linux-musl
 ```
 
-`deploy.sh` renders `server.toml` and runs `install-server.sh` on the VM. That
-installs the config, certificate, secrets service, binary (keeping the
+`deploy.sh` renders `server.toml` and runs `install-server.sh` on the VM. On an
+upgrade that first copies the database to `/var/backups/tripvex` (owner-only,
+the last three are kept) and stops if it cannot. Then it installs the config, certificate, secrets service, binary (keeping the
 previous one as `tripvex-server.prev`), backup timer and Ops Agent config,
 restarts the server (which migrates the schema) and waits for `/readyz`.
 Agents spool their calls for the few seconds it is down.
@@ -175,18 +176,68 @@ Rotate one by adding a version in Secret Manager, then on the VM:
 
 ## Restore
 
-- From a backup in the bucket (operator credentials):
-  `gcloud storage cp gs://tvx-backups-my-gcp-project/tvx-server-a/<name>.db.gz .`
-  and `gunzip` it, copy it to the VM, then `systemctl stop tripvex-server`,
-  put it at `/var/lib/tripvex-server/tripvex.db` (owner tripvex, mode 0600)
-  and start the server.
-- From a snapshot: create a disk from it and a VM from that disk with the same
-  static IP, or attach it to the running VM and copy the database out.
-- A lost VM: build a new one as above (same name, same static IP), run
-  `deploy.sh`, then restore the newest backup.
-- Rolling back a binary: `install -m 0755 /usr/bin/tripvex-server.prev /usr/bin/tripvex-server`
-  and restart, as long as the schema version did not change
-  ([OPERATIONS.md, upgrades](../../docs/OPERATIONS.md#6-upgrades)).
+`tripvex-server restore` refuses while the server runs, checks the backup, and
+keeps the database that was there under another name
+([OPERATIONS.md, backups and restore](../../docs/OPERATIONS.md#5-backups-and-restore)).
+Never copy a file over `tripvex.db` by hand: SQLite's leftover `-wal` file can
+undo that or damage the database.
+
+**From a backup.** The newest ones are on the VM in `/var/backups/tripvex`
+(`tripvex-<time>.db.gz` every six hours, `before-upgrade-<time>.db`). Older
+ones are in the bucket; fetch one with operator credentials and copy it to the
+VM:
+
+```bash
+gcloud storage cp gs://tvx-backups-my-gcp-project/tvx-server-a/<name>.db.gz .
+gcloud compute scp <name>.db.gz tvx-server-a: --project $P --zone $Z --tunnel-through-iap
+```
+
+Then on the VM:
+
+```bash
+gunzip -k <name>.db.gz
+sudo systemctl stop tripvex-backup.timer tripvex-server
+sudo tripvex-server restore --from <name>.db --config /etc/tripvex/server.toml
+sudo systemctl start tripvex-server tripvex-backup.timer
+curl --cacert /etc/tripvex/tls/ca.pem https://127.0.0.1:8443/readyz
+rm <name>.db <name>.db.gz    # the copies in your home directory hold everything the server knows
+```
+
+The audit key lives in systemd credentials, which are gone while the server is
+stopped, so the restore says that the audit log does not record it. Note it in
+your own log.
+
+**From a snapshot.** Create a disk from it and a VM from that disk with the same
+static IP, or attach it to the running VM, copy `tripvex.db` **and**
+`tripvex.db-wal` (if it is there) into one directory, and restore from that
+copy as above.
+
+**A lost VM.** Build a new one as above (same name, same static IP), run
+`deploy.sh`, then restore the newest backup.
+
+**Rolling back an upgrade.** If the schema did not change (no new
+`tripvex.db.before-v*` file in `/var/lib/tripvex-server`), only the binary goes
+back:
+
+```bash
+sudo install -m 0755 /usr/bin/tripvex-server.prev /usr/bin/tripvex-server
+sudo systemctl restart tripvex-server
+```
+
+If it did change, put the old database back first, with the new binary; what
+happened since the upgrade is lost
+([OPERATIONS.md, rolling back](../../docs/OPERATIONS.md#rolling-back)):
+
+```bash
+sudo systemctl stop tripvex-backup.timer tripvex-server
+sudo sh -c 'ls /var/lib/tripvex-server/tripvex.db.before-v*'
+sudo tripvex-server restore --from <that file> --config /etc/tripvex/server.toml
+sudo install -m 0755 /usr/bin/tripvex-server.prev /usr/bin/tripvex-server
+sudo systemctl start tripvex-server tripvex-backup.timer
+```
+
+If you added settings to `server.toml` that the old release does not know, take
+them out first, or it refuses to start.
 
 ## Growing
 

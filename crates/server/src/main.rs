@@ -571,11 +571,25 @@ async fn run(cfg: Config) -> Result<(), String> {
         tokio::spawn(async move {
             loop {
                 // Restarting cures a server that is stuck, so only a check
-                // that never ends withholds the signal. It does not cure a
-                // full disk or a database that is away: then /readyz fails
-                // and the log says why, but the server keeps running, with
-                // the heartbeats it holds in memory.
-                let _ = s.check_ready().await;
+                // that does not end (within four signals: a database host
+                // that vanished takes most of a minute to give up on)
+                // withholds the signal. It does not cure a full disk or a
+                // database that is away: then /readyz fails and the log says
+                // why, but the server keeps running, with the heartbeats it
+                // holds in memory.
+                let mut check = std::pin::pin!(s.check_ready());
+                let mut done = false;
+                for _ in 0..4 {
+                    util::sd_notify("WATCHDOG=1");
+                    if tokio::time::timeout(every, &mut check).await.is_ok() {
+                        done = true;
+                        break;
+                    }
+                }
+                if !done {
+                    error!("the database check does not come to an end: systemd will restart this server unless it does soon");
+                    check.await;
+                }
                 util::sd_notify("WATCHDOG=1");
                 tokio::time::sleep(every).await;
             }
