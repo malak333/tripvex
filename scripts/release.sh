@@ -90,4 +90,7 @@ else
   echo "release: cargo-about not installed; THIRD_PARTY_NOTICES.md left as is" >&2
 fi
 
+case "$version" in
+  *.0) echo "release: a new minor version: move PREVIOUS in .github/workflows/ci.yml to the last release before it, so its agents are tested with this server" ;;
+esac
 echo "release: review with 'git diff', then open a pull request titled 'Release $version'"

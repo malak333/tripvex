@@ -16,7 +16,25 @@ Each incident produces exactly three signed calls sharing one incident id:
 | 3 | `action` | What the agent is doing about it, and why (or why not) |
 
 Calls are written to disk before they are sent. If the server is unreachable,
-or the machine powers off mid-incident, they are delivered on the next start.
+or the machine powers off mid-incident, they are delivered later: every
+minute the agent tries again, also after a restart.
+
+Waiting calls go out by severity, critical incidents first, and within an
+incident in order. When the server refuses calls because this host sends too
+many ([limits](API.md#limits-per-agent)):
+
+- the agent waits as long as the server says (`Retry-After`), at most an
+  hour, with the refused incident and with new ones of that severity or below;
+- more severe incidents, and the remaining calls of an incident that the
+  server already has, are still sent. A new critical or high incident is
+  always tried at once.
+
+At most 500 calls wait. Beyond that the agent drops whole incidents, the least
+severe first and of those the oldest, so a critical one goes only when nothing
+less severe is left. As soon as a server takes calls again it is told
+how many were lost, once for all of them and at most once an hour
+(`agent.alerts_dropped`, high). `agent.log` on the host still names every
+finding.
 
 ## Configuration
 
@@ -24,25 +42,137 @@ Set in the agent config:
 
 ```toml
 [response]
-action = "isolate"        # "isolate" | "shutdown" | "alert"
+action = "isolate"        # "isolate" | "shutdown" | "alert" (default on Windows and macOS)
 min_severity = "critical" # findings at or above this trigger the action
-alert_only_days = 14      # only alert for the first two weeks, then arm
+arming = "manual"         # only alert until `tripvex-agent arm` | "auto": arm after the days below
+alert_only_days = 14      # time to review the alerts first; 0 = armed from the start
 lock_account = true       # also cut off the account involved
 dry_run = false           # true = log what would happen, do nothing
 ```
 
 | Action | What happens |
 |---|---|
-| `isolate` | **Default.** All network traffic is blocked except loopback and the Tripvex server. `isolate_allow` hosts can still connect to the TCP ports in `isolate_allow_ports` (default `[22]`, SSH) and nothing else. The agent keeps reporting. |
+| `isolate` | **Default on Linux.** All network traffic is blocked except loopback and the Tripvex server. `isolate_allow` hosts can still connect to the TCP ports in `isolate_allow_ports` (default `[22]`, SSH) and nothing else. The agent keeps reporting. |
 | `shutdown` | The machine powers off (`shutdown_mode = "poweroff"` is immediate; `"graceful"` runs a normal OS shutdown) |
-| `alert` | Alerts only, never contains |
+| `alert` | Alerts only, never contains. **Default on Windows and macOS**, whose agents are alpha: a config that says `isolate` or `shutdown` is still followed there, but try it, and `tripvex-agent release`, on a test machine first |
 
-## Alert-only period
+## Arming
 
-For the first `alert_only_days` (default 14) after the
-agent first runs on a machine it only alerts, whatever `action` says. That
-gives you two weeks of real alerts to look at before anything is cut off. The
-alert states the date containment arms. Set it to `0` to arm immediately.
+A new host only alerts, whatever `action` says, until someone has looked at
+its alerts and armed it:
+
+```bash
+sudo tripvex-agent arm
+```
+
+This first lists what would have isolated or shut down the host so far (at
+most 50 different findings, with how often and when), how isolation would be
+done on this host, and which accounts are never locked. If the list is not
+empty it asks before going on; `--yes` skips the question, for scripts. If a
+listed finding is normal on that host, answer no, and either allow it
+(`[allow]`) or keep its alert without the containment:
+
+```toml
+[rules."fim.sudoers"]
+severity = "high"
+```
+
+then restart the agent. (`min_severity` is `critical`, so `high` only alerts.)
+
+`sudo tripvex-agent disarm` makes the host alert only again. **It wins over
+every setting**, also over `arming = "auto"` and `alert_only_days = 0`, until
+the next `arm`. It does not reconnect an isolated host: that is `release`.
+
+Both take effect within seconds and need no restart. Both are reported to the
+server with the name of whoever ran them: `agent.disarmed` (medium), and
+`agent.armed` (low, so it is on record but notifies only those who ask for
+low). `sudo tripvex-agent check` ends with whether the host is armed, and if
+not, why.
+
+| Setting | A new host is armed |
+|---|---|
+| `arming = "manual"` (default) | When someone runs `tripvex-agent arm`. Once `alert_only_days` (default 14) are over and nobody has, the agent says so in its log every day. |
+| `arming = "auto"` | By itself, `alert_only_days` after the agent first ran, reviewed or not |
+| `alert_only_days = 0` | From the start |
+
+Think twice about `"auto"`. The days pass on every host at about the same
+time, and from then on one harmless change that reaches every host at once (a
+new sudoers file, say) can isolate all of them. It suits hosts whose alerts
+you have already reviewed elsewhere, such as new machines of a known kind.
+
+Good to know:
+
+- **Upgrading from 0.4 or earlier:** a host whose alert-only period was over
+  stays armed. One still inside it, and one set to `action = "alert"`, now
+  waits for `arm`. Only findings from after the upgrade are listed; look at
+  the dashboard for older ones.
+- Arming is kept in the agent's state directory, not in the config. It
+  survives upgrades, reinstalls, reboots and `baseline`. A host whose state
+  directory is deleted is a new host. If only the state file is gone, or
+  cannot be read, the host is not armed, and the server is told
+  (`agent.disarmed`). With `alert_only_days = 0` or, once the days are over
+  again, `arming = "auto"` such a host arms as its config says: if you had
+  disarmed it, disarm it again.
+- `disarm` also counts for an incident being handled at that moment, up to
+  the point where the agent begins to isolate.
+- On a machine whose clock is wrong after a start (no battery, no time server
+  yet), an upgrade from 0.4 decides whether the host was armed only once the
+  clock is right. Until then the host only alerts.
+- **Going back to 0.4:** first take `arming` and `contain_server_host` out of
+  `agent.toml` (0.4 refuses to start on settings it does not know). It arms by
+  the calendar again, also a host you disarmed: set `action = "alert"` on
+  those before going back.
+- `dry_run = true` still only logs, armed or not.
+- Until it is armed, a host also refuses account locks that the server sends
+  for incidents elsewhere.
+
+## The machine that runs the Tripvex server
+
+Isolating it, or shutting it down, takes the server away from every other
+host: no alerts, no releases. So an agent there only alerts, whatever its
+settings, and each alert says why. **Look at those alerts at once**: nothing
+else will be done about them. To have it contained anyway, set
+`response.contain_server_host = true`.
+
+The agent takes a machine for the server's when any of these holds:
+
+- `server.urls` gives a loopback address or an address of one of the
+  machine's own interfaces;
+- a `tripvex-server` that root installed is running as root, as the account
+  `tripvex`, or as the system service `tripvex-server` (Linux; not one in a
+  container);
+- `server.urls` gives a name, and this machine answers under it, with a valid
+  certificate (`https://` only).
+
+It is remembered for an hour, so a server that restarts stays recognised, and
+for 7 days while no server in `server.urls` has answered from elsewhere: after
+a longer time switched off, the agent can be up before the server. (The 7 days
+need `https://` or an IP address in every entry of `server.urls`. With a name
+over plain `http://` it is one hour: set `response.action = "alert"` there.)
+
+A name that merely resolves to this machine does not count, nor does a
+process that merely has the right name, or a server program that some user
+started. And a name or address (other than loopback) that has answered from
+another machine within the last 7 days does not count either: whoever controls
+DNS or DHCP on the network could have moved it here. None of these may be
+enough to switch containment off. The agent says at start-up, and in `check`,
+what it found.
+
+Three cases to set by hand:
+
+- **Machines the server depends on**: a reverse proxy, a load balancer, the
+  PostgreSQL host. The agent cannot recognise them, and isolating one cuts
+  off the fleet just the same. Set `response.action = "alert"` there. The
+  same goes for a server in a container when the agent reaches it through a
+  load balancer elsewhere.
+- **A server in a container that you move to a machine which already has an
+  agent, or whose address moves between machines** (a shared or virtual IP):
+  for 7 days the agent there takes the server to be where it was. Set
+  `response.action = "alert"` there before the move.
+- **A host that reaches the server through a tunnel or proxy on itself**
+  (`https://127.0.0.1:...`) looks like the server's machine and is not
+  contained. Set `contain_server_host = true` there if it should be; once
+  isolated it reports only if that tunnel still works.
 
 ## Account cut-off
 
@@ -60,6 +190,46 @@ server, which can ask Claude. By default the assessment is only recorded; with
 `gate = "veto"` a confident "benign" holds the containment. If the API or the
 server cannot be reached, containment proceeds. See
 [AI-REVIEW.md](AI-REVIEW.md).
+
+The same question goes to the server's [fleet brake](API.md#fleet-brake): when a
+routine kind of change (a new administrator, a sudoers file, an SSH key) has
+already cut off several hosts within the hour, the server holds the next ones.
+They alert but stay connected, and one critical `fleet.containment_held` alarm
+lists them. With `response.ai_review = false` the agent asks neither, so the
+brake doesn't cover that host.
+
+The server judges the incident as it was reported to it, so what matters is
+what became of the first call:
+
+| The first call | What the agent does |
+|---|---|
+| Delivered | Asks for the review, also if the evidence call did not get through |
+| Refused, because this host is over its hourly limit | Contains without asking: the server stored nothing it could review. This also holds with `review_unreachable = "hold"`, so that a host cannot escape containment by reporting too much. The fleet brake is not asked either. The action call and the log say so |
+| Not delivered (also when a proxy in front answers 503) | Follows `review_unreachable`: `proceed` (default) contains, `hold` only alerts |
+
+## Installing again
+
+`tripvex-agent install` (and the one-line installer) keeps an `agent.toml`
+that is already there: running the same command again is the way to upgrade.
+It says so, and warns when the server, token or CA on the command line differ
+from the config's. `--replace-config` writes a new config instead, with every
+other setting back at its default; the old file stays beside it as
+`agent.toml.bak-<unix time>`, readable by root only. `--config <file>` installs
+that file, with the same backup when it differs.
+
+The packages keep your `agent.toml` too, and ask nothing. The new example is in
+`/usr/share/tripvex-agent` (deb) or beside your file as `agent.toml.rpmnew`
+(rpm). Only going back to a `.deb` from before 0.5 makes `dpkg` ask about the
+file; without a terminal, answer in advance:
+
+```bash
+apt-get install -y --allow-downgrades -o Dpkg::Options::=--force-confold ./tripvex-agent_<old version>_amd64.deb
+```
+
+For a server with a certificate of your own making, add `--ca-file <pem>`: it
+is copied to `server-ca.pem` beside the config. A new config for a server on
+plain `http://` is refused, because the token would travel readable;
+`--allow-http` accepts that, for a test.
 
 ## Recovery
 
@@ -92,6 +262,10 @@ Safety rails that apply to `isolate` and `shutdown`:
 2. After one fires, it will not fire again for `cooldown_secs` (default 15
    minutes).
 3. `dry_run = true` (or `tripvex-agent run --dry-run`) logs the decision only.
+4. A host acts only once it is [armed](#arming).
+5. [The server's own machine](#the-machine-that-runs-the-tripvex-server) is
+   never contained unless you allow it.
 
-Rails 1 and 2 exist so a finding that survives a reboot cannot boot-loop a
+Rail 4 exists so one false alarm raised on every host cannot isolate every
+host before anyone has looked. Rails 1 and 2 exist so a finding that survives a reboot cannot boot-loop a
 machine.

@@ -14,10 +14,11 @@
 use crate::app::AppState;
 use crate::config::Config;
 use crate::correlate::{self, Assignment};
+use crate::outbox::{self, Lane};
 use crate::store::Tx;
-use crate::{db, directory, outbox};
+use crate::{db, directory, intake};
 use std::sync::Arc;
-use tripvex_common::{Envelope, Phase};
+use tripvex_common::Envelope;
 
 #[derive(Debug, Default, Clone)]
 pub struct Outcome {
@@ -35,6 +36,71 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The lane of an alarm the server raises itself. It goes ahead of the
+/// agents' own, but agents can bring such alarms about: hosts that go silent
+/// all at once, or that someone made up, wait behind each other.
+fn server_lane(tx: &mut dyn Tx, cfg: &Config, env: &Envelope, now: u64) -> Result<Lane, String> {
+    let rule = env.findings.first().map_or("", |f| f.rule.as_str());
+    let name = if rule.starts_with("fleet.") {
+        "!alarm".to_string()
+    } else if !intake::vouched(tx, cfg, &env.agent.id, now)? {
+        "!new".to_string()
+    } else if rule == "agent.offline" {
+        "!offline".to_string()
+    } else {
+        format!("!a:{}", env.agent.id)
+    };
+    Ok(Lane { name, server: true })
+}
+
+/// Queue one incident call for every notifier that wants it.
+pub fn notify(
+    tx: &mut dyn Tx,
+    cfg: &Config,
+    env: &Envelope,
+    raw: &str,
+    lane: Option<&Lane>,
+    now: u64,
+) -> Result<usize, String> {
+    let own;
+    let lane = match lane {
+        Some(l) => l,
+        None => {
+            own = server_lane(tx, cfg, env, now)?;
+            &own
+        }
+    };
+    queue(tx, cfg, lane, env, env.phase.as_str(), raw)
+}
+
+/// `label` is the phase shown for the delivery.
+fn queue(
+    tx: &mut dyn Tx,
+    cfg: &Config,
+    lane: &Lane,
+    env: &Envelope,
+    label: &str,
+    raw: &str,
+) -> Result<usize, String> {
+    let ms = now_ms();
+    let mut queued = 0;
+    for n in cfg
+        .notifiers
+        .iter()
+        .filter(|n| n.wants(env.severity, env.phase))
+    {
+        let new = outbox::New {
+            notifier: &n.name,
+            incident_id: &env.incident_id,
+            phase: label,
+            payload: raw,
+        };
+        outbox::enqueue(tx, lane, new, ms)?;
+        queued += 1;
+    }
+    Ok(queued)
+}
+
 pub fn ingest(
     tx: &mut dyn Tx,
     cfg: &Config,
@@ -43,7 +109,24 @@ pub fn ingest(
     now: u64,
     from_agent: bool,
 ) -> Result<Outcome, String> {
-    let stored = db::store_event(tx, env, raw, now, from_agent)?;
+    let lane = from_agent.then(|| Lane {
+        name: format!("a:{}", env.agent.id),
+        server: false,
+    });
+    ingest_in_lane(tx, cfg, env, raw, now, lane.as_ref())
+}
+
+/// `lane`: the agent's in the notification queue; none for an incident the
+/// server raises itself.
+pub fn ingest_in_lane(
+    tx: &mut dyn Tx,
+    cfg: &Config,
+    env: &Envelope,
+    raw: &str,
+    now: u64,
+    lane: Option<&Lane>,
+) -> Result<Outcome, String> {
+    let stored = db::store_event(tx, env, raw, now, lane.is_some())?;
     if !stored.fresh {
         return Ok(Outcome::default());
     }
@@ -60,28 +143,14 @@ pub fn ingest(
             .filter(|a| a.notify_summary)
             .map(|a| a.group_id.clone());
     }
-    let ms = now_ms();
     // Grouped or not: what a group contains is up to the agents, so being in
     // one must never keep an incident quiet.
-    for n in cfg
-        .notifiers
-        .iter()
-        .filter(|n| n.wants(env.severity, env.phase))
-    {
-        outbox::enqueue(tx, &n.name, &env.incident_id, env.phase.as_str(), raw, ms)?;
-        out.queued += 1;
-    }
-    if let Some(gid) = summary_of {
+    out.queued += notify(tx, cfg, env, raw, lane, now)?;
+    if let (Some(gid), Some(lane)) = (summary_of, lane) {
         if let Some(senv) = correlate::summary_envelope(tx, &gid, now)? {
+            // In the lane of the agent that brought it about.
             let payload = serde_json::to_string(&senv).map_err(|e| e.to_string())?;
-            for n in cfg
-                .notifiers
-                .iter()
-                .filter(|n| n.wants(senv.severity, Phase::Detected))
-            {
-                outbox::enqueue(tx, &n.name, &gid, "group", &payload, ms)?;
-                out.queued += 1;
-            }
+            out.queued += queue(tx, cfg, lane, &senv, "group", &payload)?;
         }
     }
     let (queued, refused) = directory::plan(tx, cfg, env, now)?;
@@ -127,7 +196,7 @@ mod tests {
     use crate::notify::tests::sample;
     use crate::p;
     use crate::store::Store;
-    use tripvex_common::{Action, ResponseKind};
+    use tripvex_common::{Action, Phase, ResponseKind};
 
     fn cfg() -> Config {
         Config::parse(&format!(

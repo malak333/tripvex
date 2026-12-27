@@ -432,7 +432,7 @@ agent_rebaseline() { # drop learned state and restart so current state becomes
   lab_release "$1" >/dev/null 2>&1
   # The decoys go too: the agent knows its decoys only from state.json and
   # does not take over files that already exist, so it plants fresh ones.
-  op_ssh "$1" 'sudo pkill -KILL -x tripvex-agent 2>/dev/null; sleep 1; sudo rm -rf /var/lib/tripvex/state.json /root/honey'
+  op_ssh "$1" 'sudo pkill -KILL -x tripvex-agent 2>/dev/null; sleep 1; sudo rm -rf /var/lib/tripvex/state.json /var/lib/tripvex/state.known /root/honey'
   agent_restart "$1"
   local i; for i in $(seq 1 20); do [ "$(agent_status "$1")" = online ] && break; sleep 2; done
 }

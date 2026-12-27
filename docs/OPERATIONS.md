@@ -12,11 +12,11 @@ Each release publishes `.deb` and `.rpm` packages for x86_64 and arm64, plus
 static binaries and a `SHA256SUMS` file. Verify the checksum, then:
 
 ```bash
-sudo apt install ./tripvex-server_0.2.0_amd64.deb      # Debian / Ubuntu
+sudo apt install ./tripvex-server_<version>_amd64.deb      # Debian / Ubuntu
 ```
 
 ```bash
-sudo dnf install ./tripvex-server-0.2.0-1.x86_64.rpm   # RHEL / Rocky / Alma / Fedora
+sudo dnf install ./tripvex-server-<version>-1.x86_64.rpm   # RHEL / Rocky / Alma / Fedora
 ```
 
 The server package creates a `tripvex` system account and installs
@@ -25,11 +25,14 @@ The server package creates a `tripvex` system account and installs
 until you have set the tokens:
 
 ```bash
-tripvex-server gen-token            # run three times: agent token, audit key, agent key secret
+tripvex-server gen-token            # run once for every REPLACE-WITH in the file
 sudoedit /etc/tripvex/server.toml
 sudo tripvex-server check-config --config /etc/tripvex/server.toml
 sudo systemctl enable --now tripvex-server
 ```
+
+`check-config` refuses the file until every `REPLACE-WITH` is gone. New agents
+then wait until you approve them: see [Enrollment](#enrollment).
 
 The agent package installs `/usr/sbin/tripvex-agent`, its unit and
 `/etc/tripvex/agent.toml`. Set `server.urls` and `server.token`, then
@@ -39,24 +42,43 @@ stop to the server and takes the planted decoy files back out.
 
 ### Container image (server)
 
-`ghcr.io/<owner>/tripvex-server:<version>` is one static binary on an empty
-base image, running as uid 65532. Mount the config at
-`/etc/tripvex/server.toml` and, for SQLite, a volume at
-`/var/lib/tripvex-server`. Probe `GET /healthz` for liveness and
-`GET /readyz` (database reachable) for readiness.
+`ghcr.io/malak333/tripvex-server` is one static binary on an empty base image,
+running as uid 65532, for amd64 and arm64. Each release is tagged with and
+without the `v`: `v0.5.0` and `0.5.0` are the same image. Name a version, not
+`latest`, so that a restart is never an upgrade.
+
+Mount the config at `/etc/tripvex/server.toml` and, for SQLite, a volume at
+`/var/lib/tripvex-server` that uid 65532 can write to. Probe `GET /healthz` for
+liveness and `GET /readyz` for readiness. Don't use `/readyz` for liveness: it
+fails while the database is away or its disk is full, and restarting the
+server cures neither. The other commands work the same way:
+
+```bash
+docker exec <container> /usr/bin/tripvex-server agent pending
+```
 
 ### Without a package
 
 `tripvex-agent install --server https://tripvex.example.com:8443 --token <t>`
 installs the agent with its unit on any Linux, including SysV-init systems.
 
+Pick one way per host, the package or this installer, and stay with it. They
+put the program and its unit in different places, and a host with both runs
+whichever unit wins.
+
 ## 2. What the systemd units do
 
 **Server** (`packaging/tripvex-server.service`):
 
-- `Type=notify` with `WatchdogSec=60`: the server reports ready only once the
-  database answers, and keeps pinging the watchdog only while it does, so a
-  wedged process or a lost database connection is restarted.
+- `Type=notify` with `WatchdogSec=60`: the server reports ready once its
+  database is open and it listens. It pings the watchdog as long as its database
+  checks come to an end, so a server that hangs is
+  restarted after two to three minutes. One that finds the
+  disk full or the database away is **not**: a restart cures neither, and would
+  lose the heartbeats held in memory. `/readyz` answers 503 then, and the log
+  says why.
+- While it copies and migrates a large database at start, it asks systemd for
+  more time.
 - `ExecStartPre` runs `check-config`, so a broken config fails fast with a
   clear message instead of a crash loop.
 - Runs as the unprivileged `tripvex` account, which can read the config
@@ -80,7 +102,7 @@ this on Ubuntu 24.04 and Rocky Linux 9).
 
 ## 3. Secrets
 
-Any secret in `server.toml` can be `"file:/path"` or `"env:NAME"` instead of
+The packaged `server.toml` asks for each of these. Any secret in `server.toml` can be `"file:/path"` or `"env:NAME"` instead of
 the value. A secret file must be readable by the `tripvex` account
 (`root:tripvex`, 0640). On systemd 247+ you can use credentials instead:
 
@@ -100,7 +122,7 @@ Set these three, each from `tripvex-server gen-token`:
 |---|---|
 | `agent_tokens` | Agents enroll with it. Rotate by listing old and new. |
 | `audit_key` | Keys the audit log's hash chain: database access alone cannot forge or edit entries. It can still delete entries from either end *together with* the log's records in `settings`; export the log regularly to notice that. After a key change the old entries no longer verify, and entries that do not verify are never pruned. During a rolling upgrade from an older release, an old server may prune after a new one has recorded where the log starts; `audit verify` then says that the first entries are missing. If that is the reason, `tripvex-server audit accept-start` accepts it, and says so in the log. |
-| `agent_key_secret` | Per-agent keys are derived from it. Without it the secret is generated and kept in the database. |
+| `agent_key_secret` | Per-agent keys are derived from it. Without it the secret is generated and kept in the database. If it is lost or changed, every agent has to join again. |
 
 To move a secret the server generated into the database out of it (an
 existing server, `agent_key_secret`): copy the value of the
@@ -169,6 +191,10 @@ target/release/tripvex-loadgen --url https://tripvex:8443 --token <agent token> 
     --per-agent 1 --agents 100000 --heartbeat-secs 60 --incidents 10 --secs 130
 ```
 
+On a server set up for this test only, turn the hourly limits off first
+(`incidents_per_hour`, `bytes_per_hour` and `new_hosts_incidents_per_hour` in
+`[limits]` at 0), or it refuses what the load generator sends.
+
 What makes this scale:
 
 - Heartbeats are coalesced in memory and written in one transaction every
@@ -199,35 +225,171 @@ ownership of its database and nothing else.
 
 ### High availability
 
-Run two or more servers with the same config behind a TCP or HTTP load
-balancer health-checked on `/readyz`. Set `trusted_proxies` to the balancer's
-addresses so audit entries and sign-in throttling see real client addresses.
-Agents also accept several `server.urls` and fail over in order.
+Run two or more servers with the same config and one PostgreSQL database behind
+a TCP or HTTP load balancer health-checked on `/readyz`. Agents also accept
+several `server.urls` and fail over in order.
+
+- **The balancer needs fixed addresses.** An isolated host has no DNS: it can
+  reach only the addresses it knew when it was isolated. If the balancer's
+  addresses change after that, the host stays cut off and cannot be released
+  from the dashboard. Use a reserved static address, not a balancer that
+  changes its own.
+- **All servers write to one primary.** Point `database_url` at the address
+  that follows the primary. `/readyz` fails on a server whose database takes no
+  writes, and after a failover the server replaces connections that ended up on
+  a read-only standby by itself.
+- **Replicate synchronously.** With an asynchronous standby, incidents the old
+  primary had stored but not yet passed on are lost when it dies, although the
+  agents were told that they arrived. With `synchronous_standby_names` set, none
+  is lost.
+- When a server dies, the notifications it was just sending go out up to two
+  minutes later, from another one.
+- Set `trusted_proxies` to the balancer's addresses, if it is an HTTP balancer:
+  audit entries, sign-in throttling, `admin_networks` and the limits on
+  enrollments then see real client addresses, and the balancer is exempt from
+  the limit on connections per address. The server keeps connections from
+  trusted proxies open for 650 seconds without a request, longer than most
+  balancers do, so that they never send a request into a closing connection.
+- A TCP balancer that hides client addresses makes the whole fleet look like
+  one address. Prefer one that passes them through; otherwise raise
+  `max_connections_per_address`.
+- Two servers cannot share a SQLite file.
 
 ## 5. Backups and restore
 
-- **SQLite:** `tripvex-server backup --to /backup/tripvex-$(date +%F).db`
-  takes a consistent online copy (`VACUUM INTO`). Restore by stopping the
-  server and putting the file back at `db_path`.
-- **PostgreSQL:** `pg_dump` or your provider's snapshots.
-- Also back up `/etc/tripvex` (config and secrets) separately and encrypted.
-- Agents spool unsent calls on disk, so a server outage loses nothing; they
-  are delivered when the server is back.
+Back up `/etc/tripvex` (config and secrets) as well, separately and encrypted.
+A database without its `agent_key_secret` and `audit_key` means that every agent
+joins again and the audit log no longer verifies.
+
+Agents keep unsent calls on disk, so nothing is lost while the server is down;
+they are delivered when it is back.
+
+### SQLite
+
+```bash
+sudo tripvex-server backup --to /var/backups/tripvex-$(date +%F).db
+```
+
+This takes a consistent copy while the server runs, changes nothing in the
+database, and makes a file only its owner can read. Run it from a timer, and
+send the file to another machine. Don't copy `tripvex.db` with `cp`: the newest
+data is in `tripvex.db-wal`.
+
+To restore:
+
+```bash
+sudo systemctl stop tripvex-server
+sudo tripvex-server restore --from /var/backups/tripvex-2026-01-31.db
+sudo systemctl start tripvex-server
+curl https://tripvex.example.com:8443/readyz
+```
+
+`restore` refuses while a server or another `tripvex-server` command has the
+database open. It checks the backup (undamaged, a Tripvex database, not from a
+newer release) before it touches anything. Then it moves the present database
+aside as `tripvex.db.replaced-<time>`, with its `-wal` file, and puts the backup
+in its place with the same owner. Delete the old one when you are sure; until
+then it takes up space, and you can restore it the same way. A compressed
+backup has to be unpacked first (`gunzip -k`).
+
+If `restore` is interrupted (a power cut, a closed terminal), nothing is lost:
+the database is then either the one from before, complete, or the backup. Run it
+again. A server that is started instead goes on with the one from before and
+says so in its log.
+
+**Never copy a backup over `tripvex.db` by hand.** After a crash, SQLite's
+leftover `tripvex.db-wal` is applied to whatever file is there: the restore
+then does nothing, or the database is damaged.
+
+What happened after the backup is forgotten. So after a restore:
+
+- Do again what was done since then: **revoked API keys, reset agent keys and
+  blocked agents.** Until you do, those keys work again.
+- Hosts that joined since then, or got a new key, are refused. New ones ask
+  again and wait in `tripvex-server agent pending`. For one that got a new key,
+  run `tripvex-server agent-key reset <agent id>` and approve it.
+- Incidents since then are gone from the server; agents do not send again what
+  was delivered.
+- What was waiting when the backup was made happens now, a second time:
+  notifications, account lockouts, host releases. Check that no account is
+  locked that you had restored since.
+
+In a container, run `restore` with the same mounts while the server's
+container is stopped:
+
+```bash
+docker run --rm -v tripvex-data:/var/lib/tripvex-server \
+    -v /etc/tripvex/server.toml:/etc/tripvex/server.toml:ro \
+    -v /var/backups:/backup:ro \
+    ghcr.io/malak333/tripvex-server:<version> restore --from /backup/<file>.db
+```
+
+The backup must be readable by uid 65532 there.
+
+### PostgreSQL
+
+Use `pg_dump` and `pg_restore`, or your provider's snapshots, with every
+`tripvex-server` stopped during a restore. The list above of what to do
+afterwards applies as well.
+
+Try a restore on a spare machine before you need one, with the `[[notifier]]`
+and `[[directory]]` sections taken out of its config: it would otherwise send
+what was waiting in the backup.
 
 ## 6. Upgrades
 
-1. `tripvex-server migrate --config ...` with the new binary (or let the
-   first server that starts do it; migrations are serialised and run once).
-2. Restart servers one at a time behind the load balancer.
-3. Roll agents with the package manager; an upgrade is a clean stop and
-   start, reported as such. Each host raises its own medium `agent.stopped`
-   incident, and since 0.4.3 each one is notified: with the default notifier
-   settings that is two messages per host, plus the group summaries. Before
-   upgrading many hosts, warn whoever is on call, or set
-   `min_severity = "high"` on notifiers that page.
+### The server
 
-Rolling back is safe as long as the database schema version did not change;
-otherwise restore the backup taken before the upgrade.
+1. Read the release's upgrade notes.
+2. Take a backup (above). On PostgreSQL this is the only way back, so don't
+   skip it: the server only reminds you.
+3. Install the new package and restart. With several servers, restart them one
+   at a time behind the load balancer.
+4. Check that `/readyz` answers 200.
+
+The first new server that starts changes the database's layout if the release
+needs it (`tripvex-server migrate` does it ahead of time). On SQLite it first
+writes a copy next to the database,
+`tripvex.db.before-v<old schema>-<time>`, and keeps the last three. If there is
+no room for the copy and 16 MB more, it does not start and changes nothing: free
+some space, or set `copy_before_migration = false` if you have a backup elsewhere.
+
+### Rolling back
+
+A server refuses to start on a database that is newer than it knows, so an old
+version never misreads data. If the release did not change the layout (no new
+`before-v` file; no "database schema migrated" in the log), install the old
+version and start it. Settings the old version does not know have to come out
+of `server.toml`.
+
+If it did change the layout:
+
+```bash
+sudo systemctl stop tripvex-server
+ls /var/lib/tripvex-server/tripvex.db.before-v*
+sudo tripvex-server restore --from <that file>     # with the NEW version still installed
+sudo apt install --allow-downgrades -o Dpkg::Options::=--force-confold ./tripvex-server_<old version>_amd64.deb
+sudo systemctl start tripvex-server
+```
+
+`restore` does not change the copy's layout, so the old version can open it. Run
+it before you put the old version back: releases before 0.5 do not have the
+command. Everything since the upgrade is lost, as with any restore; go through
+the list in section 5. On PostgreSQL, restore the dump instead.
+
+### Agents
+
+Upgrade servers first, then agents. Upgrade each host the way it was
+installed: with the package, or by running the one-line installer again. Both
+keep the host's config, its key and whether it is armed. Don't mix the two on
+one host.
+
+An upgrade is a clean stop and start, reported as such. Each host raises its
+own medium `agent.stopped` incident, and since 0.4.3 each one is notified: with
+the default notifier settings that is two messages per host, plus the group
+summaries. Before upgrading many hosts, warn whoever is on call, or set
+`min_severity = "high"` on notifiers that page. Start with a few hosts of each
+kind and wait a day.
 
 ## 7. Monitoring
 
@@ -240,7 +402,38 @@ Scrape `/metrics` (set `metrics_token`). Alert on:
 | `tripvex_notifications_total{status="failed"}` | a notifier is misconfigured or down |
 | `tripvex_directory_actions_total{status="failed"}` rising | lockouts that did not happen (each also raises a `directory.lockout_failed` alarm) |
 | `tripvex_directory_actions_pending` | account lockouts waiting on an identity provider |
+| `tripvex_enrollments_pending` above 0 for minutes | a host waits for your approval: `tripvex-server agent pending` |
+| `tripvex_enrollments_refused_total{reason="taken"}` rising | a host asks for an id that has a key: it was rebuilt, or something else uses its name. The log names the host and the commands |
+| `tripvex_enrollments_refused_total{reason="full"}` rising | one address, or the whole list, has too many enrollments waiting |
+| `tripvex_connections_refused_total` rising | connections over a [limit](#connection-limits) |
+| `tripvex_connections_open` near `tripvex_connections_max` | the same, soon |
 | `tripvex_false_alarm_ratio{rule="all"}` | detection quality (see [API.md](API.md)) |
+
+The connection and refused-enrollment numbers count since that server started,
+for that server alone.
+
+**Watch the server from outside too.** A server that is down cannot tell you.
+Let something on another machine or network, which does not depend on Tripvex,
+do these and page you:
+
+- Ask for `https://<server>:8443/readyz` every minute and expect 200. It answers
+  503 when the database is away, read-only or its disk is full: incidents then
+  cannot be stored (agents keep them and send them later). A small write can
+  still succeed on a disk that is nearly full, so watch the disk as well and
+  leave room for a copy of the database.
+- Check **when the certificate expires**, and be told a month ahead. When it
+  has, every agent refuses the server: no alerts, no heartbeats, no releases.
+  The server reloads `tls_cert` and `tls_key` every hour. If you use a private
+  CA (`ca_file` on the agents), its expiry matters just as much, and replacing
+  it means touching every host:
+
+  ```bash
+  openssl s_client -connect tripvex.example.com:8443 </dev/null 2>/dev/null | openssl x509 -noout -enddate
+  ```
+
+- Check that the newest backup is recent.
+- Send a test alert now and then (`tripvex-agent test-alert` on one host) and
+  see that it reaches a person.
 
 Logs go to stderr; set `log_format = "json"` for log pipelines. Every hour the
 server logs the audit chain head (`audit chain head: seq N hash H`); keep those
@@ -260,15 +453,81 @@ verify` proves nothing before them was changed.
 - The canary DNS responder needs UDP/53 inbound and the
   `CAP_NET_BIND_SERVICE` lines in the unit; see [HONEYTOKENS.md](HONEYTOKENS.md).
 - Terminate TLS on the server (`tls_cert`, reloaded hourly) or on a reverse
-  proxy; header-read timeouts against slow clients are best enforced there.
+  proxy.
 
-### Who may enroll, and who may administer
+### Connection limits
 
-- `enrollment = "approval"` makes every new agent id, every key reset and
-  every second host claiming an id wait for an administrator
-  (`tripvex-server agent pending`, `agent approve <id>`). Without it, the
-  first installation to enroll an id with the shared token gets its key.
-  See [API.md](API.md#agent-endpoints).
+Anyone who can reach the port can open connections, so the server limits them:
+
+| Setting | Default | |
+|---|---|---|
+| `max_connections` | 32768 | Open at once, in all. Lowered by itself when the process may open fewer files (`LimitNOFILE`, 65536 in the unit), so that the database and notifiers keep theirs |
+| `max_connections_per_address` | 4096 | Open at once from one address (IPv6: one /64). `trusted_proxies` are exempt |
+| `header_timeout_secs` | 15 | A new connection has to finish its TLS handshake and send a request's headers by then |
+| `idle_timeout_secs` | 75 | A connection without a request for this long is closed (`trusted_proxies`: 650 at least, for both) |
+
+A connection over a limit is closed at once, counted in
+`tripvex_connections_refused_total`, and logged at most once a minute.
+
+An open TLS connection takes about 30 KB of memory, so 32,768 of them take
+about 1 GB: lower `max_connections` on a small machine. One request header may
+have 64 KB, and one HTTP/2 connection 16 requests at once.
+
+If the process may open too few files for `max_connections`, one address gets at
+most half of what is left. Raise `LimitNOFILE` (or `ulimit -n`, or the
+container's `nofile` limit) rather than run like that.
+
+List only the proxies themselves in `trusted_proxies`, not a network that other
+hosts are in: whoever is in it can say it speaks for any address, and may open
+connections up to `max_connections`.
+
+Agents open a connection for each call and close it, so the limit per address
+suits several thousand agents behind one NAT address. Raise it if
+`tripvex_connections_refused_total{reason="address"}` rises for an address that
+is yours. These limits stop one machine, or a few, from taking the server away
+from the fleet. A flood from very many addresses is for your firewall or
+provider: if your agents come from known networks, let only those in.
+
+### Enrollment
+
+With `enrollment = "approval"`, which the packaged `server.toml` sets, the
+agent token only lets a machine *ask* to join:
+
+```bash
+sudo tripvex-server agent pending
+sudo tripvex-server agent approve web-01
+```
+
+Approve a host only if you were expecting it and its name and address are
+right. If several machines ask for the same id, `agent pending` shows them all;
+name the right one with `--request <request id>`. The agent picks its key up
+within ten minutes and delivers what it kept meanwhile.
+
+**Leaving `enrollment` out means `"open"`**: the first machine that asks for an
+id gets its key. Configs written before the setting existed keep working that
+way, and the server warns about it at every start. To change an existing
+server, set `enrollment = "approval"` and restart; agents that have a key notice
+nothing.
+
+**A host was rebuilt, lost its key, or was compromised and cleaned:**
+
+```bash
+sudo tripvex-server agent-key reset web-01     # its old key stops working within 30 seconds
+sudo tripvex-server agent pending              # within ten minutes the host asks for a new one
+sudo tripvex-server agent approve web-01
+```
+
+After a reset the id waits for approval in every mode, `"open"` too. Until the
+reset, the server refuses other machines that ask for the id, and logs which
+commands to run.
+
+At most 1,000 requests from one address and 10,000 in all wait at once. When
+the list is full, the address with the most requests on it makes room for the
+others. If the list fills with names you do not know, someone has the token:
+change `agent_tokens`, then `tripvex-server agent reject <id>` what is left.
+
+### Who may administer
+
 - `admin_networks = ["203.0.113.0/24"]` answers the dashboard, the admin API
   and `/metrics` only from those networks, so the agent port can face the
   internet. Add `127.0.0.1` if a local collector scrapes `/metrics`. The
@@ -276,15 +535,31 @@ verify` proves nothing before them was changed.
   `trusted_proxies`; behind a load balancer that hides addresses, set
   `trusted_proxies` or restrict at the balancer instead.
 
-## 9. Rehearse before arming
+## 9. Rehearse, then arm
 
-Agents only alert for their first 14 days (`alert_only_days`). Before arming
-containment on a fleet:
+A newly installed agent only alerts until you arm it. Before you do:
 
-1. `tripvex-agent check` and `tripvex-agent test-alert` on each kind of host.
-2. Run with `response.dry_run = true` and review what would have happened.
-3. Record verdicts on the incidents of that period; the false-alarm report
-   shows which rules need tuning before they are allowed to cut hosts off.
+1. `sudo tripvex-agent check` and `sudo tripvex-agent test-alert` on each kind of host.
+2. Leave the agents alerting for a few weeks of normal work: deployments,
+   backups, patch days, a month's end. With `response.dry_run = true` an armed
+   agent also reports what it would have done.
+3. Record a verdict on every incident of that time. The false-alarm report
+   shows which rules need tuning before they may cut hosts off.
 4. Run `scripts/e2e.sh` against a staging server: it drives a real agent and
    server through enrollment, a tripped decoy, dry-run containment, a forged
    request and a clean stop.
+
+Then arm host by host, or group by group, starting with those you can best do
+without:
+
+```bash
+sudo tripvex-agent arm        # shows what the host would have acted on, then asks
+sudo tripvex-agent disarm     # only alert again
+```
+
+Hosts that were armed before an upgrade stay armed. See
+[RESPONSE.md](RESPONSE.md) for what an armed host does and how to release one.
+
+**An agent on the machine the server runs on** only alerts, armed or not, unless
+its config says otherwise (`contain_server_host`). Leave it that way: isolating
+that machine cuts the whole fleet off from its server.

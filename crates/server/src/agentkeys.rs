@@ -12,8 +12,10 @@
 //! Every later request is signed with that key and names the agent in
 //! `X-Tripvex-Agent`; the server takes the agent's identity from the key and
 //! refuses bodies that claim to be someone else. An agent id that has a key
-//! cannot be enrolled again (first come, first served) until an admin resets
-//! it, which bumps the generation and invalidates the old key. Keys are
+//! cannot be enrolled again until an admin resets it, which bumps the
+//! generation and invalidates the old key; whoever asks for the new one waits
+//! for an admin's approval. A new id gets its key at once (enrollment =
+//! "open": first come, first served) or waits as well ("approval"). Keys are
 //! derived, never stored, so reading the database does not reveal them
 //! unless the secret is kept there too (set `server.agent_key_secret` to
 //! keep it out).
@@ -63,24 +65,29 @@ pub enum Enrollment {
     Issued(i64),
     /// The id already has a key; only an admin reset re-opens it.
     Taken,
-    /// Waiting for an administrator (enrollment = "approval"). `first` the
-    /// first time this installation asked.
+    /// Waiting for an administrator (enrollment = "approval", or the id's key
+    /// was reset). `first` the first time this installation asked.
     Pending {
         request: String,
         first: bool,
     },
     /// Approval needs the installation's proof to tie the key to it.
     NoProof,
-    /// Too many enrollments are waiting already.
-    Full,
+    /// Too many enrollments are waiting already (says where).
+    Full(String),
 }
 
 /// Pending enrollments kept at most; older ones are forgotten after
 /// `PENDING_DAYS` without a new request.
 pub const MAX_PENDING: i64 = 10_000;
 pub const PENDING_DAYS: u64 = 30;
+/// Of those, from one address (IPv6: one /64): one host that has the shared
+/// token must not fill the list. A site behind one NAT address that brings up
+/// more hosts at once has them approved in rounds; refused ones ask again.
+pub const MAX_PENDING_PER_ADDRESS: i64 = 1000;
 
 /// What an installation says about itself when it asks.
+#[derive(Default)]
 pub struct Asker<'a> {
     pub ip: &'a str,
     pub hostname: &'a str,
@@ -100,55 +107,30 @@ pub fn request_id(proof_hash: &str) -> String {
     proof_hash.chars().take(12).collect()
 }
 
+/// An installation asks for the key of `agent_id`. One that already has it
+/// (its first answer was lost) gets it again. A new id gets one at once unless
+/// `approval` is on; an id whose key was reset waits for an administrator
+/// either way: the reset may have been made because the key, or the shared
+/// token, was in the wrong hands.
 pub fn enroll(
-    tx: &mut dyn Tx,
-    agent_id: &str,
-    ip: &str,
-    proof: &str,
-    now: u64,
-) -> Result<Enrollment, String> {
-    let proof = proof_hash(proof);
-    let inserted = tx.query(
-        "INSERT INTO agent_keys(agent_id, generation, enroll_open, enrolled_ts, enrolled_ip, enroll_proof) VALUES($1, 1, FALSE, $2, $3, $4)
-         ON CONFLICT(agent_id) DO NOTHING RETURNING generation",
-        p![agent_id, now, ip, &proof],
-    )?;
-    if let Some(r) = inserted.first() {
-        return Ok(Enrollment::Issued(r.int(0)));
-    }
-    // Re-opened by an admin reset: claim it (atomically, once).
-    let reopened = tx.query(
-        "UPDATE agent_keys SET enroll_open = FALSE, enrolled_ts = $2, enrolled_ip = $3, enroll_proof = $4
-         WHERE agent_id = $1 AND enroll_open = TRUE RETURNING generation",
-        p![agent_id, now, ip, &proof],
-    )?;
-    if let Some(r) = reopened.first() {
-        return Ok(Enrollment::Issued(r.int(0)));
-    }
-    // The same installation asking again: its first answer was lost.
-    let again = tx.one(
-        "SELECT generation, enroll_proof FROM agent_keys WHERE agent_id = $1",
-        p![agent_id],
-    )?;
-    Ok(match again {
-        Some(r) if !proof.is_empty() && crate::util::ct_eq(&r.text(1), &proof) => {
-            Enrollment::Issued(r.int(0))
-        }
-        _ => Enrollment::Taken,
-    })
-}
-
-/// Enrollment when an administrator approves every key: the same
-/// installation asking again for the key it was approved for gets it;
-/// anything else is recorded and waits.
-pub fn enroll_with_approval(
     tx: &mut dyn Tx,
     agent_id: &str,
     who: &Asker,
     proof: &str,
+    approval: bool,
     now: u64,
 ) -> Result<Enrollment, String> {
     let proof = proof_hash(proof);
+    if !approval {
+        let inserted = tx.query(
+            "INSERT INTO agent_keys(agent_id, generation, enroll_open, enrolled_ts, enrolled_ip, enroll_proof) VALUES($1, 1, FALSE, $2, $3, $4)
+             ON CONFLICT(agent_id) DO NOTHING RETURNING generation",
+            p![agent_id, now, who.ip, &proof],
+        )?;
+        if let Some(r) = inserted.first() {
+            return Ok(Enrollment::Issued(r.int(0)));
+        }
+    }
     if let Some(r) = tx.one(
         "SELECT generation, enroll_open, enroll_proof FROM agent_keys WHERE agent_id = $1",
         p![agent_id],
@@ -185,11 +167,8 @@ pub fn enroll_with_approval(
             first: false,
         });
     }
-    let waiting = tx
-        .one("SELECT COUNT(*) FROM enroll_requests", p![])?
-        .map_or(0, |r| r.int(0));
-    if waiting >= MAX_PENDING {
-        return Ok(Enrollment::Full);
+    if let Err(why) = make_room(tx, who.ip, MAX_PENDING, MAX_PENDING_PER_ADDRESS)? {
+        return Ok(Enrollment::Full(why));
     }
     tx.exec(
         "INSERT INTO enroll_requests(agent_id, proof, hostname, os, ip, first_ts, last_ts) VALUES($1, $2, $3, $4, $5, $6, $6)
@@ -200,6 +179,61 @@ pub fn enroll_with_approval(
         request,
         first: true,
     })
+}
+
+/// The address requests are counted under (see `util::network`).
+fn counted(ip: &str) -> String {
+    ip.parse()
+        .map_or_else(|_| ip.to_string(), |a| crate::util::network(a).to_string())
+}
+
+/// Make sure one more request from `ip` fits. When the list is full, the
+/// address with the most requests on it loses the one that was not repeated
+/// for the longest time, unless that address is the one asking. Err says
+/// why there is no room.
+fn make_room(
+    tx: &mut dyn Tx,
+    ip: &str,
+    max: i64,
+    per_address: i64,
+) -> Result<Result<(), String>, String> {
+    let mut waiting: std::collections::HashMap<String, i64> = Default::default();
+    for r in tx.query("SELECT ip, COUNT(*) FROM enroll_requests GROUP BY ip", p![])? {
+        *waiting.entry(counted(&r.text(0))).or_default() += r.int(1);
+    }
+    let me = counted(ip);
+    let mine = waiting.get(&me).copied().unwrap_or(0);
+    if mine >= per_address {
+        return Ok(Err(format!(
+            "{} enrollments from {} are waiting for approval already",
+            mine, me
+        )));
+    }
+    let total: i64 = waiting.values().sum();
+    if total < max {
+        return Ok(Ok(()));
+    }
+    let top = waiting.iter().max_by_key(|(a, n)| (**n, (*a).clone()));
+    let Some((top, _)) = top.filter(|(_, n)| **n > mine) else {
+        return Ok(Err(format!(
+            "{} enrollments are waiting for approval already",
+            total
+        )));
+    };
+    let oldest = tx
+        .query(
+            "SELECT agent_id, proof, ip FROM enroll_requests ORDER BY last_ts, first_ts, agent_id",
+            p![],
+        )?
+        .into_iter()
+        .find(|r| counted(&r.text(2)) == *top);
+    if let Some(r) = oldest {
+        tx.exec(
+            "DELETE FROM enroll_requests WHERE agent_id = $1 AND proof = $2",
+            p![r.text(0), r.text(1)],
+        )?;
+    }
+    Ok(Ok(()))
 }
 
 /// One enrollment waiting for an administrator.
@@ -352,7 +386,8 @@ pub fn version(tx: &mut dyn Tx) -> Result<String, String> {
         .unwrap_or_default())
 }
 
-/// Invalidate an agent's key and let it enroll again. False if unknown.
+/// Invalidate an agent's key and let it ask for a new one, which then waits
+/// for `approve`. False if unknown.
 pub fn reset(tx: &mut dyn Tx, agent_id: &str, now: u64) -> Result<bool, String> {
     let found = tx.exec(
         "UPDATE agent_keys SET generation = generation + 1, enroll_open = TRUE, enroll_proof = '', reset_ts = $2 WHERE agent_id = $1",
@@ -400,6 +435,14 @@ mod tests {
     use super::*;
     use crate::store::Store;
 
+    fn from(ip: &str) -> Asker<'_> {
+        Asker {
+            ip,
+            hostname: "h",
+            os: "linux",
+        }
+    }
+
     #[test]
     fn first_come_first_served_until_reset() {
         let s = Store::memory();
@@ -414,41 +457,93 @@ mod tests {
                 load_secret(tx, Some("configured-secret-0123456789"))?,
                 b"configured-secret-0123456789"
             );
+            let (mine, other) = ("m".repeat(64), "o".repeat(64));
+            let ask = |tx: &mut dyn Tx, id: &str, proof: &str, now| {
+                enroll(tx, id, &from("10.0.0.1"), proof, false, now)
+            };
 
-            assert_eq!(
-                enroll(tx, "web-01", "10.0.0.1", "", 100)?,
-                Enrollment::Issued(1)
-            );
-            assert_eq!(
-                enroll(tx, "web-01", "10.6.6.6", "", 101)?,
-                Enrollment::Taken
-            );
+            assert_eq!(ask(tx, "web-01", "", 100)?, Enrollment::Issued(1));
+            assert_eq!(ask(tx, "web-01", "", 101)?, Enrollment::Taken);
             assert_eq!(generation(tx, "web-01")?, Some((1, false)));
             let k1 = derive(&secret, "web-01", 1);
             assert_ne!(k1, derive(&secret, "web-02", 1));
 
+            // After a reset the first to ask gets nothing: an administrator
+            // says which installation it is, in open mode too.
             assert!(reset(tx, "web-01", 200)?);
             assert!(!reset(tx, "nobody", 200)?);
             assert_eq!(generation(tx, "web-01")?, Some((2, true)));
-            assert_eq!(
-                enroll(tx, "web-01", "10.0.0.1", "", 201)?,
-                Enrollment::Issued(2)
-            );
-            assert_eq!(
-                enroll(tx, "web-01", "10.0.0.1", "", 202)?,
-                Enrollment::Taken
-            );
+            assert_eq!(ask(tx, "web-01", "", 201)?, Enrollment::NoProof);
+            for (proof, first) in [(&other, true), (&mine, true), (&mine, false)] {
+                assert_eq!(
+                    ask(tx, "web-01", proof, 202)?,
+                    Enrollment::Pending {
+                        request: request_id(&proof_hash(proof)),
+                        first
+                    }
+                );
+            }
+            let which = request_id(&proof_hash(&mine));
+            assert_eq!(approve(tx, "web-01", Some(&which), 203)?.0, 2);
+            assert_eq!(ask(tx, "web-01", &mine, 204)?, Enrollment::Issued(2));
+            assert_eq!(ask(tx, "web-01", &other, 205)?, Enrollment::Taken);
             assert_ne!(
                 derive(&secret, "web-01", 2),
                 k1,
                 "the old key stops working"
             );
             // A lost answer: the same installation may ask again, nobody else.
-            let (mine, other) = ("m".repeat(64), "o".repeat(64));
-            assert_eq!(enroll(tx, "web-09", "ip", &mine, 1)?, Enrollment::Issued(1));
-            assert_eq!(enroll(tx, "web-09", "ip", &mine, 2)?, Enrollment::Issued(1));
-            assert_eq!(enroll(tx, "web-09", "ip", &other, 3)?, Enrollment::Taken);
-            assert_eq!(enroll(tx, "web-09", "ip", "", 4)?, Enrollment::Taken);
+            assert_eq!(ask(tx, "web-09", &mine, 1)?, Enrollment::Issued(1));
+            assert_eq!(ask(tx, "web-09", &mine, 2)?, Enrollment::Issued(1));
+            assert_eq!(ask(tx, "web-09", &other, 3)?, Enrollment::Taken);
+            assert_eq!(ask(tx, "web-09", "", 4)?, Enrollment::Taken);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn one_token_holder_cannot_fill_the_list() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            let mut n = 0;
+            let mut add = |tx: &mut dyn Tx, ip: &str, last: u64| {
+                n += 1;
+                tx.exec(
+                    "INSERT INTO enroll_requests(agent_id, proof, ip, first_ts, last_ts) VALUES($1, $1, $2, $3, $3)",
+                    p![format!("{}-{}", ip, n), ip, last],
+                )
+            };
+            let from = |tx: &mut dyn Tx, ip: &str| {
+                Ok::<_, String>(
+                    tx.one("SELECT COUNT(*) FROM enroll_requests WHERE ip = $1", p![ip])?
+                        .map_or(0, |r| r.int(0)),
+                )
+            };
+            for i in 0..5 {
+                add(tx, "203.0.113.9", 100 - i)?;
+            }
+            add(tx, "10.0.0.1", 1)?;
+            // Its own limit; others still fit.
+            let full = make_room(tx, "203.0.113.9", 100, 5)?.unwrap_err();
+            assert!(full.contains("203.0.113.9"), "{}", full);
+            assert_eq!(make_room(tx, "10.0.0.1", 100, 5)?, Ok(()));
+            assert_eq!(from(tx, "203.0.113.9")?, 5);
+            // The list is full: the address that fills it makes room (not the
+            // older request of someone else), and gets none itself.
+            assert_eq!(make_room(tx, "10.0.0.2", 6, 50)?, Ok(()));
+            assert_eq!(from(tx, "203.0.113.9")?, 4);
+            assert_eq!(from(tx, "10.0.0.1")?, 1);
+            let gone = tx.one("SELECT COUNT(*) FROM enroll_requests WHERE last_ts = 96", p![])?;
+            assert_eq!(gone.unwrap().int(0), 0, "the stalest one went");
+            assert!(make_room(tx, "203.0.113.9", 5, 50)?.is_err());
+            assert_eq!(from(tx, "203.0.113.9")?, 4);
+            // All of an IPv6 /64 counts as one.
+            for i in 0..6 {
+                add(tx, &format!("2001:db8::{}", i), 200)?;
+            }
+            assert!(make_room(tx, "2001:db8::ffff", 100, 6)?.is_err());
+            assert_eq!(make_room(tx, "2001:db8:0:1::1", 100, 6)?, Ok(()));
             Ok(())
         })
         .unwrap();

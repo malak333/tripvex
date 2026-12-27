@@ -516,6 +516,7 @@ async fn silent_agent_raises_offline_incident_once() {
         alert_only_until: 0,
         stopping: false,
         isolated: None,
+        armed: None,
     };
     let r = post_signed(
         &base,
@@ -562,6 +563,7 @@ async fn heartbeats_are_coalesced() {
         alert_only_until: 0,
         stopping: false,
         isolated: None,
+        armed: None,
     };
     let at = tripvex_common::now() - 10;
     for i in 0..5 {
@@ -1133,6 +1135,27 @@ async fn enroll_agent(base: &str, id: &str) -> tripvex_common::http::Response {
     post_signed(base, tripvex_common::API_ENROLL, AGENT_TOKEN, body).await
 }
 
+/// After a key reset nobody gets the id's key, in open mode either, until an
+/// administrator says who.
+async fn enroll_after_reset(base: &str, id: &str) -> tripvex_common::AgentKey {
+    let (mine, theirs) = ("c".repeat(64), "d".repeat(64));
+    assert_eq!(enroll_with_proof(base, id, &theirs).await.status, 202);
+    assert_eq!(enroll_with_proof(base, id, &mine).await.status, 202);
+    let r = admin_send(
+        "POST",
+        base,
+        &format!("/api/v1/enrollments/{}/approve", id),
+        ADMIN_TOKEN,
+        json!({ "request": tripvex_common::sha256_hex(mine.as_bytes())[..12] }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(enroll_with_proof(base, id, &theirs).await.status, 409);
+    let r = enroll_with_proof(base, id, &mine).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    serde_json::from_str(&r.body).unwrap()
+}
+
 fn heartbeat_for(id: &str, stopping: bool) -> Vec<u8> {
     let mut agent = sample(Phase::Detected).agent;
     agent.id = id.into();
@@ -1145,6 +1168,7 @@ fn heartbeat_for(id: &str, stopping: bool) -> Vec<u8> {
         alert_only_until: 0,
         stopping,
         isolated: None,
+        armed: None,
     })
     .unwrap()
 }
@@ -1233,7 +1257,7 @@ async fn per_agent_keys_stop_one_host_speaking_for_another() {
     .await;
     assert_eq!(r.status, 403);
 
-    // An admin reset invalidates the old key and lets the agent enroll again.
+    // An admin reset invalidates the old key; the next one takes an approval.
     let r = admin_send(
         "POST",
         &base,
@@ -1252,8 +1276,7 @@ async fn per_agent_keys_stop_one_host_speaking_for_another() {
     )
     .await;
     assert_eq!(r.status, 401, "the old key stops working");
-    let k3: tripvex_common::AgentKey =
-        serde_json::from_str(&enroll_agent(&base, "db-01").await.body).unwrap();
+    let k3 = enroll_after_reset(&base, "db-01").await;
     assert_ne!(k3.key, k2.key);
     assert_eq!(
         post_as_agent(
@@ -1678,7 +1701,9 @@ async fn enrollment_on_another_server_is_seen_at_once() {
     assert_eq!(state.agent_generation("web-77").await.unwrap(), None);
     // "The other server" enrolls it straight in the database.
     state
-        .tx(|tx| crate::agentkeys::enroll(tx, "web-77", "10.0.0.1", "", 1).map(|_| ()))
+        .tx(|tx| {
+            crate::agentkeys::enroll(tx, "web-77", &Default::default(), "", false, 1).map(|_| ())
+        })
         .await
         .unwrap();
     let key = crate::agentkeys::derive(&state.agent_secret().await.unwrap(), "web-77", 1);
@@ -1771,7 +1796,7 @@ async fn a_blocked_agent_stays_out() {
         .await
         .unwrap();
     assert_eq!(status().await.unwrap().as_deref(), Some("blocked"));
-    // ...only a reset does, and then it can enroll again.
+    // ...only a reset does, and then it can be approved again.
     let r = admin_send(
         "POST",
         &base,
@@ -1782,7 +1807,7 @@ async fn a_blocked_agent_stays_out() {
     .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(status().await.unwrap().as_deref(), Some("offline"));
-    assert_eq!(enroll_agent(&base, "web-66").await.status, 200);
+    enroll_after_reset(&base, "web-66").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1902,7 +1927,7 @@ async fn a_read_that_straddles_a_reset_is_not_cached() {
     let epoch = state.keys_epoch.load(std::sync::atomic::Ordering::SeqCst);
     state
         .tx(|tx| {
-            crate::agentkeys::enroll(tx, "web-1", "", "", 1)?;
+            crate::agentkeys::enroll(tx, "web-1", &Default::default(), "", false, 1)?;
             crate::agentkeys::reset(tx, "web-1", 2)
         })
         .await
@@ -1933,6 +1958,11 @@ async fn refused_enrollments_do_not_flood_the_audit_log() {
         .unwrap();
     assert_eq!(n, 1);
     assert!(state.audit_denied("web-44", tripvex_common::now() + 600));
+    // Every one is counted, for an alert rule.
+    let m = admin_get(&base, "/metrics", ADMIN_TOKEN).await;
+    let line = "tripvex_enrollments_refused_total{reason=\"taken\"} 5\n";
+    assert!(m.body.contains(line), "{}", m.body);
+    assert!(m.body.contains("tripvex_connections_open "), "{}", m.body);
 }
 
 /// CloudTrail events with the right token get in, whatever others at the
@@ -3250,4 +3280,341 @@ async fn ai_key_from_the_dashboard_and_analysis_on_request() {
         (Some(false), Some("none"))
     );
     assert!(state.reviewer().is_none());
+}
+
+/// A webhook that answers what it is told to: (status, Retry-After).
+async fn spawn_moody(answer: Arc<Mutex<(u16, &'static str)>>) -> (String, Received) {
+    let got: Received = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new().route(
+        "/hook",
+        post({
+            let got = got.clone();
+            move |body: Bytes| {
+                let (got, (status, wait)) = (got.clone(), *answer.lock().unwrap());
+                async move {
+                    if status == 200 {
+                        got.lock()
+                            .unwrap()
+                            .push(serde_json::from_slice(&body).unwrap());
+                    }
+                    let mut r = StatusCode::from_u16(status).unwrap().into_response();
+                    if !wait.is_empty() {
+                        r.headers_mut()
+                            .insert(header::RETRY_AFTER, HeaderValue::from_static(wait));
+                    }
+                    r
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{}/hook", addr), got)
+}
+
+fn incident_on(agent: &str, id: &str, phase: Phase) -> Envelope {
+    let mut e = sample(phase);
+    e.agent.id = agent.into();
+    e.agent.hostname = agent.into();
+    e.incident_id = id.into();
+    e
+}
+
+/// A provider that refuses for lack of capacity gets everything later, however
+/// often it refuses, and another one is not held up meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_notifier_loses_nothing_and_holds_nobody_up() {
+    let mood = Arc::new(Mutex::new((429, "0")));
+    let (slow_url, slow) = spawn_moody(mood.clone()).await;
+    let (fast_url, fast) = spawn_moody(Arc::new(Mutex::new((200, "")))).await;
+    let one = |name: &str, url: &str| {
+        format!(
+            "[[notifier]]\ntype = \"webhook\"\nname = \"{}\"\nurl = \"{}\"\nphases = [\"detected\"]\n",
+            name, url
+        )
+    };
+    let extra = format!("{}{}", one("slow", &slow_url), one("fast", &fast_url));
+    let (base, state) = spawn_server(&extra).await;
+    for i in 0..5 {
+        let e = incident_on("web-01", &format!("i{}", i), Phase::Detected);
+        let r = post_signed(
+            &base,
+            API_EVENTS,
+            AGENT_TOKEN,
+            serde_json::to_vec(&e).unwrap(),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    // (The five calls are one group of one host: no summary.)
+    wait_for(&fast, 5).await;
+    // Far more refusals than a delivery has attempts.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let most = state
+        .tx(|tx| {
+            let r = tx.one("SELECT MAX(attempts), COUNT(*) FROM outbox", crate::p![])?;
+            Ok(r.map(|r| (r.int(0), r.int(1))))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(most.0 <= 1 && most.1 == 5, "{:?}", most);
+    *mood.lock().unwrap() = (200, "");
+    wait_for(&slow, 5).await;
+    let ids: Vec<String> = slow
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|n| n["envelope"]["incident_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, ["i0", "i1", "i2", "i3", "i4"], "in their order");
+}
+
+/// A provider that has refused everything for a day: what is older is given
+/// up and shows as failed, even while newer notifications go before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notifier_busy_for_a_day_does_not_keep_a_queue_forever() {
+    let (url, _got) = spawn_moody(Arc::new(Mutex::new((429, "600")))).await;
+    let (base, state) = spawn_server(&format!(
+        "[[notifier]]\ntype = \"webhook\"\nname = \"slow\"\nurl = \"{}\"\n",
+        url
+    ))
+    .await;
+    let day_ago = tripvex_common::now() - 25 * 3600;
+    let old = serde_json::to_string(&incident_on("web-01", "old", Phase::Detected)).unwrap();
+    state
+        .tx(move |tx| {
+            tx.exec(
+                "INSERT INTO outbox(notifier, incident_id, phase, payload, next_ms, created_ts, turn) VALUES('slow', 'old', 'detected', $2, 0, $1, 99)",
+                crate::p![day_ago, &old],
+            )?;
+            tx.exec(
+                "INSERT INTO notifier_pauses(notifier, until_ms, careful_ms, since_ms, strikes) VALUES('slow', 0, $1, $2, 9)",
+                crate::p![(day_ago + 26 * 3600) * 1000, day_ago * 1000],
+            )
+        })
+        .await
+        .unwrap();
+    let e = incident_on("web-01", "new", Phase::Detected);
+    let body = serde_json::to_vec(&e).unwrap();
+    let r = post_signed(&base, API_EVENTS, AGENT_TOKEN, body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let mut left = Vec::new();
+    for _ in 0..100 {
+        left = state
+            .tx(|tx| {
+                let rows = tx.query("SELECT incident_id FROM outbox", crate::p![])?;
+                Ok(rows.iter().map(|r| r.text(0)).collect::<Vec<_>>())
+            })
+            .await
+            .unwrap();
+        if left == ["new"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(left, ["new"]);
+    let failed = state
+        .tx(|tx| {
+            let r = tx.one(
+                "SELECT COUNT(*) FROM deliveries WHERE incident_id = 'old' AND status = 'failed'",
+                crate::p![],
+            )?;
+            Ok(r.map_or(0, |r| r.int(0)))
+        })
+        .await
+        .unwrap();
+    assert_eq!(failed, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_over_the_limit_is_told_to_come_back() {
+    let (base, _state) = spawn_server("[limits]\nincidents_per_hour = 4\n").await;
+    let k: tripvex_common::AgentKey =
+        serde_json::from_str(&enroll_agent(&base, "web-01").await.body).unwrap();
+    let send = |id: String, sev, phase| {
+        let mut e = incident_on("web-01", &id, phase);
+        e.severity = sev;
+        let (base, key) = (base.clone(), k.key.clone());
+        async move {
+            post_as_agent(
+                &base,
+                API_EVENTS,
+                "web-01",
+                &key,
+                serde_json::to_vec(&e).unwrap(),
+            )
+            .await
+        }
+    };
+    use tripvex_common::Severity::{Critical, Low};
+    for i in 0..2 {
+        assert_eq!(
+            send(format!("l{}", i), Low, Phase::Detected).await.status,
+            200
+        );
+    }
+    let r = send("l2".into(), Low, Phase::Detected).await;
+    assert_eq!(r.status, 429, "{}", r.body);
+    let wait: u64 = r.retry_after.unwrap().parse().unwrap();
+    assert!((1..=3600).contains(&wait));
+    assert_eq!(send("l0".into(), Low, Phase::Evidence).await.status, 200);
+    assert_eq!(
+        send("c".into(), Critical, Phase::Detected).await.status,
+        200
+    );
+    let list = json_of(&admin_get(&base, "/api/v1/incidents?host=web-01", ADMIN_TOKEN).await);
+    let flood: Vec<_> = list["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["incident_id"].as_str().unwrap().starts_with("flood-"))
+        .collect();
+    assert_eq!(flood.len(), 1, "{}", list);
+    assert_eq!(flood[0]["source"], "server");
+}
+
+/// What is stored, shown and passed on is the clipped call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_calls_are_clipped_not_refused() {
+    let (url, got) = spawn_moody(Arc::new(Mutex::new((200, "")))).await;
+    let (base, _state) = spawn_server(&format!(
+        "[[notifier]]\ntype = \"webhook\"\nurl = \"{}\"\n",
+        url
+    ))
+    .await;
+    let mut e = incident_on("web-01", "big", Phase::Detected);
+    e.agent.hostname = "h".repeat(100_000);
+    e.summary = "s".repeat(100_000);
+    e.findings[0].rule = "<script>".into();
+    let r = post_signed(
+        &base,
+        API_EVENTS,
+        AGENT_TOKEN,
+        serde_json::to_vec(&e).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    wait_for(&got, 1).await;
+    let sent = got.lock().unwrap()[0]["envelope"].clone();
+    let d = json_of(&admin_get(&base, "/api/v1/incidents/big", ADMIN_TOKEN).await);
+    assert_eq!(d["events"][0]["envelope"], sent);
+    assert_eq!(
+        sent["agent"]["hostname"].as_str().unwrap().len(),
+        254 + "…".len()
+    );
+    assert_eq!(sent["findings"][0]["rule"], "other");
+
+    let mut hb: Heartbeat = serde_json::from_slice(&heartbeat_for("web-01", false)).unwrap();
+    hb.agent.version = "v".repeat(100_000);
+    hb.armed = Some(false);
+    let r = post_signed(
+        &base,
+        API_HEARTBEAT,
+        AGENT_TOKEN,
+        serde_json::to_vec(&hb).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let a = json_of(&admin_get(&base, "/api/v1/agents", ADMIN_TOKEN).await);
+    assert!(a["agents"][0]["version"].as_str().unwrap().len() < 100);
+    assert_eq!(a["agents"][0]["armed"], false);
+}
+
+/// The brake answers agents of any version, with no AI review set up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_on_every_host_does_not_isolate_every_host() {
+    let (base, state) = spawn_server("[fleet_brake]\nmax_hosts = 2\n").await;
+    let mut answers = Vec::new();
+    for i in 0..4 {
+        let id = format!("web-{:02}", i);
+        let k: tripvex_common::AgentKey =
+            serde_json::from_str(&enroll_agent(&base, &id).await.body).unwrap();
+        state
+            .tx(|tx| tx.exec("UPDATE agent_keys SET enrolled_ts = 1000", crate::p![]))
+            .await
+            .unwrap();
+        let mut e = incident_on(&id, &format!("inc-{}", id), Phase::Detected);
+        e.findings[0].rule = "fim.sudoers".into();
+        let body = serde_json::to_vec(&e).unwrap();
+        let r = post_as_agent(&base, API_EVENTS, &id, &k.key, body).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let ask = tripvex_common::ReviewRequest {
+            agent: e.agent.clone(),
+            incident_id: e.incident_id.clone(),
+            action: Action {
+                response: ResponseKind::Isolate,
+                ..Action::default()
+            },
+        };
+        let body = serde_json::to_vec(&ask).unwrap();
+        let r = post_as_agent(&base, tripvex_common::API_REVIEW, &id, &k.key, body).await;
+        let d: tripvex_common::ReviewDecision = serde_json::from_str(&r.body).unwrap();
+        answers.push((d.proceed, d.status, d.reason.is_empty()));
+    }
+    let yes = (true, "disabled".to_string(), true);
+    let no = (false, "fleet_brake".to_string(), false);
+    assert_eq!(answers, [yes.clone(), yes, no.clone(), no]);
+    let list = json_of(&admin_get(&base, "/api/v1/incidents?host=fleet", ADMIN_TOKEN).await);
+    assert_eq!(list["incidents"].as_array().unwrap().len(), 1, "{}", list);
+    assert_eq!(list["incidents"][0]["severity"], "critical");
+    let audit = json_of(&admin_get(&base, "/api/v1/audit?action=fleet", ADMIN_TOKEN).await);
+    assert_eq!(audit["entries"].as_array().unwrap().len(), 2);
+}
+
+/// Hosts that wait for the brake's decision wait in one line, without a
+/// database connection each, and an attack does not stand in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_routine_changes_wait_for_the_fleet_brake() {
+    let (base, state) = spawn_server("").await;
+    let turn = state.brake_turn.lock().await;
+    let ask = |id: &'static str, rule: &'static str| {
+        let base = base.clone();
+        async move {
+            let mut e = incident_on(id, &format!("inc-{}", id), Phase::Detected);
+            e.findings[0].rule = rule.into();
+            let body = serde_json::to_vec(&e).unwrap();
+            let r = post_signed(&base, API_EVENTS, AGENT_TOKEN, body).await;
+            assert_eq!(r.status, 200, "{}", r.body);
+            let ask = tripvex_common::ReviewRequest {
+                agent: e.agent.clone(),
+                incident_id: e.incident_id.clone(),
+                action: Action {
+                    response: ResponseKind::Isolate,
+                    ..Action::default()
+                },
+            };
+            let body = serde_json::to_vec(&ask).unwrap();
+            post_signed(&base, tripvex_common::API_REVIEW, AGENT_TOKEN, body).await
+        }
+    };
+    assert_eq!(ask("web-01", "proc.reverse_shell").await.status, 200);
+    let mut waits = tokio::spawn(ask("web-02", "fim.sudoers"));
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut waits).await;
+    assert!(early.is_err(), "decided out of turn");
+    drop(turn);
+    assert_eq!(waits.await.unwrap().status, 200);
+}
+
+/// A database that answers but takes no writes (a full disk, a read-only
+/// file system, a standby) could not store an incident: not ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_that_takes_no_writes_is_not_ready() {
+    let state = AppState::build(Config::parse(&base()).unwrap(), 10, 20).unwrap();
+    if state.store.dialect() != crate::store::Dialect::Sqlite {
+        return;
+    }
+    assert!(state.check_ready().await);
+    let read_only = |on: bool| {
+        let s = state.clone();
+        async move {
+            s.store.set_read_only(on);
+            // (Both answers are remembered for a moment.)
+            *s.ready.lock().await = None;
+            s.check_ready().await
+        }
+    };
+    assert!(!read_only(true).await);
+    assert!(read_only(false).await);
 }

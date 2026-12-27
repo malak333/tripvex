@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod audit;
 pub mod cm;
+pub mod failures;
 pub mod fim;
 pub mod honeytokens;
 pub mod kevents;
@@ -10,6 +11,7 @@ pub mod logins;
 pub mod net;
 pub mod playbook;
 pub mod procs;
+pub mod shells;
 
 use crate::config::{Config, Profile};
 use crate::state::State;
@@ -18,6 +20,56 @@ use std::time::{Duration, Instant};
 use tripvex_common::{Context, Finding, Severity};
 
 const CONTEXT_MAX_PROCS: usize = 500;
+
+/// Events waiting for the next pass, bounded in number and in memory: a
+/// process start carries the command lines of its parents too, and any user
+/// can make those long and the starts many. The oldest go first.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct Backlog<T> {
+    items: std::collections::VecDeque<(usize, T)>,
+    bytes: usize,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl<T> Backlog<T> {
+    pub(crate) const fn new() -> Self {
+        Backlog {
+            items: std::collections::VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Returns how many older ones had to go.
+    pub(crate) fn push(&mut self, item: T, size: usize, max: usize, max_bytes: usize) -> u64 {
+        let mut dropped = 0;
+        while !self.items.is_empty() && (self.items.len() >= max || self.bytes + size > max_bytes) {
+            if let Some((n, _)) = self.items.pop_front() {
+                self.bytes -= n;
+                dropped += 1;
+            }
+        }
+        self.bytes += size;
+        self.items.push_back((size, item));
+        dropped
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<T> {
+        self.bytes = 0;
+        std::mem::take(&mut self.items)
+            .into_iter()
+            .map(|(_, i)| i)
+            .collect()
+    }
+}
+
+/// Roughly what one process takes in a backlog.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn proc_size(p: &tripvex_common::ProcInfo) -> usize {
+    let shell = p.shell.as_ref().map_or(0, |s| {
+        s.exe.len() + s.argv.iter().map(|a| a.len() + 24).sum::<usize>()
+    });
+    std::mem::size_of_val(p) + p.name.len() + p.exe.len() + p.cmdline.len() + p.user.len() + shell
+}
 
 pub struct Engine {
     cfg: Config,
@@ -50,7 +102,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(cfg: Config, mut state: State) -> Engine {
-        fix_first_seen(&mut state, tripvex_common::now());
+        fix_first_seen(&mut state, tripvex_common::now(), CLOCK_PATIENCE);
         let cm = cm::entries(&cfg.allow.config_management);
         Engine {
             fim: fim::Fim::new(&cfg),
@@ -80,10 +132,10 @@ impl Engine {
     /// One detection pass.
     pub fn tick(&mut self) -> Vec<Finding> {
         let mut out = Vec::new();
-        fix_first_seen(&mut self.state, tripvex_common::now());
+        fix_first_seen(&mut self.state, tripvex_common::now(), CLOCK_PATIENCE);
 
         // Started since the last pass, captured as they started.
-        let started = kevents::take_execs();
+        let started = kevents::take_execs(&self.cfg);
         // Listeners, module loads and ptrace, as the kernel's audit
         // subsystem reported them.
         let heard = audit::take_events();
@@ -580,13 +632,27 @@ const LEFTOVER_SECS: u64 = 600;
 /// Before this the clock has not been set (no battery, no NTP yet).
 const CLOCK_SANE: u64 = 1_700_000_000;
 
+/// How long the clock may be behind before that is taken for the truth.
+const CLOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(86_400);
+
 /// The alert-only period counts from the first start. A first start with a
 /// wrong clock (1970, or far ahead) must neither end it at once when the
 /// clock is corrected, nor make it last for years.
-fn fix_first_seen(state: &mut State, now: u64) {
+///
+/// "Far ahead" can also mean that the clock is behind right now, until NTP
+/// answers. Counting from there would end the period as soon as it is
+/// corrected, so that is believed only once it has lasted for `patience`.
+fn fix_first_seen(state: &mut State, now: u64, patience: std::time::Duration) {
+    if now < CLOCK_SANE || state.first_seen_ts <= now + 86_400 {
+        state.behind_since = None;
+    } else {
+        state
+            .behind_since
+            .get_or_insert_with(std::time::Instant::now);
+    }
     let wrong = state.first_seen_ts == 0
-        || (now >= CLOCK_SANE
-            && (state.first_seen_ts < CLOCK_SANE || state.first_seen_ts > now + 86_400));
+        || (now >= CLOCK_SANE && state.first_seen_ts < CLOCK_SANE)
+        || state.behind_since.is_some_and(|t| t.elapsed() >= patience);
     if wrong {
         state.first_seen_ts = now;
         state.touch();
@@ -629,10 +695,14 @@ pub const HIGH_CERTAINTY: &[&str] = &[
     "log.clear_attempt",
     "log.truncated",
     "proc.service_shell",
+    "proc.service_shell_allowed",
     "proc.socket_shell",
     "fim.sudoers",
     "fim.authorized_keys",
     "agent.stopped",
+    "agent.armed",
+    "agent.disarmed",
+    "agent.alerts_dropped",
     "test.alert",
 ];
 
@@ -693,6 +763,35 @@ mod tests {
     }
 
     #[test]
+    fn a_backlog_is_bounded_in_number_and_in_memory() {
+        let mut q = Backlog::new();
+        assert_eq!((0..5).map(|i| q.push(i, 10, 4, 1000)).sum::<u64>(), 1);
+        assert_eq!(q.push(5, 990, 4, 1000), 3, "the oldest make room");
+        assert_eq!(q.take(), [4, 5]);
+        assert_eq!(q.push(6, 5000, 4, 1000), 0, "one always fits");
+        assert_eq!(q.push(7, 1, 4, 1000), 1);
+        assert_eq!((q.take(), q.bytes), (vec![7], 0));
+    }
+
+    /// Someone who raised `proc.service_shell` did not mean the commands
+    /// they allowed.
+    #[test]
+    fn an_override_for_service_shells_leaves_allowed_ones_alone() {
+        let mut cfg = Config::default();
+        cfg.rules.insert(
+            "proc.service_shell".into(),
+            RuleCfg {
+                enabled: Some(true),
+                severity: Some(Severity::Critical),
+            },
+        );
+        let f = Finding::new(shells::ALLOWED_RULE, Severity::Low, "x");
+        let out = apply_rule_overrides(&cfg, vec![f]);
+        assert_eq!(out[0].severity, Severity::Low);
+        assert!(out[0].severity < cfg.alert.min_severity, "only logged");
+    }
+
+    #[test]
     fn overrides() {
         let mut cfg = Config::default();
         cfg.detect.profile = Profile::Extended;
@@ -730,7 +829,7 @@ mod tests {
         let first = |seen: u64, now: u64| {
             let mut st = State::default();
             st.first_seen_ts = seen;
-            fix_first_seen(&mut st, now);
+            fix_first_seen(&mut st, now, std::time::Duration::ZERO);
             st.first_seen_ts
         };
         assert_eq!(first(0, NOW), NOW);
@@ -739,6 +838,14 @@ mod tests {
         assert_eq!(first(NOW * 2, NOW), NOW, "started in the far future");
         assert_eq!(first(NOW - 5 * 86_400, NOW), NOW - 5 * 86_400);
         assert_eq!(first(NOW + 600, NOW), NOW + 600, "small corrections");
+        // The clock is two years behind until NTP answers: the day the agent
+        // was installed is not forgotten over it.
+        let mut st = State::default();
+        st.first_seen_ts = NOW;
+        fix_first_seen(&mut st, NOW - 700 * 86_400, CLOCK_PATIENCE);
+        assert_eq!(st.first_seen_ts, NOW);
+        fix_first_seen(&mut st, NOW + 60, CLOCK_PATIENCE);
+        assert_eq!((st.first_seen_ts, st.behind_since), (NOW, None));
     }
 
     #[test]

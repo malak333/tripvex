@@ -3,11 +3,13 @@
 //! network isolation, or shutdown).
 
 mod alert;
+mod arm;
 mod commands;
 mod config;
 mod detect;
 mod install;
 mod respond;
+mod serverhost;
 mod state;
 mod util;
 
@@ -34,8 +36,48 @@ fn note_isolation(state: &State) {
     );
 }
 
-fn isolated() -> Option<bool> {
-    match ISOLATED.load(Ordering::Relaxed) {
+/// Whether a critical finding would be acted on, for heartbeats: 0 not known
+/// yet, 1 no, 2 yes.
+static ARMED: AtomicU8 = AtomicU8::new(0);
+static ALERT_ONLY_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// What keeps this host from acting right now.
+fn current_hold(cfg: &Config, disp: &Dispatcher, state: &mut State, now: u64) -> respond::Hold {
+    if !cfg.response.contain_server_host {
+        if let Some(sign) = serverhost::sign(cfg, &disp.heard(), state, now) {
+            return respond::Hold::ServerHost(sign);
+        }
+    }
+    respond::arming_hold(cfg, state, now)
+}
+
+/// `current_hold`, also noted for the heartbeats.
+fn note_hold(cfg: &Config, disp: &Dispatcher, state: &mut State) -> respond::Hold {
+    let now = tripvex_common::now();
+    if respond::settle_arming(cfg, state, now) {
+        crate::info!(
+            "{}",
+            if state.arming == Some(state::Arming::Armed) {
+                "this host was armed before the upgrade and stays armed"
+            } else {
+                "this host was not armed yet when the agent was upgraded: it waits for `tripvex-agent arm`"
+            }
+        );
+    }
+    let hold = current_hold(cfg, disp, state, now);
+    ALERT_ONLY_UNTIL.store(
+        respond::alert_only_until(cfg, state, hold, now),
+        Ordering::Relaxed,
+    );
+    ARMED.store(
+        if respond::would_act(cfg, hold) { 2 } else { 1 },
+        Ordering::Relaxed,
+    );
+    hold
+}
+
+fn yes_no(v: &AtomicU8) -> Option<bool> {
+    match v.load(Ordering::Relaxed) {
         0 => None,
         v => Some(v == 2),
     }
@@ -54,10 +96,16 @@ COMMANDS:
     test-alert      Send a test incident (3 API calls) to the server
     release         Undo network isolation and unlock the accounts the agent
                     locked (--keep-accounts: leave those locked)
-    install         Install the binary, a config, and a boot service.
-                    One command:  install --server <url> --token <token>
+    arm             Let this host isolate itself or shut down from now on.
+                    First lists what would have done so already; asks before
+                    it goes on (--yes: does not ask)
+    disarm          Only alert from now on, whatever the config says, until
+                    the next `arm`
+    install         Install or upgrade the binary and the boot service.
+                    A new host:  install --server <url> --token <token>
                     (token may also come from the TRIPVEX_TOKEN environment
-                    variable; --config <path> installs that file instead)
+                    variable; --config <path> installs that file instead).
+                    A config that is already there is kept
     uninstall       Remove the boot service and installed binary
     default-config  Print an annotated example configuration
     version         Print the version
@@ -66,8 +114,16 @@ OPTIONS:
     -c, --config <path>   Configuration file
         --dry-run         With `run`: never isolate or shut down, only log it
         --keep-accounts   With `release`: reconnect, but unlock nobody
+        --yes             With `arm`: the listed findings were reviewed
         --server <url>    With `install`: the Tripvex server URL
         --token <token>   With `install`: the agent token
+        --ca-file <pem>   With `install`: CA certificate(s) of a server with a
+                          private or self-signed certificate; copied beside
+                          the config
+        --allow-http      With `install`: accept an http:// server on another
+                          machine (the token travels unencrypted)
+        --replace-config  With `install`: write a new config over the one
+                          there, which is kept as agent.toml.bak-<time>
 ";
 
 struct Args {
@@ -75,8 +131,12 @@ struct Args {
     config: Option<PathBuf>,
     dry_run: bool,
     keep_accounts: bool,
+    yes: bool,
     server: Option<String>,
     token: Option<String>,
+    ca_file: Option<PathBuf>,
+    allow_http: bool,
+    replace_config: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -86,6 +146,10 @@ fn parse_args() -> Result<Args, String> {
         config: None,
         dry_run: false,
         keep_accounts: false,
+        yes: false,
+        ca_file: None,
+        allow_http: false,
+        replace_config: false,
         server: None,
         token: std::env::var("TRIPVEX_TOKEN")
             .ok()
@@ -98,6 +162,12 @@ fn parse_args() -> Result<Args, String> {
             }
             "--keep-accounts" => a.keep_accounts = true,
             "--dry-run" => a.dry_run = true,
+            "--yes" => a.yes = true,
+            "--ca-file" => {
+                a.ca_file = Some(PathBuf::from(it.next().ok_or("--ca-file needs a path")?))
+            }
+            "--allow-http" => a.allow_http = true,
+            "--replace-config" => a.replace_config = true,
             "--server" => a.server = Some(it.next().ok_or("--server needs a URL")?),
             "--token" => a.token = Some(it.next().ok_or("--token needs a value")?),
             "-h" | "--help" => a.command = "help".into(),
@@ -128,11 +198,16 @@ fn main() -> ExitCode {
         "baseline" => cmd_baseline(&cfg_path),
         "test-alert" => cmd_test_alert(&cfg_path),
         "release" => cmd_release(&cfg_path, args.keep_accounts),
-        "install" => install::install(
-            args.config.as_deref(),
-            args.server.as_deref(),
-            args.token.as_deref(),
-        ),
+        "arm" => arm::command(&cfg_path, true, args.yes),
+        "disarm" => arm::command(&cfg_path, false, args.yes),
+        "install" => install::install(&install::Options {
+            config: args.config.as_deref(),
+            server: args.server.as_deref(),
+            token: args.token.as_deref(),
+            ca_file: args.ca_file.as_deref(),
+            allow_http: args.allow_http,
+            replace_config: args.replace_config,
+        }),
         "uninstall" => install::uninstall(),
         // Not for people: the call the agent makes at start, from a newly
         // started process, to see its audit rules work (see detect/audit.rs).
@@ -141,7 +216,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         "default-config" => {
-            print!("{}", config::EXAMPLE);
+            print!("{}", config::example());
             Ok(())
         }
         "version" => {
@@ -174,6 +249,17 @@ fn prepare_state_dir(cfg: &Config) -> Result<(), String> {
         .map_err(|e| format!("cannot create state dir {}: {}", dir.display(), e))?;
     util::restrict_permissions(dir);
     Ok(())
+}
+
+/// The file whose lock says that an agent is running.
+fn open_lock(cfg: &Config) -> Result<std::fs::File, String> {
+    let path = cfg.agent.state_dir.join("agent.lock");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {}", path.display(), e))
 }
 
 #[cfg(unix)]
@@ -241,6 +327,9 @@ fn handle_incident(
     startup: bool,
     test: bool,
 ) {
+    // An `arm` or `disarm` that is waiting comes first: also before findings
+    // left over from the last run, and between the parts of a large batch.
+    arm::serve(cfg, &mut engine.state);
     let incident_id = alert::new_incident_id(&disp.agent.id);
     let mut findings = findings;
     let severity = findings
@@ -252,13 +341,20 @@ fn handle_incident(
     crate::warn!("INCIDENT {} [{}] {}", incident_id, severity, summary);
     // Decide first, and resolve the servers before anything can cut the
     // network, so every call can say what is being blocked.
+    let now = tripvex_common::now();
     let situation = respond::Situation {
-        now: tripvex_common::now(),
+        now,
         last_response_ts: engine.state.last_response_ts,
-        alert_only_until: respond::alert_only_until(cfg, engine.state.first_seen_ts),
+        hold: current_hold(cfg, disp, &mut engine.state, now),
         startup,
         test,
     };
+    // For whoever arms this host later.
+    let unheeded = respond::unheeded(cfg, situation, &findings);
+    if !unheeded.is_empty() {
+        engine.state.note_would_have(unheeded.into_iter(), now);
+        engine.state.save();
+    }
     // Changes made by allowed configuration management are reported but
     // never contain the host.
     let containing = respond::containing_severity(&findings);
@@ -353,24 +449,31 @@ fn handle_incident(
     // Call 2: who is on the box and what is running.
     let mut evidence = envelope(Phase::Evidence, 2);
     evidence.context = Some(engine.context());
-    let told = disp.send_within(&evidence, left()) && told;
-    // Second opinion before containment: the server may hold it (AI review).
+    disp.send_within(&evidence, left());
+    // Second opinion before containment: the server may hold it (AI review,
+    // fleet brake).
     if ask_first {
-        // The server can only review what it has received.
-        let decision = if told {
+        let ask = action.clone();
+        second_opinion(cfg, &mut action, told, || {
             disp.review(
                 &incident_id,
-                &action,
+                &ask,
                 Duration::from_secs(cfg.response.review_timeout_secs),
             )
-        } else {
-            Err("the incident could not be delivered".into())
-        };
-        apply_review(cfg, &mut action, decision);
-        if action.response == ResponseKind::Alert {
-            // Held: there is nothing to release or bring back.
-            findings = plain_findings.clone();
+        });
+    }
+    // Whoever saw the first alert may have run `disarm` since, and the answer
+    // to it may have shown that this is the server's machine.
+    if acting {
+        arm::serve(cfg, &mut engine.state);
+        let h = current_hold(cfg, disp, &mut engine.state, tripvex_common::now());
+        if h != respond::Hold::None && action.response != ResponseKind::Alert {
+            hold(&mut action, &h.reason());
         }
+    }
+    if acting && action.response == ResponseKind::Alert {
+        // Held: there is nothing to release or bring back.
+        findings = plain_findings.clone();
     }
     let envelope = |phase: Phase, seq: u8| Envelope {
         incident_id: incident_id.clone(),
@@ -438,6 +541,47 @@ fn handle_incident(
     }
 }
 
+/// Tell the server something about the agent itself. It never contains the
+/// host (`startup`), whatever response.min_severity is.
+fn report_self(cfg: &Config, disp: &Dispatcher, engine: &mut Engine, f: Finding) {
+    let f = detect::apply_rule_overrides(cfg, vec![f]);
+    if !f.is_empty() {
+        util::alive();
+        handle_incident(cfg, disp, engine, f, true, false);
+    }
+}
+
+/// Ask the server before containment, as far as it can answer. It judges the
+/// incident as it has it, so all that counts is whether the first call, with
+/// the findings, got there (`told`); without the evidence it only knows less.
+fn second_opinion(
+    cfg: &Config,
+    action: &mut Action,
+    told: alert::Sent,
+    ask: impl FnOnce() -> Result<tripvex_common::ReviewDecision, String>,
+) {
+    match told {
+        alert::Sent::Delivered => apply_review(cfg, action, ask()),
+        // The server is there, but stored nothing it could review: asking
+        // would only cost time. This is not `review_unreachable`: a host that
+        // reports too much must not become one that is never contained.
+        alert::Sent::Refused => {
+            crate::warn!(
+                "the server refused the report (over its limit): containing without a review"
+            );
+            action.reason = format!(
+                "{}. Not reviewed: the server takes no more reports from this host for now (over its hourly limit); proceeding",
+                action.reason
+            );
+        }
+        alert::Sent::Failed => apply_review(
+            cfg,
+            action,
+            Err("the incident could not be delivered".into()),
+        ),
+    }
+}
+
 /// Fold the server's review into the action. Holding turns containment into
 /// alert-only; an unreachable server follows `response.review_unreachable`.
 fn apply_review(
@@ -491,17 +635,11 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     }
     prepare_state_dir(&cfg)?;
     // One agent per host: two would double every alert and race on the state.
-    let lock_path = cfg.agent.state_dir.join("agent.lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| format!("cannot open {}: {}", lock_path.display(), e))?;
+    let lock = open_lock(&cfg)?;
     if lock.try_lock().is_err() {
         return Err(format!(
-            "another tripvex-agent is already running (lock held on {})",
-            lock_path.display()
+            "another tripvex-agent is already running (lock held on agent.lock in {})",
+            cfg.agent.state_dir.display()
         ));
     }
     util::log_to_dir(&cfg.agent.state_dir);
@@ -519,7 +657,11 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     for line in detect::kevents::start(&cfg) {
         crate::info!("{}", line);
     }
-    let alert_only_until = respond::alert_only_until(&cfg, engine.state.first_seen_ts);
+    if engine.state.would_have_since == 0 {
+        engine.state.would_have_since = tripvex_common::now();
+        engine.state.touch();
+    }
+    let mut hold = note_hold(&cfg, &disp, &mut engine.state);
     install_signal_handlers();
     crate::info!(
         "tripvex-agent {} started: agent id '{}', response '{}'{} at severity >= {}, alerts at >= {}",
@@ -533,12 +675,8 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     if learning {
         crate::info!("no baseline found: learning the current state of this host");
     }
-    if alert_only_until > tripvex_common::now() {
-        crate::info!(
-            "alert-only period: '{}' arms on {}",
-            cfg.response.action,
-            util::timestamp(alert_only_until)
-        );
+    if cfg.response.action != ResponseKind::Alert && hold != respond::Hold::None {
+        crate::info!("{}", hold.reason());
     }
 
     let findings_total = Arc::new(AtomicU64::new(0));
@@ -549,10 +687,11 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             ts: tripvex_common::now(),
             uptime_secs: started.elapsed().as_secs(),
             response: cfg.response.action,
-            alert_only_until,
+            alert_only_until: ALERT_ONLY_UNTIL.load(Ordering::Relaxed),
             findings_total: total.load(Ordering::Relaxed),
             stopping,
-            isolated: isolated(),
+            isolated: yes_no(&ISOLATED),
+            armed: yes_no(&ARMED),
         };
     // Commands from heartbeat answers are carried out by the main loop,
     // which owns the agent's state.
@@ -620,7 +759,9 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     disp.remember_servers(&known);
     // Before anything on the network: a rebooted host is isolated again.
     serve_release(&cfg, &mut engine.state);
-    respond::maintain(&cfg, &mut engine.state);
+    if !matches!(hold, respond::Hold::ServerHost(_)) {
+        respond::maintain(&cfg, &mut engine.state);
+    }
     note_isolation(&engine.state);
     remember_servers(
         &mut engine.state,
@@ -656,17 +797,59 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             handle_incident(&cfg, &disp, &mut engine, part, startup, false);
         }
     }
+    if engine.state.lost {
+        if cfg.response.action != ResponseKind::Alert {
+            let hold = respond::arming_hold(&cfg, &engine.state, tripvex_common::now());
+            let armed = hold == respond::Hold::None;
+            report_self(&cfg, &disp, &mut engine, arm::lost_report(armed));
+        }
+        engine.state.lost = false;
+        engine.state.touch();
+        engine.state.save();
+    }
+    let mut last_reminder: Option<Instant> = None;
     while !STOP.load(Ordering::SeqCst) {
         util::alive();
         serve_release(&cfg, &mut engine.state);
+        let asked = arm::serve(&cfg, &mut engine.state);
         // Also right after a reboot: isolation lasts until it is released.
-        if last_upkeep.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+        if asked || last_upkeep.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
             last_upkeep = Some(Instant::now());
-            respond::maintain(&cfg, &mut engine.state);
+            hold = note_hold(&cfg, &disp, &mut engine.state);
+            // A server's machine that an earlier version isolated is not cut
+            // off again once its rules are gone.
+            if !matches!(hold, respond::Hold::ServerHost(_)) {
+                respond::maintain(&cfg, &mut engine.state);
+            }
+        }
+        // Forgotten only once they are on their way (or spooled).
+        let reports = arm::reports(&engine.state);
+        let n = reports.len();
+        for f in reports {
+            report_self(&cfg, &disp, &mut engine, f);
+        }
+        if n > 0 {
+            // (Not one that was added while these were sent.)
+            let had = &mut engine.state.arming_reports;
+            had.drain(..n.min(had.len()));
+            engine.state.touch();
+            engine.state.save();
+        }
+        if let Some(d) = disp.take_dropped() {
+            report_self(&cfg, &disp, &mut engine, alert::dropped_report(&d));
+            disp.dropped_reported();
+        }
+        if last_reminder.is_none_or(|t| t.elapsed() >= Duration::from_secs(86_400)) {
+            if let Some(why) = arm::overdue(&cfg, &engine.state, hold, tripvex_common::now()) {
+                last_reminder = Some(Instant::now());
+                crate::warn!("{}", why);
+            }
         }
         let findings = engine.tick();
         let now = tripvex_common::now();
-        recent.retain(|_, t| now.saturating_sub(*t) < cfg.alert.dedup_secs);
+        // (`abs_diff`: a clock that was put back must not silence a finding
+        // until it is the old time again.)
+        recent.retain(|_, t| now.abs_diff(*t) < cfg.alert.dedup_secs);
         let mut alertable = Vec::new();
         for f in findings {
             findings_total.fetch_add(1, Ordering::Relaxed);
@@ -720,6 +903,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         while wait.elapsed() < Duration::from_secs(cfg.agent.interval_secs)
             && !STOP.load(Ordering::SeqCst)
             && !release_request(&cfg).exists()
+            && !arm::requested(&cfg)
         {
             // The kernel reported something worth a pass now (a suspicious
             // process start, a watched file or decoy touched).
@@ -735,10 +919,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     crate::warn!("termination signal received: reporting and stopping");
     let f = Finding::new("agent.stopped", Severity::Medium, "Tripvex agent was stopped")
         .detail("The agent received a termination signal. Expected during maintenance; otherwise someone turned monitoring off.");
-    let f = detect::apply_rule_overrides(&cfg, vec![f]);
-    if !f.is_empty() {
-        handle_incident(&cfg, &disp, &mut engine, f, true, false);
-    }
+    report_self(&cfg, &disp, &mut engine, f);
     let _ = disp.heartbeat(&heartbeat(true, &disp, &findings_total, &cfg));
     engine.state.save();
     detect::audit::stop();
@@ -749,10 +930,16 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
 /// One pass against a throwaway baseline: prints what the agent can see and
 /// anything suspicious that is running right now.
 fn cmd_check(cfg_path: &std::path::Path, explicit: bool) -> Result<(), String> {
-    let cfg = match Config::load(cfg_path) {
-        Ok(c) => c,
-        Err(e) if explicit => return Err(e),
-        Err(_) => Config::default(),
+    let missing = cfg_path
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let cfg = if explicit || !missing {
+        // With an error in it the agent does not start: the defaults would
+        // say something else than what this host does.
+        Config::load(cfg_path)?
+    } else {
+        println!("no {}: checking with the defaults", cfg_path.display());
+        Config::default()
     };
     let mut engine = Engine::new(cfg.clone(), State::default());
     let findings = engine.tick();
@@ -817,19 +1004,44 @@ fn cmd_check(cfg_path: &std::path::Path, explicit: bool) -> Result<(), String> {
         "response configured: {} at severity >= {}",
         cfg.response.action, cfg.response.min_severity
     );
+    println!("{}", armed_line(&cfg));
     Ok(())
+}
+
+/// Would this host act on a breach? For `check`, which asks nobody: a server
+/// known by name only is recognised by the running agent.
+fn armed_line(cfg: &Config) -> String {
+    if cfg.response.action == ResponseKind::Alert {
+        return "armed: no (response.action is \"alert\")".into();
+    }
+    let now = tripvex_common::now();
+    let root = util::is_admin();
+    // The state belongs to root.
+    let mut state = if root {
+        arm::look(cfg, now)
+    } else {
+        State::default()
+    };
+    if !cfg.response.contain_server_host {
+        if let Some(sign) = serverhost::sign(cfg, &Default::default(), &mut state, now) {
+            return format!("armed: no ({})", sign.reason());
+        }
+    }
+    if !root {
+        return "armed: run this as root to see".into();
+    }
+    match respond::arming_hold(cfg, &state, now) {
+        respond::Hold::None if cfg.response.dry_run => "armed: yes, but dry_run is on".into(),
+        respond::Hold::None => "armed: yes".into(),
+        hold => format!("armed: no ({})", hold.reason()),
+    }
 }
 
 fn cmd_baseline(cfg_path: &std::path::Path) -> Result<(), String> {
     let cfg = Config::load(cfg_path)?;
     prepare_state_dir(&cfg)?;
     // A running agent would write its own state over this.
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(cfg.agent.state_dir.join("agent.lock"))
-        .map_err(|e| e.to_string())?;
+    let lock = open_lock(&cfg)?;
     if lock.try_lock().is_err() {
         return Err("the agent is running: stop it first (systemctl stop tripvex-agent)".into());
     }
@@ -883,7 +1095,7 @@ fn cmd_test_alert(cfg_path: &std::path::Path) -> Result<(), String> {
             }),
             test: true,
         };
-        ok &= disp.send_envelope(&env);
+        ok &= disp.send_envelope(&env) == alert::Sent::Delivered;
     }
     if ok {
         println!("test incident {} delivered (3/3 calls).", id);
@@ -945,14 +1157,16 @@ fn cmd_release(cfg_path: &std::path::Path, keep_accounts: bool) -> Result<(), St
     if !util::is_admin() {
         return Err("release must be run as root / an elevated Administrator".into());
     }
-    let cfg = Config::load(cfg_path).unwrap_or_default();
+    let (cfg, broken) = Config::load_for_undo(cfg_path);
+    if let Some(e) = broken {
+        println!(
+            "note: {}; using the state directory {}",
+            e,
+            cfg.agent.state_dir.display()
+        );
+    }
     prepare_state_dir(&cfg)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(cfg.agent.state_dir.join("agent.lock"))
-        .map_err(|e| e.to_string())?;
+    let lock = open_lock(&cfg)?;
     let mut notes: Option<Vec<String>> = None;
     if lock.try_lock().is_err() {
         let _ = std::fs::remove_file(release_done(&cfg));
@@ -1072,6 +1286,100 @@ mod review_tests {
                 &[ip("192.0.2.1"), ip(&format!("198.51.100.{}", i))],
             );
             assert!(st.server_ips.iter().any(|s| s == "192.0.2.1"));
+        }
+    }
+
+    /// With `hold`, only a server that cannot be reached holds containment.
+    #[test]
+    fn a_refused_report_does_not_hold_containment() {
+        use alert::Sent;
+        let mut cfg = Config::default();
+        cfg.response.review_unreachable = "hold".into();
+        let after = |cfg: &Config, told, proceed| {
+            let mut a = containing();
+            let mut asked = false;
+            second_opinion(cfg, &mut a, told, || {
+                asked = true;
+                Ok(tripvex_common::ReviewDecision {
+                    proceed,
+                    ..Default::default()
+                })
+            });
+            (asked, a)
+        };
+        let (asked, a) = after(&cfg, Sent::Refused, false);
+        assert!(!asked && a.response == ResponseKind::Isolate);
+        assert!(a.reason.contains("hourly limit"), "{}", a.reason);
+        let (asked, a) = after(&cfg, Sent::Failed, true);
+        assert!(!asked && a.response == ResponseKind::Alert);
+        cfg.response.review_unreachable = "proceed".into();
+        let (asked, a) = after(&cfg, Sent::Failed, true);
+        assert!(!asked && a.response == ResponseKind::Isolate);
+        // The server's own answer counts, whatever became of the evidence.
+        let (asked, a) = after(&cfg, Sent::Delivered, false);
+        assert!(asked && a.response == ResponseKind::Alert);
+        let (_, a) = after(&cfg, Sent::Delivered, true);
+        assert_eq!(a.response, ResponseKind::Isolate);
+    }
+
+    /// A disarm that waits is honoured before the next decision, and one that
+    /// comes while the server is asked before the containment.
+    #[test]
+    fn a_disarm_during_an_incident_stops_the_containment() {
+        for at_once in [true, false] {
+            let d = std::env::temp_dir().join(format!(
+                "tripvex-disarm-{}-{}",
+                at_once,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            let mut cfg = Config::default();
+            cfg.agent.state_dir = d.clone();
+            cfg.response.action = ResponseKind::Isolate;
+            cfg.response.alert_only_days = 0;
+            // Should this fail, nothing may happen to the machine.
+            cfg.response.dry_run = true;
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            // (An address of this machine would make it the server's.)
+            cfg.response.contain_server_host = true;
+            cfg.server.urls = vec![format!("http://{}", l.local_addr().unwrap())];
+            cfg.server.token = "t".repeat(32);
+            let request = d.join("arm.request");
+            if at_once {
+                std::fs::write(&request, "disarm\nalice\n").unwrap();
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                for mut s in l.incoming().flatten() {
+                    let mut buf = vec![0u8; 1 << 20];
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+                    let mut text = String::new();
+                    while let Ok(n) = s.read(&mut buf) {
+                        text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    if text.contains("\"seq\":1") && !at_once {
+                        std::fs::write(&request, "disarm\nalice\n").unwrap();
+                    }
+                    let _ = s.write_all(b"HTTP/1.1 200 X\r\nContent-Length: 0\r\n\r\n");
+                    let _ = tx.send(text);
+                }
+            });
+            let disp = Dispatcher::new(&cfg).unwrap();
+            let mut engine = Engine::new(cfg.clone(), State::load(&d));
+            let f = Finding::new("fim.sudoers", Severity::Critical, "x");
+            handle_incident(&cfg, &disp, &mut engine, vec![f], false, false);
+            let last = rx.iter().take(3).last().unwrap();
+            assert!(last.contains("\"seq\":3"));
+            assert!(last.contains("\"response\":\"alert\""), "{}", last);
+            assert!(last.contains("disarmed"), "{}", last);
+            assert_eq!(engine.state.last_response_ts, 0);
+            assert_eq!(engine.state.arming, Some(state::Arming::Disarmed));
+            let _ = std::fs::remove_dir_all(&d);
         }
     }
 

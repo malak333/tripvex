@@ -16,7 +16,8 @@ interval_secs = 5
 urls = ["https://tripvex.example.com:8443"]
 # Shared secret; generate with `tripvex-server gen-token`.
 token = "CHANGE-ME"
-# Trust an extra CA bundle (PEM), e.g. for a self-signed server certificate.
+# Trust an extra CA bundle (PEM), e.g. for a self-signed server certificate
+# (`tripvex-agent install --ca-file <file>` copies it here and sets this).
 # ca_file = "/etc/tripvex/server-ca.pem"
 heartbeat_secs = 60
 timeout_secs = 5
@@ -30,17 +31,28 @@ dedup_secs = 600
 
 [response]
 # What to do when a finding reaches `min_severity` below:
-#   "isolate"  - cut the host off the network (default). Only the Tripvex
+#   "isolate"  - cut the host off the network (default on Linux). Only the Tripvex
 #                server and `isolate_allow` stay reachable.
 #                Undo with `tripvex-agent release`.
 #   "shutdown" - power the host off
-#   "alert"    - only send the alerts
+#   "alert"    - only send the alerts (default on Windows and macOS)
 action = "isolate"
 min_severity = "critical"
-# Alert-only period: for this many days after the agent first runs it only
-# alerts, whatever `action` says, so you can review what it reports before
-# containment is armed. Set to 0 to arm immediately.
+# A new host only alerts, whatever `action` says, until someone has reviewed
+# its alerts and runs `tripvex-agent arm` on it. That command first lists what
+# would have cut this host off so far. `tripvex-agent disarm` undoes it.
+#   "manual" - wait for `tripvex-agent arm` (default)
+#   "auto"   - arm without anyone looking once `alert_only_days` are over. One
+#              false alarm on every host then cuts off every host.
+# arming = "manual"
+# How long to review: after this many days a host that is still not armed says
+# so in its log every day (with "auto": it arms). 0 = armed from the start.
 alert_only_days = 14
+# The machine that runs the Tripvex server is never isolated or shut down:
+# that would cut off every other host too. true allows it. The agent cannot
+# recognise a separate load balancer, proxy or database host that the server
+# needs: set action = "alert" there yourself.
+# contain_server_host = false
 # Also cut off the account named in the triggering finding: lock it and end
 # its sessions. Never applied to root / Administrator.
 lock_account = true
@@ -61,7 +73,9 @@ ai_review = true
 review_timeout_secs = 20
 # When the server cannot be asked: "proceed" (default) or "hold". "hold"
 # means anyone who can block this host's traffic to the server can stop
-# containment, so leave it at "proceed" unless you have a reason.
+# containment, so leave it at "proceed" unless you have a reason. (A server
+# that is there but refuses this host's reports for being too many is not
+# waited for: containment goes ahead.)
 review_unreachable = "proceed"
 # Lock local accounts on this host when the server asks, because the same
 # account was compromised on another host (directory type "fleet").
@@ -92,6 +106,15 @@ listen_ports = []
 # cron sets the login user). "ansible" always needs "@<the user it logs in
 # as>". Anyone who can start such a run as that user is trusted the same way.
 config_management = []
+# Linux: a shell started by a web server is treated as an intrusion. If your
+# application is known to run a command (PHP exec(), CGI), list that command
+# here: it is then only logged. Copy the entry from the alert, and only for a
+# command you can explain. `match` is "exact" (default) or "prefix" (any plain
+# arguments may follow). PHP's mail() needs no entry. See docs/RULES.md.
+# [[allow.service_shells]]
+# service = "php-fpm"
+# command = "/usr/bin/convert "
+# match = "prefix"
 
 [watch]
 # Extra files or directories to integrity-check (rule fim.watched, high).

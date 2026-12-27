@@ -10,6 +10,7 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tripvex_common::{Envelope, Finding, Phase, Severity};
 
 /// How long a worker may hold a queue item before another may retry it.
@@ -61,10 +62,13 @@ async fn deliver(state: &Arc<AppState>, item: outbox::Item) {
     let Some(n) = state.cfg.notifiers.iter().find(|n| n.name == item.notifier) else {
         // Another server may already have the new config (rolling change):
         // leave it for that one, and only give up after the usual retries.
-        let (id, next) = (item.id, now_ms() + backoff(state, item.attempts).max(5_000));
+        let (id, now) = (item.id, now_ms());
+        let next = now + backoff(state, item.attempts).max(5_000);
         if item.attempts < notify::MAX_ATTEMPTS {
             let _ = state
-                .tx(move |tx| outbox::retry(tx, id, next, "notifier not configured on this server"))
+                .tx(move |tx| {
+                    outbox::retry(tx, id, now, next, "notifier not configured on this server")
+                })
                 .await;
             return;
         }
@@ -101,14 +105,19 @@ async fn deliver(state: &Arc<AppState>, item: outbox::Item) {
                 phase,
                 attempts
             );
+            let it = item.clone();
             state
                 .tx(move |tx| {
-                    outbox::done(tx, id)?;
+                    outbox::taken(tx, &it)?;
                     db::record_delivery(tx, &name, &inc, &phase, true, attempts, "")
                 })
                 .await
         }
-        Err(e) if attempts >= notify::MAX_ATTEMPTS => {
+        Err(notify::Failure {
+            error,
+            kind: notify::FailureKind::Busy(wait),
+        }) => busy(state, &item, *wait, error).await,
+        Err(notify::Failure { error: e, .. }) if attempts >= notify::MAX_ATTEMPTS => {
             crate::error!(
                 "notifier {} failed for incident {} ({}) after {} attempt(s): {}",
                 name,
@@ -125,7 +134,7 @@ async fn deliver(state: &Arc<AppState>, item: outbox::Item) {
                 })
                 .await
         }
-        Err(e) => {
+        Err(notify::Failure { error: e, .. }) => {
             crate::warn!(
                 "notifier {} attempt {} for incident {} failed, will retry: {}",
                 name,
@@ -133,9 +142,12 @@ async fn deliver(state: &Arc<AppState>, item: outbox::Item) {
                 inc,
                 e
             );
-            let next = now_ms() + backoff(state, attempts);
+            let now = now_ms();
+            let next = now + backoff(state, attempts);
             let e = e.clone();
-            let r = state.tx(move |tx| outbox::retry(tx, id, next, &e)).await;
+            let r = state
+                .tx(move |tx| outbox::retry(tx, id, now, next, &e))
+                .await;
             // Wake up for the retry instead of waiting for the next poll.
             let st = state.clone();
             let wait = backoff(state, attempts);
@@ -149,6 +161,77 @@ async fn deliver(state: &Arc<AppState>, item: outbox::Item) {
     if let Err(e) = outcome {
         crate::error!("cannot record delivery: {}", e);
     }
+    if item.careful {
+        // The next one was waiting for this.
+        state.notify.notify_one();
+    }
+}
+
+/// Pause of a notifier that is busy and does not say for how long.
+const DEFAULT_PAUSE_STEPS: u64 = 5;
+
+/// The notifier asks for fewer requests: nothing is lost and no attempt is
+/// used up, but what it has not taken for a day is given up.
+async fn busy(
+    state: &Arc<AppState>,
+    item: &outbox::Item,
+    wait: Option<u64>,
+    error: &str,
+) -> Result<(), String> {
+    let (it, why, default) = (
+        item.clone(),
+        error.to_string(),
+        state.backoff_ms * DEFAULT_PAUSE_STEPS,
+    );
+    let (pause, gone) = state
+        .tx(move |tx| {
+            let now = now_ms();
+            let d = outbox::defer(tx, &it, wait, default, now, &why)?;
+            let cutoff = (now / 1000).saturating_sub(outbox::MAX_AGE_SECS);
+            // Whichever item was refused: the oldest are not next in line when
+            // new ones keep coming. (Not after an outage of the server itself:
+            // then everything is old, and still wanted.)
+            let gone = if d.pause.is_some() && d.busy_for / 1000 >= outbox::MAX_AGE_SECS {
+                outbox::expire(tx, &it.notifier, cutoff, now)?
+            } else {
+                Vec::new()
+            };
+            for g in &gone {
+                db::record_delivery(
+                    tx,
+                    &g.notifier,
+                    &g.incident_id,
+                    &g.phase,
+                    false,
+                    g.attempts,
+                    &format!("not taken within a day, given up: {}", why),
+                )?;
+            }
+            Ok((d.pause, gone.len()))
+        })
+        .await?;
+    if gone > 0 {
+        crate::error!(
+            "notifier {} has been refusing requests for a day: {} notification(s) given up ({})",
+            item.notifier,
+            gone,
+            error
+        );
+    }
+    if let Some(ms) = pause {
+        crate::warn!(
+            "notifier {} asks for fewer requests ({}): waiting {}s, its notifications stay queued",
+            item.notifier,
+            error,
+            ms.div_ceil(1000)
+        );
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            st.wake();
+        });
+    }
+    Ok(())
 }
 
 /// Carry out queued directory lockouts and restores.
@@ -521,6 +604,35 @@ async fn deadman_portion(state: &Arc<AppState>, now: u64) -> Result<usize, Strin
     Ok(raised.len())
 }
 
+/// Wait until `works`, asked every `every`, has said yes for as long as
+/// `settle`. A no in between that is over by the next question does not count:
+/// the agents' reports are not old enough by then to matter, and a database
+/// that hiccups now and then must not keep the check off.
+async fn works_for<F: std::future::Future<Output = bool>>(
+    settle: Duration,
+    every: Duration,
+    works: impl Fn() -> F,
+) {
+    let gap = every * 5 / 2;
+    // The first and the last yes of those without a gap. The time of the
+    // answer counts: a question can hang for most of a minute.
+    let mut yes: Option<(Instant, Instant)> = None;
+    loop {
+        if works().await {
+            let now = Instant::now();
+            let first = match yes {
+                Some((first, last)) if now - last <= gap => first,
+                _ => now,
+            };
+            if now - first >= settle {
+                return;
+            }
+            yes = Some((first, now));
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
 /// Spawn every background loop.
 pub fn spawn_all(state: Arc<AppState>) {
     tokio::spawn(deliveries(state.clone()));
@@ -532,12 +644,20 @@ pub fn spawn_all(state: Arc<AppState>) {
     tokio::spawn(async move {
         let every = Duration::from_secs((s.cfg.server.offline_after_secs / 4).clamp(1, 30));
         // After a server outage every agent looks silent: give them time to
-        // report before judging, or each one would raise a false alarm.
-        tokio::time::sleep(Duration::from_secs(s.cfg.server.offline_after_secs)).await;
+        // report before judging, or each one would raise a false alarm. The
+        // same goes for an outage of the database.
+        let settle = Duration::from_secs(s.cfg.server.offline_after_secs);
+        tokio::time::sleep(settle).await;
         loop {
             tokio::time::sleep(every).await;
             if let Err(e) = deadman_pass(&s, tripvex_common::now()).await {
-                crate::error!("dead-man check failed: {}", e);
+                crate::error!(
+                    "dead-man check failed; the next one is {} s after the database works again: {}",
+                    settle.as_secs(),
+                    e
+                );
+                works_for(settle, every, || s.check_ready()).await;
+                crate::info!("the database works again: looking for silent agents as before");
             }
         }
     });
@@ -552,6 +672,9 @@ pub fn spawn_all(state: Arc<AppState>) {
                     Ok(n) => crate::info!("retention: pruned {} incident(s)", n),
                     Err(e) => crate::error!("retention pruning failed: {}", e),
                 }
+            }
+            if let Err(e) = s.tx(move |tx| crate::intake::prune(tx, now)).await {
+                crate::error!("cannot clean up the hourly limits: {}", e);
             }
             if s.cfg.server.audit_retention_days > 0 {
                 let cutoff = now.saturating_sub(s.cfg.server.audit_retention_days * 86_400);
@@ -635,6 +758,41 @@ pub fn spawn_all(state: Arc<AppState>) {
 mod tests {
     use super::*;
 
+    /// How long `works_for` waits, with the default times, when the question
+    /// asked at a second takes so long and is answered so.
+    async fn waited(answer: impl Fn(u64) -> (u64, bool)) -> u64 {
+        let began = Instant::now();
+        let secs = Duration::from_secs;
+        let asked = || {
+            let (takes, yes) = answer(began.elapsed().as_secs());
+            async move {
+                tokio::time::sleep(secs(takes)).await;
+                yes
+            }
+        };
+        let wait = works_for(secs(180), secs(30), asked);
+        tokio::time::timeout(secs(3600), wait)
+            .await
+            .expect("it ends");
+        began.elapsed().as_secs()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_begins_when_the_database_works() {
+        assert_eq!(waited(|_| (0, true)).await, 180);
+        // Away for 5 minutes, back for one, and away again until 600.
+        let twice = |t| (0, t >= 600 || (300..360).contains(&t));
+        assert_eq!(waited(twice).await, 780);
+        // A short hiccup now and then does not keep the check off.
+        assert_eq!(waited(|t| (0, t % 150 != 120)).await, 180);
+        // But one no that took a minute was a real outage...
+        let slow = |t| if t == 120 { (60, false) } else { (0, true) };
+        assert_eq!(waited(slow).await, 210 + 180);
+        // ...and the time a yes took is not time that it worked.
+        let hung = |t| (if t == 0 { 100 } else { 0 }, true);
+        assert_eq!(waited(hung).await, 280);
+    }
+
     #[test]
     fn heartbeats_that_could_not_be_written_are_kept() {
         let hb = |id: &str, ts| tripvex_common::Heartbeat {
@@ -649,6 +807,7 @@ mod tests {
             alert_only_until: 0,
             stopping: false,
             isolated: None,
+            armed: None,
         };
         let waiting = std::sync::Mutex::new(std::collections::HashMap::from([(
             "a".to_string(),

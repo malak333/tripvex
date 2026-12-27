@@ -1,11 +1,10 @@
 //! Login monitoring: who is on the box, where they came from, and whether a
 //! successful login followed a burst of failures.
 
+use super::failures::{self, Failures};
 use crate::config::Config;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use tripvex_common::{Finding, ProcInfo, Session, Severity};
-
-const FAIL_WINDOW_SECS: u64 = 600;
 
 /// True when `source` matches an allow-list entry (IP, IPv4 CIDR or prefix).
 pub fn source_allowed(source: &str, allow: &[String]) -> bool {
@@ -59,8 +58,9 @@ fn is_local(host: &str) -> bool {
 pub struct LoginMon {
     known: HashSet<String>,
     primed: bool,
-    fails: HashMap<String, VecDeque<u64>>,
-    brute_reported: HashMap<String, u64>,
+    fails: Failures,
+    /// When a crowd of failing sources was last reported.
+    crowd_reported: u64,
     #[cfg(target_os = "linux")]
     tails: Vec<Tail>,
     /// Read the systemd journal instead of the syslog files.
@@ -195,20 +195,8 @@ impl LoginMon {
         out
     }
 
-    fn recent_failures(&mut self, source: &str) -> usize {
-        let now = tripvex_common::now();
-        match self.fails.get_mut(source) {
-            Some(q) => {
-                while q
-                    .front()
-                    .is_some_and(|t| now.saturating_sub(*t) > FAIL_WINDOW_SECS)
-                {
-                    q.pop_front();
-                }
-                q.len()
-            }
-            None => 0,
-        }
+    fn recent_failures(&self, source: &str) -> usize {
+        self.fails.count(source, tripvex_common::now())
     }
 
     fn failure(&mut self, cfg: &Config, source: &str, user: &str, out: &mut Vec<Finding>) {
@@ -216,29 +204,41 @@ impl LoginMon {
             return;
         }
         let now = tripvex_common::now();
-        if self.fails.len() > 20_000 {
-            self.fails.clear();
-        }
-        let q = self.fails.entry(source.to_string()).or_default();
-        q.push_back(now);
-        if q.len() > 1000 {
-            q.pop_front();
-        }
-        let n = self.recent_failures(source);
-        let last = self.brute_reported.get(source).copied().unwrap_or(0);
-        if n >= cfg.detect.bruteforce_threshold * 2 && now.saturating_sub(last) > FAIL_WINDOW_SECS {
-            self.brute_reported.insert(source.to_string(), now);
+        let n = self.fails.add(source, now);
+        let source = failures::source_id(source);
+        if n >= cfg.detect.bruteforce_threshold.saturating_mul(2) && self.fails.report(&source, now)
+        {
             out.push(
                 Finding::new(
                     "auth.bruteforce",
                     Severity::Low,
                     format!("{} failed logins from {} in 10 minutes", n, source),
                 )
-                .key(source)
+                .key(&source)
                 .detail("Repeated failed logins from one source: password guessing in progress.")
-                .ev("source", source)
+                .ev("source", &source)
                 .ev("last_user", user)
                 .ev("failed_attempts", n),
+            );
+        }
+        if self.fails.crowded(now)
+            && now.saturating_sub(self.crowd_reported) > failures::WINDOW_SECS
+        {
+            self.crowd_reported = now;
+            out.push(
+                Finding::new(
+                    "auth.bruteforce",
+                    Severity::Low,
+                    format!(
+                        "Failed logins from more than {} sources in 10 minutes",
+                        failures::MAX_SOURCES
+                    ),
+                )
+                .key("many-sources")
+                .detail("Either very many machines are guessing passwords, or a local user is writing made-up failures into the authentication log. Those with the fewest failures are no longer counted, so a slow attack among them can be missed.")
+                .ev("sources_counted", failures::MAX_SOURCES)
+                .ev("last_source", &source)
+                .ev("last_user", user),
             );
         }
     }
@@ -282,7 +282,11 @@ impl LoginMon {
         {
             out.push(
                 Finding::new("auth.sudo_denied", Severity::Medium, "Denied sudo attempt")
-                    .key(line.rsplit("sudo").next().unwrap_or(line))
+                    // Kept to tell repeats apart: not at any length.
+                    .key(crate::util::clip(
+                        line.rsplit("sudo").next().unwrap_or(line),
+                        400,
+                    ))
                     .detail("Someone tried to use sudo and was refused: possible privilege-escalation attempt.")
                     .ev("log", crate::util::clip(line, 400)),
             );
@@ -520,11 +524,13 @@ fn sshd_message(line: &str) -> Option<&str> {
 ///
 /// The source is taken from the last " from ": sshd logs the attempted user
 /// name verbatim, so "invalid user x from 10.0.0.1 from 198.51.100.9 ..."
-/// must not attribute the failure to 10.0.0.1.
+/// must not attribute the failure to 10.0.0.1. Cut to what a real name and
+/// host can have: a forged line can be a megabyte long, and these are kept.
 fn user_from(rest: &str) -> Option<(String, String)> {
     let (user, tail) = rest.rsplit_once(" from ")?;
     let src = tail.split_whitespace().next()?;
-    Some((user.trim().to_string(), src.to_string()))
+    let clip = crate::util::clip;
+    Some((clip(user.trim(), 256), clip(src, 256)))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -608,7 +614,9 @@ impl Tail {
             .iter()
             .rposition(|&b| b == b'\n')
             .map(|i| i + 1)
-            .unwrap_or(0);
+            // A line longer than all that is read at once would be waited
+            // for forever, and nothing after it be seen. Go past it.
+            .unwrap_or(if buf.len() >= 1 << 20 { buf.len() } else { 0 });
         self.offset += end as u64;
         let lines = String::from_utf8_lossy(&buf[..end])
             .lines()
@@ -647,11 +655,18 @@ impl Journal {
             && crate::util::cmd_ok("journalctl", &["--version"])
     }
 
+    /// At most this much is read at once. A local user can fill the journal
+    /// with large entries; what does not fit is read by the next pass.
+    const MAX_READ: u64 = 16 << 20;
+
     fn query(args: &[&str]) -> Option<String> {
         let mut a = vec!["-q", "--no-pager", "-o", "json"];
         a.extend_from_slice(args);
-        crate::util::run_cmd("journalctl", &a, std::time::Duration::from_secs(15))
-            .filter(|o| o.ok)
+        let wait = std::time::Duration::from_secs(15);
+        crate::util::run_cmd_capped("journalctl", &a, wait, Self::MAX_READ)
+            // Cut short, journalctl fails, but what it wrote is good: the
+            // oldest entries first, and a last line that does not parse.
+            .filter(|o| o.ok || o.stdout.len() as u64 >= Self::MAX_READ)
             .map(|o| o.stdout)
     }
 
@@ -686,15 +701,31 @@ impl Journal {
             return Vec::new();
         };
         self.since = started.saturating_sub(1);
-        let mut out = Vec::new();
-        for l in o.lines() {
-            if let Some((c, line)) = journal_entry(l) {
-                self.cursor = Some(c);
-                out.extend(line);
-            }
+        let (cursor, lines) = journal_entries_in(&o);
+        // Nothing in all of it could be read: one entry is larger than what
+        // is read at once, and any program can write one. After the same
+        // cursor it would come again, forever. Go on from now instead.
+        if cursor.is_some() || !o.trim().is_empty() {
+            self.cursor = cursor;
         }
-        out
+        lines
     }
+}
+
+/// The last cursor and the messages in the output of `journalctl -o json`.
+/// An entry of more than a megabyte is no login, and takes many times that
+/// to parse.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_entries_in(output: &str) -> (Option<String>, Vec<String>) {
+    let mut cursor = None;
+    let mut lines = Vec::new();
+    for l in output.lines().filter(|l| l.len() <= 1 << 20) {
+        if let Some((c, line)) = journal_entry(l) {
+            cursor = Some(c);
+            lines.extend(line);
+        }
+    }
+    (cursor, lines)
 }
 
 /// (cursor, "sshd[12]: message") from one line of `journalctl -o json`.
@@ -1423,8 +1454,8 @@ mod tests {
             spoofed, atk
         );
         feed(&mut m, &cfg, &[&line]);
-        assert!(m.fails.contains_key(atk));
-        assert!(!m.fails.contains_key(spoofed));
+        assert!(m.recent_failures(atk) > 0);
+        assert_eq!(m.recent_failures(spoofed), 0);
     }
 
     #[test]
@@ -1503,9 +1534,10 @@ mod tests {
         let cfg = Config::default();
         let mut m = LoginMon::default();
         let src = "192.0.2.77";
-        let old = tripvex_common::now() - FAIL_WINDOW_SECS - 1;
-        m.fails
-            .insert(src.to_string(), std::iter::repeat_n(old, 50).collect());
+        let old = tripvex_common::now() - failures::WINDOW_SECS - 1;
+        for _ in 0..50 {
+            m.fails.add(src, old);
+        }
         let out = feed(
             &mut m,
             &cfg,
@@ -1515,11 +1547,12 @@ mod tests {
             )],
         );
         assert_eq!(rules(&out), vec!["auth.login"]);
-        assert!(m.fails[src].is_empty(), "stale entries are pruned");
         // Just inside the window still counts.
-        let recent = tripvex_common::now() - FAIL_WINDOW_SECS + 30;
-        m.fails
-            .insert(src.to_string(), std::iter::repeat_n(recent, 5).collect());
+        let mut m = LoginMon::default();
+        let recent = tripvex_common::now() - failures::WINDOW_SECS + 30;
+        for _ in 0..5 {
+            m.fails.add(src, recent);
+        }
         let out = feed(
             &mut m,
             &cfg,
@@ -1531,6 +1564,70 @@ mod tests {
         assert!(rules(&out).contains(&"auth.bruteforce_success"));
     }
 
+    /// A local user writes 100,000 made-up sources into the log while someone
+    /// really is guessing passwords: bounded, told, and the guess that works
+    /// is still caught.
+    #[test]
+    fn a_flood_of_forged_sources_hides_no_brute_force() {
+        let cfg = Config::default();
+        let mut m = LoginMon::default();
+        let mut out = Vec::new();
+        for i in 0..100_000u32 {
+            let src = match i % 3 {
+                0 => format!("10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255),
+                1 => format!("h{}.example.com", i),
+                _ => format!("{}{}", "x".repeat(300), i),
+            };
+            m.auth_line(&cfg, &fail_line(&src), &mut out);
+            if i % 9_000 == 0 {
+                m.auth_line(&cfg, &fail_line("203.0.113.66"), &mut out);
+            }
+        }
+        assert!(m.fails.len() <= failures::MAX_SOURCES);
+        let told = |k: &str| out.iter().filter(|f| f.key.ends_with(k)).count();
+        assert_eq!(told("|203.0.113.66"), 1);
+        assert_eq!(told("|many-sources"), 1);
+        assert_eq!(told("|(unreadable source)"), 1, "counted all the same");
+        assert_eq!(out.len(), 3, "one report each, not one per line");
+        let ok = "sshd[1]: Accepted password for alice from 203.0.113.66 port 1 ssh2";
+        let r = feed(&mut m, &cfg, &[ok]);
+        assert!(rules(&r).contains(&"auth.bruteforce_success"));
+    }
+
+    #[test]
+    fn what_a_log_line_leaves_behind_is_short() {
+        let long = "u".repeat(1 << 20);
+        let (user, src) = user_from(&format!("{} from {} port 1 ssh2", long, long)).unwrap();
+        assert!(user.len() < 300 && src.len() < 300);
+        let mut cfg = Config::default();
+        cfg.detect.profile = crate::config::Profile::Extended;
+        let mut out = Vec::new();
+        LoginMon::default().auth_line(
+            &cfg,
+            &format!("h sudo: {} : user NOT in sudoers", long),
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert!(out[0].key.len() < 500);
+    }
+
+    #[test]
+    fn a_huge_journal_entry_is_passed_over() {
+        let e = |c: &str, m: &str| {
+            format!(
+                r#"{{"__CURSOR":"{}","_COMM":"sshd","_PID":"1","MESSAGE":"{}"}}"#,
+                c, m
+            )
+        };
+        let (big, cut) = (e("b", &"x".repeat(2 << 20)), &e("c", "x")[..20]);
+        let all = [e("a", "one"), big.clone(), e("d", "two"), cut.to_string()].join("\n");
+        let (cursor, lines) = journal_entries_in(&all);
+        assert_eq!(cursor.as_deref(), Some("d"));
+        assert_eq!(lines, ["sshd[1]: one", "sshd[1]: two"]);
+        // No cursor to go on from: the caller must not keep the old one.
+        assert_eq!(journal_entries_in(&big), (None, vec![]));
+    }
+
     #[test]
     fn local_failures_never_count() {
         let cfg = Config::default();
@@ -1538,7 +1635,7 @@ mod tests {
         for _ in 0..20 {
             feed(&mut m, &cfg, &[&fail_line("127.0.0.1"), &fail_line("::1")]);
         }
-        assert!(m.fails.is_empty());
+        assert_eq!(m.fails.len(), 0);
     }
 
     #[test]
@@ -1587,7 +1684,7 @@ mod tests {
             &cfg,
             &["sshd[1]: message repeated 99999999 times: [ Failed password for root from 203.0.113.10 port 1 ssh2]"],
         );
-        assert_eq!(m.fails["203.0.113.10"].len(), 100);
+        assert_eq!(m.recent_failures("203.0.113.10"), 100);
     }
 
     #[test]
@@ -1637,10 +1734,10 @@ mod tests {
         assert!(f.iter().all(|f| f.severity == Severity::High));
         // Sessions never feed the brute-force rule (no log line to tie them
         // to), even with failures recorded for the source.
-        m.fails.insert(
-            "203.0.113.5".into(),
-            std::iter::repeat_n(tripvex_common::now(), 50).collect(),
-        );
+        let now = tripvex_common::now();
+        for _ in 0..50 {
+            m.fails.add("203.0.113.5", now);
+        }
         let f = m.scan(&cfg, &[s("alice", "pts/3", "203.0.113.5")]);
         assert_eq!(rules(&f), vec!["auth.unknown_source"]);
     }
@@ -1741,7 +1838,7 @@ mod tests {
         }
         assert!(out.is_empty());
         assert_eq!(
-            m.fails["::ffff:198.51.100.4"].len(),
+            m.recent_failures("::ffff:198.51.100.4"),
             5,
             "IPv4-mapped peers are remote"
         );
@@ -1751,7 +1848,7 @@ mod tests {
             &win_event("4625", &[("TargetUserName", "a"), ("IpAddress", "-")]),
             &mut out,
         );
-        assert!(!m.fails.contains_key("-"));
+        assert_eq!(m.recent_failures("-"), 0);
         // Network logon (type 3) only matters after a burst of failures.
         let net = |src: &str| {
             win_event(

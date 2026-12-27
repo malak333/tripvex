@@ -3,15 +3,17 @@
 //! host goes down mid-incident.
 
 use crate::config::Config;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tripvex_common::http::HttpClient;
 use tripvex_common::{
-    sign, AgentInfo, AgentKey, EnrollRequest, Envelope, Heartbeat, API_ENROLL, API_EVENTS,
-    API_HEARTBEAT,
+    sign, AgentInfo, AgentKey, EnrollRequest, Envelope, Finding, Heartbeat, Severity, API_ENROLL,
+    API_EVENTS, API_HEARTBEAT,
 };
 
 const SPOOL_MAX_FILES: usize = 500;
@@ -31,6 +33,19 @@ fn says_no_keys(body: &str, has_key: bool) -> bool {
 /// How long a 404 for enrollment is believed.
 const KEYS_OFF_SECS: u64 = 600;
 
+/// Dropped calls that the server has not been told about.
+#[derive(Default)]
+struct Dropping {
+    total: Dropped,
+    last: Option<Instant>,
+    reported: Option<Instant>,
+}
+
+/// Kept beside the spool, so that a restart does not forget them.
+fn dropped_file(spool: &std::path::Path) -> PathBuf {
+    spool.with_file_name("alerts-dropped.json")
+}
+
 #[derive(Clone)]
 pub struct Dispatcher {
     urls: Vec<String>,
@@ -46,13 +61,334 @@ pub struct Dispatcher {
     keys_off_until: Arc<AtomicU64>,
     flushing: Arc<AtomicBool>,
     asked_at: Arc<AtomicU64>,
+    /// Where the servers have answered from in this run.
+    answers: Arc<Mutex<HashMap<String, Answers>>>,
+    waits: Arc<Mutex<Waits>>,
+    dropped: Arc<Mutex<Dropping>>,
+}
+
+/// Where one server has answered from.
+#[derive(Clone, Copy, Debug, Default)]
+struct Answers {
+    /// When it last answered from this machine, if that was its last answer.
+    here: Option<Instant>,
+    elsewhere: bool,
 }
 
 enum SendError {
-    /// Worth retrying later (network trouble, 5xx, 429).
+    /// No server could be asked, or none knows this agent: the next call
+    /// would fare no better.
+    Unreachable(String),
+    /// A server answered that it cannot take this call now (5xx, 404, 408).
     Transient(String),
+    /// Come back after this long. True: this host is over the server's limit
+    /// (429). False: whoever answered takes nothing from anybody now, such as
+    /// a proxy with a maintenance page (503).
+    Refused(Duration, String, bool),
     /// The server understood and refused; retrying cannot help.
     Rejected(String),
+}
+
+impl SendError {
+    fn why(self) -> String {
+        match self {
+            SendError::Unreachable(s)
+            | SendError::Transient(s)
+            | SendError::Refused(_, s, _)
+            | SendError::Rejected(s) => s,
+        }
+    }
+}
+
+/// What became of one call of an incident.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    Delivered,
+    /// The server answers, but this agent is over its limit. The call waits
+    /// in the spool.
+    Refused,
+    /// Not delivered, or not known to be (yet).
+    Failed,
+}
+
+/// The longest a refused call waits, whatever the server (or a proxy) says.
+/// The Tripvex server never asks for more.
+const RETRY_AFTER_MAX: u64 = 3600;
+/// When it does not say, or gives a date.
+const RETRY_AFTER_DEFAULT: u64 = 60;
+
+fn retry_after(header: Option<&str>) -> Duration {
+    let secs = header
+        .and_then(|h| h.trim().parse::<u64>().ok())
+        .unwrap_or(RETRY_AFTER_DEFAULT);
+    Duration::from_secs(secs.clamp(1, RETRY_AFTER_MAX))
+}
+
+/// After this many calls in a row that the server answered but could not
+/// take, a flush gives up until the next one.
+const FLUSH_FAILURES: usize = 5;
+/// A server that took anything this recently works: when it fails on a call,
+/// that is the call's fault.
+const SERVER_WORKS: Duration = Duration::from_secs(150);
+/// A server that has not answered from this machine for so long may be gone
+/// from it. (`serverhost` remembers it for a while longer.)
+const HERE_FOR: Duration = Duration::from_secs(600);
+/// The least time between two reports of dropped calls.
+const DROPPED_REPORT: Duration = Duration::from_secs(3600);
+
+/// Until when something waits, and why.
+#[derive(Clone, Copy, Debug)]
+struct Wait {
+    until: Instant,
+    /// This host is over the server's limit until then. (None: nobody is
+    /// served now.)
+    limit: Option<Instant>,
+}
+
+impl Wait {
+    fn new(wait: Duration, over_limit: bool, now: Instant) -> Wait {
+        let until = now + wait;
+        Wait {
+            until,
+            limit: over_limit.then_some(until),
+        }
+    }
+
+    /// What a call that has to wait counts as. Only the server's own limit is
+    /// `Refused`: anything else is a server that cannot be asked.
+    fn sent(self, now: Instant) -> Sent {
+        if self.limit.is_some_and(|t| t > now) {
+            Sent::Refused
+        } else {
+            Sent::Failed
+        }
+    }
+}
+
+/// What the servers' answers mean for the calls still to be sent.
+#[derive(Default)]
+struct Waits {
+    /// Refused incidents, until when each waits.
+    incidents: HashMap<String, Wait>,
+    /// Until when new incidents up to this severity would be refused.
+    new: [Option<Wait>; 5],
+    /// Incidents a working server failed on: they go last, so that one it
+    /// can never take does not hold up the others.
+    faulty: HashSet<String>,
+    /// When a server last accepted anything.
+    accepted: Option<Instant>,
+}
+
+impl Waits {
+    /// The server refused a call of this incident. It keeps more room for the
+    /// more severe, so nothing of this severity or below would do better.
+    fn refused(&mut self, id: &str, severity: Severity, wait: Wait, now: Instant) {
+        self.incidents.retain(|_, w| w.until > now);
+        self.incidents.insert(id.to_string(), wait);
+        for w in self.new.iter_mut().take(severity as usize + 1) {
+            *w = Some(match *w {
+                // The limit still holds when a proxy has a break as well.
+                Some(old) if old.until > now => Wait {
+                    until: old.until.max(wait.until),
+                    limit: old.limit.max(wait.limit),
+                },
+                _ => wait,
+            });
+        }
+    }
+
+    /// The wait that makes it pointless to send this yet, if any. `first`: its
+    /// first call has not been delivered, so to the server it is a new
+    /// incident. (What follows an incident the server has is not held to that
+    /// limit.)
+    fn waiting(&self, id: &str, severity: Severity, first: bool, now: Instant) -> Option<Wait> {
+        let new = self.new[severity as usize].filter(|_| first);
+        [self.incidents.get(id).copied(), new]
+            .into_iter()
+            .flatten()
+            .find(|w| w.until > now)
+    }
+
+    /// A new incident was not even tried: its other calls wait with it, or
+    /// they could arrive before the first.
+    fn held_back(&mut self, id: &str, severity: Severity) {
+        if let Some(w) = self.new[severity as usize] {
+            self.incidents.entry(id.to_string()).or_insert(w);
+        }
+    }
+
+    fn server_works(&self, now: Instant) -> bool {
+        self.accepted
+            .is_some_and(|t| now.duration_since(t) < SERVER_WORKS)
+    }
+}
+
+/// One call in the spool, as told by its file name.
+#[derive(Clone, Debug)]
+struct SpooledCall {
+    path: PathBuf,
+    incident: String,
+    ts: u64,
+    seq: u8,
+    severity: Severity,
+}
+
+fn spool_name(ts: u64, incident: &str, seq: u8, severity: Severity) -> String {
+    format!("{:012}-{}-{}-{}.json", ts, incident, seq, severity)
+}
+
+impl SpooledCall {
+    fn read(path: PathBuf) -> Option<SpooledCall> {
+        let name = path.file_name()?.to_str()?.strip_suffix(".json")?;
+        let (rest, severity) = match name.rsplit_once('-') {
+            Some((rest, s)) if s.parse::<Severity>().is_ok() => (rest, s.parse().ok()),
+            _ => (name, None),
+        };
+        let parts = rest
+            .rsplit_once('-')
+            .and_then(|(rest, seq)| Some((rest.split_once('-')?, seq.parse::<u8>().ok()?)));
+        // (A name of nobody's making still belongs to a call.)
+        let (ts, incident, seq) = match parts {
+            Some(((ts, id), seq)) => (ts.parse().unwrap_or(0), id, seq),
+            None => (0, name, 1),
+        };
+        let mut c = SpooledCall {
+            incident: incident.to_string(),
+            ts,
+            seq,
+            severity: severity.unwrap_or(Severity::Info),
+            path: path.clone(),
+        };
+        if severity.is_none() && parts.is_some() {
+            // Written by a version before 0.5: the severity is only inside.
+            // Put in the name, so that it is read once.
+            #[derive(Deserialize)]
+            struct Inside {
+                severity: Severity,
+            }
+            let inside = std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Inside>(&b).ok());
+            if let Some(i) = inside {
+                c.severity = i.severity;
+                let to = path.with_file_name(spool_name(ts, incident, seq, i.severity));
+                if std::fs::rename(&path, &to).is_ok() {
+                    c.path = to;
+                }
+            }
+        }
+        Some(c)
+    }
+}
+
+/// The calls of one incident that are still in the spool, in their order.
+#[derive(Debug)]
+struct SpooledIncident {
+    id: String,
+    severity: Severity,
+    ts: u64,
+    calls: Vec<SpooledCall>,
+}
+
+fn by_incident(calls: Vec<SpooledCall>) -> Vec<SpooledIncident> {
+    let mut all: HashMap<String, Vec<SpooledCall>> = HashMap::new();
+    for c in calls {
+        all.entry(c.incident.clone()).or_default().push(c);
+    }
+    all.into_iter()
+        .map(|(id, mut calls)| {
+            // By number, not by time: the clock may have been set meanwhile.
+            calls.sort_by_key(|c| c.seq);
+            SpooledIncident {
+                id,
+                severity: calls
+                    .iter()
+                    .map(|c| c.severity)
+                    .max()
+                    .unwrap_or(Severity::Info),
+                ts: calls.iter().map(|c| c.ts).min().unwrap_or(0),
+                calls,
+            }
+        })
+        .collect()
+}
+
+/// Take out what does not fit: whole incidents, the least severe first, of
+/// those the oldest.
+fn over_limit(all: &mut Vec<SpooledIncident>, max: usize) -> Vec<SpooledIncident> {
+    let mut n: usize = all.iter().map(|i| i.calls.len()).sum();
+    if n <= max {
+        return Vec::new();
+    }
+    all.sort_by(|a, b| (a.severity, a.ts, &a.id).cmp(&(b.severity, b.ts, &b.id)));
+    let mut end = 0;
+    while n > max && end < all.len() {
+        n -= all[end].calls.len();
+        end += 1;
+    }
+    all.drain(..end).collect()
+}
+
+/// Calls that did not fit in the spool and were never delivered.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Dropped {
+    pub calls: u64,
+    /// Incidents they belong to, by severity.
+    pub incidents: BTreeMap<String, u64>,
+    pub first_ts: u64,
+    pub last_ts: u64,
+}
+
+impl Dropped {
+    fn add(&mut self, i: &SpooledIncident) {
+        let last = i.calls.iter().map(|c| c.ts).max().unwrap_or(i.ts);
+        self.first_ts = if self.calls == 0 {
+            i.ts
+        } else {
+            self.first_ts.min(i.ts)
+        };
+        self.last_ts = self.last_ts.max(last);
+        self.calls += i.calls.len() as u64;
+        *self.incidents.entry(i.severity.to_string()).or_default() += 1;
+    }
+}
+
+/// Tell the server that it will never get some calls.
+pub fn dropped_report(d: &Dropped) -> Finding {
+    let incidents = ["critical", "high", "medium", "low", "info"]
+        .iter()
+        .filter_map(|s| Some(format!("{} {}", d.incidents.get(*s)?, s)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut f = Finding::new(
+        "agent.alerts_dropped",
+        Severity::High,
+        "Alerts from this host were lost: too many were waiting to be sent",
+    )
+    .detail(format!(
+        "The agent keeps at most {} calls for a server that is unreachable or refuses them ([limits] in the server's config). There were more, so it dropped the least severe, oldest first. The server never got them, or got only a part.",
+        SPOOL_MAX_FILES
+    ))
+    .ev("calls", d.calls)
+    .ev("incidents", incidents)
+    .ev("from", crate::util::timestamp(d.first_ts))
+    .ev("to", crate::util::timestamp(d.last_ts));
+    f.next_steps = vec![
+        "Look at agent.log in the agent's state directory on this host: it names every finding, also those whose alerts were lost.".into(),
+        "Find out why so many alerts were waiting: was the server down, or does one rule fire again and again on this host?".into(),
+        "If you cannot explain it, treat the host as suspicious: someone may have wanted alerts to be lost.".into(),
+    ];
+    f
+}
+
+/// Ends a flush, however it ends.
+struct Flushing(Arc<AtomicBool>);
+
+impl Drop for Flushing {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Dispatcher {
@@ -78,6 +414,15 @@ impl Dispatcher {
             keys_off_until: Arc::new(AtomicU64::new(0)),
             flushing: Arc::new(AtomicBool::new(false)),
             asked_at: Arc::new(AtomicU64::new(0)),
+            answers: Arc::default(),
+            waits: Arc::default(),
+            dropped: Arc::new(Mutex::new(Dropping {
+                total: std::fs::read(dropped_file(&spool))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default(),
+                ..Dropping::default()
+            })),
             urls: cfg
                 .server
                 .urls
@@ -102,12 +447,61 @@ impl Dispatcher {
         self.post_for_body(api, body).map(|_| ())
     }
 
+    /// Remember whether the server at `base` answered from this machine.
+    fn note_answer(&self, base: &str, peer: Option<IpAddr>, own: impl Fn(IpAddr) -> bool) {
+        let (Some(peer), Ok(u)) = (peer, tripvex_common::http::parse_url(base)) else {
+            return;
+        };
+        let here = own(peer);
+        // Anyone can answer a plain http call. (But if one to an address is
+        // answered from another machine, this machine does not have it.)
+        if !u.https && (here || u.host.parse::<IpAddr>().is_err()) {
+            return;
+        }
+        let mut g = self.answers.lock().unwrap_or_else(|p| p.into_inner());
+        let a = g.entry(u.host).or_default();
+        a.here = here.then(Instant::now);
+        a.elsewhere |= !here;
+    }
+
+    /// Where the servers answer from, for `serverhost::sign`.
+    pub fn heard(&self) -> crate::serverhost::Heard {
+        self.heard_within(HERE_FOR)
+    }
+
+    fn heard_within(&self, time: Duration) -> crate::serverhost::Heard {
+        let mut g = self.answers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = crate::serverhost::Heard::default();
+        for (host, a) in g.iter_mut() {
+            if a.here.is_some_and(|t| t.elapsed() < time) {
+                out.here.insert(host.clone());
+            }
+            if std::mem::take(&mut a.elsewhere) {
+                out.elsewhere.insert(host.clone());
+            }
+        }
+        out
+    }
+
+    fn waits(&self) -> std::sync::MutexGuard<'_, Waits> {
+        self.waits.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn dropping(&self) -> std::sync::MutexGuard<'_, Dropping> {
+        self.dropped.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn current_key(&self) -> Option<AgentKey> {
         self.key.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     fn keys_off(&self) -> bool {
-        tripvex_common::now() < self.keys_off_until.load(Ordering::Relaxed)
+        // (Further ahead than it was ever set: the clock was put back.)
+        let (now, until) = (
+            tripvex_common::now(),
+            self.keys_off_until.load(Ordering::Relaxed),
+        );
+        now < until && until - now <= KEYS_OFF_SECS
     }
 
     pub fn has_key(&self) -> bool {
@@ -250,7 +644,7 @@ impl Dispatcher {
     /// do not put it off, or it would never be asked again.
     fn may_ask(&self, now: u64) -> bool {
         let last = self.asked_at.load(Ordering::SeqCst);
-        now.saturating_sub(last) >= REASK_SECS
+        now.abs_diff(last) >= REASK_SECS
             && self
                 .asked_at
                 .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
@@ -278,7 +672,8 @@ impl Dispatcher {
 
     /// POST to the first server that accepts it; returns the response body.
     fn post_for_body(&self, api: &str, body: &[u8]) -> Result<String, SendError> {
-        let mut last = SendError::Transient("no server urls configured".into());
+        let mut last = SendError::Unreachable("no server urls configured".into());
+        let mut refused = None;
         let mut reenrolled = false;
         for base in &self.urls {
             let mut attempt = 0;
@@ -290,22 +685,45 @@ impl Dispatcher {
                     .client
                     .post_json(&format!("{}{}", base, api), &headers, body)
                 {
-                    Ok(r) if r.ok() => return Ok(r.body),
+                    Ok(r) if r.ok() => {
+                        self.note_answer(base, r.peer, crate::serverhost::is_own_address);
+                        self.waits().accepted = Some(Instant::now());
+                        return Ok(r.body);
+                    }
                     Ok(r) if r.status == 401 && used.is_some() && !reenrolled && attempt == 1 => {
                         reenrolled = true;
                         if used.as_ref().is_some_and(|k| self.reenroll(k)) {
                             continue;
                         }
-                        last = SendError::Transient(format!("{} refused this agent's key", base));
+                        last = SendError::Unreachable(format!("{} refused this agent's key", base));
+                    }
+                    Ok(r) if r.status == 429 || (r.status == 503 && r.retry_after.is_some()) => {
+                        let mut wait = retry_after(r.retry_after.as_deref());
+                        let mut over_limit = r.status == 429;
+                        let mut why = format!(
+                            "{} takes no more from this host for now (HTTP {}), try again in {}s",
+                            base,
+                            r.status,
+                            wait.as_secs()
+                        );
+                        // Each is asked again after the shortest wait. One
+                        // that knows this host to be over its limit counts for
+                        // more than a proxy in front of another.
+                        if let Some((w, limit, before)) = refused {
+                            wait = wait.min(w);
+                            over_limit |= limit;
+                            why = format!("{}; {}", before, why);
+                        }
+                        refused = Some((wait, over_limit, why));
                     }
                     // 404 too: a load balancer in the middle of a deploy.
-                    Ok(r) if r.status >= 500 || matches!(r.status, 404 | 408 | 429) => {
+                    Ok(r) if r.status >= 500 || matches!(r.status, 404 | 408) => {
                         last = SendError::Transient(format!("{} answered HTTP {}", base, r.status));
                     }
                     // An auth failure keeps the call spooled: credentials
                     // can be fixed, an incident must not be lost over them.
                     Ok(r) if r.status == 401 => {
-                        last = SendError::Transient(format!(
+                        last = SendError::Unreachable(format!(
                             "{} refused the credentials (HTTP 401)",
                             base
                         ));
@@ -318,29 +736,60 @@ impl Dispatcher {
                             crate::util::clip(r.body.trim(), 200)
                         ));
                     }
-                    Err(e) => last = SendError::Transient(format!("{}: {}", base, e)),
+                    Err(e) => {
+                        let e = format!("{}: {}", base, e);
+                        last = match last {
+                            SendError::Unreachable(_) => SendError::Unreachable(e),
+                            // Another server did answer.
+                            _ => SendError::Transient(e),
+                        };
+                    }
                 }
                 break;
             }
         }
-        Err(last)
+        // One that is only full for now will take it later.
+        Err(refused.map_or(last, |(wait, over_limit, why)| {
+            SendError::Refused(wait, why, over_limit)
+        }))
     }
 
     /// Deliver one incident call. It is written to the spool first, so a
     /// failed or interrupted delivery is retried later (also after a reboot).
-    pub fn send_envelope(&self, env: &Envelope) -> bool {
+    pub fn send_envelope(&self, env: &Envelope) -> Sent {
         let body = match serde_json::to_vec(env) {
             Ok(b) => b,
             Err(e) => {
                 crate::error!("cannot serialise alert: {}", e);
-                return false;
+                return Sent::Failed;
             }
         };
-        let file = self.spool.join(format!(
-            "{:012}-{}-{}.json",
-            env.ts, env.incident_id, env.seq
-        ));
-        let spooled = crate::util::write_private(&file, &body).is_ok();
+        let file = self
+            .spool
+            .join(spool_name(env.ts, &env.incident_id, env.seq, env.severity));
+        let spooled = match crate::util::write_private(&file, &body) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::error!("cannot keep an alert in {}: {}", self.spool.display(), e);
+                false
+            }
+        };
+        // What the server has just refused, it would refuse again. A new
+        // critical or high incident is always worth a try.
+        let first = env.seq == 1 && env.severity < Severity::High;
+        let now = Instant::now();
+        let wait = self
+            .waits()
+            .waiting(&env.incident_id, env.severity, first, now);
+        if let Some(wait) = wait.filter(|_| spooled) {
+            self.waits().held_back(&env.incident_id, env.severity);
+            crate::warn!(
+                "alert call {}/3 for incident {} waits in the spool: the server takes no more from this host for now",
+                env.seq,
+                env.incident_id
+            );
+            return wait.sent(now);
+        }
         for attempt in 1..=2 {
             match self.post(API_EVENTS, &body) {
                 Ok(()) => {
@@ -351,7 +800,7 @@ impl Dispatcher {
                         env.phase.as_str(),
                         env.incident_id
                     );
-                    return true;
+                    return Sent::Delivered;
                 }
                 Err(SendError::Rejected(e)) => {
                     crate::error!(
@@ -361,9 +810,27 @@ impl Dispatcher {
                         e
                     );
                     let _ = std::fs::remove_file(&file);
-                    return false;
+                    return Sent::Failed;
                 }
-                Err(SendError::Transient(e)) => {
+                Err(SendError::Refused(wait, e, over_limit)) => {
+                    crate::warn!(
+                        "alert call {}/3 for incident {} refused, {}: {}",
+                        env.seq,
+                        env.incident_id,
+                        if spooled {
+                            "kept for later"
+                        } else {
+                            "and LOST"
+                        },
+                        e
+                    );
+                    let now = Instant::now();
+                    let wait = Wait::new(wait, over_limit, now);
+                    self.waits()
+                        .refused(&env.incident_id, env.severity, wait, now);
+                    return wait.sent(now);
+                }
+                Err(SendError::Transient(e) | SendError::Unreachable(e)) => {
                     crate::warn!(
                         "alert call {}/3 for incident {} failed (attempt {}): {}",
                         env.seq,
@@ -381,16 +848,16 @@ impl Dispatcher {
                 env.incident_id
             );
         }
-        false
+        Sent::Failed
     }
 
     /// `send_envelope`, but wait at most `limit` for it. The call is spooled
     /// first, so one that does not make it in time is delivered later.
-    pub fn send_within(&self, env: &Envelope, limit: Duration) -> bool {
+    pub fn send_within(&self, env: &Envelope, limit: Duration) -> Sent {
         let (me, env) = (self.clone(), env.clone());
         crate::util::within(limit, move || me.send_envelope(&env)).unwrap_or_else(|| {
             crate::warn!("the server is slow: not waiting for it any longer");
-            false
+            Sent::Failed
         })
     }
 
@@ -407,47 +874,165 @@ impl Dispatcher {
             return;
         }
         let me = self.clone();
+        let flushing = Flushing(self.flushing.clone());
         std::thread::spawn(move || {
+            let _until_done = flushing;
             me.flush_spool();
-            me.flushing.store(false, Ordering::SeqCst);
         });
     }
 
-    /// Retry spooled calls, oldest first. Stops at the first transient failure.
+    /// Retry spooled calls: the most severe incidents first, of those the
+    /// oldest, the calls of each in their order. An incident the server
+    /// refuses for now is passed over; a server that cannot be reached ends
+    /// it.
     pub fn flush_spool(&self) {
         let Ok(rd) = std::fs::read_dir(&self.spool) else {
             return;
         };
-        let mut files: Vec<PathBuf> = rd
+        let calls = rd
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(SpooledCall::read)
             .collect();
-        files.sort();
-        if files.len() > SPOOL_MAX_FILES {
-            for old in files.drain(..files.len() - SPOOL_MAX_FILES) {
-                let _ = std::fs::remove_file(old);
+        let mut all = by_incident(calls);
+        let gone = over_limit(&mut all, SPOOL_MAX_FILES);
+        self.drop_calls(gone);
+        {
+            let w = self.waits();
+            all.sort_by_key(|i| {
+                (
+                    w.faulty.contains(&i.id),
+                    std::cmp::Reverse(i.severity),
+                    i.ts,
+                )
+            });
+        }
+        let mut failures = 0;
+        for i in all {
+            match self.flush_incident(&i) {
+                Ok(true) => failures = 0,
+                Ok(false) => {}
+                Err(SendError::Transient(e)) => {
+                    crate::warn!("spooled incident {} not taken: {}", i.id, e);
+                    let mut w = self.waits();
+                    if w.server_works(Instant::now()) {
+                        w.faulty.insert(i.id);
+                    }
+                    failures += 1;
+                    if failures >= FLUSH_FAILURES {
+                        break;
+                    }
+                }
+                Err(_) => break,
             }
         }
-        for f in files {
-            let Ok(body) = std::fs::read(&f) else {
-                continue;
+    }
+
+    /// Send what the spool has of one incident. Ok(true): all of it is
+    /// settled. Ok(false): it has to wait.
+    fn flush_incident(&self, i: &SpooledIncident) -> Result<bool, SendError> {
+        for c in &i.calls {
+            let first = c.seq == 1;
+            if self
+                .waits()
+                .waiting(&i.id, i.severity, first, Instant::now())
+                .is_some()
+            {
+                return Ok(false);
+            }
+            let body = match std::fs::read(&c.path) {
+                Ok(b) => b,
+                // Delivered in the meantime.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    crate::error!("cannot read {}: {}", c.path.display(), e);
+                    return Ok(false);
+                }
             };
             match self.post(API_EVENTS, &body) {
                 Ok(()) => {
                     crate::info!(
-                        "delivered spooled alert {}",
-                        f.file_name().unwrap_or_default().to_string_lossy()
+                        "delivered spooled alert call {}/3 of incident {}",
+                        c.seq,
+                        i.id
                     );
-                    let _ = std::fs::remove_file(&f);
+                    let _ = std::fs::remove_file(&c.path);
                 }
                 Err(SendError::Rejected(e)) => {
                     crate::error!("spooled alert rejected, dropping: {}", e);
-                    let _ = std::fs::remove_file(&f);
+                    let _ = std::fs::remove_file(&c.path);
                 }
-                Err(SendError::Transient(_)) => break,
+                Err(SendError::Refused(wait, e, over_limit)) => {
+                    crate::warn!("spooled incident {} ({}) waits: {}", i.id, i.severity, e);
+                    let now = Instant::now();
+                    let wait = Wait::new(wait, over_limit, now);
+                    self.waits().refused(&i.id, i.severity, wait, now);
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
             }
         }
+        self.waits().faulty.remove(&i.id);
+        Ok(true)
+    }
+
+    /// Give up on these, and note it for `take_dropped`.
+    fn drop_calls(&self, gone: Vec<SpooledIncident>) {
+        if gone.is_empty() {
+            return;
+        }
+        let mut now = Dropped::default();
+        let mut g = self.dropping();
+        for i in &gone {
+            for c in &i.calls {
+                let _ = std::fs::remove_file(&c.path);
+            }
+            now.add(i);
+            g.total.add(i);
+        }
+        g.last = Some(Instant::now());
+        crate::error!(
+            "more than {} alert calls are waiting: dropped {} of the least severe ({:?})",
+            SPOOL_MAX_FILES,
+            now.calls,
+            now.incidents
+        );
+        self.keep_dropped(&g.total);
+        let mut w = self.waits();
+        for i in &gone {
+            w.faulty.remove(&i.id);
+        }
+    }
+
+    fn keep_dropped(&self, d: &Dropped) {
+        let file = dropped_file(&self.spool);
+        if d.calls == 0 {
+            let _ = std::fs::remove_file(file);
+        } else if let Ok(b) = serde_json::to_vec(d) {
+            let _ = crate::util::write_private(&file, &b);
+        }
+    }
+
+    /// Dropped calls to report now: once a server takes calls again, all
+    /// that were dropped until then together, and at most once an hour.
+    pub fn take_dropped(&self) -> Option<Dropped> {
+        let accepted = self.waits().accepted?;
+        let mut g = self.dropping();
+        if g.total.calls == 0
+            || g.last.is_some_and(|t| t >= accepted)
+            || g.reported.is_some_and(|t| t.elapsed() < DROPPED_REPORT)
+        {
+            return None;
+        }
+        g.reported = Some(Instant::now());
+        Some(std::mem::take(&mut g.total))
+    }
+
+    /// The report is on its way, or in the spool.
+    pub fn dropped_reported(&self) {
+        let g = self.dropping();
+        self.keep_dropped(&g.total);
     }
 
     /// Send a heartbeat; returns the commands in the server's answer whose
@@ -456,9 +1041,7 @@ impl Dispatcher {
         let body = serde_json::to_vec(hb).map_err(|e| e.to_string())?;
         let text = self
             .post_for_body(API_HEARTBEAT, &body)
-            .map_err(|e| match e {
-                SendError::Transient(s) | SendError::Rejected(s) => s,
-            })?;
+            .map_err(SendError::why)?;
         let Some(key) = self.current_key() else {
             return Ok(Vec::new());
         };
@@ -486,9 +1069,7 @@ impl Dispatcher {
         })
         .map_err(|e| e.to_string())?;
         self.post(tripvex_common::API_COMMAND_RESULT, &body)
-            .map_err(|e| match e {
-                SendError::Transient(s) | SendError::Rejected(s) => s,
-            })
+            .map_err(SendError::why)
     }
 
     /// Register planted canary decoys (possibly none yet) and learn which
@@ -504,9 +1085,7 @@ impl Dispatcher {
         let body = serde_json::to_vec(&reg).map_err(|e| e.to_string())?;
         let text = self
             .post_for_body(tripvex_common::API_DECOYS, &body)
-            .map_err(|e| match e {
-                SendError::Transient(s) | SendError::Rejected(s) => s,
-            })?;
+            .map_err(SendError::why)?;
         let v: serde_json::Value = serde_json::from_str(&text)
             .map_err(|_| "unreadable decoy registration answer".to_string())?;
         serde_json::from_value(v["config"].clone())
@@ -626,6 +1205,130 @@ mod tests {
         let b = new_incident_id("h");
         assert_eq!(a.len(), 24);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn where_servers_answer_from_is_noted_only_when_it_proves_something() {
+        let own = |ip: IpAddr| ip.is_loopback();
+        let (here, there): (IpAddr, IpAddr) =
+            ("127.0.0.1".parse().unwrap(), "192.0.2.1".parse().unwrap());
+        let d = std::env::temp_dir().join(format!("tripvex-here-{}", std::process::id()));
+        let mut cfg = Config::default();
+        cfg.agent.state_dir = d.clone();
+        let after = |calls: &[(&str, Option<IpAddr>)]| {
+            let disp = Dispatcher::new(&cfg).unwrap();
+            for (base, peer) in calls {
+                disp.note_answer(base, *peer, own);
+            }
+            let h = disp.heard();
+            assert!(disp.heard().elsewhere.is_empty(), "told once");
+            assert!(disp.heard_within(Duration::ZERO).here.is_empty(), "gone");
+            (h.here.len(), h.elsewhere.len())
+        };
+        let name = "https://tripvex.example.com:8443";
+        assert_eq!(after(&[]), (0, 0));
+        assert_eq!(after(&[(name, Some(here)), (name, Some(here))]), (1, 0));
+        // The name suddenly leads here: that it did not before is kept.
+        assert_eq!(after(&[(name, Some(there)), (name, Some(here))]), (1, 1));
+        assert_eq!(after(&[(name, Some(here)), (name, Some(there))]), (0, 1));
+        assert_eq!(after(&[(name, None)]), (0, 0));
+        // Plain http proves nothing about who answered...
+        let plain = "http://tripvex.example.com";
+        assert_eq!(after(&[(plain, Some(here)), (plain, Some(there))]), (0, 0));
+        // ...but an address that answers from outside is not this machine's.
+        assert_eq!(after(&[("http://192.0.2.1", Some(there))]), (0, 1));
+        assert_eq!(after(&[("http://192.0.2.1", Some(here))]), (0, 0));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn retry_after_is_honoured_within_bounds() {
+        let secs = |h: Option<&str>| retry_after(h).as_secs();
+        assert_eq!(secs(Some("1800")), 1800);
+        assert_eq!(secs(Some(" 3600 ")), 3600);
+        assert_eq!(secs(Some("999999999")), RETRY_AFTER_MAX);
+        assert_eq!(secs(Some("0")), 1);
+        for h in [
+            None,
+            Some("Fri, 31 Dec 2027 23:59:59 GMT"),
+            Some("-5"),
+            Some(""),
+        ] {
+            assert_eq!(secs(h), RETRY_AFTER_DEFAULT, "{:?}", h);
+        }
+    }
+
+    #[test]
+    fn a_refusal_holds_back_what_would_be_refused_too_and_only_that() {
+        let mut w = Waits::default();
+        let t = Instant::now();
+        let secs = Duration::from_secs;
+        let wait = |n| Wait::new(secs(n), true, t);
+        w.refused("m", Severity::Medium, wait(100), t);
+        for (id, sev, first, waits) in [
+            ("m", Severity::Medium, true, true),
+            ("m", Severity::Medium, false, true),
+            ("n", Severity::Medium, true, true),
+            ("n", Severity::Low, true, true),
+            ("n", Severity::High, true, false),
+            ("n", Severity::Critical, true, false),
+            // The rest of an incident that the server has.
+            ("n", Severity::Low, false, false),
+        ] {
+            assert_eq!(
+                w.waiting(id, sev, first, t).is_some(),
+                waits,
+                "{} {} {}",
+                id,
+                sev,
+                first
+            );
+        }
+        assert!(w
+            .waiting("m", Severity::Medium, true, t + secs(100))
+            .is_none());
+        // A shorter wait does not end a longer one.
+        w.refused("l", Severity::Low, wait(5), t);
+        assert!(w.waiting("n", Severity::Low, true, t + secs(50)).is_some());
+    }
+
+    fn incident(id: &str, ts: u64, severity: Severity, calls: u8) -> SpooledIncident {
+        let calls = (1..=calls)
+            .map(|seq| SpooledCall {
+                path: PathBuf::from("/nonexistent"),
+                incident: id.into(),
+                ts,
+                seq,
+                severity,
+            })
+            .collect();
+        SpooledIncident {
+            id: id.into(),
+            severity,
+            ts,
+            calls,
+        }
+    }
+
+    #[test]
+    fn a_full_spool_gives_up_the_least_severe_then_the_oldest() {
+        use Severity::{Critical, High, Low, Medium};
+        let mut all = vec![
+            incident("c-old", 1, Critical, 3),
+            incident("h", 2, High, 3),
+            incident("m-new", 9, Medium, 3),
+            incident("m-old", 3, Medium, 1),
+            incident("l", 8, Low, 3),
+            incident("c-new", 10, Critical, 3),
+        ];
+        let ids = |v: &[SpooledIncident]| v.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        assert!(over_limit(&mut all, 16).is_empty());
+        assert_eq!(ids(&over_limit(&mut all, 13)), ["l"]);
+        // Whole incidents, even if that is one call more than needed.
+        assert_eq!(ids(&over_limit(&mut all, 11)), ["m-old", "m-new"]);
+        assert_eq!(ids(&over_limit(&mut all, 6)), ["h"]);
+        assert_eq!(ids(&over_limit(&mut all, 5)), ["c-old"]);
+        assert_eq!(ids(&all), ["c-new"]);
     }
 }
 
@@ -760,6 +1463,12 @@ mod key_tests {
         // Later it tries its own key again.
         disp.keys_off_until.store(1, Ordering::Relaxed);
         assert_eq!(auth(&disp), sign::HDR_AGENT);
+        // ...also when the clock was years ahead at that moment.
+        let ahead = tripvex_common::now() + 100_000_000;
+        disp.keys_off_until.store(ahead, Ordering::Relaxed);
+        assert_eq!(auth(&disp), sign::HDR_AGENT);
+        disp.asked_at.store(ahead, Ordering::SeqCst);
+        assert!(disp.may_ask(tripvex_common::now()));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -825,14 +1534,14 @@ mod key_tests {
             seq: 1,
             ts: 1,
             agent: disp.agent.clone(),
-            severity: tripvex_common::Severity::High,
+            severity: Severity::High,
             summary: "s".into(),
             findings: vec![],
             context: None,
             action: None,
             test: false,
         };
-        assert!(!disp.send_envelope(&e));
+        assert_eq!(disp.send_envelope(&e), Sent::Failed);
         assert_eq!(spooled(&d), 1);
         // Never two flushes at once...
         let (ok, _) = counting_server(200, 409);
@@ -862,6 +1571,306 @@ mod key_tests {
             !good.flushing.load(Ordering::SeqCst),
             "ready for the next flush"
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn call(d: &Dispatcher, id: &str, ts: u64, seq: u8, sev: Severity) -> Envelope {
+        Envelope {
+            incident_id: id.into(),
+            phase: tripvex_common::Phase::Detected,
+            seq,
+            ts,
+            agent: d.agent.clone(),
+            severity: sev,
+            summary: "s".into(),
+            findings: vec![],
+            context: None,
+            action: None,
+            test: false,
+        }
+    }
+
+    type Calls = Arc<Mutex<Vec<(String, u64)>>>;
+
+    /// A server that answers each incident call by `answer(incident, seq)`
+    /// (status, Retry-After), and notes the calls it was sent.
+    fn judging_server(
+        answer: impl Fn(&str, u64) -> (u16, Option<u32>) + Send + 'static,
+    ) -> (String, Calls) {
+        let seen: Calls = Arc::default();
+        let calls = seen.clone();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut text = String::new();
+                let mut buf = [0u8; 8192];
+                // The head and the body may come apart.
+                let v: serde_json::Value = loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    match serde_json::from_str(body) {
+                        Ok(v) => break v,
+                        Err(_) if n == 0 => break Default::default(),
+                        Err(_) => {}
+                    }
+                };
+                let id = v["incident_id"].as_str().unwrap_or_default().to_string();
+                let seq = v["seq"].as_u64().unwrap_or(0);
+                let (status, after) = answer(&id, seq);
+                calls.lock().unwrap().push((id, seq));
+                let after = after.map_or(String::new(), |a| format!("Retry-After: {}\r\n", a));
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 {} X\r\n{}Content-Length: 0\r\n\r\n",
+                        status, after
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    fn taken(c: &Calls) -> Vec<String> {
+        std::mem::take(&mut *c.lock().unwrap())
+            .into_iter()
+            .map(|(id, seq)| format!("{}{}", id, seq))
+            .collect()
+    }
+
+    /// Spool these (incident, ts, seq, severity) while the server is down.
+    fn spool(down: &Dispatcher, calls: &[(&str, u64, u8, Severity)]) {
+        for (id, ts, seq, sev) in calls {
+            assert_eq!(
+                down.send_envelope(&call(down, id, *ts, *seq, *sev)),
+                Sent::Failed
+            );
+        }
+    }
+
+    fn on(down: &Dispatcher, url: String) -> Dispatcher {
+        let mut up = down.clone();
+        up.urls = vec![url];
+        up
+    }
+
+    #[test]
+    fn a_refused_low_call_does_not_hold_up_a_critical_one() {
+        use Severity::{Critical, High, Low};
+        let (url, seen) = judging_server(|id, _| match id {
+            "low" | "low2" => (429, Some(1800)),
+            _ => (200, None),
+        });
+        let (down, d) = agent("behind", "http://127.0.0.1:1", true);
+        spool(
+            &down,
+            &[
+                ("low", 1, 1, Low),
+                ("low", 1, 2, Low),
+                ("low2", 2, 1, Low),
+                // Its first call was delivered before.
+                ("begun", 3, 2, Low),
+                ("high", 4, 1, High),
+                // The clock was put back in the middle of it.
+                ("crit", 9, 1, Critical),
+                ("crit", 5, 2, Critical),
+                ("crit", 5, 3, Critical),
+            ],
+        );
+        let up = on(&down, url);
+        up.flush_spool();
+        // One refusal is enough to know about the other low one.
+        assert_eq!(
+            taken(&seen),
+            ["crit1", "crit2", "crit3", "high1", "low1", "begun2"]
+        );
+        assert_eq!(spooled(&d), 3);
+        up.flush_spool();
+        assert!(taken(&seen).is_empty(), "not before Retry-After");
+        // Nor a new one of that kind, nor the rest of a refused one; but a
+        // new critical one is always tried.
+        assert_eq!(
+            up.send_envelope(&call(&up, "low3", 6, 1, Low)),
+            Sent::Refused
+        );
+        assert_eq!(
+            up.send_envelope(&call(&up, "low3", 6, 2, Low)),
+            Sent::Refused
+        );
+        assert_eq!(
+            up.send_envelope(&call(&up, "crit4", 7, 1, Critical)),
+            Sent::Delivered
+        );
+        assert_eq!(taken(&seen), ["crit41"]);
+        // The time is up: in order, and nothing is lost.
+        *up.waits() = Waits::default();
+        let (url, seen) = judging_server(|_, _| (200, None));
+        on(&up, url).flush_spool();
+        assert_eq!(taken(&seen), ["low1", "low2", "low21", "low31", "low32"]);
+        assert_eq!(spooled(&d), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_refused_critical_incident_is_kept_whole() {
+        let (url, seen) = judging_server(|_, _| (429, Some(60)));
+        let (disp, d) = agent("refused", &url, true);
+        for seq in 1..=3 {
+            let c = call(&disp, "crit", 1, seq, Severity::Critical);
+            assert_eq!(disp.send_envelope(&c), Sent::Refused);
+        }
+        assert_eq!(taken(&seen), ["crit1"], "asked once, not twice for each");
+        assert_eq!(spooled(&d), 3);
+        // A server that is only full counts for more than one that is down.
+        let mut two = disp.clone();
+        two.urls.push("http://127.0.0.1:1".into());
+        *two.waits() = Waits::default();
+        let c = call(&two, "other", 2, 1, Severity::Critical);
+        assert_eq!(two.send_envelope(&c), Sent::Refused);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn each_wait_keeps_its_reason() {
+        let (mut w, now) = (Waits::default(), Instant::now());
+        let wait = |secs, limit| Wait::new(Duration::from_secs(secs), limit, now);
+        w.refused("full", Severity::Medium, wait(100, true), now);
+        w.refused("proxy", Severity::Low, wait(60, false), now);
+        let at = |id: &str, s, t| w.waiting(id, s, true, t).map(|w| w.sent(t));
+        let why = |id: &str, s| at(id, s, now);
+        assert_eq!(why("full", Severity::Medium), Some(Sent::Refused));
+        assert_eq!(why("proxy", Severity::Low), Some(Sent::Failed));
+        assert_eq!(why("another", Severity::Low), Some(Sent::Refused));
+        assert_eq!(why("another", Severity::High), None);
+        // The proxy is away for longer than the limit holds.
+        w.refused("long", Severity::High, wait(3600, false), now);
+        let at = |t: u64| {
+            let t = now + Duration::from_secs(t);
+            w.waiting("another", Severity::Medium, true, t)
+                .map(|w| w.sent(t))
+        };
+        assert_eq!(at(50), Some(Sent::Refused));
+        assert_eq!(at(200), Some(Sent::Failed));
+        assert_eq!(at(3600), None);
+    }
+
+    /// A proxy's maintenance page is a server that cannot be reached, which
+    /// `review_unreachable` is about, not one that this host has overrun.
+    #[test]
+    fn a_maintenance_page_is_not_the_hourly_limit() {
+        let (url, seen) = judging_server(|_, _| (503, Some(60)));
+        let (disp, d) = agent("maintenance", &url, true);
+        for seq in 1..=2 {
+            let c = call(&disp, "crit", 1, seq, Severity::Critical);
+            assert_eq!(disp.send_envelope(&c), Sent::Failed);
+        }
+        assert_eq!(taken(&seen), ["crit1"], "it still waits as long as asked");
+        assert_eq!(spooled(&d), 2);
+        // With another server that does know this host to be over its limit,
+        // the order does not matter.
+        let (full, _seen) = judging_server(|_, _| (429, Some(60)));
+        for urls in [[url.clone(), full.clone()], [full, url.clone()]] {
+            let mut two = disp.clone();
+            two.urls = urls.to_vec();
+            *two.waits() = Waits::default();
+            let c = call(&two, "both", 2, 1, Severity::Critical);
+            assert_eq!(two.send_envelope(&c), Sent::Refused);
+        }
+        // The shortest wait counts: the other may be back by then.
+        let (long, _seen) = judging_server(|_, _| (503, Some(3600)));
+        for urls in [[url.clone(), long.clone()], [long, url]] {
+            let mut two = disp.clone();
+            two.urls = urls.to_vec();
+            let Err(SendError::Refused(wait, _, false)) = two.post(API_EVENTS, b"{}") else {
+                panic!("not refused");
+            };
+            assert_eq!(wait.as_secs(), 60);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A call that breaks the server must not keep the others waiting.
+    #[test]
+    fn a_call_the_server_fails_on_goes_last() {
+        let (url, seen) = judging_server(|id, _| match id {
+            "ok" => (200, None),
+            _ => (500, None),
+        });
+        let (down, d) = agent("faulty", "http://127.0.0.1:1", true);
+        let bad: Vec<String> = (0..FLUSH_FAILURES).map(|i| format!("bad{}", i)).collect();
+        for b in &bad {
+            spool(&down, &[(b, 1, 1, Severity::Critical)]);
+        }
+        spool(&down, &[("ok", 2, 1, Severity::Low)]);
+        let up = on(&down, url);
+        up.flush_spool();
+        assert_eq!(taken(&seen).len(), FLUSH_FAILURES, "gives up for now");
+        // Nothing says yet that it is not the server; a heartbeat does.
+        up.waits().accepted = Some(Instant::now());
+        up.flush_spool();
+        up.flush_spool();
+        assert!(taken(&seen).contains(&"ok1".to_string()));
+        assert_eq!(spooled(&d), FLUSH_FAILURES);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The spool of a 0.4 agent has no severity in its file names.
+    #[test]
+    fn calls_spooled_before_the_upgrade_are_sent_by_severity_too() {
+        let (url, seen) = judging_server(|_, _| (200, None));
+        let (down, d) = agent("oldspool", "http://127.0.0.1:1", true);
+        for (id, ts, sev) in [("aa", 1, Severity::Low), ("bb", 2, Severity::Critical)] {
+            let e = call(&down, id, ts, 1, sev);
+            let f = d.join("spool").join(format!("{:012}-{}-1.json", ts, id));
+            std::fs::write(f, serde_json::to_vec(&e).unwrap()).unwrap();
+        }
+        down.flush_spool();
+        assert!(d.join("spool/000000000002-bb-1-critical.json").exists());
+        on(&down, url).flush_spool();
+        assert_eq!(taken(&seen), ["bb1", "aa1"]);
+        assert_eq!(spooled(&d), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_full_spool_keeps_the_critical_calls() {
+        use Severity::{Critical, Low};
+        let (mut down, d) = agent("full", "http://127.0.0.1:1", true);
+        // Nobody to ask: Windows takes two seconds to refuse a connection.
+        down.urls.clear();
+        for i in 0..(SPOOL_MAX_FILES as u64 + 20) {
+            let sev = if i < 10 { Critical } else { Low };
+            down.send_envelope(&call(&down, &format!("{:04x}", i), i, 1, sev));
+        }
+        down.flush_spool();
+        let left: Vec<String> = std::fs::read_dir(d.join("spool"))
+            .unwrap()
+            .flatten()
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        assert_eq!(left.len(), SPOOL_MAX_FILES);
+        let critical = left.iter().filter(|t| t.contains("\"critical\"")).count();
+        assert_eq!(critical, 10);
+        // Reported once a server takes calls again, and only once; a restart
+        // in between does not lose it.
+        assert_eq!(down.take_dropped(), None, "nobody to tell");
+        let mut cfg = Config::default();
+        cfg.agent.state_dir = d.clone();
+        let again = Dispatcher::new(&cfg).unwrap();
+        again.waits().accepted = Some(Instant::now());
+        let got = again.take_dropped().unwrap();
+        assert_eq!((got.calls, got.first_ts, got.last_ts), (20, 10, 29));
+        assert_eq!(got.incidents["low"], 20);
+        assert_eq!(again.take_dropped(), None);
+        again.dropped_reported();
+        let after = Dispatcher::new(&cfg).unwrap();
+        after.waits().accepted = Some(Instant::now());
+        assert_eq!(after.take_dropped(), None);
+        let f = crate::detect::apply_rule_overrides(&cfg, vec![dropped_report(&got)]);
+        assert_eq!(f[0].severity, Severity::High, "not filtered out");
+        assert_eq!(f[0].evidence["incidents"], "20 low");
         let _ = std::fs::remove_dir_all(&d);
     }
 

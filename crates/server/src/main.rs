@@ -9,16 +9,21 @@ mod ai;
 mod app;
 mod audit;
 mod auth;
+mod brake;
 mod canary;
+mod clip;
 mod commands;
 mod config;
 mod correlate;
 mod db;
 mod directory;
+mod intake;
+mod listener;
 mod migrations;
 mod notify;
 mod outbox;
 mod pipeline;
+mod restore;
 mod stats;
 mod store;
 mod util;
@@ -26,7 +31,6 @@ mod worker;
 
 use config::Config;
 use serde_json::json;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -48,8 +52,9 @@ COMMANDS:
     api-key create --name <name> --role <viewer|responder|auditor|admin> [--expires-days <n>]
     api-key list
     api-key revoke <id>
-    agent-key reset <agent id>   Invalidate an agent's key so it can enroll again
-    agent pending           List enrollments waiting for approval (enrollment = approval)
+    agent-key reset <agent id>   Invalidate an agent's key. When its host asks
+                            for a new one, approve it with `agent approve`
+    agent pending           List enrollments waiting for approval
     agent approve <agent id> [--request <id>]   Let the installation that asked have its key
     agent reject <agent id> [--request <id>]    Turn a pending enrollment away
     audit accept-start      Accept where the log starts (after an older server
@@ -57,7 +62,10 @@ COMMANDS:
     audit verify            Re-compute the audit log's hash chain
     audit export [--after <seq>]   Print audit entries as JSON lines
     report false-alarms [--days <n>]   Print the false-alarm report (JSON)
-    backup --to <file>      Online copy of a SQLite database
+    backup --to <file>      Online copy of a SQLite database (also while the
+                            server runs; changes nothing in the database)
+    restore --from <file>   Put such a copy back. Stop the server first. The
+                            present database is kept under another name
     version                 Print the version
     help                    Show this help
 
@@ -86,7 +94,7 @@ fn parse_args() -> Result<Args, String> {
             "-h" | "--help" => a.command = vec!["help".into()],
             "-V" | "--version" => a.command = vec!["version".into()],
             s if s.starts_with("--config=") => a.config = PathBuf::from(&s["--config=".len()..]),
-            "--name" | "--role" | "--expires-days" | "--after" | "--days" | "--to"
+            "--name" | "--role" | "--expires-days" | "--after" | "--days" | "--to" | "--from"
             | "--request" => {
                 let v = it.next().ok_or_else(|| format!("{} needs a value", arg))?;
                 a.flags.insert(arg.trim_start_matches('-').to_string(), v);
@@ -163,8 +171,9 @@ fn main() -> ExitCode {
             })?;
             if found {
                 println!(
-                    "reset the key of {}: it must enroll again (servers notice within 30 seconds)",
-                    id
+                    "reset the key of {}: the old one stops working within 30 seconds. Its host asks for a new one within ten minutes; then check and approve it:\n  tripvex-server agent pending\n  tripvex-server agent approve {}",
+                    util::printable(id),
+                    util::shell_word(id)
                 );
                 Ok(())
             } else {
@@ -187,10 +196,17 @@ fn main() -> ExitCode {
             );
             Ok(())
         }),
-        ["backup"] => Config::load(&args.config).and_then(|c| {
+        ["backup"] => Config::storage(&args.config).and_then(|c| {
             let to = args.flags.get("to").ok_or("backup needs --to <file>")?;
-            open_store(&c)?.backup_to(std::path::Path::new(to))?;
+            store::Store::open_as_is(&c.location)?.backup_to(std::path::Path::new(to))?;
             println!("backup written to {}", to);
+            Ok(())
+        }),
+        ["restore"] => Config::storage(&args.config).and_then(|c| {
+            let from = args.flags.get("from").ok_or("restore needs --from <file>")?;
+            let from = std::path::Path::new(from);
+            let r = restore::restore(&c.location, from, c.audit_key, &cli_actor())?;
+            print_restored(&r);
             Ok(())
         }),
         _ => return usage_error(&format!("unknown command '{}'", args.command.join(" "))),
@@ -217,13 +233,39 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 }
 
 fn open_store(c: &Config) -> Result<store::Store, String> {
-    store::Store::open(
+    store::Store::open_with(
         &c.location(),
         &store::Options {
             pool_size: c.server.db_pool_size.min(4),
             ca_file: c.server.db_ca_file.clone(),
         },
+        c.server.copy_before_migration,
     )
+}
+
+fn print_restored(r: &restore::Restored) {
+    println!("restored {} (schema version {})", r.db.display(), r.schema);
+    if let Some(a) = &r.aside {
+        println!(
+            "the previous database is kept as {} (with its -wal file, if it had one): delete it when you no longer need it",
+            a.display()
+        );
+    }
+    if let Some(why) = &r.not_audited {
+        println!("note: the audit log does not record this restore: {}", why);
+    }
+    println!(
+        "
+Next:
+  1. Start the server (systemctl start tripvex-server) and check that
+     /readyz answers \"ok\".
+  2. What happened after the backup was made is forgotten. Do these again if
+     they were done since: revoked API keys, reset agent keys, blocked agents.
+     Until then those keys work again.
+  3. Hosts that joined or got a new key since are refused. `tripvex-server
+     agent pending` lists those to approve; for one that is refused because
+     its id already has a key: tripvex-server agent-key reset <agent id>."
+    );
 }
 
 /// Who ran a CLI command, for the audit log.
@@ -337,7 +379,7 @@ fn agent_cmd(c: &Config, rest: &[&str], args: &Args) -> Result<(), String> {
         ["pending"] => {
             let rows = s.tx(|tx| agentkeys::pending(tx, now))?;
             if c.server.enrollment != "approval" {
-                eprintln!("note: enrollment = \"{}\": agents are not waiting for approval", c.server.enrollment);
+                eprintln!("note: enrollment = \"{}\": only agents whose key was reset wait for approval", c.server.enrollment);
             }
             if rows.is_empty() {
                 println!("no enrollments waiting");
@@ -345,11 +387,12 @@ fn agent_cmd(c: &Config, rest: &[&str], args: &Args) -> Result<(), String> {
             for r in rows {
                 println!(
                     "{:<24} request {}  {:<24} {:<10} from {:<15} first {}, last {}{}",
-                    r.agent_id,
+                    // (Written by whoever asked: it goes to a terminal.)
+                    util::printable(&r.agent_id),
                     r.request,
-                    r.hostname,
-                    r.os,
-                    r.ip,
+                    util::printable(&r.hostname),
+                    util::printable(&r.os),
+                    util::printable(&r.ip),
                     util::rfc3339(r.first_ts as u64),
                     util::rfc3339(r.last_ts as u64),
                     if r.has_key { "  (has a key: reset it first)" } else { "" }
@@ -478,6 +521,16 @@ async fn run(cfg: Config) -> Result<(), String> {
     tripvex_common::tls::install_default_provider();
     let addr = cfg.listen_addr()?;
     let tls = cfg.tls().map(|(c, k)| (c.to_string(), k.to_string()));
+    // Copying and upgrading a large database can take longer than systemd
+    // waits for a service to start.
+    let starting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let still = starting.clone();
+    std::thread::spawn(move || {
+        while still.load(std::sync::atomic::Ordering::Relaxed) {
+            util::sd_notify("EXTEND_TIMEOUT_USEC=120000000");
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    });
     let state = tokio::task::spawn_blocking(move || app::AppState::new(cfg))
         .await
         .map_err(|e| e.to_string())??;
@@ -513,33 +566,43 @@ async fn run(cfg: Config) -> Result<(), String> {
         )
         .await;
     worker::spawn_all(state.clone());
+    if state.cfg.server.enrollment == "open" && state.cfg.server.agent_auth != "shared" {
+        warn!("enrollment = \"open\": anyone who has the agent token can add hosts, or take the name of one that has not joined yet. Set enrollment = \"approval\" in [server], then let new hosts in with `tripvex-server agent pending` and `tripvex-server agent approve <agent id>` (agents that have a key are not affected)");
+    }
     if let Some(every) = util::watchdog_interval() {
         let s = state.clone();
         tokio::spawn(async move {
             loop {
-                // Only report healthy while the database answers.
-                let store = s.store.clone();
-                if let Ok(Ok(())) = tokio::task::spawn_blocking(move || store.ping()).await {
+                // Restarting cures a server that is stuck, so only a check
+                // that does not end (within four signals: a database host
+                // that vanished takes most of a minute to give up on)
+                // withholds the signal. It does not cure a full disk or a
+                // database that is away: then /readyz fails and the log says
+                // why, but the server keeps running, with the heartbeats it
+                // holds in memory.
+                let mut check = std::pin::pin!(s.check_ready());
+                let mut done = false;
+                for _ in 0..4 {
                     util::sd_notify("WATCHDOG=1");
+                    if tokio::time::timeout(every, &mut check).await.is_ok() {
+                        done = true;
+                        break;
+                    }
                 }
+                if !done {
+                    error!("the database check does not come to an end: systemd will restart this server unless it does soon");
+                    check.await;
+                }
+                util::sd_notify("WATCHDOG=1");
                 tokio::time::sleep(every).await;
             }
         });
     }
-    let router = app::router(state.clone());
-    let service = router.into_make_service_with_connect_info::<SocketAddr>();
-
-    match tls {
+    let tls = match tls {
         Some((cert, key)) => {
             let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
                 .await
                 .map_err(|e| format!("cannot load TLS certificate/key: {}", e))?;
-            let handle = axum_server::Handle::new();
-            let h = handle.clone();
-            tokio::spawn(async move {
-                shutdown_signal().await;
-                h.graceful_shutdown(Some(Duration::from_secs(10)));
-            });
             // Reload the certificate hourly so renewals (certbot, cert-manager)
             // take effect without a restart.
             let reload = tls.clone();
@@ -551,42 +614,37 @@ async fn run(cfg: Config) -> Result<(), String> {
                     }
                 }
             });
-            info!("listening on https://{}", addr);
-            util::sd_notify("READY=1");
-            axum_server::bind_rustls(addr, tls)
-                .handle(handle)
-                .serve(service)
-                .await
-                .map_err(|e| format!("server error: {}", e))?;
+            Some(tls)
         }
         None => {
             warn!("TLS is not configured: serving plain HTTP. Set tls_cert/tls_key or put a TLS reverse proxy in front; agent tokens and alerts are otherwise sent in clear text");
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .map_err(|e| format!("cannot listen on {}: {}", addr, e))?;
-            info!("listening on http://{}", addr);
-            util::sd_notify("READY=1");
-            // Graceful, but bounded: a stalled client must not hold the
-            // server past systemd's stop timeout.
-            let (tx, rx) = tokio::sync::watch::channel(false);
-            tokio::spawn(async move {
-                shutdown_signal().await;
-                let _ = tx.send(true);
-            });
-            let mut stop = rx.clone();
-            let mut deadline = rx;
-            let serve = axum::serve(listener, service).with_graceful_shutdown(async move {
-                let _ = stop.wait_for(|v| *v).await;
-            });
-            tokio::select! {
-                r = serve => r.map_err(|e| format!("server error: {}", e))?,
-                _ = async {
-                    let _ = deadline.wait_for(|v| *v).await;
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                } => warn!("connections still open 10s after the stop signal; stopping anyway"),
-            }
+            None
         }
-    }
+    };
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("cannot listen on {}: {}", addr, e))?;
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    info!("listening on {}://{}", scheme, addr);
+    starting.store(false, std::sync::atomic::Ordering::Relaxed);
+    util::sd_notify("READY=1");
+    let handle = axum_server::Handle::new();
+    let h = handle.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        // Graceful, but bounded: a stalled client must not hold the server
+        // past systemd's stop timeout.
+        h.graceful_shutdown(Some(Duration::from_secs(10)));
+    });
+    listener::serve(
+        listener,
+        tls,
+        state.connections.clone(),
+        app::router(state.clone()),
+        handle,
+    )
+    .await
+    .map_err(|e| format!("server error: {}", e))?;
     // Write what is still buffered before exiting.
     worker::flush_heartbeats(&state).await;
     state
@@ -638,7 +696,8 @@ async fn test_notify(cfg: Config) -> Result<(), String> {
         let res = match out {
             Ok(o) => tokio::task::spawn_blocking(move || notify::send(&client, &o))
                 .await
-                .unwrap_or_else(|e| Err(format!("send task failed: {}", e))),
+                .unwrap_or_else(|e| Err(format!("send task failed: {}", e).into()))
+                .map_err(|f| f.error),
             Err(e) => Err(e),
         };
         match res {

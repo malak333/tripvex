@@ -10,8 +10,9 @@ database_url = "env:TRIPVEX_DATABASE_URL"   # postgres://tripvex:...@db.internal
 db_pool_size = 16
 # db_ca_file = "/etc/tripvex/tls/db-ca.pem" # private CA for the database
 
-# TLS ends at the load balancer; trust its X-Forwarded-For.
-trusted_proxies = ["10.0.0.0/8"]
+# TLS ends at the load balancers; trust their X-Forwarded-For. List only their
+# own addresses: whoever has one of these can claim to be any other.
+trusted_proxies = ["192.0.2.10", "192.0.2.11"]
 
 agent_tokens = ["file:/etc/tripvex/agent-token"]
 # No break-glass token: people use named API keys with roles

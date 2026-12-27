@@ -26,3 +26,6 @@ tokio-postgres-rustls = "0.14"
 webpki-roots = "1"
 tower = { version = "0.5", features = ["limit"] }
 bytes = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

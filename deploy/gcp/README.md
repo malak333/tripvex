@@ -32,7 +32,7 @@ only the server's resolved IPs reachable, so its address must not change.
 | Enrollment | `enrollment = "approval"`: a new agent, a key reset or a second host claiming an id waits for an administrator |
 | Secrets | Secret Manager `tvx-agent-token`, `tvx-admin-token`, `tvx-audit-key`, `tvx-agent-key-secret`, `tvx-metrics-token`, `tvx-tls-key`. `tripvex-secrets.service` copies them to `/etc/tripvex/secrets` (root, 0600) at boot; the server unit loads them as systemd credentials. `server.toml` holds none |
 | TLS | a private CA (`ca.pem`); server certificate for the IP and 127.0.0.1, 397 days (to 2028-01-04). Only TLS 1.2 and 1.3 |
-| Backups | `tripvex-backup.timer`: every six hours an online copy, gzipped, kept 7 days on the disk and sent to the bucket `tvx-backups-my-gcp-project` (the VM can add objects but not read, replace or delete them; deleted after 30 days, 7 days of soft delete). Snapshot schedule `tvx-daily`: the disk, daily, 7 kept |
+| Backups | `tripvex-backup.timer`: every six hours an online copy, gzipped, on the disk and in the bucket `tvx-backups-my-gcp-project`. Both keep the latest 3 and one a day for the 7 days before those, 10 at most. The VM can add objects to the bucket but not read, replace or delete them: the workflow `tvx-prune-backups` thins it out after each backup, with its own service account. What it deletes can be brought back for 7 days (soft delete), and nothing stays longer than 30 days. Snapshot schedule `tvx-daily`: the disk, daily, 7 kept |
 | Monitoring | Ops Agent: the journal to Cloud Logging, `/metrics` (with the metrics token) to Managed Service for Prometheus. Alert policies from `alerts/`, uptime check "Tripvex agent endpoint" from several regions. The hourly `audit chain head` lines also go to the log bucket `tvx-audit-anchors` (400 days) |
 
 The CA key, the server certificate and a copy of each secret stay on the
@@ -65,6 +65,7 @@ gcloud storage buckets create gs://$B --project $P --location $R --uniform-bucke
 echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}' > /tmp/lc.json
 gcloud storage buckets update gs://$B --lifecycle-file /tmp/lc.json
 gcloud storage buckets add-iam-policy-binding gs://$B --member serviceAccount:$SA --role roles/storage.objectCreator
+P=$P R=$R deploy/gcp/backup-retention.sh --run    # at most 10 backups are kept; see below
 
 gcloud compute instances create tvx-server-a --project $P --zone $Z --machine-type e2-small \
     --subnet tvx-subnet --address $IP --tags tvx-server --labels app=tripvex,role=server \
@@ -115,11 +116,27 @@ P=my-gcp-project PUBLIC_IP=203.0.113.10 ADMIN_NETWORKS='"203.0.113.7/32"' \
     deploy/gcp/deploy.sh ./tripvex-server-x86_64-unknown-linux-musl
 ```
 
-`deploy.sh` renders `server.toml` and runs `install-server.sh` on the VM. That
-installs the config, certificate, secrets service, binary (keeping the
+`deploy.sh` renders `server.toml` and runs `install-server.sh` on the VM. On an
+upgrade that first copies the database to `/var/backups/tripvex` (owner-only,
+the last three are kept) and stops if it cannot. Then it installs the config, certificate, secrets service, binary (keeping the
 previous one as `tripvex-server.prev`), backup timer and Ops Agent config,
 restarts the server (which migrates the schema) and waits for `/readyz`.
 Agents spool their calls for the few seconds it is down.
+
+Which backups the bucket keeps (idempotent). Without `--run` it sets up the
+workflow and its service account and lists what it would delete, but deletes
+and schedules nothing:
+
+```bash
+P=my-gcp-project deploy/gcp/backup-retention.sh
+P=my-gcp-project deploy/gcp/backup-retention.sh --run
+```
+
+The bucket holds an eleventh backup for the 25 minutes between a backup and the
+clean-up, and after a backup made by hand until the next clean-up. If the
+clean-up stops working, backups pile up until the bucket's 30 days are over;
+none is lost. `gcloud workflows executions list tvx-prune-backups` shows its
+runs.
 
 Monitoring (idempotent; run it again once notifiers or directories are
 configured, as Cloud Monitoring refuses policies on metrics it has never
@@ -175,18 +192,72 @@ Rotate one by adding a version in Secret Manager, then on the VM:
 
 ## Restore
 
-- From a backup in the bucket (operator credentials):
-  `gcloud storage cp gs://tvx-backups-my-gcp-project/tvx-server-a/<name>.db.gz .`
-  and `gunzip` it, copy it to the VM, then `systemctl stop tripvex-server`,
-  put it at `/var/lib/tripvex-server/tripvex.db` (owner tripvex, mode 0600)
-  and start the server.
-- From a snapshot: create a disk from it and a VM from that disk with the same
-  static IP, or attach it to the running VM and copy the database out.
-- A lost VM: build a new one as above (same name, same static IP), run
-  `deploy.sh`, then restore the newest backup.
-- Rolling back a binary: `install -m 0755 /usr/bin/tripvex-server.prev /usr/bin/tripvex-server`
-  and restart, as long as the schema version did not change
-  ([OPERATIONS.md, upgrades](../../docs/OPERATIONS.md#6-upgrades)).
+`tripvex-server restore` refuses while the server runs, checks the backup, and
+keeps the database that was there under another name
+([OPERATIONS.md, backups and restore](../../docs/OPERATIONS.md#5-backups-and-restore)).
+Never copy a file over `tripvex.db` by hand: SQLite's leftover `-wal` file can
+undo that or damage the database.
+
+**From a backup.** The newest ones are on the VM in `/var/backups/tripvex`
+(`tripvex-<time>.db.gz` every six hours, `before-upgrade-<time>.db`). For
+when the VM or its disk is lost, the bucket has the six-hourly ones too, but
+not the `before-upgrade` copies: before an upgrade,
+`sudo systemctl start tripvex-backup.service` puts a current backup there. One
+deleted from the bucket in the last 7 days can be brought back with
+`gcloud storage restore`. Fetch one with operator credentials and copy it to
+the VM:
+
+```bash
+gcloud storage cp gs://tvx-backups-my-gcp-project/tvx-server-a/<name>.db.gz .
+gcloud compute scp <name>.db.gz tvx-server-a: --project $P --zone $Z --tunnel-through-iap
+```
+
+Then on the VM:
+
+```bash
+gunzip -k <name>.db.gz
+sudo systemctl stop tripvex-backup.timer tripvex-server
+sudo tripvex-server restore --from <name>.db --config /etc/tripvex/server.toml
+sudo systemctl start tripvex-server tripvex-backup.timer
+curl --cacert /etc/tripvex/tls/ca.pem https://127.0.0.1:8443/readyz
+rm <name>.db <name>.db.gz    # the copies in your home directory hold everything the server knows
+```
+
+The audit key lives in systemd credentials, which are gone while the server is
+stopped, so the restore says that the audit log does not record it. Note it in
+your own log.
+
+**From a snapshot.** Create a disk from it and a VM from that disk with the same
+static IP, or attach it to the running VM, copy `tripvex.db` **and**
+`tripvex.db-wal` (if it is there) into one directory, and restore from that
+copy as above.
+
+**A lost VM.** Build a new one as above (same name, same static IP), run
+`deploy.sh`, then restore the newest backup.
+
+**Rolling back an upgrade.** If the schema did not change (no new
+`tripvex.db.before-v*` file in `/var/lib/tripvex-server`), only the binary goes
+back:
+
+```bash
+sudo install -m 0755 /usr/bin/tripvex-server.prev /usr/bin/tripvex-server
+sudo systemctl restart tripvex-server
+```
+
+If it did change, put the old database back first, with the new binary; what
+happened since the upgrade is lost
+([OPERATIONS.md, rolling back](../../docs/OPERATIONS.md#rolling-back)):
+
+```bash
+sudo systemctl stop tripvex-backup.timer tripvex-server
+sudo sh -c 'ls /var/lib/tripvex-server/tripvex.db.before-v*'
+sudo tripvex-server restore --from <that file> --config /etc/tripvex/server.toml
+sudo install -m 0755 /usr/bin/tripvex-server.prev /usr/bin/tripvex-server
+sudo systemctl start tripvex-server tripvex-backup.timer
+```
+
+If you added settings to `server.toml` that the old release does not know, take
+them out first, or it refuses to start.
 
 ## Growing
 

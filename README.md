@@ -10,7 +10,7 @@
 **The trip that stops attackers.**
 
 Tripvex watches your servers for signs of a breach. When something trips it,<br />
-the machine reports what happened and why, then cuts itself off the network.
+the machine reports what happened and why and, once you arm it, cuts itself off the network.
 
 [![CI](https://github.com/malak333/tripvex/actions/workflows/ci.yml/badge.svg)](https://github.com/malak333/tripvex/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-ea580c?style=flat-square)](#license)
@@ -54,39 +54,53 @@ watches: PagerDuty, Prometheus / Alertmanager, Slack and more.
 curl -fsSL https://raw.githubusercontent.com/malak333/tripvex/main/install.sh | sh -s -- server
 ```
 
-It installs the `.deb` or `.rpm` package and prints the commands that set the
-server's secrets and start it. The dashboard is then at `https://<server>:8443/`.
+It installs the `.deb` or `.rpm` package. Before the server starts it needs a
+certificate and its secrets:
+[**your first deployment**](docs/GETTING-STARTED.md) goes through that step
+by step, with a certificate of your own if you have none. The dashboard is
+then at `https://<server>:8443/`.
 
-**2. Install the agent** on each machine you want to protect, as root:
+**2. Install the agent** on each Linux machine you want to protect, as root:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/malak333/tripvex/main/install.sh \
-  | TRIPVEX_TOKEN=<agent token> sh -s -- agent --server https://tripvex.example.com:8443
+  | TRIPVEX_TOKEN=<agent token> sh -s -- agent --server https://tripvex.example.com:8443 --ca-file ca.pem
 ```
 
-That downloads the agent, checks it against the release's `SHA256SUMS`, and
-registers a boot service (systemd, SysV init or launchd). On Windows, copy
-`tripvex-agent.exe` from the [latest release](https://github.com/malak333/tripvex/releases/latest)
-and run `tripvex-agent install --server <url> --token <token>` as Administrator.
+(Without `--ca-file` if the server has a public certificate.) That downloads
+the agent, checks it against the release's `SHA256SUMS` and, where the GitHub
+CLI is installed, its [signed provenance](SECURITY.md#verifying-a-release), and
+registers a boot service (systemd or SysV init). Running it again is the
+upgrade, and keeps the machine's configuration.
 
-**3. Check the whole path:**
+**3. Let the agent in**, on the server: with `enrollment = "approval"`, a
+machine that has the token still waits until you approve it.
 
 ```bash
-tripvex-agent test-alert
+sudo -u tripvex tripvex-server agent pending
+sudo -u tripvex tripvex-server agent approve <agent id>
+```
+
+**4. Check the whole path**, on the protected machine:
+
+```bash
+sudo tripvex-agent test-alert
 ```
 
 A test incident should appear in the dashboard and in your notifiers.
 
-For the first 14 days the agent only alerts, so you can see what it would
-have done before anything is cut off. The [production guide](docs/OPERATIONS.md)
-covers TLS, PostgreSQL, backups and upgrades, and the
-[installer](install.sh) also takes `--version` and `--download-only`.
+**5. Watch, then arm.** A new agent only alerts, however long you wait. Review
+what it reports for at least 14 days, then let it act, machine by machine:
 
-> [!NOTE]
-> While the repository is private, the installer needs a GitHub token that can
-> read it: fetch the script with
-> `curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" <url>` and pass
-> `GITHUB_TOKEN` to `sh` as well.
+```bash
+sudo tripvex-agent arm
+```
+
+It first lists what would have cut this machine off so far. On Windows and
+macOS the agent is alpha and only alerts. The
+[production guide](docs/OPERATIONS.md) covers PostgreSQL, backups and
+upgrades, and the [installer](install.sh) also takes `--version` and
+`--download-only`.
 
 ## What it catches
 
@@ -213,8 +227,9 @@ Notifiers: `pagerduty` · `alertmanager` (Prometheus) · `slack` · `discord` ·
    events (inotify, fanotify, kernel audit) where the system has them.
 2. **A finding trips it.** The three calls are written to disk first, so they
    arrive even if the machine loses power mid-incident.
-3. **The agent responds**, within its safety rails: start-up findings never
-   trigger containment, a cooldown stops boot loops, and `dry_run` only logs.
+3. **The agent responds**, within its safety rails: a host only alerts until
+   you arm it, start-up findings never trigger containment, a cooldown stops
+   boot loops, and `dry_run` only logs.
 4. **The server verifies and fans out**: it checks each call's signature,
    groups related incidents, pages your team, and can lock the account
    elsewhere.
@@ -228,19 +243,30 @@ runtime dependencies. Configuration and the safety rails are in
 | Platform | Agent binary | Status |
 |---|---|---|
 | Linux x86_64 / i686 / aarch64 (CentOS/RHEL 5 through current, Ubuntu LTS, Debian 12 and 13, Fedora, Arch) | static musl | **Stable.** Exercised on real kernels from 2.6.18 (CentOS 5.11) to 7.3 (Arch Linux), in VMs: detection, kernel audit events, real isolation, release and shutdown |
-| macOS, Apple silicon | native arm64 | **Alpha.** Exercised live (response in dry-run) |
-| Windows 10 / 11, Server 2016+ | `x86_64-pc-windows-msvc` | **Alpha.** Built, tested and smoke-run in CI. Response actions not yet exercised on a live host |
-| Windows 7 / 8 / Server 2008 R2 | `x86_64-win7-windows-msvc`, `i686-win7-windows-msvc` | **Alpha.** Built and smoke-run in CI. Not yet run on a real Windows 7 machine |
+| macOS, Apple silicon | native arm64 | **Alpha, alert only by default.** Installed, isolated twice and released (console and server) on a macOS 27.2 VM; otherwise run live with the response in dry-run |
+| Windows 11 | `x86_64-pc-windows-msvc` | **Alpha, alert only by default.** Tested in CI; installed, isolated twice and released (console and server) on a Windows 11 VM |
+| Windows 10, Server 2016+ | `x86_64-pc-windows-msvc` | **Alpha, alert only by default.** Built and tested in CI (Windows Server runner). Response actions never run there |
+| Windows 7 / 8 / Server 2008 R2 | `x86_64-win7-windows-msvc`, `i686-win7-windows-msvc` | **Alpha, alert only by default.** Built and smoke-run in CI. Never run on a real Windows 7 machine |
 
-The Linux agent is stable. The macOS and Windows agents are alpha: try
-them on test machines, not on hosts you depend on.
+The Linux agent is stable. The macOS and Windows agents are alpha: they only
+alert unless you change that, and [what stays compatible](docs/COMPATIBILITY.md)
+does not cover them. Try them on test machines, not on hosts you depend on.
 
 ### Known gaps
 
+- **No long-run data yet:** how often Tripvex is wrong on real hosts over
+  weeks has not been measured. [docs/SOAK.md](docs/SOAK.md) says how it will
+  be, and how to do it on your own hosts before you arm them.
+- **The Tripvex server's own machine** is never cut off by its agent, because
+  every other host would lose its server. The agent can't recognise a separate
+  database, load balancer or proxy that the server needs: set
+  `action = "alert"` there.
 - **macOS:** network isolation is not restored after a reboot, so a
   contained host comes back online when it restarts.
-- **Windows 10 / 11:** response actions (isolation, shutdown, account lock)
-  have never run on a live host.
+- **Windows and macOS:** isolation and release were tested on one Windows 11
+  and one macOS 27.2 VM only. Shutdown, the account lock and a restart while
+  isolated have never run on either.
+- **Windows 10 and Windows Server:** no response action has ever run there.
 - **Windows 7 / 8:** the agent has never run on a real machine.
 - **Windows installer:** it trusts an existing `C:\ProgramData\Tripvex`
   folder, and registers its scheduled task from a temporary file another
@@ -258,7 +284,7 @@ them on test machines, not on hosts you depend on.
   accounts but does not rotate passwords or keys), and multi-tenant hosting
   (each organisation runs its own server). See [docs/ROADMAP.md](docs/ROADMAP.md).
 
-The server runs on Linux and macOS. Details and caveats:
+The server runs on Linux; on macOS it is for trying things out. Details and caveats:
 [docs/PLATFORMS.md](docs/PLATFORMS.md).
 
 ## Security model
@@ -275,11 +301,15 @@ The server runs on Linux and macOS. Details and caveats:
   server-side dead-man switch.
 
 The design notes and hardening guidance are in [SECURITY.md](SECURITY.md).
-Report vulnerabilities privately, as described there.
+Report vulnerabilities privately, as described there; it also says which
+versions get fixes and how to verify a release.
 
 ## Documentation
 
+- [Your first deployment](docs/GETTING-STARTED.md): a step-by-step guide for a first server and agent, with TLS from the start.
 - [Production guide](docs/OPERATIONS.md): install, harden, size, back up, upgrade and monitor.
+- [What stays compatible](docs/COMPATIBILITY.md): upgrading, going back, and what 1.0 promises.
+- [The soak](docs/SOAK.md): measuring false alarms on real hosts before arming them.
 - [Response](docs/RESPONSE.md): the three calls, isolation and shutdown, release, safety rails.
 - [Detection rules](docs/RULES.md): every rule, its severity and profile, and the limits of detection.
 - [Decoy credentials](docs/HONEYTOKENS.md): canary hostnames and decoy AWS keys.
@@ -287,7 +317,6 @@ Report vulnerabilities privately, as described there.
 - [AI review](docs/AI-REVIEW.md): a second opinion from Claude or ChatGPT.
 - [Server API](docs/API.md): endpoints, API keys and roles.
 - [Platforms](docs/PLATFORMS.md) and [roadmap](docs/ROADMAP.md): what is tested where, and what is planned.
-- [Your first deployment](docs/GETTING-STARTED.md): a step-by-step guide for a first server and agent.
 - [FAQ](docs/FAQ.md): will it cut off production, what it sends, what if the server is down.
 - [Example configurations](examples/): small fleet, PostgreSQL HA, alert-only rollout, Puppet and Ansible.
 - [Changelog](CHANGELOG.md): what changed in each release.

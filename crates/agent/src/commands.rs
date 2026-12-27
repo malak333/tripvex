@@ -56,14 +56,13 @@ pub fn decide(
                 "dry run on this host: would have locked it".into(),
             ));
         }
-        let until = crate::respond::alert_only_until(cfg, state.first_seen_ts);
-        if tripvex_common::now() < until {
+        // (The server's own machine is not exempt here: a locked account
+        // cuts nobody else off.)
+        let hold = crate::respond::arming_hold(cfg, state, tripvex_common::now());
+        if hold != crate::respond::Hold::None {
             return Err((
                 "skipped",
-                format!(
-                    "this host is still in its alert-only period (until {})",
-                    crate::util::timestamp(until)
-                ),
+                format!("this host only alerts: {}", hold.reason()),
             ));
         }
     }
@@ -248,6 +247,7 @@ fn release(cfg: &Config, state: &mut State, c: &Command) -> (&'static str, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Arming;
 
     fn cmd(kind: &str, arg: &str) -> Command {
         Command {
@@ -259,9 +259,16 @@ mod tests {
         }
     }
 
+    /// A host set to act, whatever the default is on this system.
+    fn acting() -> Config {
+        let mut cfg = Config::default();
+        cfg.response.action = tripvex_common::ResponseKind::Isolate;
+        cfg
+    }
+
     #[test]
     fn safety_rules() {
-        let mut cfg = Config::default();
+        let mut cfg = acting();
         cfg.response.never_lock = vec!["svc-backup".into()];
         let mut st = State::default();
         let mut acc = BTreeMap::new();
@@ -378,7 +385,7 @@ mod tests {
         assert_eq!(still_wanted(&mut st, "mid", "inc-a"), None);
         // The same through the commands. (An account that does not exist:
         // nothing real could be locked by this.)
-        let mut cfg = Config::default();
+        let mut cfg = acting();
         cfg.response.alert_only_days = 0;
         let u = "tvx-no-such-user";
         let acc = BTreeMap::from([(u.to_string(), 1001u32)]);
@@ -426,7 +433,7 @@ mod tests {
         let mut acc = BTreeMap::new();
         acc.insert("www-data".to_string(), 33);
         acc.insert("deploy".to_string(), 1001);
-        let mut cfg = Config::default();
+        let mut cfg = acting();
         let st = State::default();
         if cfg!(target_os = "linux") || cfg!(target_os = "macos") {
             let e = decide(&cfg, &st, Some(&acc), &cmd("lock_account", "www-data")).unwrap_err();
@@ -477,12 +484,25 @@ mod tests {
         acc.insert("deploy".to_string(), 1001);
         let mut st = State::default();
         st.first_seen_ts = tripvex_common::now();
-        let mut cfg = Config::default();
-        // Default: 14-day alert-only period from the first run.
-        let e = decide(&cfg, &st, Some(&acc), &cmd("lock_account", "deploy")).unwrap_err();
-        assert!(e.1.contains("alert-only"), "{}", e.1);
+        let mut cfg = acting();
+        let lock =
+            |cfg: &Config, st: &State| decide(cfg, st, Some(&acc), &cmd("lock_account", "deploy"));
+        // A new host: until someone arms it.
+        st.arming = Some(Arming::Waiting);
+        let e = lock(&cfg, &st).unwrap_err();
+        assert!(e.1.contains("tripvex-agent arm"), "{}", e.1);
+        // `arming = "auto"`: until its alert-only period is over.
+        cfg.response.arming = crate::config::ArmingMode::Auto;
+        let e = lock(&cfg, &st).unwrap_err();
+        assert!(e.1.contains("alert-only period"), "{}", e.1);
+        cfg.response.arming = crate::config::ArmingMode::Manual;
+        st.arming = Some(Arming::Armed);
+        assert!(lock(&cfg, &st).is_ok());
+        st.arming = Some(Arming::Disarmed);
         cfg.response.alert_only_days = 0;
-        assert!(decide(&cfg, &st, Some(&acc), &cmd("lock_account", "deploy")).is_ok());
+        assert!(lock(&cfg, &st).unwrap_err().1.contains("disarmed"));
+        st.arming = Some(Arming::Waiting);
+        assert!(lock(&cfg, &st).is_ok());
         cfg.response.dry_run = true;
         let e = decide(&cfg, &st, Some(&acc), &cmd("lock_account", "deploy")).unwrap_err();
         assert!(e.1.contains("dry run"));

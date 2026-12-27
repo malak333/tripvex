@@ -86,6 +86,12 @@ pub struct CmdOutput {
 
 /// Run a command with a hard timeout. Never inherits stdin; stderr is dropped.
 pub fn run_cmd(prog: &str, args: &[&str], timeout: Duration) -> Option<CmdOutput> {
+    run_cmd_capped(prog, args, timeout, u64::MAX)
+}
+
+/// `run_cmd`, for output whose size someone else controls: reading stops
+/// after `max` bytes, which ends the command (usually as failed).
+pub fn run_cmd_capped(prog: &str, args: &[&str], timeout: Duration, max: u64) -> Option<CmdOutput> {
     let mut child = Command::new(prog)
         .args(args)
         .stdin(Stdio::null())
@@ -93,11 +99,11 @@ pub fn run_cmd(prog: &str, args: &[&str], timeout: Duration) -> Option<CmdOutput
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut out = child.stdout.take()?;
+    let out = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = out.read_to_end(&mut buf);
+        let _ = out.take(max).read_to_end(&mut buf);
         let _ = tx.send(buf);
     });
     let deadline = Instant::now() + timeout;
@@ -315,6 +321,16 @@ pub fn clip(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_writes_without_end_is_cut_off() {
+        let o = run_cmd_capped("yes", &[], Duration::from_secs(10), 100_000).unwrap();
+        assert!(!o.ok);
+        assert_eq!(o.stdout.len(), 100_000);
+        let o = run_cmd_capped("echo", &["hi"], Duration::from_secs(10), 100_000).unwrap();
+        assert!(o.ok && o.stdout == "hi\n");
+    }
 
     #[test]
     fn timestamps() {

@@ -3,12 +3,16 @@
 //! Safety rails that apply to every response other than `alert`:
 //! * findings from the start-up scan never trigger it,
 //! * after it fires it will not fire again for `cooldown_secs`,
+//! * a host acts only once it is armed (`tripvex-agent arm`),
+//! * the machine that runs the Tripvex server is never contained,
 //! * `dry_run` logs the decision instead of acting.
 //!
-//! Together these stop a persistent finding from boot-looping a host.
+//! Together these stop a persistent finding from boot-looping a host, and one
+//! false alarm that every host raises from cutting off every host.
 
-use crate::config::Config;
-use crate::state::State;
+use crate::config::{ArmingMode, Config};
+use crate::serverhost::Sign;
+use crate::state::{Arming, ArmingReport, State};
 use crate::util::cmd_ok;
 use std::net::IpAddr;
 use tripvex_common::{Action, ResponseKind, Severity};
@@ -19,20 +23,262 @@ pub struct Situation {
     pub now: u64,
     /// When a containment response last fired (0 = never).
     pub last_response_ts: u64,
-    /// End of the alert-only period (0 = none).
-    pub alert_only_until: u64,
+    /// What keeps this host from acting, if anything.
+    pub hold: Hold,
     /// The findings came from the scan run at agent start-up.
     pub startup: bool,
     /// `tripvex-agent test-alert`.
     pub test: bool,
 }
 
-/// End of the alert-only period for this host (0 = armed from the start).
-pub fn alert_only_until(cfg: &Config, first_seen_ts: u64) -> u64 {
-    if cfg.response.action == ResponseKind::Alert || cfg.response.alert_only_days == 0 {
-        0
+/// What keeps a host that is set to isolate or shut down from doing it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hold {
+    /// Nothing: it is armed.
+    #[default]
+    None,
+    /// Not armed; it arms by itself then.
+    Until(u64),
+    /// Not armed: waits for `tripvex-agent arm`.
+    NotArmed,
+    /// `tripvex-agent disarm`.
+    Disarmed,
+    /// It runs the Tripvex server.
+    ServerHost(Sign),
+}
+
+impl Hold {
+    /// The reason given for not acting. Empty when nothing is held.
+    pub fn reason(self) -> String {
+        match self {
+            Hold::None => String::new(),
+            Hold::Until(t) => format!(
+                "alert-only period: this host arms on {} (or now, with `tripvex-agent arm`)",
+                crate::util::timestamp(t)
+            ),
+            Hold::NotArmed => {
+                "not armed: review the alerts, then run `tripvex-agent arm` on this host".into()
+            }
+            Hold::Disarmed => {
+                "disarmed by an administrator: it only alerts until someone runs `tripvex-agent arm` on this host"
+                    .into()
+            }
+            Hold::ServerHost(sign) => sign.reason(),
+        }
+    }
+}
+
+/// When the time to review the alerts is over.
+pub fn review_ends(cfg: &Config, first_seen_ts: u64) -> u64 {
+    first_seen_ts.saturating_add(cfg.response.alert_only_days.saturating_mul(86_400))
+}
+
+/// Is this host armed? In order: what an administrator said last, then
+/// `alert_only_days = 0` (armed from the start), then `arming = "auto"`.
+pub fn arming_hold(cfg: &Config, state: &State, now: u64) -> Hold {
+    let until = review_ends(cfg, state.first_seen_ts);
+    match state.arming {
+        Some(Arming::Disarmed) => Hold::Disarmed,
+        Some(Arming::Armed) => Hold::None,
+        _ if cfg.response.alert_only_days == 0 => Hold::None,
+        Some(Arming::Waiting) if cfg.response.arming == ArmingMode::Manual => Hold::NotArmed,
+        // "auto"; or a state from an earlier version that is not judged yet,
+        // for which that version's rule still holds.
+        _ if now < until => Hold::Until(until),
+        _ => Hold::None,
+    }
+}
+
+/// Before this the clock has not been set (no battery, no NTP yet).
+const CLOCK_SANE: u64 = 1_700_000_000;
+
+/// Judge a state written before arming was recorded: a host that was armed
+/// under the rule of that time stays armed, any other waits to be armed.
+/// With an unset clock, or one that is behind (a machine without a battery
+/// starts at some earlier date until NTP answers), the judgement is put off.
+/// True when it was made.
+pub fn settle_arming(cfg: &Config, state: &mut State, now: u64) -> bool {
+    if state.arming.is_some() || now < CLOCK_SANE || now < state.first_seen_ts {
+        return false;
+    }
+    let was_armed = state.first_seen_ts != 0
+        && cfg.response.action != ResponseKind::Alert
+        && now >= review_ends(cfg, state.first_seen_ts);
+    state.arming = Some(if was_armed {
+        Arming::Armed
     } else {
-        first_seen_ts.saturating_add(cfg.response.alert_only_days.saturating_mul(86_400))
+        Arming::Waiting
+    });
+    state.touch();
+    state.save();
+    true
+}
+
+/// Would a critical finding really isolate or shut down this host now?
+pub fn would_act(cfg: &Config, hold: Hold) -> bool {
+    cfg.response.action != ResponseKind::Alert && !cfg.response.dry_run && hold == Hold::None
+}
+
+/// `alert_only_until` for the heartbeat, as servers before 0.5 read it: 0
+/// for a host that is armed or never acts, else a time still to come.
+pub fn alert_only_until(cfg: &Config, state: &State, hold: Hold, now: u64) -> u64 {
+    match hold {
+        _ if cfg.response.action == ResponseKind::Alert => 0,
+        Hold::None => 0,
+        Hold::Until(t) => t,
+        // No end in sight: at least another day, said again every minute.
+        _ => review_ends(cfg, state.first_seen_ts).max(now.saturating_add(86_400)),
+    }
+}
+
+/// Why arming this host would mean nothing.
+pub fn nothing_to_arm(cfg: &Config) -> Option<String> {
+    (cfg.response.action == ResponseKind::Alert).then(|| {
+        "not armed: response.action is \"alert\", so there is nothing to arm. \
+         Set action = \"isolate\" in the agent's config (agent.toml), restart the agent, then run this again"
+            .to_string()
+    })
+}
+
+/// Carry out `tripvex-agent arm` or `disarm`. Ok: what it means for this
+/// host. Err: why nothing changed.
+pub fn set_arming(
+    cfg: &Config,
+    state: &mut State,
+    arm: bool,
+    by: &str,
+    now: u64,
+) -> Result<String, String> {
+    if let Some(why) = nothing_to_arm(cfg).filter(|_| arm) {
+        return Err(why);
+    }
+    let want = if arm { Arming::Armed } else { Arming::Disarmed };
+    let changed = state.arming != Some(want);
+    // Whatever a damaged state file said, this is the answer now.
+    state.lost = false;
+    if changed {
+        state.arming = Some(want);
+        state.arming_reports.push(ArmingReport {
+            armed: arm,
+            by: crate::state::plain(by, 64),
+            ts: now,
+        });
+        // Reported within seconds; only a stopped agent collects them.
+        while state.arming_reports.len() > 20 {
+            state.arming_reports.remove(0);
+        }
+    }
+    if arm {
+        // Reviewed. The next list starts from here.
+        state.would_have.clear();
+        state.would_have_more = 0;
+        state.would_have_since = now;
+    }
+    state.touch();
+    state.save();
+    let already = if changed { "" } else { "already " };
+    let unsaved = if state.unsaved() {
+        "\nBut this could NOT be saved (is the disk full or read-only?): it is forgotten when the agent stops. Make room, then run this again."
+    } else {
+        ""
+    };
+    if !arm {
+        let mut s = format!(
+            "{}disarmed: this host only alerts until someone runs `tripvex-agent arm`.",
+            already
+        );
+        if !state.isolation.is_empty() {
+            s.push_str("\nIt is still isolated: `tripvex-agent release` reconnects it.");
+        }
+        s.push_str(unsaved);
+        return Ok(s);
+    }
+    let mut s = format!(
+        "{}armed: a {} finding now {} this host.",
+        already,
+        cfg.response.min_severity,
+        if cfg.response.action == ResponseKind::Shutdown {
+            "shuts down"
+        } else {
+            "isolates"
+        }
+    );
+    if cfg.response.dry_run {
+        s.push_str("\nBut dry_run is on: it only logs what it would do.");
+    }
+    s.push_str(unsaved);
+    Ok(s)
+}
+
+/// The findings that would have contained this host, had it been armed and
+/// set to: what `tripvex-agent arm` lists for review.
+pub fn unheeded<'a>(
+    cfg: &Config,
+    s: Situation,
+    findings: &'a [tripvex_common::Finding],
+) -> Vec<&'a tripvex_common::Finding> {
+    if would_act(cfg, s.hold) {
+        return Vec::new();
+    }
+    let mut armed = cfg.clone();
+    if armed.response.action == ResponseKind::Alert {
+        armed.response.action = ResponseKind::Isolate;
+    }
+    let s = Situation {
+        hold: Hold::None,
+        ..s
+    };
+    if decide(&armed, s, containing_severity(findings)).response == ResponseKind::Alert {
+        return Vec::new();
+    }
+    findings
+        .iter()
+        .filter(|f| !f.expected && f.severity >= cfg.response.min_severity)
+        .collect()
+}
+
+/// How `isolate` would cut this host off, found without changing anything.
+pub fn isolation_method() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let tables = fw_stdout("iptables", &strings(&["-S"]))
+            .or_else(|| fw_stdout("iptables", &iptables_list_args("INPUT")))
+            .is_some();
+        linux_method(tables, || cmd_ok("nft", &["list", "tables"]))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if cmd_ok("/sbin/pfctl", &["-s", "info"]) {
+            "pf".into()
+        } else {
+            INTERFACES_DOWN.into()
+        }
+    }
+    #[cfg(windows)]
+    {
+        if cmd_ok("netsh", &["advfirewall", "show", "currentprofile"]) {
+            "netsh (Windows Firewall)".into()
+        } else {
+            "none: the Windows Firewall does not answer, so isolation will fail".into()
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        "none: isolation is not supported on this system".into()
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+const INTERFACES_DOWN: &str = "interfaces down: remote release will not work, and the server hears nothing until someone releases this host on its console (install iptables or nftables to avoid that)";
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_method(iptables: bool, nft: impl Fn() -> bool) -> String {
+    if iptables {
+        "iptables".into()
+    } else if nft() {
+        "nftables".into()
+    } else {
+        INTERFACES_DOWN.into()
     }
 }
 
@@ -67,13 +313,8 @@ pub fn decide(cfg: &Config, s: Situation, max: Severity) -> Action {
             max, r.min_severity
         ));
     }
-    if s.now < s.alert_only_until {
-        return alert(format!(
-            "alert-only period: '{}' arms on {} (response.alert_only_days = {})",
-            r.action,
-            crate::util::timestamp(s.alert_only_until),
-            r.alert_only_days
-        ));
+    if s.hold != Hold::None {
+        return alert(s.hold.reason());
     }
     if s.startup {
         return alert(format!(
@@ -81,12 +322,17 @@ pub fn decide(cfg: &Config, s: Situation, max: Severity) -> Action {
             r.action
         ));
     }
-    if s.last_response_ts != 0 && s.now.saturating_sub(s.last_response_ts) < r.cooldown_secs {
+    // Fired "later" than now: the clock was ahead then. That must not hold
+    // containment back until it gets there, only while the clock is not set.
+    let since = if s.now < CLOCK_SANE {
+        s.now.saturating_sub(s.last_response_ts)
+    } else {
+        s.now.abs_diff(s.last_response_ts)
+    };
+    if s.last_response_ts != 0 && since < r.cooldown_secs {
         return alert(format!(
             "'{}' already fired {}s ago (cooldown {}s): alerting only",
-            r.action,
-            s.now.saturating_sub(s.last_response_ts),
-            r.cooldown_secs
+            r.action, since, r.cooldown_secs
         ));
     }
     Action {
@@ -1800,6 +2046,17 @@ mod tests {
         c
     }
 
+    /// A host as it is found on disk.
+    fn host(arming: Option<Arming>, first_seen_ts: u64) -> State {
+        let mut s = State::default();
+        s.arming = arming;
+        s.first_seen_ts = first_seen_ts;
+        s
+    }
+
+    const NOW: u64 = 1_800_000_000;
+    const DAY: u64 = 86_400;
+
     fn sit(now: u64) -> Situation {
         Situation {
             now,
@@ -1864,20 +2121,13 @@ mod tests {
         assert!(
             alert_only(
                 Situation {
-                    alert_only_until: now + 1,
+                    hold: Hold::NotArmed,
                     ..sit(now)
                 },
                 Severity::Critical
             ),
-            "alert-only period"
+            "not armed"
         );
-        assert!(!alert_only(
-            Situation {
-                alert_only_until: now,
-                ..sit(now)
-            },
-            Severity::Critical
-        ));
 
         let mut c = cfg(ResponseKind::Isolate);
         c.response.dry_run = true;
@@ -1887,18 +2137,269 @@ mod tests {
     }
 
     #[test]
-    fn alert_only_period_and_defaults() {
-        let c = Config::default();
+    fn a_new_host_waits_to_be_armed_however_long_it_takes() {
+        let c = cfg(ResponseKind::Isolate);
+        for days in [0, 13, 14, 15, 4000] {
+            let st = host(Some(Arming::Waiting), NOW - days * DAY);
+            assert_eq!(arming_hold(&c, &st, NOW), Hold::NotArmed, "day {}", days);
+        }
+        let mut st = host(Some(Arming::Waiting), NOW);
+        set_arming(&c, &mut st, true, "alice", NOW).unwrap();
+        assert_eq!(arming_hold(&c, &st, NOW), Hold::None, "also on day 0");
+    }
+
+    #[test]
+    fn auto_arms_when_the_days_are_over() {
+        let mut c = cfg(ResponseKind::Isolate);
+        c.response.arming = ArmingMode::Auto;
+        let at = |now| arming_hold(&c, &host(Some(Arming::Waiting), NOW), now);
+        let end = NOW + 14 * DAY;
+        assert_eq!(at(NOW), Hold::Until(end));
+        assert_eq!(at(end - 1), Hold::Until(end));
+        assert_eq!(at(end), Hold::None);
+        c.response.alert_only_days = u64::MAX;
+        assert_eq!(review_ends(&c, 5), u64::MAX, "no overflow");
+    }
+
+    #[test]
+    fn zero_days_means_armed_from_the_start() {
+        for mode in [ArmingMode::Manual, ArmingMode::Auto] {
+            let mut c = cfg(ResponseKind::Isolate);
+            c.response.arming = mode;
+            c.response.alert_only_days = 0;
+            // Also when the state was lost, or written by an earlier version.
+            for a in [Some(Arming::Waiting), None, Some(Arming::Armed)] {
+                assert_eq!(arming_hold(&c, &host(a, 0), NOW), Hold::None);
+            }
+        }
+    }
+
+    #[test]
+    fn disarm_wins_over_every_setting_until_arm() {
+        for (mode, days) in [
+            (ArmingMode::Manual, 14),
+            (ArmingMode::Manual, 0),
+            (ArmingMode::Auto, 14),
+            (ArmingMode::Auto, 0),
+        ] {
+            let mut c = cfg(ResponseKind::Isolate);
+            c.response.arming = mode;
+            c.response.alert_only_days = days;
+            let mut st = host(Some(Arming::Armed), NOW - 100 * DAY);
+            set_arming(&c, &mut st, false, "alice", NOW).unwrap();
+            assert_eq!(arming_hold(&c, &st, NOW), Hold::Disarmed);
+            assert!(!settle_arming(&c, &mut st, NOW), "already settled");
+            assert_eq!(arming_hold(&c, &st, NOW + 1000 * DAY), Hold::Disarmed);
+            set_arming(&c, &mut st, true, "alice", NOW).unwrap();
+            assert_eq!(arming_hold(&c, &st, NOW), Hold::None);
+        }
+    }
+
+    #[test]
+    fn hosts_armed_before_the_upgrade_stay_armed_and_no_others() {
+        let c = cfg(ResponseKind::Isolate);
+        let after = |c: &Config, first_seen: u64| {
+            let mut st = host(None, first_seen);
+            assert!(settle_arming(c, &mut st, NOW));
+            st.arming
+        };
+        assert_eq!(after(&c, NOW - 14 * DAY), Some(Arming::Armed), "just over");
+        assert_eq!(after(&c, NOW - 14 * DAY + 1), Some(Arming::Waiting));
+        assert_eq!(after(&c, 0), Some(Arming::Waiting), "never ran");
+        // Shut down and dry run were armed as well; "alert" never was.
         assert_eq!(
-            c.response.action,
-            ResponseKind::Isolate,
-            "network cut-off is the default"
+            after(&cfg(ResponseKind::Shutdown), NOW - 20 * DAY),
+            Some(Arming::Armed)
         );
-        assert_eq!(alert_only_until(&c, 1000), 1000 + 14 * 86_400);
-        let mut c2 = c.clone();
-        c2.response.alert_only_days = 0;
-        assert_eq!(alert_only_until(&c2, 1000), 0);
-        assert_eq!(alert_only_until(&cfg(ResponseKind::Alert), 1000), 0);
+        assert_eq!(
+            after(&cfg(ResponseKind::Alert), NOW - 20 * DAY),
+            Some(Arming::Waiting)
+        );
+        let mut zero = c.clone();
+        zero.response.alert_only_days = 0;
+        assert_eq!(after(&zero, NOW), Some(Arming::Armed));
+        // It stays: more days in the config do not disarm it.
+        let mut st = host(None, NOW - 20 * DAY);
+        settle_arming(&c, &mut st, NOW);
+        let mut longer = c.clone();
+        longer.response.alert_only_days = 90;
+        assert_eq!(arming_hold(&longer, &st, NOW), Hold::None);
+        // Inside its period: waits even after the period ends.
+        let mut st = host(None, NOW - 13 * DAY);
+        settle_arming(&c, &mut st, NOW);
+        assert_eq!(arming_hold(&c, &st, NOW + 30 * DAY), Hold::NotArmed);
+    }
+
+    #[test]
+    fn an_unset_clock_does_not_cost_a_host_its_arming() {
+        let c = cfg(ResponseKind::Isolate);
+        let mut st = host(None, NOW - 100 * DAY);
+        assert!(!settle_arming(&c, &mut st, 60), "1970: not judged yet");
+        assert_eq!(st.arming, None);
+        assert_ne!(arming_hold(&c, &st, 60), Hold::None);
+        assert!(settle_arming(&c, &mut st, NOW));
+        assert_eq!(arming_hold(&c, &st, NOW), Hold::None);
+    }
+
+    /// A dead battery and no NTP yet: systemd starts the clock at its own
+    /// build date, which looks sane but is years ago.
+    #[test]
+    fn a_clock_that_is_behind_does_not_cost_a_host_its_arming() {
+        let c = cfg(ResponseKind::Isolate);
+        let mut st = host(None, NOW - 100 * DAY);
+        assert!(!settle_arming(&c, &mut st, NOW - 700 * DAY), "not judged");
+        assert_ne!(arming_hold(&c, &st, NOW - 700 * DAY), Hold::None);
+        assert!(settle_arming(&c, &mut st, NOW));
+        assert_eq!(arming_hold(&c, &st, NOW), Hold::None);
+    }
+
+    /// Contained once while the clock was years ahead: the cooldown must not
+    /// last until then.
+    #[test]
+    fn a_response_from_the_future_does_not_switch_containment_off() {
+        let c = cfg(ResponseKind::Isolate);
+        let at = |now, last_response_ts| {
+            let s = Situation {
+                last_response_ts,
+                ..sit(now)
+            };
+            decide(&c, s, Severity::Critical).response
+        };
+        assert_eq!(at(NOW, NOW + 3000 * DAY), ResponseKind::Isolate);
+        assert_eq!(at(NOW, NOW + 60), ResponseKind::Alert, "a small correction");
+        assert_eq!(at(60, NOW), ResponseKind::Alert, "the clock is not set yet");
+    }
+
+    #[test]
+    fn arming_that_cannot_be_saved_is_not_called_done() {
+        let c = cfg(ResponseKind::Isolate);
+        let d = std::env::temp_dir().join(format!("tripvex-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // Nowhere to write.
+        let mut st = State::load(&d.join("gone"));
+        for arm in [true, false] {
+            let said = set_arming(&c, &mut st, arm, "alice", NOW).unwrap();
+            assert!(said.contains("could NOT be saved"), "{}", said);
+        }
+    }
+
+    #[test]
+    fn arm_and_disarm_are_reported_once_each() {
+        let c = cfg(ResponseKind::Isolate);
+        let mut st = host(Some(Arming::Waiting), NOW);
+        let f = finding("a", Severity::Critical);
+        st.note_would_have([&f].into_iter(), NOW);
+        let said = set_arming(&c, &mut st, true, "al\u{1b}ice", NOW).unwrap();
+        assert!(said.starts_with("armed") && said.contains("isolates"));
+        assert!(st.would_have.is_empty(), "reviewed");
+        let said = set_arming(&c, &mut st, true, "alice", NOW).unwrap();
+        assert!(said.starts_with("already armed"), "{}", said);
+        assert_eq!(st.arming_reports.len(), 1);
+        assert_eq!(st.arming_reports[0].by, "al?ice");
+        st.isolation = vec!["iptables".into()];
+        let said = set_arming(&c, &mut st, false, "bob", NOW).unwrap();
+        assert!(said.contains("still isolated"), "{}", said);
+        assert_eq!(st.arming_reports.len(), 2);
+        // A host that only alerts has nothing to arm, and says so.
+        let mut st = host(Some(Arming::Waiting), NOW);
+        let e = set_arming(&cfg(ResponseKind::Alert), &mut st, true, "x", NOW).unwrap_err();
+        assert!(e.contains("response.action"), "{}", e);
+        assert_eq!(st.arming, Some(Arming::Waiting));
+        assert!(st.arming_reports.is_empty());
+    }
+
+    fn finding(key: &str, sev: Severity) -> tripvex_common::Finding {
+        tripvex_common::Finding::new("fim.sudoers", sev, "sudoers changed").key(key)
+    }
+
+    #[test]
+    fn the_review_list_holds_what_would_have_contained_the_host() {
+        let mut fs = vec![
+            finding("a", Severity::Critical),
+            finding("b", Severity::High),
+            finding("c", Severity::Critical),
+        ];
+        fs[2].expected = true;
+        let held = |hold| Situation { hold, ..sit(NOW) };
+        let keys = |c: &Config, s: Situation, fs: &[tripvex_common::Finding]| {
+            unheeded(c, s, fs)
+                .iter()
+                .map(|f| f.key.clone())
+                .collect::<Vec<_>>()
+        };
+        let c = cfg(ResponseKind::Isolate);
+        for h in [Hold::NotArmed, Hold::Disarmed, Hold::Until(NOW + 5)] {
+            assert_eq!(keys(&c, held(h), &fs), ["fim.sudoers|a"]);
+        }
+        // Also while the action is only "alert", or a rehearsal.
+        let alert = cfg(ResponseKind::Alert);
+        assert_eq!(keys(&alert, sit(NOW), &fs), ["fim.sudoers|a"]);
+        let mut dry = c.clone();
+        dry.response.dry_run = true;
+        assert_eq!(keys(&dry, sit(NOW), &fs), ["fim.sudoers|a"]);
+        // Not what really acted, nor what never would.
+        assert!(keys(&c, sit(NOW), &fs).is_empty());
+        assert!(keys(&c, held(Hold::NotArmed), &fs[1..]).is_empty());
+        for s in [
+            Situation {
+                startup: true,
+                ..held(Hold::NotArmed)
+            },
+            Situation {
+                test: true,
+                ..held(Hold::NotArmed)
+            },
+        ] {
+            assert!(keys(&c, s, &fs).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_servers_machine_only_alerts() {
+        for action in [ResponseKind::Isolate, ResponseKind::Shutdown] {
+            let s = Situation {
+                hold: Hold::ServerHost(Sign::Process),
+                ..sit(NOW)
+            };
+            let a = decide(&cfg(action), s, Severity::Critical);
+            assert_eq!(a.response, ResponseKind::Alert);
+            assert!(a.reason.contains("contain_server_host"), "{}", a.reason);
+        }
+    }
+
+    #[test]
+    fn heartbeats_say_whether_the_host_would_act() {
+        let c = cfg(ResponseKind::Isolate);
+        let st = host(Some(Arming::Waiting), NOW - 100 * DAY);
+        assert!(would_act(&c, Hold::None));
+        for h in [
+            Hold::NotArmed,
+            Hold::Disarmed,
+            Hold::Until(NOW + 5),
+            Hold::ServerHost(Sign::Url),
+        ] {
+            assert!(!would_act(&c, h), "{:?}", h);
+            // An older server must not read "armed" from it.
+            assert!(alert_only_until(&c, &st, h, NOW) > NOW, "{:?}", h);
+        }
+        assert_eq!(alert_only_until(&c, &st, Hold::None, NOW), 0);
+        assert_eq!(
+            alert_only_until(&c, &st, Hold::Until(NOW + 5), NOW),
+            NOW + 5
+        );
+        let mut dry = c.clone();
+        dry.response.dry_run = true;
+        assert!(!would_act(&dry, Hold::None));
+        let alert = cfg(ResponseKind::Alert);
+        assert!(!would_act(&alert, Hold::None));
+        assert_eq!(alert_only_until(&alert, &st, Hold::NotArmed, NOW), 0);
+    }
+
+    #[test]
+    fn the_isolation_method_is_named_before_it_is_needed() {
+        assert_eq!(linux_method(true, || false), "iptables");
+        assert_eq!(linux_method(false, || true), "nftables");
+        assert!(linux_method(false, || false).contains("remote release will not work"));
     }
 
     #[test]
@@ -1982,17 +2483,22 @@ mod tests {
             "{}",
             a.reason
         );
-        // The alert-only period is reported before the start-up gate.
+        // Not being armed is reported before the start-up gate.
         let a = decide(
             &c,
             Situation {
                 startup: true,
-                alert_only_until: 10_000_001,
+                hold: Hold::NotArmed,
                 ..sit(10_000_000)
             },
             Severity::Critical,
         );
-        assert!(a.reason.contains("alert-only period"), "{}", a.reason);
+        assert!(
+            a.reason
+                .starts_with("not armed: review the alerts, then run `tripvex-agent arm`"),
+            "{}",
+            a.reason
+        );
     }
 
     #[test]
@@ -2068,15 +2574,6 @@ mod tests {
             decide(&c, sit(1), Severity::Low).response,
             ResponseKind::Alert
         );
-    }
-
-    #[test]
-    fn alert_only_until_saturates() {
-        let mut c = Config::default();
-        c.response.alert_only_days = u64::MAX;
-        assert_eq!(alert_only_until(&c, 5), u64::MAX);
-        c.response.alert_only_days = 1;
-        assert_eq!(alert_only_until(&c, u64::MAX - 10), u64::MAX);
     }
 
     // --------------------------------------------------- lock candidates
@@ -3050,13 +3547,12 @@ mod tests {
 
     #[test]
     fn a_failed_response_is_tried_again_in_a_minute() {
-        let mut cfg = Config::default();
-        cfg.response.alert_only_days = 0;
+        let cfg = cfg(ResponseKind::Isolate);
         let at = |now: u64, last: u64| {
             let s = Situation {
                 now,
                 last_response_ts: last,
-                alert_only_until: 0,
+                hold: Hold::None,
                 startup: false,
                 test: false,
             };
@@ -3073,7 +3569,7 @@ mod tests {
 
     #[test]
     fn only_known_live_isolation_is_kept_up() {
-        let cfg = Config::default();
+        let cfg = cfg(ResponseKind::Isolate);
         let mut st = State::default();
         st.isolation = vec!["iptables".into()];
         st.server_ips = vec!["192.0.2.1".into()];
@@ -3086,7 +3582,7 @@ mod tests {
         st.server_ips.clear();
         assert!(!should_maintain(&cfg, &st), "would cut off the server");
         st.server_ips.push("192.0.2.1".into());
-        let mut dry = Config::default();
+        let mut dry = cfg.clone();
         dry.response.dry_run = true;
         assert!(!should_maintain(&dry, &st));
         st.locked_accounts = vec!["tvx-no-such-user".into()];

@@ -13,9 +13,9 @@
 //! the blocking thread pool (see `AppState::tx`).
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A query parameter or a result column.
 #[derive(Clone, Debug, PartialEq)]
@@ -159,22 +159,101 @@ pub mod locks {
 #[derive(Clone)]
 pub struct Store {
     inner: Arc<Inner>,
+    /// When a write last went through (see `ping`).
+    written: Arc<Mutex<Option<Instant>>>,
+    /// Held (shared) while the SQLite database is open, so that a restore
+    /// does not replace it underneath.
+    _lock: Option<Arc<crate::restore::Held>>,
 }
 
-type Pool =
-    r2d2::Pool<r2d2_postgres::PostgresConnectionManager<tokio_postgres_rustls::MakeRustlsConnect>>;
+/// How long a write that went through counts as "the database takes writes".
+const WRITE_CHECK_EVERY: Duration = Duration::from_secs(10);
+
+type PgConnections =
+    r2d2_postgres::PostgresConnectionManager<tokio_postgres_rustls::MakeRustlsConnect>;
+type Pool = r2d2::Pool<PgManager>;
+
+/// Hands out connections that know their age. After a failover a connection
+/// can stay up while the server behind it became a read-only standby: when
+/// one says so, every connection made before is replaced.
+struct PgManager {
+    connections: PgConnections,
+    era: Arc<PgEra>,
+}
+
+#[derive(Default)]
+struct PgEra {
+    now: AtomicU64,
+    changed: Mutex<Option<Instant>>,
+}
+
+impl PgEra {
+    /// A connection of era `seen` turned out to be read-only. True when it is
+    /// worth trying another one. A database that is read-only for good must
+    /// not be flooded with new connections: a new era at most every five
+    /// seconds.
+    fn read_only(&self, seen: u64) -> bool {
+        let mut g = self.changed.lock().unwrap_or_else(|p| p.into_inner());
+        if seen != self.now.load(Ordering::SeqCst) {
+            return true;
+        }
+        if g.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+            return false;
+        }
+        *g = Some(Instant::now());
+        self.now.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+struct PgConnection {
+    client: postgres::Client,
+    era: u64,
+}
+
+impl r2d2::ManageConnection for PgManager {
+    type Connection = PgConnection;
+    type Error = postgres::Error;
+
+    fn connect(&self) -> Result<PgConnection, postgres::Error> {
+        let era = self.era.now.load(Ordering::SeqCst);
+        let client = self.connections.connect()?;
+        Ok(PgConnection { client, era })
+    }
+    fn is_valid(&self, c: &mut PgConnection) -> Result<(), postgres::Error> {
+        self.connections.is_valid(&mut c.client)
+    }
+    fn has_broken(&self, c: &mut PgConnection) -> bool {
+        c.client.is_closed() || c.era != self.era.now.load(Ordering::SeqCst)
+    }
+}
 
 /// Owns the PostgreSQL pool. Each connection of the synchronous driver
 /// carries a small runtime of its own, which must never be dropped on an
 /// async worker thread (tokio panics), so the pool is always dropped on a
 /// plain thread.
-struct PgPool(Option<Pool>);
+struct PgPool(Option<Pool>, Arc<PgEra>);
 
 impl PgPool {
-    fn pool(&self) -> &Pool {
-        self.0
+    fn size(&self) -> u32 {
+        self.0.as_ref().map_or(0, |p| p.max_size())
+    }
+
+    /// A connection of the current era.
+    fn get(&self) -> Result<r2d2::PooledConnection<PgManager>, String> {
+        let pool = self
+            .0
             .as_ref()
-            .unwrap_or_else(|| unreachable!("pool is only taken on drop"))
+            .unwrap_or_else(|| unreachable!("pool is only taken on drop"));
+        loop {
+            let c = pool
+                .get()
+                .map_err(|e| format!("database: no connection available: {}", e))?;
+            if c.era == self.1.now.load(Ordering::SeqCst) {
+                return Ok(c);
+            }
+            // (Dropped here, and not put back: see `has_broken`.)
+        }
     }
 }
 
@@ -306,6 +385,17 @@ mod pg {
         /// Set when the last error was a serialisation failure or deadlock:
         /// the whole transaction is worth retrying.
         pub retry: &'b AtomicBool,
+        /// Set when the server refused to write: it is a standby now.
+        pub read_only: &'b AtomicBool,
+    }
+
+    /// The connection is closed, or its server says that it is going away.
+    pub fn gone(e: &postgres::Error) -> bool {
+        use postgres::error::SqlState;
+        e.is_closed()
+            || std::error::Error::source(e).is_some_and(|s| s.is::<std::io::Error>())
+            || e.code()
+                .is_some_and(|c| *c == SqlState::ADMIN_SHUTDOWN || *c == SqlState::CRASH_SHUTDOWN)
     }
 
     impl PgTx<'_, '_> {
@@ -316,6 +406,9 @@ mod pg {
                     || *code == SqlState::T_R_DEADLOCK_DETECTED
                 {
                     self.retry.store(true, Ordering::SeqCst);
+                }
+                if *code == SqlState::READ_ONLY_SQL_TRANSACTION {
+                    self.read_only.store(true, Ordering::SeqCst);
                 }
             }
             format!("database: {}", e)
@@ -484,7 +577,16 @@ fn options_refused(e: &postgres::Error) -> bool {
 }
 
 impl Store {
+    /// Open the database, creating it or bringing its schema up to date as
+    /// needed. A copy of a SQLite database is written before its schema
+    /// changes.
+    #[cfg(test)]
     pub fn open(loc: &Location, opts: &Options) -> Result<Store, String> {
+        Store::open_with(loc, opts, true)
+    }
+
+    /// `open`, with the copy before a schema change only if `copy` is set.
+    pub fn open_with(loc: &Location, opts: &Options, copy: bool) -> Result<Store, String> {
         if let Location::Postgres(_) = loc {
             // The synchronous driver must not run on an async worker thread;
             // connecting and migrating on a plain thread is safe anywhere.
@@ -495,16 +597,41 @@ impl Store {
                     ca_file: opts.ca_file.clone(),
                 },
             );
-            return std::thread::spawn(move || Store::open_inner(&loc, &opts))
+            return std::thread::spawn(move || Store::open_inner(&loc, &opts, copy))
                 .join()
                 .map_err(|_| "database connection thread panicked".to_string())?;
         }
-        Store::open_inner(loc, opts)
+        Store::open_inner(loc, opts, copy)
     }
 
-    fn open_inner(loc: &Location, opts: &Options) -> Result<Store, String> {
+    /// Open a SQLite database that exists, exactly as it is: nothing is
+    /// created and its schema is not touched (`tripvex-server backup`).
+    pub fn open_as_is(loc: &Location) -> Result<Store, String> {
+        let Location::Sqlite(path) = loc else {
+            return Err(PG_BACKUP.into());
+        };
+        let lock = lock_shared(path)?;
+        let mut s = Store::from_sqlite(connect_as_is(Path::new(path))?);
+        s._lock = lock.map(Arc::new);
+        Ok(s)
+    }
+
+    pub fn from_sqlite(conn: rusqlite::Connection) -> Store {
+        Store {
+            inner: Arc::new(Inner::Sqlite(Mutex::new(conn))),
+            written: Default::default(),
+            _lock: None,
+        }
+    }
+
+    fn open_inner(loc: &Location, opts: &Options, copy: bool) -> Result<Store, String> {
+        let mut lock = None;
         let inner = match loc {
-            Location::Sqlite(path) => Inner::Sqlite(Mutex::new(open_sqlite(path)?)),
+            Location::Sqlite(path) => {
+                make_dir_of(path)?;
+                lock = lock_shared(path)?;
+                Inner::Sqlite(Mutex::new(open_sqlite(path)?))
+            }
             Location::Postgres(url) => {
                 let mut cfg: postgres::Config =
                     url.parse().map_err(|e| format!("database_url: {}", e))?;
@@ -533,10 +660,11 @@ impl Store {
                         cfg = plain;
                     }
                 }
-                let mgr = r2d2_postgres::PostgresConnectionManager::new(
-                    cfg,
-                    pg_tls(opts.ca_file.as_deref())?,
-                );
+                let era = Arc::new(PgEra::default());
+                let mgr = PgManager {
+                    connections: PgConnections::new(cfg, pg_tls(opts.ca_file.as_deref())?),
+                    era: era.clone(),
+                };
                 let pool = r2d2::Pool::builder()
                     .max_size(opts.pool_size.max(1))
                     .min_idle(Some(opts.pool_size.clamp(1, 4)))
@@ -548,14 +676,59 @@ impl Store {
                     .map_err(|e| {
                         format!("cannot connect to PostgreSQL ({}): {}", loc.redacted(), e)
                     })?;
-                Inner::Postgres(PgPool(Some(pool)))
+                Inner::Postgres(PgPool(Some(pool), era))
             }
         };
         let s = Store {
             inner: Arc::new(inner),
+            written: Default::default(),
+            _lock: lock.map(Arc::new),
         };
-        crate::migrations::run(&s)?;
+        s.migrate(loc, copy)?;
         Ok(s)
+    }
+
+    /// Bring the schema up to date, with a way back.
+    fn migrate(&self, loc: &Location, copy: bool) -> Result<(), String> {
+        let latest = crate::migrations::LATEST;
+        let old = self.tx(schema_version)?.filter(|v| *v < latest);
+        let Some(old) = old else {
+            // New, up to date, or (refused there) from a newer release.
+            return crate::migrations::run(self);
+        };
+        let (Inner::Sqlite(m), Location::Sqlite(path)) = (&*self.inner, loc) else {
+            crate::warn!(
+                "upgrading the database schema from version {} to {}: going back to an older tripvex-server needs a pg_dump (or snapshot) taken before this",
+                old, latest
+            );
+            return crate::migrations::run(self);
+        };
+        let mut made = None;
+        if copy && !in_memory(path) {
+            let conn = m.lock().unwrap_or_else(|p| p.into_inner());
+            let to = crate::restore::copy_before_migration(&conn, Path::new(path), old).map_err(|e| {
+                format!(
+                    "the database has to be upgraded from schema version {} to {}, but the copy to go back to could not be written, so nothing was changed: {}. Make room for a second copy of the database next to it; or take a backup elsewhere and set server.copy_before_migration = false",
+                    old, latest, e
+                )
+            })?;
+            crate::info!(
+                "upgrading the database schema from version {} to {}; a copy from before is in {}",
+                old,
+                latest,
+                to.display()
+            );
+            made = Some(to);
+        }
+        let done = crate::migrations::run(self);
+        if let Some(to) = made {
+            // Nothing changed, so the copy is of no use; a service that is
+            // started again and again must not fill the disk.
+            if done.is_err() && self.tx(schema_version) == Ok(Some(old)) {
+                let _ = std::fs::remove_file(&to);
+            }
+        }
+        done
     }
 
     /// A fresh, empty database for a test: in-memory SQLite, or a new
@@ -584,6 +757,16 @@ impl Store {
             },
         )
         .unwrap()
+    }
+
+    /// Make a SQLite database refuse writes, as a read-only file system does.
+    #[cfg(test)]
+    pub fn set_read_only(&self, on: bool) {
+        if let Inner::Sqlite(m) = &*self.inner {
+            let c = m.lock().unwrap();
+            c.pragma_update(None, "query_only", on).unwrap();
+        }
+        *self.written.lock().unwrap() = None;
     }
 
     pub fn dialect(&self) -> Dialect {
@@ -615,18 +798,28 @@ impl Store {
                 Ok(out)
             }
             Inner::Postgres(pool) => {
-                let pool = pool.pool();
-                let mut attempt = 0;
+                let (mut attempt, mut dead) = (0, 0);
                 loop {
+                    let mut conn = pool.get()?;
+                    let era = conn.era;
+                    let (retry, read_only) = (AtomicBool::new(false), AtomicBool::new(false));
+                    let tx = match conn.client.transaction() {
+                        Ok(tx) => tx,
+                        // Dead since it was last used (the database was
+                        // restarted): nothing has happened yet, so take
+                        // another one. All of the pool may be like this.
+                        Err(e) if dead < 2 * pool.size() && pg::gone(&e) => {
+                            dead += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(format!("database: {}", e)),
+                    };
                     attempt += 1;
-                    let mut client = pool
-                        .get()
-                        .map_err(|e| format!("database: no connection available: {}", e))?;
-                    let retry = AtomicBool::new(false);
-                    let tx = client
-                        .transaction()
-                        .map_err(|e| format!("database: {}", e))?;
-                    let mut t = pg::PgTx { tx, retry: &retry };
+                    let mut t = pg::PgTx {
+                        tx,
+                        retry: &retry,
+                        read_only: &read_only,
+                    };
                     match f(&mut t) {
                         Ok(v) => match t.tx.commit() {
                             Ok(()) => return Ok(v),
@@ -642,7 +835,8 @@ impl Store {
                         },
                         Err(e) => {
                             drop(t);
-                            if !retry.load(Ordering::SeqCst) || attempt >= 3 {
+                            let other = read_only.load(Ordering::SeqCst) && pool.1.read_only(era);
+                            if !(other || retry.load(Ordering::SeqCst)) || attempt >= 3 {
                                 return Err(e);
                             }
                         }
@@ -653,41 +847,138 @@ impl Store {
         }
     }
 
-    /// Cheap liveness probe for `/readyz`.
+    /// Does the database answer, and take writes? For `/readyz`: reading
+    /// alone works on a full disk, a read-only file system or a PostgreSQL
+    /// standby, where no incident could be stored. One small row is written,
+    /// at most every ten seconds while that works.
     pub fn ping(&self) -> Result<(), String> {
-        self.tx(|tx| tx.query("SELECT 1", p![]).map(|_| ()))
+        let last = *self.written.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|t| t.elapsed() < WRITE_CHECK_EVERY) {
+            // It may have become a standby since, also while this waited.
+            let writable = self.tx(|tx| match tx.dialect() {
+                Dialect::Sqlite => tx.query("SELECT 1", p![]).map(|_| true),
+                Dialect::Postgres => Ok(tx
+                    .one("SELECT current_setting('transaction_read_only')", p![])?
+                    .is_some_and(|r| r.text(0) == "off")),
+            });
+            if writable == Ok(true) {
+                return Ok(());
+            }
+            // Ask by writing, now and until that works.
+            *self.written.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            writable?;
+        }
+        let now = tripvex_common::now();
+        self.tx(|tx| {
+            tx.exec(
+                "INSERT INTO settings(key, value) VALUES('write_check', $1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                p![now.to_string()],
+            )
+        })?;
+        *self.written.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        Ok(())
     }
 
     /// Online copy of a SQLite database (`tripvex-server backup`).
     pub fn backup_to(&self, dest: &Path) -> Result<(), String> {
         match &*self.inner {
             Inner::Sqlite(m) => {
-                if dest.exists() {
-                    return Err(format!("{} already exists", dest.display()));
-                }
                 let conn = m.lock().unwrap_or_else(|p| p.into_inner());
-                conn.execute("VACUUM INTO ?1", [dest.to_string_lossy()])
-                    .map_err(sqlite_err)?;
-                Ok(())
+                crate::restore::copy_database(&conn, dest)
             }
-            Inner::Postgres(_) => Err(
-                "backups of a PostgreSQL database are taken with pg_dump or your provider's snapshots"
-                    .into(),
-            ),
+            Inner::Postgres(_) => Err(PG_BACKUP.into()),
         }
     }
+}
+
+const PG_BACKUP: &str =
+    "backups of a PostgreSQL database are taken with pg_dump or your provider's snapshots";
+
+/// The schema version of a Tripvex database, None for an empty one. Changes
+/// nothing.
+pub fn schema_version(tx: &mut dyn Tx) -> Result<Option<i64>, String> {
+    let count = match tx.dialect() {
+        Dialect::Sqlite => "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = $1",
+        Dialect::Postgres => {
+            "SELECT COUNT(*) FROM pg_tables WHERE schemaname = current_schema() AND tablename = $1"
+        }
+    };
+    let has = |tx: &mut dyn Tx, table: &str| {
+        Ok::<_, String>(tx.one(count, p![table])?.is_some_and(|r| r.int(0) > 0))
+    };
+    if !has(tx, "incidents")? || !has(tx, "agents")? {
+        return Ok(None);
+    }
+    // (Release 0.1 did not record a version.)
+    if !has(tx, "schema_migrations")? {
+        return Ok(Some(1));
+    }
+    let v = tx.one(
+        "SELECT COALESCE(MAX(version), 1) FROM schema_migrations",
+        p![],
+    )?;
+    Ok(v.map(|r| r.int(0)))
+}
+
+/// No file that could be copied or locked.
+pub fn in_memory(path: &str) -> bool {
+    path == ":memory:" || path.starts_with("file:")
+}
+
+fn lock_shared(path: &str) -> Result<Option<crate::restore::Held>, String> {
+    if in_memory(path) {
+        return Ok(None);
+    }
+    let file = match crate::restore::lock_file(Path::new(path)) {
+        Ok(f) => f,
+        // No reason not to serve: a restore also asks SQLite itself.
+        Err(e) => {
+            crate::warn!("cannot open the lock file next to {}: {}", path, e);
+            return Ok(None);
+        }
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let held = crate::restore::Held(file);
+            crate::restore::undo_interrupted(Path::new(path))?;
+            Ok(Some(held))
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "{} is being restored: try again when `tripvex-server restore` is done",
+            path
+        )),
+        Err(std::fs::TryLockError::Error(e)) => {
+            crate::warn!("cannot lock {}: {}", path, e);
+            Ok(None)
+        }
+    }
+}
+
+fn make_dir_of(path: &str) -> Result<(), String> {
+    match Path::new(path).parent() {
+        Some(dir) if !in_memory(path) && !dir.as_os_str().is_empty() => {
+            std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {}", dir.display(), e))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A connection to a database file that exists; no setting is changed.
+pub fn connect_as_is(path: &Path) -> Result<rusqlite::Connection, String> {
+    use rusqlite::OpenFlags;
+    let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE;
+    let conn = rusqlite::Connection::open_with_flags(path, flags)
+        .map_err(|e| format!("open {}: {}", path.display(), e))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(sqlite_err)?;
+    Ok(conn)
 }
 
 fn open_sqlite(path: &str) -> Result<rusqlite::Connection, String> {
     let conn = if path == ":memory:" {
         rusqlite::Connection::open_in_memory().map_err(sqlite_err)?
     } else {
-        if let Some(dir) = Path::new(path).parent() {
-            if !dir.as_os_str().is_empty() {
-                std::fs::create_dir_all(dir)
-                    .map_err(|e| format!("create {}: {}", dir.display(), e))?;
-            }
-        }
         rusqlite::Connection::open(path).map_err(|e| format!("open {}: {}", path, e))?
     };
     conn.busy_timeout(Duration::from_secs(5))
@@ -793,6 +1084,60 @@ Rywzbu79NzOnWaif45cYNESlVx1PZ2D6sM85XOEtEZlVnfHvRxJFgw8GWg==
         assert!(!q.redacted().contains("s3cret"));
         let at = Location::parse("postgres://u:p@ss@db/tv").unwrap();
         assert!(!at.redacted().contains("ss@"), "{}", at.redacted());
+    }
+
+    #[test]
+    fn a_connection_that_became_read_only_is_replaced() {
+        let e = PgEra::default();
+        assert!(e.read_only(0), "worth another try, on a new connection");
+        assert!(e.read_only(0), "another connection from before");
+        assert!(!e.read_only(1), "the new one too: the database itself is");
+        assert_eq!(e.now.load(Ordering::SeqCst), 1);
+        // On a real PostgreSQL, if there is one.
+        let s = Store::memory();
+        if s.dialect() != Dialect::Postgres {
+            return;
+        }
+        // (From a plain thread, as everywhere.)
+        s.ping().unwrap();
+        let writes = || {
+            *s.written.lock().unwrap() = None;
+            s.ping()
+        };
+        for _ in 0..8 {
+            s.tx(|tx| tx.batch("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"))
+                .unwrap();
+        }
+        writes().unwrap();
+    }
+
+    /// After the database was restarted, or a firewall dropped idle
+    /// connections, nobody gets an error for each one left in the pool.
+    #[test]
+    fn dead_connections_are_replaced_unnoticed() {
+        let s = Store::memory();
+        if s.dialect() != Dialect::Postgres {
+            return;
+        }
+        s.tx(|tx| {
+            tx.query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE datname = current_database() AND pid <> pg_backend_pid()",
+                p![],
+            )
+        })
+        .unwrap();
+        // (One inside the other, so that each of the pool is used.)
+        fn each(s: &Store, left: usize) -> Result<(), String> {
+            s.tx(|tx| {
+                tx.query("SELECT 1", p![])?;
+                if left > 1 {
+                    each(s, left - 1)?;
+                }
+                Ok(())
+            })
+        }
+        assert_eq!(each(&s, 4), Ok(()));
     }
 
     #[test]

@@ -5,7 +5,27 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tripvex_common::{ResponseKind, Severity};
 
-pub const EXAMPLE: &str = include_str!("../agent.example.toml");
+const EXAMPLE: &str = include_str!("../agent.example.toml");
+
+/// The starter configuration for the system this runs on.
+pub fn example() -> String {
+    example_for(ALERTS_BY_DEFAULT)
+}
+
+fn example_for(alerts_by_default: bool) -> String {
+    if !alerts_by_default {
+        return EXAMPLE.to_string();
+    }
+    EXAMPLE.replace(
+        "action = \"isolate\"",
+        "# The Windows and macOS agents are alpha: they only alert unless you choose\n\
+         # otherwise. Try \"isolate\" and `tripvex-agent release` on a test machine first.\n\
+         action = \"alert\"",
+    )
+}
+
+/// Windows and macOS agents are alpha: without `response.action` they alert.
+const ALERTS_BY_DEFAULT: bool = cfg!(any(windows, target_os = "macos"));
 
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields, default)]
@@ -57,11 +77,18 @@ pub struct AlertCfg {
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields, default)]
 pub struct ResponseCfg {
-    /// `isolate` (network cut-off, default), `shutdown` or `alert`.
+    /// `isolate` (network cut-off, default on Linux), `shutdown` or `alert`
+    /// (default on Windows and macOS).
     pub action: ResponseKind,
-    /// For this many days after the agent first runs it only alerts, so the
-    /// alerts can be reviewed before containment is armed. 0 = armed at once.
+    /// Who arms the host: an administrator, with `tripvex-agent arm`
+    /// (default), or the end of `alert_only_days`.
+    pub arming: ArmingMode,
+    /// The time to review alerts before containment is armed, counted from
+    /// the agent's first run. 0 = armed at once, whatever `arming` says.
     pub alert_only_days: u64,
+    /// Isolate or shut down even the machine that runs the Tripvex server,
+    /// which leaves every other host without it.
+    pub contain_server_host: bool,
     /// Also lock the account named in the triggering finding and end its
     /// sessions (never root / Administrator).
     pub lock_account: bool,
@@ -102,6 +129,17 @@ pub struct ResponseCfg {
     pub never_lock: Vec<String>,
 }
 
+/// Who ends the alert-only time of a new host.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmingMode {
+    /// An administrator who has reviewed the alerts (default).
+    #[default]
+    Manual,
+    /// The clock: `alert_only_days` after the first run.
+    Auto,
+}
+
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct AllowCfg {
@@ -120,6 +158,32 @@ pub struct AllowCfg {
     /// but never contained (Linux, with kernel audit): "puppet", "chef",
     /// "salt", each optionally "@<login user>"; "ansible@<login user>".
     pub config_management: Vec<String>,
+    /// Commands a service is known to run through a shell (Linux): reported
+    /// at low, never contained. See `detect::shells`.
+    pub service_shells: Vec<ServiceShell>,
+}
+
+/// One `[[allow.service_shells]]` entry.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceShell {
+    /// Process name of the service, as the alert shows it. "php-fpm" also
+    /// covers "php-fpm8.2".
+    pub service: String,
+    /// The command as the shell got it after `-c`.
+    pub command: String,
+    #[serde(default, rename = "match")]
+    pub how: ShellMatch,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellMatch {
+    /// The whole command (default).
+    #[default]
+    Exact,
+    /// The command and any plain arguments after it.
+    Prefix,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -239,8 +303,14 @@ impl Default for AlertCfg {
 impl Default for ResponseCfg {
     fn default() -> Self {
         ResponseCfg {
-            action: ResponseKind::Isolate,
+            action: if ALERTS_BY_DEFAULT {
+                ResponseKind::Alert
+            } else {
+                ResponseKind::Isolate
+            },
+            arming: ArmingMode::Manual,
             alert_only_days: 14,
+            contain_server_host: false,
             lock_account: true,
             min_severity: Severity::Critical,
             dry_run: false,
@@ -286,6 +356,14 @@ pub fn default_state_dir() -> PathBuf {
     } else {
         PathBuf::from("/var/lib/tripvex")
     }
+}
+
+/// `state_dir = "..."`, read without the rest of the file.
+fn state_dir_line(line: &str) -> Option<PathBuf> {
+    let v = line.trim().strip_prefix("state_dir")?.trim_start();
+    let v = format!("v {}", v);
+    let v: toml::Table = toml::from_str(&v).ok()?;
+    v.get("v")?.as_str().map(PathBuf::from)
 }
 
 impl Config {
@@ -350,6 +428,10 @@ impl Config {
             crate::detect::cm::Entry::parse(e)
                 .map_err(|why| format!("allow.config_management: {}", why))?;
         }
+        for e in &cfg.allow.service_shells {
+            crate::detect::shells::validate(e)
+                .map_err(|why| format!("allow.service_shells: {:?}: {}", e.command, why))?;
+        }
         Ok(cfg)
     }
 
@@ -357,6 +439,22 @@ impl Config {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
         Config::parse(&text).map_err(|e| format!("{}: {}", path.display(), e))
+    }
+
+    /// `load`, for undoing things (`disarm`, `release`): that must not wait
+    /// for the config to be repaired. Of one that cannot be used only the
+    /// state directory is taken, and the error is returned as well.
+    pub fn load_for_undo(path: &Path) -> (Config, Option<String>) {
+        let e = match Config::load(path) {
+            Ok(c) => return (c, None),
+            Err(e) => e,
+        };
+        let mut cfg = Config::default();
+        let text = crate::util::read_lossy(path).unwrap_or_default();
+        if let Some(d) = text.lines().find_map(state_dir_line) {
+            cfg.agent.state_dir = d;
+        }
+        (cfg, Some(e))
     }
 
     /// Problems that should stop `run`, as opposed to parse errors.
@@ -378,8 +476,7 @@ impl Config {
         let mut w = Vec::new();
         for u in &self.server.urls {
             if let Ok(p) = tripvex_common::http::parse_url(u) {
-                let local = p.host == "localhost" || p.host == "127.0.0.1" || p.host == "::1";
-                if !p.https && !local {
+                if !p.https && !crate::serverhost::is_loopback_host(&p.host) {
                     w.push(format!(
                         "server url {} is plain http: alerts and the token travel unencrypted",
                         u
@@ -410,6 +507,9 @@ impl Config {
                 w.push("allow.config_management needs kernel audit to name who changed a file; with detect.kernel_audit = \"off\" no change is excused".into());
             }
         }
+        if !self.allow.service_shells.is_empty() && !cfg!(target_os = "linux") {
+            w.push("allow.service_shells works on Linux only: a shell started by a service is treated as an intrusion here, listed or not".into());
+        }
         if self.response.action != ResponseKind::Alert
             && self.response.min_severity < Severity::High
         {
@@ -438,7 +538,9 @@ mod tests {
     fn example_parses() {
         let c = Config::parse(EXAMPLE).expect("example config must parse");
         assert_eq!(c.response.action, ResponseKind::Isolate);
+        assert_eq!(c.response.arming, ArmingMode::Manual);
         assert_eq!(c.response.alert_only_days, 14);
+        assert!(!c.response.contain_server_host);
         assert_eq!(c.detect.profile, Profile::HighCertainty);
         assert!(c.honeytokens.enabled);
         assert_eq!(c.alert.min_severity, Severity::Medium);
@@ -446,6 +548,86 @@ mod tests {
             c.validate_for_run().is_err(),
             "example token is a placeholder"
         );
+    }
+
+    #[test]
+    fn windows_and_macos_only_alert_unless_told_otherwise() {
+        let alpha = example_for(true);
+        let c = Config::parse(&alpha).unwrap();
+        assert_eq!(c.response.action, ResponseKind::Alert);
+        assert!(alpha.contains("alpha"), "says why");
+        let linux = Config::parse(&example_for(false)).unwrap();
+        assert_eq!(linux.response.action, ResponseKind::Isolate);
+        // The same without a line for it in the file...
+        let c = Config::parse("").unwrap();
+        let alerts = cfg!(any(windows, target_os = "macos"));
+        assert_eq!(c.response.action == ResponseKind::Alert, alerts);
+        let e = Config::parse(&example()).unwrap();
+        assert_eq!(e.response.action, c.response.action);
+        // ...while a file that asks for isolation keeps it everywhere.
+        let c = Config::parse("[response]\naction = \"isolate\"").unwrap();
+        assert_eq!(c.response.action, ResponseKind::Isolate);
+    }
+
+    /// A setting that is renamed or misspelt there would stop an agent.
+    #[test]
+    fn the_example_configurations_are_valid() {
+        for (name, text) in [
+            (
+                "small-fleet",
+                include_str!("../../../examples/small-fleet/agent.toml"),
+            ),
+            (
+                "postgres-ha",
+                include_str!("../../../examples/postgres-ha/agent.toml"),
+            ),
+            (
+                "alert-only-rollout",
+                include_str!("../../../examples/alert-only-rollout/agent.toml"),
+            ),
+        ] {
+            let c = Config::parse(text).unwrap_or_else(|e| panic!("{}: {}", name, e));
+            assert_eq!(c.response.arming, ArmingMode::Manual, "{}", name);
+        }
+    }
+
+    #[test]
+    fn undoing_finds_the_state_directory_of_a_broken_config() {
+        let f = std::env::temp_dir().join(format!("tripvex-undo-{}.toml", std::process::id()));
+        for (text, dir) in [
+            (
+                "[agent]\nstate_dir = \"/srv/tvx\" # ours\n[response\n",
+                "/srv/tvx",
+            ),
+            ("[agent]\n  state_dir='/srv/tvx'\nbogus = 1\n", "/srv/tvx"),
+            ("[agent]\nstate_dir = \"/srv/tvx\"\n", "/srv/tvx"),
+            ("[agent]\n# state_dir = \"/no\"\n[response\n", ""),
+        ] {
+            std::fs::write(&f, text).unwrap();
+            let want = match dir {
+                "" => default_state_dir(),
+                d => PathBuf::from(d),
+            };
+            let (c, e) = Config::load_for_undo(&f);
+            assert_eq!(c.agent.state_dir, want, "{}", text);
+            assert_eq!(e.is_some(), Config::parse(text).is_err());
+        }
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn arming_is_manual_unless_asked() {
+        let mode = |t: &str| Config::parse(t).map(|c| c.response.arming);
+        assert_eq!(mode("").unwrap(), ArmingMode::Manual);
+        assert_eq!(
+            mode("[response]\narming = \"manual\"").unwrap(),
+            ArmingMode::Manual
+        );
+        assert_eq!(
+            mode("[response]\narming = \"auto\"").unwrap(),
+            ArmingMode::Auto
+        );
+        assert!(mode("[response]\narming = \"later\"").is_err());
     }
 
     #[test]
@@ -509,6 +691,35 @@ mod tests {
         ] {
             let t = format!("[response]\nisolate_allow = [\"{}\"]", bad);
             assert!(Config::parse(&t).is_err(), "{} must be refused", bad);
+        }
+    }
+
+    #[test]
+    fn service_shell_entries() {
+        let c = Config::parse(
+            r#"
+            [[allow.service_shells]]
+            service = "php-fpm"
+            command = "/usr/bin/convert "
+            match = "prefix"
+            [[allow.service_shells]]
+            service = "apache2"
+            command = "/opt/app/report.sh --daily"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.allow.service_shells[0].how, ShellMatch::Prefix);
+        assert_eq!(c.allow.service_shells[1].how, ShellMatch::Exact);
+        for bad in [
+            "service = \"php-fpm\"",
+            "command = \"/usr/bin/id\"",
+            "service = \"php-fpm\"\ncommand = \"\"",
+            "service = \"php-fpm\"\ncommand = \"/bin/sh\"",
+            "service = \"php-fpm\"\ncommand = \"/usr/bin/id\"\nmatch = \"regex\"",
+            "service = \"php-fpm\"\ncommand = \"/usr/bin/id\"\nuser = \"x\"",
+        ] {
+            let t = format!("[[allow.service_shells]]\n{}", bad);
+            assert!(Config::parse(&t).is_err(), "{:?} must be refused", bad);
         }
     }
 

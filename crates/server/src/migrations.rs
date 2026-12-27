@@ -307,7 +307,62 @@ CREATE TABLE enroll_requests (
 );
 ";
 
-pub const LATEST: i64 = 8;
+/// Fair notification queue, intake budgets, the fleet brake, and whether an
+/// agent is armed.
+const V9: &str = "
+-- `lane`: whose notification this is. `turn`: when it is its turn, in
+-- milliseconds; those of one lane are five minutes apart (see outbox.rs).
+ALTER TABLE outbox ADD COLUMN lane TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbox ADD COLUMN turn {int} NOT NULL DEFAULT 0;
+UPDATE outbox SET lane = COALESCE(
+  (SELECT CASE WHEN i.source = 'agent' THEN 'a:' || i.agent_id ELSE '!upgrade' END
+   FROM incidents i WHERE i.incident_id = outbox.incident_id), '!upgrade');
+UPDATE outbox SET turn = q.first + q.n * 300000 FROM (
+  SELECT id, MIN(created_ts) OVER (PARTITION BY notifier, lane) * 1000 AS first,
+         ROW_NUMBER() OVER (PARTITION BY notifier, lane ORDER BY id) - 1 AS n FROM outbox
+) q WHERE q.id = outbox.id;
+-- With all that decides whether a row is due: rows that wait for a broken or
+-- paused notifier are passed over without being read.
+CREATE INDEX outbox_turn ON outbox(turn, id, next_ms, lease_ms, notifier);
+CREATE INDEX outbox_lane ON outbox(notifier, lane, turn);
+
+-- Notifiers that asked for fewer requests (HTTP 429).
+CREATE TABLE notifier_pauses (
+  notifier TEXT PRIMARY KEY,
+  until_ms {int} NOT NULL,
+  -- One delivery at a time until then.
+  careful_ms {int} NOT NULL,
+  -- When it began to refuse requests, without a quiet spell since.
+  since_ms {int} NOT NULL,
+  strikes {int} NOT NULL DEFAULT 0
+);
+
+-- What each agent (or address of unknown agents) sent in the current hour.
+CREATE TABLE intake (
+  scope TEXT PRIMARY KEY,
+  hour {int} NOT NULL,
+  incidents {int} NOT NULL,
+  bytes {int} NOT NULL
+);
+
+-- Hosts the fleet brake let through, and those it held.
+CREATE TABLE fleet_brake (
+  agent_id TEXT NOT NULL,
+  held {bool} NOT NULL,
+  incident_id TEXT NOT NULL,
+  hostname TEXT NOT NULL DEFAULT '',
+  rules TEXT NOT NULL DEFAULT '',
+  ts {int} NOT NULL,
+  -- When the report (fleet.containment_held) this host is listed in began.
+  report_ts {int} NOT NULL DEFAULT 0,
+  PRIMARY KEY (agent_id, held)
+);
+
+-- 'yes', 'no', '' when the agent does not say, '?' when not heard yet.
+ALTER TABLE agents ADD COLUMN armed TEXT NOT NULL DEFAULT '';
+";
+
+pub const LATEST: i64 = 9;
 
 fn render(sql: &str, d: Dialect) -> String {
     let (int, serial, boolean, f, t) = match d {
@@ -333,7 +388,7 @@ fn render(sql: &str, d: Dialect) -> String {
         .replace("{true}", t)
 }
 
-fn script(version: i64, d: Dialect) -> String {
+pub(crate) fn script(version: i64, d: Dialect) -> String {
     match (version, d) {
         (1, _) => render(V1, d),
         (2, Dialect::Sqlite) => format!("{}{}", render(V2, d), V2_SQLITE),
@@ -344,6 +399,7 @@ fn script(version: i64, d: Dialect) -> String {
         (6, _) => render(V6, d),
         (7, _) => render(V7, d),
         (8, _) => render(V8, d),
+        (9, _) => render(V9, d),
         _ => String::new(),
     }
 }
@@ -465,6 +521,73 @@ mod tests {
             .unwrap();
         let want = [("new", ""), ("old", ""), ("tried", "unsure")];
         assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Notifications waiting while the server is upgraded keep their place in
+    /// line, now with their own agent's.
+    #[test]
+    fn queued_notifications_get_lanes_and_turns() {
+        let dir = std::env::temp_dir().join(format!("tripvex-mig9-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v8.db");
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_ts INTEGER NOT NULL);").unwrap();
+            for v in 1..=8 {
+                c.execute_batch(&script(v, Dialect::Sqlite)).unwrap();
+                c.execute("INSERT INTO schema_migrations VALUES(?1, 1)", [v])
+                    .unwrap();
+            }
+            for (id, agent, source) in [
+                ("n1", "noisy", "agent"),
+                ("n2", "noisy", "agent"),
+                ("q", "quiet", "agent"),
+                ("offline-1", "gone", "server"),
+            ] {
+                c.execute(
+                    "INSERT INTO incidents(incident_id, agent_id, first_ts, last_ts, severity, sev_rank, source) VALUES(?1, ?2, 1, 1, 'high', 3, ?3)",
+                    [id, agent, source],
+                )
+                .unwrap();
+            }
+            for id in ["n1", "n2", "q", "offline-1", "pruned"] {
+                c.execute(
+                    "INSERT INTO outbox(notifier, incident_id, phase, payload, next_ms, created_ts) VALUES('pd', ?1, 'detected', '{}', 0, 1)",
+                    [id],
+                )
+                .unwrap();
+            }
+        }
+        let s = Store::open(
+            &Location::Sqlite(path.to_string_lossy().into()),
+            &Options {
+                pool_size: 1,
+                ca_file: None,
+            },
+        )
+        .unwrap();
+        let got: Vec<(String, String, i64)> = s
+            .tx(|tx| {
+                Ok(tx
+                    .query(
+                        "SELECT incident_id, lane, turn FROM outbox ORDER BY turn, id",
+                        p![],
+                    )?
+                    .iter()
+                    .map(|r| (r.text(0), r.text(1), r.int(2)))
+                    .collect())
+            })
+            .unwrap();
+        let want = [
+            ("n1", "a:noisy", 1000),
+            ("q", "a:quiet", 1000),
+            ("offline-1", "!upgrade", 1000),
+            ("n2", "a:noisy", 301_000),
+            ("pruned", "!upgrade", 301_000),
+        ];
+        assert_eq!(got, want.map(|(a, b, n)| (a.to_string(), b.to_string(), n)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

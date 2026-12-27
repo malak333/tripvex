@@ -86,7 +86,10 @@ cargo deny check
   changes no test notices. To try one file locally:
   `cargo mutants -p tripvex-agent --file crates/agent/src/detect/playbook.rs`.
 - **actionlint**: run `actionlint` after editing a workflow; CI checks them
-  too.
+  too. Actions are pinned to a commit and images to a digest, and
+  `.github/scripts/check-pins.sh` fails on one that isn't.
+- **Scripts**: `scripts/tests/*.sh` test `install.sh`, the release scripts and
+  the soak report against stand-ins; they install and publish nothing.
 
 ## Testing response actions
 
@@ -133,8 +136,15 @@ Maintainers release from the Actions tab:
    [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), then opens a pull
    request.
 3. Merge it. **Tag release** tags the merge `v0.5.0`, and CI builds every
-   binary and package and publishes the GitHub release with `SHA256SUMS`,
-   using the CHANGELOG section as its notes.
+   binary and package, signs them (build provenance), publishes the server
+   image and then the GitHub release with `SHA256SUMS`, using the CHANGELOG
+   section as its notes. With a new minor version, also move `PREVIOUS` in
+   [ci.yml](.github/workflows/ci.yml) to the release before it.
+
+If a job of a release run fails, use **Re-run failed jobs**: it goes on with
+the files that are built already. **Re-run all jobs** builds them anew and
+stops if a file that is already published would change. Published files and
+image tags are never replaced; if one is wrong, release a new version.
 
 You can also run `scripts/release.sh 0.5.0` locally and open the pull
 request yourself; merging it tags the release the same way.

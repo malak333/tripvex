@@ -7,12 +7,20 @@
 #   tripvex_token         the agent token, from Ansible Vault
 #   tripvex_binary_url    where you host tripvex-agent-<target>
 #   tripvex_sha256        that file's line in the release SHA256SUMS
+#   tripvex_action        isolate; "alert" on the load balancer and database
+#                         hosts of the Tripvex server (isolating those cuts
+#                         off every host)
 #   tripvex_ssh_user      the user Ansible logs in as (for config_management)
 - name: Tripvex agent
   hosts: all
   become: true
   vars:
     tripvex_action: isolate
+    # manual: a host only alerts until someone runs `tripvex-agent arm` on it.
+    # auto: it arms by itself tripvex_alert_only_days after its agent first
+    # ran, without anyone looking. Choose that on purpose, in the group_vars of
+    # hosts whose alerts you have reviewed. (Needs agent 0.5.)
+    tripvex_arming: manual
     tripvex_alert_only_days: 14
     tripvex_dry_run: false
   tasks:

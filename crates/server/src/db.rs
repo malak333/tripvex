@@ -72,6 +72,7 @@ const ON_AGENT_CONFLICT: &str =
        last_seen = CASE WHEN excluded.last_seen >= agents.last_seen OR agents.last_seen > excluded.last_seen + 600
                         THEN excluded.last_seen ELSE agents.last_seen END,
        response = CASE WHEN excluded.response = '' THEN agents.response ELSE excluded.response END,
+       armed = CASE WHEN excluded.armed = '?' THEN agents.armed ELSE excluded.armed END,
        status = CASE WHEN agents.status = 'blocked' THEN 'blocked'
                      WHEN agents.last_seen > excluded.last_seen + 600 THEN excluded.status
                      WHEN excluded.last_seen < agents.last_seen THEN agents.status
@@ -80,9 +81,11 @@ const ON_AGENT_CONFLICT: &str =
                      ELSE excluded.status END";
 
 /// Columns of one agent row, as bound below.
-const AGENT_COLUMNS: usize = 9;
+const AGENT_COLUMNS: usize = 10;
 
-fn agent_row(a: &AgentInfo, now: u64, status: &str, response: &str) -> Vec<Val> {
+/// `armed`: "yes", "no", "" (the agent does not say) or "?" (this call says
+/// nothing about it).
+fn agent_row(a: &AgentInfo, now: u64, status: &str, response: &str, armed: &str) -> Vec<Val> {
     vec![
         a.id.as_str().into(),
         a.hostname.as_str().into(),
@@ -93,6 +96,7 @@ fn agent_row(a: &AgentInfo, now: u64, status: &str, response: &str) -> Vec<Val> 
         now.into(),
         response.into(),
         status.into(),
+        armed.into(),
     ]
 }
 
@@ -105,7 +109,7 @@ fn upsert_agents(tx: &mut dyn Tx, rows: Vec<Vec<Val>>) -> Result<(), String> {
         .map(|i| {
             let c = |n: usize| i * AGENT_COLUMNS + n;
             format!(
-                "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
+                "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
                 c(1),
                 c(2),
                 c(3),
@@ -115,12 +119,13 @@ fn upsert_agents(tx: &mut dyn Tx, rows: Vec<Vec<Val>>) -> Result<(), String> {
                 c(7),
                 c(7),
                 c(8),
-                c(9)
+                c(9),
+                c(10)
             )
         })
         .collect();
     let sql = format!(
-        "INSERT INTO agents(id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status)
+        "INSERT INTO agents(id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status, armed)
          VALUES {} {}",
         values.join(", "),
         ON_AGENT_CONFLICT
@@ -136,7 +141,10 @@ pub fn upsert_agent(
     status: &str,
     response: Option<&str>,
 ) -> Result<(), String> {
-    upsert_agents(tx, vec![agent_row(a, now, status, response.unwrap_or(""))])
+    upsert_agents(
+        tx,
+        vec![agent_row(a, now, status, response.unwrap_or(""), "?")],
+    )
 }
 
 /// Store a batch of heartbeats (coalesced by the server, newest per agent).
@@ -175,7 +183,12 @@ pub fn heartbeats(tx: &mut dyn Tx, batch: &[(Heartbeat, u64)]) -> Result<(), Str
             } else {
                 "online"
             };
-            agent_row(&hb.agent, *now, status, hb.response.as_str())
+            let armed = match hb.armed {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "",
+            };
+            agent_row(&hb.agent, *now, status, hb.response.as_str(), armed)
         })
         .collect();
     upsert_agents(tx, rows)
@@ -208,11 +221,13 @@ pub fn mark_offline(tx: &mut dyn Tx, cutoff: u64, limit: u32) -> Result<Vec<Offl
 }
 
 /// Incident ids only the server itself uses.
-pub const SERVER_ID_PREFIXES: &[&str] = &["decoy-", "offline-", "lockout-"];
+pub const SERVER_ID_PREFIXES: &[&str] = &["decoy-", "offline-", "lockout-", "flood-", "held-"];
 /// Error for a call about an incident that is not the agent's own.
 pub const FOREIGN_INCIDENT: &str = "this incident belongs to another agent";
 /// Findings of one call that are counted and indexed.
-const MAX_FINDINGS: usize = 200;
+const MAX_FINDINGS: usize = crate::clip::MAX_FINDINGS;
+/// Different rule names counted in /metrics; the rest count as "other".
+const MAX_COUNTED_RULES: i64 = 500;
 
 /// Outcome of storing one envelope.
 #[derive(Debug, Clone, Default)]
@@ -342,17 +357,46 @@ pub fn store_event(
         )?;
     }
     if env.phase == Phase::Detected && !env.test {
+        // A rule name is a permanent counter key: keep junk out.
+        let mut full = None;
         for f in env.findings.iter().take(MAX_FINDINGS) {
-            // A rule name is a permanent counter key: keep junk out.
-            let sane = f.rule.len() <= 64
-                && f.rule
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-            let rule = if sane { f.rule.as_str() } else { "other" };
+            let rule = match crate::clip::plain_rule(&f.rule) {
+                true if counted(tx, &f.rule, f.severity, &mut full)? => f.rule.as_str(),
+                _ => crate::clip::OTHER_RULE,
+            };
             bump(tx, &["findings", rule, f.severity.as_str()])?;
         }
     }
     Ok(out)
+}
+
+/// Whether this rule has a counter, or may still get one. `full`: whether the
+/// limit is reached, once it has been looked up.
+fn counted(
+    tx: &mut dyn Tx,
+    rule: &str,
+    severity: Severity,
+    full: &mut Option<bool>,
+) -> Result<bool, String> {
+    let sep = SEP.to_string();
+    let key = ["findings", rule, severity.as_str()].join(&sep);
+    if tx
+        .one("SELECT 1 FROM counters WHERE key = $1 LIMIT 1", p![key])?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    if full.is_none() {
+        let head = format!("findings{}", sep);
+        let n = tx
+            .one(
+                "SELECT COUNT(DISTINCT key) FROM counters WHERE substr(key, 1, 9) = $1",
+                p![head],
+            )?
+            .map_or(0, |r| r.int(0));
+        *full = Some(n >= MAX_COUNTED_RULES);
+    }
+    Ok(*full == Some(false))
 }
 
 pub fn set_group(tx: &mut dyn Tx, incident_id: &str, group_id: &str) -> Result<(), String> {
@@ -852,7 +896,8 @@ pub fn list_agents(
         "SELECT a.id, a.hostname, a.os, a.os_version, a.arch, a.version, a.first_seen, a.last_seen, a.response, a.status,
                 i.incident_id, i.severity, i.summary, i.first_ts, i.last_ts, i.response, i.dry_run, i.verdict,
                 (SELECT c.status FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
-                (SELECT c.done_ts FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1)
+                (SELECT c.done_ts FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
+                a.armed
          FROM agents a
          LEFT JOIN incidents i ON i.incident_id = (SELECT x.incident_id FROM incidents x
                                                    WHERE x.agent_id = a.id AND x.test = FALSE ORDER BY x.last_ts DESC LIMIT 1)
@@ -912,6 +957,11 @@ pub fn list_agents(
                 "first_seen": r.int(6),
                 "last_seen": r.int(7),
                 "response": r.text(8),
+                "armed": match r.text(20).as_str() {
+                    "yes" => json!(true),
+                    "no" => json!(false),
+                    _ => Value::Null,
+                },
                 "status": r.text(9),
                 "last_incident": breach,
                 "release": (!release.is_empty()).then(|| json!({"status": release, "done_ts": r.int(19)})),
@@ -1075,6 +1125,93 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// Rule names are permanent counter keys, and agents choose them.
+    #[test]
+    fn made_up_rules_share_one_counter() {
+        let s = Store::memory();
+        for i in 0..3 {
+            let mut e = sample(Phase::Detected);
+            e.incident_id = format!("i{}", i);
+            let f = e.findings[0].clone();
+            e.findings = (0..MAX_FINDINGS)
+                .map(|n| tripvex_common::Finding {
+                    rule: format!("r{}.{}", i, n),
+                    ..f.clone()
+                })
+                .collect();
+            ingest(&s, &e, 100);
+        }
+        // One that had a counter before keeps it.
+        let mut e = sample(Phase::Detected);
+        e.incident_id = "again".into();
+        e.findings[0].rule = "r0.0".into();
+        ingest(&s, &e, 100);
+        let m = s.tx(|tx| metrics(tx, 0)).unwrap();
+        let get = |rule: &str| {
+            let key = ["findings", rule, "critical"].map(String::from).to_vec();
+            m.counters.iter().find(|(k, _)| *k == key).map(|(_, n)| *n)
+        };
+        let rules = m.counters.iter().filter(|(k, _)| k[0] == "findings");
+        assert!(rules.count() as i64 <= MAX_COUNTED_RULES + MAX_FINDINGS as i64 + 1);
+        assert_eq!(get("r0.0"), Some(2));
+        let mut e = sample(Phase::Detected);
+        e.incident_id = "new".into();
+        e.findings[0].rule = "one.more".into();
+        ingest(&s, &e, 100);
+        let m = s.tx(|tx| metrics(tx, 0)).unwrap();
+        assert!(m.counters.contains(&(
+            ["findings", "other", "critical"].map(String::from).to_vec(),
+            1
+        )));
+    }
+
+    #[test]
+    fn an_agent_says_whether_it_is_armed() {
+        let s = Store::memory();
+        let env = sample(Phase::Detected);
+        let beat = |armed, now| {
+            let hb = Heartbeat {
+                agent: env.agent.clone(),
+                ts: now,
+                uptime_secs: 1,
+                response: ResponseKind::Isolate,
+                alert_only_until: 0,
+                findings_total: 0,
+                stopping: false,
+                isolated: Some(false),
+                armed,
+            };
+            s.tx(|tx| heartbeats(tx, &[(hb.clone(), now)])).unwrap();
+        };
+        let armed = || {
+            s.tx(|tx| {
+                Ok(list_agents(
+                    tx,
+                    &AgentFilter {
+                        limit: 1,
+                        ..Default::default()
+                    },
+                )?
+                .0)
+            })
+            .unwrap()[0]["armed"]
+                .clone()
+        };
+        ingest(&s, &env, 100);
+        assert_eq!(armed(), Value::Null, "not heard yet");
+        beat(Some(false), 101);
+        assert_eq!(armed(), json!(false));
+        beat(Some(true), 102);
+        assert_eq!(armed(), json!(true));
+        // An incident says nothing about it; an older agent does not say.
+        let mut e = env.clone();
+        e.incident_id = "two".into();
+        ingest(&s, &e, 103);
+        assert_eq!(armed(), json!(true));
+        beat(None, 104);
+        assert_eq!(armed(), Value::Null);
     }
 
     #[test]
@@ -1513,6 +1650,7 @@ mod tests {
             alert_only_until: 0,
             stopping: false,
             isolated: None,
+            armed: None,
         };
         let id = hb.agent.id.clone();
         s.tx(|tx| {
@@ -1557,6 +1695,7 @@ mod tests {
             alert_only_until: 0,
             stopping: false,
             isolated: None,
+            armed: None,
         };
         s.tx(|tx| {
             heartbeats(tx, &[(hb.clone(), 100)])?;

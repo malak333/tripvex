@@ -2,17 +2,39 @@
 
 ## Will it cut off my production servers?
 
-Not at first. A new agent only alerts for its first 14 days
-(`response.alert_only_days`), whatever `response.action` says, and
-`response.dry_run = true` lets you rehearse after that: the dashboard shows
-"network isolated (dry run)" and nothing happens. See the
+Not until you arm it. A new agent only alerts, however long it runs: review
+what it reported, then run `tripvex-agent arm` on the host. (With
+`response.arming = "auto"` it arms itself when `response.alert_only_days` are
+over, whether or not anyone looked at the alerts.) To rehearse, set
+`response.dry_run = true` and arm the host: the dashboard shows "network
+isolated (dry run)" and nothing happens. See the
 [alert-only rollout example](../examples/alert-only-rollout/agent.toml).
 
-Once armed, containment only follows findings at or above
-`response.min_severity` (critical by default). The default high-certainty
-rules are things that are almost never benign: a planted decoy being read,
-a new administrator account, a web server starting a shell. Other safety
-rails:
+Once armed, it can. Containment only follows findings at or above
+`response.min_severity` (critical by default), and the default rules are things
+that are rarely benign, but these ordinary ones trigger it too:
+
+- **A web application that runs commands through a shell** (PHP's `exec()`,
+  image conversion, PDF export). To the agent this looks like a web shell. PHP's
+  `mail()` with its default command is recognised; name every other command in
+  `allow.service_shells`. See
+  [Applications that run commands](RULES.md#applications-that-run-commands).
+- **Planned administration**: a change to sudoers, a new administrator, a new
+  key for root. Disarm the host, make the change, arm it again. See
+  [Planned changes on an armed host](RULES.md#planned-changes-on-an-armed-host).
+  A change pushed to every armed host at once can isolate all of them.
+- **Backup, search and antivirus tools that read the decoys.** A backup job
+  that reads root's home directory reads the decoy credentials in it. Exclude
+  the decoys from the job, or name the tool in `allow.process_names` or
+  `allow.process_paths`.
+
+All of these show up as critical incidents while the agent only alerts. Before
+arming, leave it running long enough to see a backup, a deployment and your
+periodic jobs, and deal with every critical incident: if it was harmless, mark
+it a false positive in the dashboard and add the allow entry. Don't arm while
+one is unexplained.
+
+Other safety rails:
 
 - Findings from the scan at start-up never trigger a response, and after one
   response the agent waits `cooldown_secs` before another, so a persistent
@@ -88,7 +110,8 @@ Teams, Opsgenie, Datadog, Splunk HEC, Telegram, ntfy or a generic webhook
 
 Mark the incident "false positive" or "benign" in the dashboard, then add an
 allow-list entry (`[allow]` in the agent config: users, login sources,
-process names or paths, listening ports). The "False alarms" tab shows the
+process names or paths, commands your web application runs, listening ports)
+and restart the agent. The "False alarms" tab shows the
 rate per rule, so you can see which ones to tune before arming.
 
 ## Is it a replacement for EDR or antivirus?
