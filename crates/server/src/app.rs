@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -43,6 +44,15 @@ struct PendingCommands {
     /// When the version was last checked, and when `agents` was last loaded.
     checked: u64,
     loaded: u64,
+}
+
+#[derive(Default)]
+struct RefusedEnrollments {
+    taken: AtomicU64,
+    full: AtomicU64,
+    no_proof: AtomicU64,
+    /// When refusals for lack of room were last logged.
+    full_logged: AtomicU64,
 }
 
 /// (key generation and enrollment state, or none; when it was read).
@@ -93,6 +103,10 @@ pub struct AppState {
     metrics_page: Mutex<Option<(u64, String)>>,
     /// The last readiness check. Held while checking: one at a time.
     ready: Arc<tokio::sync::Mutex<Option<(std::time::Instant, bool)>>>,
+    /// Client connections of this process, and their limits.
+    pub connections: Arc<crate::listener::Connections>,
+    /// Enrollments refused by this process, by reason.
+    refused_enrollments: RefusedEnrollments,
     /// (sender, agent id) -> window start, re-checks after a refused signature.
     rechecked: Mutex<HashMap<(IpAddr, String), (u64, u32)>>,
     /// One per request being handled (`max_concurrent_requests`).
@@ -107,12 +121,13 @@ impl AppState {
     }
 
     pub fn build(cfg: Config, backoff_ms: u64, poll_ms: u64) -> Result<Arc<AppState>, String> {
-        let store = Store::open(
+        let store = Store::open_with(
             &cfg.location(),
             &Options {
                 pool_size: cfg.server.db_pool_size,
                 ca_file: cfg.server.db_ca_file.clone(),
             },
+            cfg.server.copy_before_migration,
         )?;
         let http = HttpClient::new(None, Duration::from_secs(10))?;
         let audit_key = cfg.server.audit_key.as_ref().map(|k| k.as_bytes().to_vec());
@@ -135,7 +150,10 @@ impl AppState {
         let slots = Arc::new(tokio::sync::Semaphore::new(
             cfg.server.max_concurrent_requests,
         ));
+        let connections = crate::listener::Connections::new(&cfg.server);
         Ok(Arc::new(AppState {
+            connections,
+            refused_enrollments: Default::default(),
             cfg,
             store,
             http,
@@ -379,8 +397,8 @@ impl AppState {
             .remove(id);
     }
 
-    /// Should this refused enrollment be audited? Once per agent and ten
-    /// minutes: an agent that keeps asking must not fill the log.
+    /// Should this refused enrollment be logged and audited? Once per agent
+    /// and ten minutes: an agent that keeps asking must not fill the logs.
     fn audit_denied(&self, id: &str, now: u64) -> bool {
         let mut g = self.denied_enroll.lock().unwrap_or_else(|p| p.into_inner());
         if g.len() > 100_000 {
@@ -391,6 +409,54 @@ impl AppState {
             g.insert(id.to_string(), now);
         }
         due
+    }
+
+    /// Does the database answer and take writes? Waits as long as that takes.
+    ///
+    /// `/readyz` is open to anyone and not limited: the database is asked at
+    /// most once a second, however many ask. The check runs to its end even
+    /// if the client goes away, and holds the lock until then: a hung
+    /// database gets one question, not one per client.
+    pub async fn check_ready(&self) -> bool {
+        let (ready, store) = (self.ready.clone(), self.store.clone());
+        let mut last = ready.lock_owned().await;
+        if let Some((at, ok)) = *last {
+            if at.elapsed() < Duration::from_secs(1) {
+                return ok;
+            }
+        }
+        tokio::spawn(async move {
+            let r = tokio::task::spawn_blocking(move || store.ping())
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            // Told when it changes, not at every question.
+            match (&r, last.is_none_or(|(_, ok)| ok)) {
+                (Err(e), true) => crate::error!(
+                    "not ready: the database does not take writes, so incidents cannot be stored (agents keep them and send them later). Check that it is up, its disk is not full and it is not read-only: {}",
+                    e
+                ),
+                (Ok(()), false) => crate::info!("ready again: the database takes writes"),
+                _ => {}
+            }
+            *last = Some((std::time::Instant::now(), r.is_ok()));
+            r.is_ok()
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Metrics of this process alone (the rest comes from the database).
+    fn own_metrics(&self) -> String {
+        let r = &self.refused_enrollments;
+        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        format!(
+            "{}# HELP tripvex_enrollments_refused_total Enrollments refused since this server started: the id has a key already (taken), too many are waiting (full), or the agent is too old to be approved (no_proof).\n# TYPE tripvex_enrollments_refused_total counter\n\
+             tripvex_enrollments_refused_total{{reason=\"taken\"}} {}\ntripvex_enrollments_refused_total{{reason=\"full\"}} {}\ntripvex_enrollments_refused_total{{reason=\"no_proof\"}} {}\n",
+            self.connections.metrics(),
+            n(&r.taken),
+            n(&r.full),
+            n(&r.no_proof)
+        )
     }
 
     /// The AI reviewer in force, if any.
@@ -1308,16 +1374,12 @@ async fn enroll(
         .tx(move |tx| {
             use crate::agentkeys::Enrollment;
             let now = tripvex_common::now();
-            let r = if approval {
-                let who = crate::agentkeys::Asker {
-                    ip: &ipstr,
-                    hostname: &host,
-                    os: &os,
-                };
-                crate::agentkeys::enroll_with_approval(tx, &aid, &who, &proof, now)?
-            } else {
-                crate::agentkeys::enroll(tx, &aid, &ipstr, &proof, now)?
+            let who = crate::agentkeys::Asker {
+                ip: &ipstr,
+                hostname: &host,
+                os: &os,
             };
+            let r = crate::agentkeys::enroll(tx, &aid, &who, &proof, approval, now)?;
             let entry = match &r {
                 Enrollment::Issued(_) => {
                     Entry::new(&format!("agent:{}", aid), "agent", "agent.enroll", &aid)
@@ -1350,6 +1412,15 @@ async fn enroll(
         .map_err(internal)?;
     let denied = matches!(outcome, crate::agentkeys::Enrollment::Taken);
     if denied && state.audit_denied(&aid2, tripvex_common::now()) {
+        let word = crate::util::shell_word(&id);
+        crate::warn!(
+            "refused to enroll {} ({}, from {}): that agent id already has a key. If this host was rebuilt or lost its key, run `tripvex-server agent-key reset {}`, then `tripvex-server agent approve {}`. If not, another machine uses its name",
+            crate::util::printable(&id),
+            crate::util::printable(&host2),
+            ip,
+            word,
+            word
+        );
         state
             .audit(
                 Entry::new(&format!("agent:{}", aid2), "agent", "agent.enroll", &aid2)
@@ -1375,24 +1446,23 @@ async fn enroll(
             Ok(Json(k).into_response())
         }
         crate::agentkeys::Enrollment::Taken => {
-            crate::warn!(
-                "refused enrollment of {} from {}: it already has a key",
-                id,
-                ip
-            );
+            state
+                .refused_enrollments
+                .taken
+                .fetch_add(1, Ordering::Relaxed);
             Err(fail(
                 StatusCode::CONFLICT,
-                "this agent id already has a key; an admin must reset it first (tripvex-server agent-key reset <id>)",
+                "this agent id already has a key; an admin must reset it first (tripvex-server agent-key reset <id>) and then approve it (tripvex-server agent approve <id>)",
             ))
         }
         crate::agentkeys::Enrollment::Pending { request, first } => {
             if first {
                 crate::warn!(
-                    "agent {} ({}, from {}) asks to enroll: approve it with `tripvex-server agent approve {}` (request {})",
-                    id,
-                    host2,
+                    "agent {} ({}, from {}) asks to enroll: approve it with `tripvex-server agent approve {} --request {}`",
+                    crate::util::printable(&id),
+                    crate::util::printable(&host2),
                     ip,
-                    id,
+                    crate::util::shell_word(&id),
                     request
                 );
             }
@@ -1408,21 +1478,29 @@ async fn enroll(
             )
                 .into_response())
         }
-        crate::agentkeys::Enrollment::NoProof => Err(fail(
-            StatusCode::BAD_REQUEST,
-            "enrollment needs approval, and this agent sends no enrollment proof: upgrade it",
-        )),
-        crate::agentkeys::Enrollment::Full => {
-            crate::warn!(
-                "refused enrollment of {} from {}: {} enrollments are already waiting",
-                id,
-                ip,
-                crate::agentkeys::MAX_PENDING
-            );
+        crate::agentkeys::Enrollment::NoProof => {
+            state
+                .refused_enrollments
+                .no_proof
+                .fetch_add(1, Ordering::Relaxed);
             Err(fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "too many enrollments are waiting for approval",
+                StatusCode::BAD_REQUEST,
+                "enrollment needs approval, and this agent sends no enrollment proof: upgrade it",
             ))
+        }
+        crate::agentkeys::Enrollment::Full(why) => {
+            let (r, now) = (&state.refused_enrollments, tripvex_common::now());
+            r.full.fetch_add(1, Ordering::Relaxed);
+            if now.saturating_sub(r.full_logged.load(Ordering::Relaxed)) >= 60 {
+                r.full_logged.store(now, Ordering::Relaxed);
+                crate::warn!(
+                    "refused to enroll {} from {}: {}. Look through `tripvex-server agent pending`: approve or reject what is there, and change agent_tokens if you do not know these hosts",
+                    crate::util::printable(&id),
+                    ip,
+                    why
+                );
+            }
+            Err(fail(StatusCode::SERVICE_UNAVAILABLE, &why))
         }
     }
 }
@@ -1565,41 +1643,17 @@ async fn healthz() -> Json<Value> {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
 }
 
-/// Ready = the database answers. Load balancers should route on this.
+/// Ready = the database answers and takes writes. Load balancers should
+/// route on this.
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
-    // Open to anyone and not limited: the database is asked at most once a
-    // second, however many ask.
-    // The check runs to its end even if the client goes away, and holds the
-    // lock until then: a hung database gets one question, not one per client.
-    let check = {
-        let (ready, store) = (state.ready.clone(), state.store.clone());
-        async move {
-            let mut last = ready.lock_owned().await;
-            if let Some((at, ok)) = *last {
-                if at.elapsed() < Duration::from_secs(1) {
-                    return ok;
-                }
-            }
-            tokio::spawn(async move {
-                let ok = matches!(
-                    tokio::task::spawn_blocking(move || store.ping()).await,
-                    Ok(Ok(()))
-                );
-                *last = Some((std::time::Instant::now(), ok));
-                ok
-            })
-            .await
-            .unwrap_or(false)
-        }
-    };
-    let ok = tokio::time::timeout(Duration::from_secs(5), check)
+    let ok = tokio::time::timeout(Duration::from_secs(5), state.check_ready())
         .await
         .unwrap_or(false);
     match ok {
         true => Json(json!({ "ok": true })).into_response(),
         false => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "ok": false, "error": "database unavailable" })),
+            Json(json!({ "ok": false, "error": "the database is unavailable or takes no writes (see the server log)" })),
         )
             .into_response(),
     }
@@ -1775,7 +1829,7 @@ async fn metrics(
                 .tx(move |tx| Ok((db::metrics(tx, limit)?, crate::stats::report(tx, now, 30)?)))
                 .await
                 .map_err(internal)?;
-            let t = render_metrics(&snap, Some(&fa));
+            let t = render_metrics(&snap, Some(&fa)) + &state.own_metrics();
             *state.metrics_page.lock().unwrap_or_else(|p| p.into_inner()) = Some((now, t.clone()));
             t
         }

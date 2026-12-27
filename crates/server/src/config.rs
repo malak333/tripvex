@@ -80,10 +80,12 @@ pub struct ServerCfg {
     #[serde(default = "d_agent_auth")]
     pub agent_auth: String,
     /// Who decides that an agent id gets its key:
-    /// * "open" (default): the first agent to enroll with the shared token.
-    /// * "approval": every enrollment waits until an administrator approves
-    ///   it (`tripvex-server agent approve <id>`); the shared token is then
-    ///   good for nothing but asking.
+    /// * "open" (the default when the setting is missing): the first agent to
+    ///   enroll with the shared token. After a key reset the id waits for an
+    ///   administrator all the same.
+    /// * "approval" (what new installations ship with): every enrollment
+    ///   waits until an administrator approves it (`tripvex-server agent
+    ///   approve <id>`); the shared token is then good for nothing but asking.
     #[serde(default = "d_enrollment")]
     pub enrollment: String,
     /// Secret from which per-agent keys are derived. When unset, one is
@@ -140,6 +142,23 @@ pub struct ServerCfg {
     pub request_timeout_secs: u64,
     #[serde(default = "d_max_conc")]
     pub max_concurrent_requests: usize,
+    /// Client connections open at once, in all and from one address (IPv6:
+    /// one /64). More are closed at once. `trusted_proxies` are exempt from
+    /// the second limit.
+    #[serde(default = "d_max_conn")]
+    pub max_connections: usize,
+    #[serde(default = "d_max_conn_addr")]
+    pub max_connections_per_address: usize,
+    /// Time for a new connection's TLS handshake and first request header.
+    #[serde(default = "d_header_timeout")]
+    pub header_timeout_secs: u64,
+    /// A connection with no request for this long is closed.
+    #[serde(default = "d_idle_timeout")]
+    pub idle_timeout_secs: u64,
+    /// Before an upgrade changes the schema of a SQLite database, write a
+    /// copy next to it (and refuse to go on when that fails).
+    #[serde(default = "d_true")]
+    pub copy_before_migration: bool,
     /// Heartbeats are written in batches at most this often.
     #[serde(default = "d_hb_flush")]
     pub heartbeat_flush_ms: u64,
@@ -190,6 +209,18 @@ fn d_req_timeout() -> u64 {
 }
 fn d_max_conc() -> usize {
     4096
+}
+fn d_max_conn() -> usize {
+    32_768
+}
+fn d_max_conn_addr() -> usize {
+    4096
+}
+fn d_header_timeout() -> u64 {
+    15
+}
+fn d_idle_timeout() -> u64 {
+    75
 }
 fn d_hb_flush() -> u64 {
     2000
@@ -535,6 +566,13 @@ impl DirectoryCfg {
     }
 }
 
+/// See `Config::storage`.
+pub struct Storage {
+    pub location: Location,
+    /// The audit key, none, or why it cannot be read now.
+    pub audit_key: Result<Option<String>, String>,
+}
+
 fn parse_phase(s: &str) -> Result<Phase, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "detected" => Ok(Phase::Detected),
@@ -628,6 +666,27 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Only what is needed to reach the stored data. Backing up and restoring
+    /// must work while the server is stopped, and then other secrets the file
+    /// names (systemd credentials) may not exist.
+    pub fn storage(path: &Path) -> Result<Storage, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        let mut cfg: Config = toml::from_str(&text).map_err(|e| format!("config error: {}", e))?;
+        let s = &mut cfg.server;
+        resolve_opt("server.database_url", &mut s.database_url)?;
+        let location = match s.database_url.as_deref().filter(|u| !u.trim().is_empty()) {
+            Some(u) => Location::parse(u)?,
+            None => Location::Sqlite(s.db_path.clone()),
+        };
+        let audit_key =
+            resolve_opt("server.audit_key", &mut s.audit_key).map(|()| s.audit_key.take());
+        Ok(Storage {
+            location,
+            audit_key: audit_key.map(|k| k.filter(|k| !k.is_empty())),
+        })
+    }
+
     pub fn listen_addr(&self) -> Result<SocketAddr, String> {
         self.server
             .listen
@@ -704,6 +763,8 @@ impl Config {
                 ("canary.aws_ingest_token", &self.canary.aws_ingest_token),
             ])
             .chain(s.metrics_token.iter().map(|t| ("metrics_token", t)))
+            .chain(s.audit_key.iter().map(|t| ("audit_key", t)))
+            .chain(s.agent_key_secret.iter().map(|t| ("agent_key_secret", t)))
         {
             if v.starts_with("REPLACE-WITH") {
                 return Err(format!("{} still holds the example value, which is public: set your own (tripvex-server gen-token)", name));
@@ -806,6 +867,13 @@ impl Config {
                 "server.request_timeout_secs and server.max_concurrent_requests must be positive"
                     .into(),
             );
+        }
+        if s.max_connections == 0
+            || s.max_connections_per_address == 0
+            || s.header_timeout_secs == 0
+            || s.idle_timeout_secs == 0
+        {
+            return Err("server.max_connections, max_connections_per_address, header_timeout_secs and idle_timeout_secs must be positive".into());
         }
         if s.heartbeat_flush_ms > 30_000 {
             return Err("server.heartbeat_flush_ms must be at most 30000".into());
@@ -1300,14 +1368,57 @@ pub mod tests {
             .contains("unknown phase"));
     }
 
+    /// What a stopped server's config still tells: the systemd credentials it
+    /// names are gone by then.
+    #[test]
+    fn storage_is_found_without_the_other_secrets() {
+        let f = std::env::temp_dir().join(format!("tripvex-storage-{}.toml", std::process::id()));
+        let text = "[server]\ndb_path = \"/x/t.db\"\nagent_tokens = [\"file:/nope/a\"]\naudit_key = \"file:/nope/k\"\n";
+        std::fs::write(&f, text).unwrap();
+        assert!(Config::load(&f).is_err());
+        let s = Config::storage(&f).unwrap();
+        assert_eq!(s.location, Location::Sqlite("/x/t.db".into()));
+        assert!(s.audit_key.unwrap_err().contains("/nope/k"));
+        std::fs::write(&f, base()).unwrap();
+        assert_eq!(Config::storage(&f).unwrap().audit_key, Ok(None));
+        let _ = std::fs::remove_file(&f);
+    }
+
     #[test]
     fn example_config_parses() {
         let text = include_str!("../server.example.toml");
-        // As shipped it must be refused: its tokens are public.
+        // As shipped it must be refused: its tokens are public. So must it
+        // when only some of them were replaced.
         assert!(Config::parse(text).unwrap_err().contains("example value"));
-        let text = &text.replace("REPLACE-WITH", "my-own-secret");
+        for left in [
+            "agent_tokens = [\"",
+            "admin_token = \"",
+            "audit_key = \"",
+            "agent_key_secret = \"",
+        ] {
+            let shipped = format!("\n{}REPLACE-WITH", left);
+            assert!(text.contains(&shipped), "{}", left);
+            let t = text
+                .replace(&shipped, "\nKEEP")
+                .replace("REPLACE-WITH", "my-own-secret")
+                .replace("\nKEEP", &shipped);
+            assert!(
+                Config::parse(&t).unwrap_err().contains("example value"),
+                "{}",
+                left
+            );
+        }
+        // CI does this with sed, once per line.
+        let text = &text
+            .lines()
+            .map(|l| l.replacen("REPLACE-WITH", "my-own-secret", 1) + "\n")
+            .collect::<String>();
         let c = Config::parse(text).unwrap();
         assert!(!c.server.agent_tokens.is_empty());
+        // New installations approve their agents; old configs keep working.
+        assert_eq!(c.server.enrollment, "approval");
+        assert!(c.server.audit_key.is_some() && c.server.agent_key_secret.is_some());
+        assert_eq!(Config::parse(&base()).unwrap().server.enrollment, "open");
 
         // Uncomment every "# setting" line: all documented examples must be valid.
         let full: String = text

@@ -386,7 +386,7 @@ fn render(sql: &str, d: Dialect) -> String {
         .replace("{true}", t)
 }
 
-fn script(version: i64, d: Dialect) -> String {
+pub(crate) fn script(version: i64, d: Dialect) -> String {
     match (version, d) {
         (1, _) => render(V1, d),
         (2, Dialect::Sqlite) => format!("{}{}", render(V2, d), V2_SQLITE),
