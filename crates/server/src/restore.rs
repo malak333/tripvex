@@ -18,6 +18,10 @@ use std::path::{Path, PathBuf};
 /// What SQLite may keep next to a database, named after it.
 const COMPANIONS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
+/// What must still fit on the disk next to a copy from before a schema
+/// change: a server whose disk is full after its upgrade stores no incident.
+const SPARE: usize = 16 << 20;
+
 /// Copies from before a schema change that are kept.
 const KEEP_COPIES: usize = 3;
 
@@ -70,7 +74,20 @@ fn create_private(path: &Path) -> io::Result<File> {
 fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
-        File::open(dir)?.sync_all()?;
+        // ("name.db" is in the directory "".)
+        let here = dir.as_os_str().is_empty().then(|| Path::new("."));
+        match File::open(here.unwrap_or(dir))?.sync_all() {
+            // Some network file systems cannot do this for a directory.
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) =>
+            {
+                return Err(e)
+            }
+            _ => {}
+        }
     }
     let _ = path;
     Ok(())
@@ -108,8 +125,14 @@ pub fn lock_file(db: &Path) -> io::Result<File> {
             give(&f, owner_for(&db));
             Ok(f)
         }
-        // Reading is enough to lock it.
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => File::open(&path),
+        // Reading is enough to lock it. (Opening a pipe would wait for ever,
+        // and a link would lock some other program's file.)
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&path)?.is_file() {
+                return Err(io::Error::other("something else has this name: remove it"));
+            }
+            File::open(&path)
+        }
         Err(e) => Err(e),
     }
 }
@@ -175,11 +198,35 @@ pub fn copy_before_migration(conn: &Connection, db: &Path, old: i64) -> Result<P
     let db = real(db);
     // What a start-up that was killed left half-written.
     for p in copies(&db, true) {
-        let _ = fs::remove_file(p);
+        drop(Scratch(p));
     }
     let to = with(&db, &format!(".before-v{}-{}", old, stamp()));
-    copy_for(conn, &to, owner_for(&db))?;
+    // (One that has its final name is complete: from a start-up that was
+    // killed within this second.)
+    if !to.exists() {
+        copy_for(conn, &to, owner_for(&db))?;
+        if let Err(e) = room_left(&with(&db, ".spare")) {
+            let _ = fs::remove_file(&to);
+            return Err(format!("it would fill the disk ({})", e));
+        }
+    }
+    // Now, not when the upgrade is done: one that is killed and started again
+    // and again must not fill the disk.
+    prune_copies(&db);
     Ok(to)
+}
+
+/// Is there room for `SPARE` more bytes?
+fn room_left(probe: &Path) -> io::Result<()> {
+    // (One is left if an earlier start was killed right here.)
+    drop(Scratch(probe.to_path_buf()));
+    let mut f = create_private(probe)?;
+    let _probe = Scratch(probe.to_path_buf());
+    let block = vec![1u8; 1 << 20];
+    for _ in 0..SPARE / block.len() {
+        io::Write::write_all(&mut f, &block)?;
+    }
+    f.sync_all()
 }
 
 /// `<db>.before-v<n>-<time>`, oldest first (or only the unfinished ones).
@@ -195,6 +242,8 @@ fn copies(db: &Path, partial: bool) -> Vec<PathBuf> {
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             let rest = name.strip_prefix(&prefix)?;
+            // (SQLite may have left a journal of the unfinished one.)
+            let rest = rest.strip_suffix("-journal").unwrap_or(rest);
             let (rest, part) = match rest.strip_suffix(".partial") {
                 Some(r) => (r, true),
                 None => (rest, false),
@@ -213,7 +262,7 @@ fn copies(db: &Path, partial: bool) -> Vec<PathBuf> {
     found.into_iter().map(|(_, p)| p).collect()
 }
 
-pub fn prune_copies(db: &Path) {
+fn prune_copies(db: &Path) {
     let all = copies(&real(db), false);
     for p in all.iter().take(all.len().saturating_sub(KEEP_COPIES)) {
         match fs::remove_file(p) {
@@ -387,6 +436,81 @@ fn set_aside(db: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(aside))
 }
 
+/// Clean up after a restore that was killed. Call it with the lock held, so
+/// that none is running. If the old database was being set aside, its log is
+/// put back: without it the newest transactions would be missing. A server
+/// that is starting may do this at the same time as another command.
+pub fn undo_interrupted(db: &Path) -> Result<(), String> {
+    let db = real(db);
+    let new = with(&db, ".restoring");
+    if fs::symlink_metadata(&new).is_err() {
+        return Ok(());
+    }
+    if !db.exists() {
+        return Err(format!(
+            "a restore of {} was interrupted, and the database is not in place. Run `tripvex-server restore` again (the previous database, if there was one, is next to it: {}.replaced-<time>). To begin with an empty database instead, delete {} first",
+            db.display(),
+            db.display(),
+            new.display()
+        ));
+    }
+    if let Some(aside) = second_name(&db) {
+        // Not if a server without this code has written to it since.
+        let changed = |p: &Path| fs::metadata(p).and_then(|m| m.modified());
+        let untouched = matches!((changed(&db), changed(&new)), (Ok(d), Ok(n)) if d <= n);
+        if untouched {
+            for c in ["-wal", "-journal"] {
+                if with(&aside, c).exists() && !with(&db, c).exists() {
+                    let done = fs::rename(with(&aside, c), with(&db, c));
+                    // (Gone: another command was faster.)
+                    if let Err(e) = done.or_else(|e| match e.kind() {
+                        io::ErrorKind::NotFound => Ok(()),
+                        _ => Err(e),
+                    }) {
+                        return Err(format!(
+                            "a restore was interrupted, and its first steps cannot be undone: {}",
+                            at(&with(&aside, c), "put back")(e)
+                        ));
+                    }
+                }
+            }
+            // (SQLite makes a new -shm file.)
+            let _ = fs::remove_file(with(&aside, "-shm"));
+            if !with(&aside, "-wal").exists() && !with(&aside, "-journal").exists() {
+                let _ = fs::remove_file(&aside);
+            }
+        }
+    }
+    drop(Scratch(new));
+    crate::warn!(
+        "a restore of {} was interrupted before it was done: the database is the one from before it. Run the restore again if you still want it",
+        db.display()
+    );
+    Ok(())
+}
+
+/// The `<db>.replaced-<time>` that is the very file `db` is (see `set_aside`).
+fn second_name(db: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        let mine = id(db)?;
+        let prefix = format!("{}.replaced-", db.file_name()?.to_string_lossy());
+        fs::read_dir(db.parent()?)
+            .ok()?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .find(|p| id(p) == Some(mine))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db;
+        None
+    }
+}
+
 fn put_back(db: &Path, aside: &Path, companions: &[&str]) {
     for c in companions {
         let _ = fs::rename(with(aside, c), with(db, c));
@@ -450,9 +574,11 @@ pub fn restore(
             None
         }
     };
+    if db.exists() {
+        undo_interrupted(&db)?;
+    }
     refuse_if_open(&db)?;
 
-    // (The lock is ours: one that exists is from a restore that was killed.)
     drop(Scratch(with(&db, ".restoring")));
     let new = Scratch(with(&db, ".restoring"));
     let file = fetch(&from, &new.0)?;
@@ -757,8 +883,14 @@ mod tests {
         assert!(lock_file(&db).is_err());
         assert!(!other.exists());
         fs::write(&other, "mine").unwrap();
-        // Only opened for reading.
-        assert!(io::Write::write_all(&mut lock_file(&db).unwrap(), b"x").is_err());
+        assert!(lock_file(&db).is_err(), "nor locked");
+        fs::remove_file(with(&db, ".lock")).unwrap();
+        // Nor does a pipe make it wait for ever.
+        let pipe = std::process::Command::new("mkfifo")
+            .arg(with(&db, ".lock"))
+            .status();
+        assert!(pipe.unwrap().success());
+        assert!(lock_file(&db).is_err());
         fs::remove_file(with(&db, ".lock")).unwrap();
         let s = open(&db).unwrap();
         let backup = dir.at("b.db");
@@ -870,6 +1002,11 @@ mod tests {
         }
         fs::write(with(&db, ".before-v3-mine"), "x").unwrap();
         fs::write(with(&db, ".before-v7-20260401T000000Z.partial"), "x").unwrap();
+        fs::write(
+            with(&db, ".before-v7-20260402T000000Z.partial-journal"),
+            "x",
+        )
+        .unwrap();
         drop(open(&db).unwrap());
         assert_eq!(version(&db), migrations::LATEST);
         let copies = copies(&db, false);
@@ -883,7 +1020,7 @@ mod tests {
         assert!(!dir
             .names()
             .iter()
-            .any(|n| n.ends_with(".partial") || n.contains("v3-2026")));
+            .any(|n| n.contains(".partial") || n.contains("v3-2026")));
         // Up to date: no more copies.
         drop(open(&db).unwrap());
         assert_eq!(super::copies(&db, false).len(), KEEP_COPIES);
@@ -893,6 +1030,95 @@ mod tests {
         let r = put_back_from(&db, &copy).unwrap();
         assert_eq!((r.schema, r.not_audited), (7, None));
         assert_eq!(version(&db), 7);
+    }
+
+    /// Killed between setting the old database aside and putting the backup
+    /// in its place: its newest transactions are in the log that was moved.
+    #[test]
+    fn a_restore_that_was_killed_loses_nothing() {
+        let killed = |name: &str| {
+            let dir = Dir::new(name);
+            let (db, backup) = (dir.at("t.db"), dir.at("t.db.backup"));
+            open(&db).unwrap().backup_to(&backup).unwrap();
+            crash(&db);
+            fs::write(with(&db, ".restoring"), fs::read(&backup).unwrap()).unwrap();
+            set_aside(&db).unwrap().unwrap();
+            (dir, db, backup)
+        };
+        let newest = |db: &Path| {
+            let s = open(db).unwrap();
+            dump(&s).iter().any(|l| l.contains("after-the-backup"))
+        };
+        // The server is started instead of the restore.
+        let (dir, db, _) = killed("restore-killed");
+        assert!(newest(&db), "{:?}", dir.names());
+        let left = dir.names();
+        assert!(!left.iter().any(|n| n.contains(".re")), "{:?}", left);
+
+        // Or the restore is run again: what it sets aside is complete.
+        let (_dir, db, backup) = killed("restore-killed-2");
+        let aside = put_back_from(&db, &backup).unwrap().aside.unwrap();
+        assert!(!newest(&db));
+        put_back_from(&db, &aside).unwrap();
+        assert!(newest(&db));
+
+        // Unless something has written to the database since: the log no
+        // longer fits it.
+        let (_dir, db, _) = killed("restore-killed-3");
+        let old = store::connect_as_is(&db).unwrap();
+        old.execute_batch("INSERT INTO settings VALUES('old', 'x')")
+            .unwrap();
+        old.close().unwrap();
+        assert!(!newest(&db));
+        assert!(dump(&open(&db).unwrap()).iter().any(|l| l.contains("old")));
+    }
+
+    /// Where a file cannot have two names, the database is missing for a
+    /// moment: a server must not begin with an empty one then.
+    #[test]
+    fn a_restore_that_was_killed_leaves_no_empty_database() {
+        let dir = Dir::new("restore-gone");
+        let (db, backup) = (dir.at("t.db"), dir.at("b.db"));
+        note(&open(&db).unwrap(), "mine");
+        open(&db).unwrap().backup_to(&backup).unwrap();
+        fs::copy(&backup, with(&db, ".restoring")).unwrap();
+        fs::rename(&db, with(&db, ".replaced-20260101T000000Z")).unwrap();
+        let e = open(&db).err().expect("began with an empty database");
+        assert!(e.contains("restore"), "{}", e);
+        assert!(!db.exists());
+        put_back_from(&db, &backup).unwrap();
+        assert!(dump(&open(&db).unwrap()).iter().any(|l| l.contains("mine")));
+    }
+
+    /// `backup --to name.db`, in the current directory.
+    #[test]
+    fn a_backup_may_have_a_plain_name() {
+        let name = format!("tripvex-plain-{}.db", std::process::id());
+        let r = Store::sqlite_memory().backup_to(Path::new(&name));
+        let made = Path::new(&name).exists();
+        let _ = fs::remove_file(&name);
+        assert_eq!((r, made), (Ok(()), true));
+    }
+
+    /// An upgrade that is killed after its copy is made, and started again by
+    /// the service manager, over and over.
+    #[test]
+    fn an_upgrade_that_never_ends_does_not_fill_the_disk() {
+        let dir = Dir::new("copy-loop");
+        let db = dir.at("t.db");
+        old_database(&db);
+        for minute in 10..16 {
+            let name = format!(".before-v7-20260101T00{}00Z", minute);
+            fs::write(with(&db, &name), "x").unwrap();
+        }
+        let conn = store::connect_as_is(&db).unwrap();
+        // (Twice within a second, most likely.)
+        for _ in 0..3 {
+            let made = copy_before_migration(&conn, &db, 7).unwrap();
+            let all = copies(&db, false);
+            assert_eq!((all.len(), all.last()), (KEEP_COPIES, Some(&made)));
+            assert_eq!(version(&made), 7);
+        }
     }
 
     #[test]

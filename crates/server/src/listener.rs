@@ -44,6 +44,15 @@ const WRITE_LIMIT: Duration = Duration::from_secs(300);
 /// deliveries, identity providers, log and certificate files.
 const FD_RESERVE: usize = 512;
 
+/// The most memory a connection may fill with a request header, before anyone
+/// knows who is asking (hyper's default is 400 KiB, which makes gigabytes of
+/// the connections one address may open).
+const MAX_HEADER: usize = 64 * 1024;
+
+/// Requests at once on one HTTP/2 connection, for the same reason: each takes
+/// memory, and the caps count connections. (hyper's default is 200.)
+const MAX_STREAMS: u32 = 16;
+
 /// How often refused connections are logged at most.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 
@@ -74,6 +83,16 @@ fn fit(max: usize, fd_limit: Option<usize>, other: usize) -> usize {
     max.min(room)
 }
 
+/// The cap per address, when `max` had to be lowered: still not all of it, or
+/// one machine could keep everyone else out.
+fn fit_address(per_address: usize, max: usize, wanted: usize) -> usize {
+    if max < wanted {
+        per_address.min((max / 2).max(1))
+    } else {
+        per_address
+    }
+}
+
 /// The soft limit on open files (Linux; elsewhere it is not checked).
 fn fd_limit() -> Option<usize> {
     let text = std::fs::read_to_string("/proc/self/limits").ok()?;
@@ -85,17 +104,19 @@ impl Connections {
     pub fn new(cfg: &ServerCfg) -> Arc<Connections> {
         let other = cfg.db_pool_size as usize + cfg.delivery_concurrency;
         let max = fit(cfg.max_connections, fd_limit(), other);
+        let per_address = fit_address(cfg.max_connections_per_address, max, cfg.max_connections);
         if max < cfg.max_connections {
             crate::warn!(
-                "this process may only open {} files: accepting at most {} connections instead of max_connections = {} (raise LimitNOFILE in the service unit)",
+                "this process may only open {} files: accepting at most {} connections instead of max_connections = {}, and {} from one address (raise LimitNOFILE in the service unit)",
                 fd_limit().unwrap_or(0),
                 max,
-                cfg.max_connections
+                cfg.max_connections,
+                per_address
             );
         }
         Arc::new(Connections {
             max,
-            per_address: cfg.max_connections_per_address,
+            per_address,
             header: Duration::from_secs(cfg.header_timeout_secs),
             idle: Duration::from_secs(cfg.idle_timeout_secs),
             proxies: cfg.proxies.clone(),
@@ -425,9 +446,10 @@ pub async fn serve(
             all.accept_failed(e);
         }
     };
-    let server = Server::from_listener(listener)
+    let mut server = Server::from_listener(listener)
         .handle(handle)
         .accept_error_handler(on_error);
+    server.http_builder().http1().max_buf_size(MAX_HEADER);
     match tls {
         Some(tls) => {
             let tls = RustlsAcceptor::new(tls)
@@ -438,6 +460,7 @@ pub async fn serve(
             server
                 .http_builder()
                 .http2()
+                .max_concurrent_streams(MAX_STREAMS)
                 .keep_alive_interval(Some(Duration::from_secs(30)))
                 .keep_alive_timeout(Duration::from_secs(20));
             server.serve(service).await
@@ -591,6 +614,73 @@ PYXKNK09zN1OXtxEgC+I1ClIS0LeLLa/CrSK6e8cfe1oqhU007C5KLkP
         assert_eq!(r.all.slow.load(Ordering::Relaxed), 2);
     }
 
+    /// What one connection can make the server keep in memory is limited, or
+    /// the caps on connections would not protect it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_cannot_fill_the_memory() {
+        // A header without end is refused long before its time is up.
+        let r = start(limits(100, 100, 60_000, 60_000), false).await;
+        let mut c = TcpStream::connect(r.addr).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: t\r\n").await.unwrap();
+        let line = format!("X-A: {}\r\n", "a".repeat(4000));
+        for _ in 0..30 {
+            // (Fails once the server has hung up.)
+            let _ = c.write_all(line.as_bytes()).await;
+        }
+        closed_after(&mut c).await;
+        // An ordinary large one is not.
+        let mut c = TcpStream::connect(r.addr).await.unwrap();
+        c.write_all(format!("GET / HTTP/1.1\r\n{}", line.repeat(8)).as_bytes())
+            .await
+            .unwrap();
+        c.write_all(b"Host: t\r\n\r\n").await.unwrap();
+        let mut b = [0u8; 15];
+        c.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"HTTP/1.1 200 OK");
+
+        // HTTP/2: the server says how many requests it takes at once.
+        let r = start(limits(100, 100, 60_000, 60_000), true).await;
+        let (addr, ca) = (r.addr, CA);
+        let settings = tokio::task::spawn_blocking(move || http2_settings(addr, ca))
+            .await
+            .unwrap();
+        let streams = settings.iter().find(|(id, _)| *id == 3).map(|s| s.1);
+        assert_eq!(streams, Some(MAX_STREAMS), "{:?}", settings);
+    }
+
+    /// The settings an HTTP/2 server announces: (id, value).
+    fn http2_settings(addr: SocketAddr, ca: &str) -> Vec<(u16, u32)> {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        use std::io::{Read, Write};
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(ca.as_bytes()).unwrap())
+            .unwrap();
+        let mut cfg = tripvex_common::tls::client_config_builder()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let name = "localhost".try_into().unwrap();
+        let tls = rustls::ClientConnection::new(Arc::new(cfg), name).unwrap();
+        let tcp = std::net::TcpStream::connect(addr).unwrap();
+        let mut c = rustls::StreamOwned::new(tls, tcp);
+        // The preface, and settings of our own (none).
+        c.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .unwrap();
+        let mut head = [0u8; 9];
+        c.read_exact(&mut head).unwrap();
+        assert_eq!(head[3], 4, "a SETTINGS frame comes first");
+        let mut body = vec![0u8; usize::from(head[1]) * 256 + usize::from(head[2])];
+        c.read_exact(&mut body).unwrap();
+        body.chunks(6)
+            .map(|s| {
+                let value = u32::from_be_bytes([s[2], s[3], s[4], s[5]]);
+                (u16::from_be_bytes([s[0], s[1]]), value)
+            })
+            .collect()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn kept_alive_connections_work_until_they_are_idle() {
         let r = start(limits(100, 100, 2000, 3000), false).await;
@@ -702,6 +792,12 @@ PYXKNK09zN1OXtxEgC+I1ClIS0LeLLa/CrSK6e8cfe1oqhU007C5KLkP
         assert_eq!(fit(32_768, Some(65_536), 48), 32_768);
         assert_eq!(fit(100_000, Some(65_536), 48), 65_536 - 512 - 48);
         assert_eq!(fit(32_768, Some(1024), 48), 512);
+        // One address does not get all of what is left; what the config says
+        // counts when it fits.
+        assert_eq!(fit_address(4096, 512, 32_768), 256);
+        assert_eq!(fit_address(100, 512, 32_768), 100);
+        assert_eq!(fit_address(4096, 32_768, 32_768), 4096);
+        assert_eq!(fit_address(500, 500, 500), 500);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

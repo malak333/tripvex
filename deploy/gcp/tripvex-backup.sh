@@ -10,8 +10,13 @@ umask 077
 D=/var/backups/tripvex
 NAME=tripvex-$(date -u +%Y%m%dT%H%M%SZ).db
 install -d -m 0700 "$D"
+# A run that does not get to the end (disk full, reboot) must not leave its
+# uncompressed copy: it would take the room the database and the next run need.
+clean() { rm -f "$D"/tripvex-*.db "$D"/tripvex-*.db.partial*; }
+clean
+trap clean EXIT
 /usr/bin/tripvex-server backup --config /etc/tripvex/server.toml --to "$D/$NAME"
-gzip -9 "$D/$NAME"
+gzip -9 "$D/$NAME" || { rm -f "$D/$NAME.gz"; exit 1; }
 # Before the upload, which may fail for days: old copies must not fill the
 # disk the database is on.
 find "$D" -name 'tripvex-*.db.gz' -mtime +7 -delete

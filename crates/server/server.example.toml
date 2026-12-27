@@ -95,8 +95,10 @@ admin_token = "REPLACE-WITH-ANOTHER-gen-token-000000000000"
 # tls_key = "/etc/tripvex/tls/privkey.pem"
 
 ## Reverse proxies / load balancers whose X-Forwarded-For header is trusted
-## for the client address (audit log, sign-in throttling, canary hits).
-# trusted_proxies = ["10.0.0.0/8", "127.0.0.1"]
+## for the client address (audit log, sign-in throttling, canary hits). Only
+## the proxies themselves, not a network your hosts are in: these addresses can
+## claim to be any other, and are exempt from the limit per address below.
+# trusted_proxies = ["192.0.2.10", "127.0.0.1"]
 
 ## ---------------------------------------------------------------------------
 ## Audit log
@@ -146,7 +148,7 @@ retention_days = 90
 ## /64). Connections over a limit are closed at once and counted in /metrics.
 ## The defaults suit several thousand agents behind one NAT address. The
 ## total is lowered by itself when the process may not open enough files
-## (LimitNOFILE). trusted_proxies are exempt from the limit per address.
+## (LimitNOFILE), and with it the limit per address. trusted_proxies are exempt from the limit per address.
 # max_connections = 32768
 # max_connections_per_address = 4096
 

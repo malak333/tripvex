@@ -235,6 +235,10 @@ impl r2d2::ManageConnection for PgManager {
 struct PgPool(Option<Pool>, Arc<PgEra>);
 
 impl PgPool {
+    fn size(&self) -> u32 {
+        self.0.as_ref().map_or(0, |p| p.max_size())
+    }
+
     /// A connection of the current era.
     fn get(&self) -> Result<r2d2::PooledConnection<PgManager>, String> {
         let pool = self
@@ -383,6 +387,15 @@ mod pg {
         pub retry: &'b AtomicBool,
         /// Set when the server refused to write: it is a standby now.
         pub read_only: &'b AtomicBool,
+    }
+
+    /// The connection is closed, or its server says that it is going away.
+    pub fn gone(e: &postgres::Error) -> bool {
+        use postgres::error::SqlState;
+        e.is_closed()
+            || std::error::Error::source(e).is_some_and(|s| s.is::<std::io::Error>())
+            || e.code()
+                .is_some_and(|c| *c == SqlState::ADMIN_SHUTDOWN || *c == SqlState::CRASH_SHUTDOWN)
     }
 
     impl PgTx<'_, '_> {
@@ -709,14 +722,10 @@ impl Store {
         }
         let done = crate::migrations::run(self);
         if let Some(to) = made {
-            match &done {
-                Ok(()) => crate::restore::prune_copies(Path::new(path)),
-                // Nothing changed, so the copy is of no use; a service that
-                // is started again and again must not fill the disk.
-                Err(_) if self.tx(schema_version) == Ok(Some(old)) => {
-                    let _ = std::fs::remove_file(&to);
-                }
-                Err(_) => {}
+            // Nothing changed, so the copy is of no use; a service that is
+            // started again and again must not fill the disk.
+            if done.is_err() && self.tx(schema_version) == Ok(Some(old)) {
+                let _ = std::fs::remove_file(&to);
             }
         }
         done
@@ -789,16 +798,23 @@ impl Store {
                 Ok(out)
             }
             Inner::Postgres(pool) => {
-                let mut attempt = 0;
+                let (mut attempt, mut dead) = (0, 0);
                 loop {
-                    attempt += 1;
                     let mut conn = pool.get()?;
                     let era = conn.era;
                     let (retry, read_only) = (AtomicBool::new(false), AtomicBool::new(false));
-                    let tx = conn
-                        .client
-                        .transaction()
-                        .map_err(|e| format!("database: {}", e))?;
+                    let tx = match conn.client.transaction() {
+                        Ok(tx) => tx,
+                        // Dead since it was last used (the database was
+                        // restarted): nothing has happened yet, so take
+                        // another one. All of the pool may be like this.
+                        Err(e) if dead < 2 * pool.size() && pg::gone(&e) => {
+                            dead += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(format!("database: {}", e)),
+                    };
+                    attempt += 1;
                     let mut t = pg::PgTx {
                         tx,
                         retry: &retry,
@@ -911,7 +927,11 @@ fn lock_shared(path: &str) -> Result<Option<crate::restore::Held>, String> {
         }
     };
     match file.try_lock_shared() {
-        Ok(()) => Ok(Some(crate::restore::Held(file))),
+        Ok(()) => {
+            let held = crate::restore::Held(file);
+            crate::restore::undo_interrupted(Path::new(path))?;
+            Ok(Some(held))
+        }
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
             "{} is being restored: try again when `tripvex-server restore` is done",
             path
@@ -1077,6 +1097,35 @@ Rywzbu79NzOnWaif45cYNESlVx1PZ2D6sM85XOEtEZlVnfHvRxJFgw8GWg==
                 .unwrap();
         }
         writes().unwrap();
+    }
+
+    /// After the database was restarted, or a firewall dropped idle
+    /// connections, nobody gets an error for each one left in the pool.
+    #[test]
+    fn dead_connections_are_replaced_unnoticed() {
+        let s = Store::memory();
+        if s.dialect() != Dialect::Postgres {
+            return;
+        }
+        s.tx(|tx| {
+            tx.query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE datname = current_database() AND pid <> pg_backend_pid()",
+                p![],
+            )
+        })
+        .unwrap();
+        // (One inside the other, so that each of the pool is used.)
+        fn each(s: &Store, left: usize) -> Result<(), String> {
+            s.tx(|tx| {
+                tx.query("SELECT 1", p![])?;
+                if left > 1 {
+                    each(s, left - 1)?;
+                }
+                Ok(())
+            })
+        }
+        assert_eq!(each(&s, 4), Ok(()));
     }
 
     #[test]

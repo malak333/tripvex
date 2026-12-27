@@ -282,6 +282,11 @@ in its place with the same owner. Delete the old one when you are sure; until
 then it takes up space, and you can restore it the same way. A compressed
 backup has to be unpacked first (`gunzip -k`).
 
+If `restore` is interrupted (a power cut, a closed terminal), nothing is lost:
+the database is then either the one from before, complete, or the backup. Run it
+again. A server that is started instead goes on with the one from before and
+says so in its log.
+
 **Never copy a backup over `tripvex.db` by hand.** After a crash, SQLite's
 leftover `tripvex.db-wal` is applied to whatever file is there: the restore
 then does nothing, or the database is damaged.
@@ -333,8 +338,8 @@ The first new server that starts changes the database's layout if the release
 needs it (`tripvex-server migrate` does it ahead of time). On SQLite it first
 writes a copy next to the database,
 `tripvex.db.before-v<old schema>-<time>`, and keeps the last three. If there is
-no room for the copy, it does not start and changes nothing: free some space, or
-set `copy_before_migration = false` if you have a backup elsewhere.
+no room for the copy and 16 MB more, it does not start and changes nothing: free
+some space, or set `copy_before_migration = false` if you have a backup elsewhere.
 
 ### Rolling back
 
@@ -450,6 +455,18 @@ Anyone who can reach the port can open connections, so the server limits them:
 
 A connection over a limit is closed at once, counted in
 `tripvex_connections_refused_total`, and logged at most once a minute.
+
+An open TLS connection takes about 30 KB of memory, so 32,768 of them take
+about 1 GB: lower `max_connections` on a small machine. One request header may
+have 64 KB, and one HTTP/2 connection 16 requests at once.
+
+If the process may open too few files for `max_connections`, one address gets at
+most half of what is left. Raise `LimitNOFILE` (or `ulimit -n`, or the
+container's `nofile` limit) rather than run like that.
+
+List only the proxies themselves in `trusted_proxies`, not a network that other
+hosts are in: whoever is in it can say it speaks for any address, and may open
+connections up to `max_connections`.
 
 Agents open a connection for each call and close it, so the limit per address
 suits several thousand agents behind one NAT address. Raise it if
