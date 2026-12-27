@@ -11,10 +11,10 @@
 //! has a turn, a time: now, or a while (`APART_MS`) after the turn of the row
 //! before it in its lane, if one still waits for the same notifier. Rows go
 //! out by turn as fast as the notifier takes them, so a host with thousands
-//! waiting stands behind the first alerts of the others, and nothing is
-//! dropped to achieve it. A turn that has come is before every later one: no
-//! row waits for ever. Alarms the server raises itself have lanes of their
-//! own, one turn ahead.
+//! waiting stands behind the first alerts of the others. Nothing is dropped to
+//! achieve it, and the rows of one lane stay in their order. A turn that has
+//! come is before every later one: no row waits for ever. Alarms the server
+//! raises itself have lanes of their own, one turn ahead.
 //!
 //! **Busy notifiers.** A notifier that asks for fewer requests (HTTP 429, or
 //! 503 with `Retry-After`) is paused for everyone, costs no attempt, and is
@@ -49,9 +49,6 @@ pub struct Lane {
 /// this much later: a notifier that keeps up gets them all at once.)
 const APART_MS: i64 = 5 * 60 * 1000;
 
-/// `phase` of the summary of a group.
-pub const GROUP: &str = "group";
-
 /// One notification to queue.
 pub struct New<'a> {
     pub notifier: &'a str,
@@ -68,19 +65,7 @@ pub fn enqueue(tx: &mut dyn Tx, lane: &Lane, n: New, now_ms: u64) -> Result<(), 
         )?
         .map(|r| r.int(0) + APART_MS);
     let now = now_ms as i64 - if lane.server { APART_MS } else { 0 };
-    let mut turn = now.max(before.unwrap_or(now));
-    // The calls of one incident stay in their order. (The summary of a group
-    // has the id of the incident that opened it, perhaps another host's: the
-    // two have nothing to do with each other's turns.)
-    if n.phase != GROUP {
-        if let Some(r) = tx.one(
-            "SELECT turn FROM outbox WHERE incident_id = $1 AND notifier = $2 AND phase <> $3
-             ORDER BY turn DESC LIMIT 1",
-            p![n.incident_id, n.notifier, GROUP],
-        )? {
-            turn = turn.max(r.int(0));
-        }
-    }
+    let turn = now.max(before.unwrap_or(now));
     tx.exec(
         "INSERT INTO outbox(notifier, incident_id, phase, payload, next_ms, created_ts, lane, turn)
          VALUES($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -409,8 +394,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Also when a call comes in another lane, because its agent has been
-    /// known for long enough since.
     #[test]
     fn one_incidents_calls_stay_in_order() {
         let s = Store::memory();
@@ -428,7 +411,7 @@ mod tests {
                 phase: "action",
                 payload: "{}",
             };
-            enqueue(tx, &lane("b"), n, 1)?;
+            enqueue(tx, &lane("a"), n, 1)?;
             assert_eq!(claim(tx, 1, 2, 1)?[0].phase, "detected");
             Ok(())
         })

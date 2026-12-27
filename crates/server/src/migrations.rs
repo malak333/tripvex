@@ -325,7 +325,6 @@ UPDATE outbox SET turn = q.first + q.n * 300000 FROM (
 -- paused notifier are passed over without being read.
 CREATE INDEX outbox_turn ON outbox(turn, id, next_ms, lease_ms, notifier);
 CREATE INDEX outbox_lane ON outbox(notifier, lane, turn);
-CREATE INDEX outbox_incident ON outbox(incident_id);
 
 -- Notifiers that asked for fewer requests (HTTP 429).
 CREATE TABLE notifier_pauses (
