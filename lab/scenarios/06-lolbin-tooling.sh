@@ -22,5 +22,5 @@ R=0
 assert_fired "lolbin/curl-pipe-sh" proc.lolbin     "$EX" || R=1
 assert_fired "tool/cryptominer"    proc.attack_tool "$EX" || R=1
 lab_release "$TGT"
-op_sudo "$TGT" 'pkill -f stage2; pkill -f stratum' 2>/dev/null || true
+pkill_f "$TGT" stage2 stratum 2>/dev/null || true
 exit $R

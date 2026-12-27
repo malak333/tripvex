@@ -14,7 +14,8 @@ NAME="$1"; MONIP="$2"; PORT="$3"; TOK="$4"; OPNET="${5:-10.0.2.0/24}"
 [ -f /tmp/tvxhelp ] && sudo mv /tmp/tvxhelp /opt/tvx/
 sudo chmod +x /opt/tvx/tripvex-agent /opt/tvx/tvxhelp
 
-sudo tee /opt/tvx/agent.toml >/dev/null <<TOML
+# (it holds the agent token: root only, from the start)
+sudo sh -c 'umask 077; rm -f /opt/tvx/agent.toml; cat > /opt/tvx/agent.toml' <<TOML
 [agent]
 id = "$NAME"
 state_dir = "/var/lib/tripvex"

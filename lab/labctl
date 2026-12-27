@@ -321,6 +321,7 @@ deploy_outside(){
       op_sudo "$n" "pkill -x tripvex-agent; sleep 1; pkill -KILL -x tripvex-agent; /opt/tvx/tripvex-agent release --config /opt/tvx/agent.toml >/dev/null 2>&1
         rm -rf /var/lib/tripvex /root/honey
         sed -i -e '/^ca_file = /d' -e 's|^urls = .*|urls = [\"$TVX_API_URL\"]|' -e 's|^token = .*|token = \"$tok\"${TVX_API_CA:+\\nca_file = \"/opt/tvx/ca.pem\"}|' /opt/tvx/agent.toml
+        chmod 600 /opt/tvx/agent.toml
         setsid /opt/tvx/tripvex-agent run --config /opt/tvx/agent.toml >/opt/tvx/agent.log 2>&1 </dev/null &" 2>/dev/null
       local i; for i in $(seq 1 90); do [ "$(agent_status "$n")" = online ] && break; sleep 2; done
       printf '   %-9s %s\n' "$n" "$(agent_status "$n")"
