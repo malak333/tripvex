@@ -445,6 +445,13 @@ fn systemd_unit(bin: &Path, cfg: &Path) -> String {
     )
 }
 
+/// Run the init script. It waits up to 130 seconds for the agent to stop.
+#[cfg(target_os = "linux")]
+fn init_script(what: &str) {
+    let limit = std::time::Duration::from_secs(150);
+    let _ = crate::util::run_cmd("/etc/init.d/tripvex-agent", &[what], limit);
+}
+
 #[cfg(target_os = "linux")]
 fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
     if Path::new("/run/systemd/system").exists() {
@@ -478,7 +485,9 @@ fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
 BIN="{bin}"
 CFG="{cfg}"
 PIDFILE=/var/run/tripvex-agent.pid
-running() {{ [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }}
+# (Not one that has ended and that nobody has collected yet.)
+alive() {{ kill -0 "$1" 2>/dev/null && ! grep -q '^State:.*Z' "/proc/$1/status" 2>/dev/null; }}
+running() {{ [ -f "$PIDFILE" ] && alive "$(cat "$PIDFILE")"; }}
 case "$1" in
   start)
     if running; then echo "tripvex-agent already running"; exit 0; fi
@@ -487,11 +496,22 @@ case "$1" in
     echo "tripvex-agent started"
     ;;
   stop)
-    if running; then kill "$(cat "$PIDFILE")"; fi
+    if running; then
+      pid=$(cat "$PIDFILE")
+      kill "$pid"
+      # It first reports that it is being stopped, which takes a while when
+      # the server is slow. Until it is gone, no other agent can start.
+      n=0
+      while [ $n -lt 130 ] && alive "$pid"; do
+        [ $n -ne 120 ] || kill -9 "$pid" 2>/dev/null
+        n=$((n + 1))
+        sleep 1
+      done
+    fi
     rm -f "$PIDFILE"
     echo "tripvex-agent stopped"
     ;;
-  restart) "$0" stop; sleep 1; "$0" start ;;
+  restart) "$0" stop; "$0" start ;;
   status)
     if running; then echo "tripvex-agent is running"; else echo "tripvex-agent is stopped"; exit 3; fi
     ;;
@@ -517,7 +537,7 @@ esac
         println!("note: could not register the init script automatically; enable /etc/init.d/tripvex-agent for your runlevels");
     }
     if start {
-        let _ = cmd_ok("/etc/init.d/tripvex-agent", &["restart"]);
+        init_script("restart");
     }
     Ok(())
 }
@@ -640,7 +660,7 @@ pub fn uninstall() -> Result<(), String> {
         let _ = std::fs::remove_file("/etc/systemd/system/tripvex-agent.service");
         let _ = cmd_ok("systemctl", &["daemon-reload"]);
         if Path::new("/etc/init.d/tripvex-agent").exists() {
-            let _ = cmd_ok("/etc/init.d/tripvex-agent", &["stop"]);
+            init_script("stop");
             let _ = cmd_ok("chkconfig", &["--del", "tripvex-agent"]);
             let _ = cmd_ok("update-rc.d", &["-f", "tripvex-agent", "remove"]);
             let _ = std::fs::remove_file("/etc/init.d/tripvex-agent");

@@ -118,9 +118,11 @@ way; then the changelog says why.
 | | |
 |---|---|
 | The last release's agent against the new server | On every change, end to end: joining, a test alert, a tripped decoy, a stop (CI, "The previous release's agent with this server"). Now: the 0.4.4 agent |
-| Upgrading the database from the first release's layout | On every change, on SQLite, with a small made-up database. On PostgreSQL only a new database is tested |
-| Config files | The two example files of the current version are parsed on every change. Config files written for an older version are not tested: run `check-config` and `tripvex-agent check` after an upgrade |
+| Upgrading the database from the first release's layout | On every change, on SQLite, with a small made-up database. From the last release's layout: on SQLite and PostgreSQL, with what a server of that release wrote (see "Upgrading from the last release" below) |
+| Config files | The two example files of the current version are parsed on every change. The last release's example server config, and an agent config its installer wrote, are used unchanged by the new version (0.4.4). Other settings from older versions are not tested: run `check-config` and `tripvex-agent check` after an upgrade |
+| Upgrading from the last release and going back, on SQLite and on PostgreSQL | On every change (`scripts/upgrade-e2e.sh`, now from 0.4.4): the server first, then the agents by running the installer again, then both back to the old version with the database copy from before the upgrade. Incidents, verdicts, users and the audit log are compared; hosts that were armed stay armed. On Linux with the plain binaries and an init script |
 | Two servers of the **same** version on one PostgreSQL database | On every change |
+| Losing one of two servers, and losing the PostgreSQL primary with a synchronous standby | On every change (`scripts/ha-e2e.sh`): no acknowledged alert is lost, every notification is sent at least once, and the servers recover without a restart |
 | Old and new servers side by side during a rolling upgrade | Not automated |
-| A complete upgrade and return to the old version with real data, packages and a restored backup | Not automated. Rehearse it on a copy first |
+| An upgrade or return with the `.deb` and `.rpm` packages, under systemd, on Windows or macOS, or with a large database | Not automated. Rehearse it on a copy first |
 | Agents more than one minor version behind | Not tested |
