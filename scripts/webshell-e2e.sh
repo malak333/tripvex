@@ -101,7 +101,7 @@ echo '<?php exec("/usr/bin/printf %s " . escapeshellarg("photo (1).jpg"), $o);  
 # them: a shorter one can end first. Those are tried further down.
 # Stand-ins: a mail program, and a script of the site's own that starts
 # another shell.
-printf '#!/bin/sh\ncat >/dev/null\nsleep 0.1\n' > "$WORK/sendmail"
+printf '#!/bin/sh\ncat >/dev/null\n' > "$WORK/sendmail"
 printf '#!/bin/sh\necho report\nsh -c "/usr/bin/uname; sleep 1"\n' > "$WORK/report.sh"
 chmod 755 "$WORK/sendmail" "$WORK/report.sh"
 
@@ -151,8 +151,9 @@ stop_agent() {
 }
 # Incidents about shells: how many, and the newest one's facts.
 shells() { api "/api/v1/incidents?limit=200" | json "len([i for i in d['incidents'] if 'spawned a shell' in i['summary']])"; }
-# Critical ones since the entries were added.
-critical() { api "/api/v1/incidents?limit=200" | json "len([i for i in d['incidents'] if 'spawned a shell' in i['summary'] and i['severity'] == 'critical' and i['first_ts'] >= $ENTRIES_AT])"; }
+# Critical ones since $SINCE.
+critical() { api "/api/v1/incidents?limit=200" | json "len([i for i in d['incidents'] if 'spawned a shell' in i['summary'] and i['severity'] == 'critical' and i['first_ts'] >= $SINCE])"; }
+unread() { docker exec "$C" grep -c "finding \[high\] proc.service_shell:" /var/log/agent.log || true; }
 logged() { docker exec "$C" grep -c "finding \[low\] proc.service_shell_allowed" /var/log/agent.log || true; }
 newest() { api "/api/v1/incidents?limit=200" | json "[i['incident_id'] for i in d['incidents'] if 'spawned a shell' in i['summary']][0]"; }
 
@@ -185,6 +186,17 @@ step "no settings: mail() is known, any other command would isolate"
 start_agent
 passes mail.php "mail()"
 passes mailfrom.php "mail() with a sender address"
+# The mail program here ends as soon as it has read the mail: faster than a
+# real one, so now and then the agent is too late to read the command. That may
+# alert, but must not isolate.
+SINCE=$(docker exec "$C" date +%s)
+before=$(shells)
+MAILS=300
+docker exec "$C" bash -c "for ((i = 0; i < $MAILS; i++)); do curl -fsS -m 10 -o /dev/null http://127.0.0.1:$WEB/mail.php || exit 1; done" \
+    || fail "mail.php does not work"
+sleep 3
+[ "$(critical)" = 0 ] || { api "/api/v1/incidents/$(newest)" >&2; fail "$(critical) of $MAILS mails would isolate"; }
+echo "  left alone:    mail(), $MAILS times ($(unread) ended unread: $(($(shells) - before)) alert, not contained)"
 wait_for 10 "mail() in the agent's log" test "$(logged)" -ge 1
 contains mailenv.php "mail() with LD_PRELOAD set by the page"
 command "/bin/sleep 1"
@@ -195,7 +207,7 @@ stop_agent
 
 step "with entries: those commands pass, and nothing else"
 docker exec "$C" bash -c 'cat /etc/allow.toml >> /etc/agent.toml'
-ENTRIES_AT=$(docker exec "$C" date +%s)
+SINCE=$(docker exec "$C" date +%s)
 start_agent
 command "/bin/sleep 1"
 passes run.php "exec(\"/bin/sleep 1\"), listed"
@@ -207,10 +219,9 @@ before=$(shells)
 for _ in $(seq 40); do [ "$(page run.php)" = 33 ] || fail "run.php does not work"; done
 sleep 3
 [ "$(critical)" = 0 ] || fail "a listed command that ended quickly would isolate"
-unread=$(docker exec "$C" grep -c "finding \[high\] proc.service_shell:" /var/log/agent.log || true)
 alerts=$(($(shells) - before))
 [ "$alerts" -le 1 ] || fail "$alerts alerts for the same command within ten minutes"
-echo "  left alone:    exec(\"/usr/bin/id -u\"), 40 times ($unread ended unread: $alerts alert, not contained)"
+echo "  left alone:    exec(\"/usr/bin/id -u\"), 40 times ($(unread) ended unread: $alerts alert, not contained)"
 # shellcheck disable=SC2016
 for c in '/usr/bin/printf a; /bin/sleep 1' '/usr/bin/printf $(/bin/sleep 1)' '/bin/sleep 1.5'; do
     command "$c"

@@ -107,7 +107,7 @@ mod linux {
     use super::{wake, DecoyOpen, FIM_DIRTY};
     use crate::config::Config;
     use crate::detect::procs::{self, Captured};
-    use crate::detect::{proc_size, Backlog};
+    use crate::detect::{proc_size, shells, Backlog};
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::CString;
     use std::path::PathBuf;
@@ -160,9 +160,43 @@ mod linux {
         false
     }
 
+    /// Shells that ended before their command could be read: note those that
+    /// ran the mail program. What they ran is reported just
+    /// after the shell, so give it a moment, once for all of them.
+    fn note_mailers(execs: &mut [Captured]) {
+        let mut unread: Vec<&mut Captured> = execs
+            .iter_mut()
+            .filter(|c| c.p.shell.is_none() && procs::is_shell_name(&c.p.name))
+            .collect();
+        if unread.is_empty() {
+            return;
+        }
+        let mailer = std::fs::canonicalize(shells::SENDMAIL)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| shells::SENDMAIL.into());
+        let began = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            unread.retain_mut(|c| {
+                let q = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+                let mailed = shells::only_mailed(q.iter(), c.p.pid, &mailer);
+                if mailed {
+                    c.p.shell = Some(Box::new(tripvex_common::ShellStart {
+                        ended_after: shells::SENDMAIL.into(),
+                        ..Default::default()
+                    }));
+                }
+                !mailed
+            });
+            if unread.is_empty() || began.elapsed() > Duration::from_millis(200) {
+                return;
+            }
+        }
+    }
+
     pub fn take_execs() -> Vec<Captured> {
         let drained: Vec<Captured> = { EXECS.lock().unwrap_or_else(|e| e.into_inner()).take() };
-        drained
+        let mut execs: Vec<Captured> = drained
             .into_iter()
             .filter_map(|mut c| {
                 if c.p.exe.is_empty() {
@@ -183,7 +217,9 @@ mod linux {
                 procs::fill_shell(&mut c.p);
                 (!c.p.name.is_empty()).then_some(c)
             })
-            .collect()
+            .collect();
+        note_mailers(&mut execs);
+        execs
     }
 
     // ------------------------------------------------- executed files (5.0+)
@@ -194,6 +230,11 @@ mod linux {
     /// which. fanotify hands over the file itself, which outlives it.
     static EXEC_PATHS: Mutex<VecDeque<(u32, String, Instant)>> = Mutex::new(VecDeque::new());
     const MAX_EXEC_PATHS: usize = 8192;
+
+    /// Without the connector: the programs opened to be run lately. Short, so
+    /// that a process id is not met again in it.
+    static OPENED: Mutex<VecDeque<shells::Opened>> = Mutex::new(VecDeque::new());
+    const MAX_OPENED: usize = 1024;
 
     /// The program this process started most recently (last 30 seconds).
     pub(crate) fn exec_path(pid: u32) -> Option<String> {
@@ -346,6 +387,17 @@ mod linux {
                         me as u32,
                         &mut trail,
                     ) {
+                        let mut q = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.len() >= MAX_OPENED {
+                            q.pop_front();
+                        }
+                        q.push_back(shells::Opened {
+                            pid: c.p.pid,
+                            ppid: c.p.ppid,
+                            path,
+                            script,
+                        });
+                        drop(q);
                         queue(c, &cfg);
                     }
                     continue;

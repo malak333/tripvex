@@ -17,6 +17,9 @@ pub const ALLOWED_RULE: &str = "proc.service_shell_allowed";
 /// Longest command that can be allowed, and the longest read.
 pub const MAX_COMMAND: usize = 4096;
 
+/// What PHP runs for `mail()` unless told otherwise.
+pub const SENDMAIL: &str = "/usr/sbin/sendmail";
+
 /// Programs that run whatever they are told to: naming only the program
 /// would allow everything.
 const INTERPRETERS: &[&str] = &[
@@ -156,7 +159,10 @@ fn matches(e: &ServiceShell, command: &str) -> bool {
 /// added to the command and often holds what a visitor typed, and sendmail
 /// has options that write files, so only a plain sender address is taken.
 fn php_mail(command: &str) -> bool {
-    let Some(rest) = command.strip_prefix("/usr/sbin/sendmail -t") else {
+    let Some(rest) = command
+        .strip_prefix(SENDMAIL)
+        .and_then(|r| r.strip_prefix(" -t"))
+    else {
         return false;
     };
     let rest = rest.strip_prefix(" -i").unwrap_or(rest);
@@ -245,6 +251,75 @@ pub fn expected(service: &str, cfg: &Config) -> bool {
         .any(|e| matches_any(service, &[norm_name(&e.service).as_str()]))
 }
 
+/// The shell ended before its command could be read, and may well have been a
+/// command this service is known to run: it has some listed, or the shell
+/// ran the system's mail program, and nothing else, under PHP.
+pub fn unread_but_likely_known(p: &ProcInfo, service: &str, direct: bool, cfg: &Config) -> bool {
+    if p.shell.is_none() && !p.cmdline.is_empty() {
+        // Its command line was seen, only not what it was started with.
+        return p.cmdline.split_once(" -c ").is_some_and(|(_, c)| {
+            allowed(c.strip_prefix("-- ").unwrap_or(c), service, direct, cfg).is_some()
+        });
+    }
+    let mailed = match p.shell.as_deref() {
+        None => false,
+        Some(s) if s.ended_after.is_empty() => return false,
+        Some(s) => s.ended_after == SENDMAIL,
+    };
+    expected(service, cfg) || (mailed && direct && runs_php(service))
+}
+
+/// A program opened to be run, as fanotify reported it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub struct Opened {
+    pub pid: u32,
+    /// 0 if the process was gone when the report was read.
+    pub ppid: u32,
+    pub path: String,
+    /// It begins with "#!": the process opens its interpreter next.
+    pub script: bool,
+}
+
+/// Did shell `pid` run the mail program and nothing else, by turning into it
+/// or as its child? `opened` is oldest first; `mailer` is where
+/// /usr/sbin/sendmail leads.
+///
+/// A child can be gone too before its parent is known. The first such process
+/// after the shell is taken for its child: a guess, and good enough to alert
+/// without containing. Nobody can count on it, as nearly always the command
+/// is read and judged.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn only_mailed<'a>(opened: impl Iterator<Item = &'a Opened>, pid: u32, mailer: &str) -> bool {
+    let mut opened = opened.skip_while(|o| o.pid != pid);
+    if !opened
+        .next()
+        .is_some_and(|o| is_shell(&norm_name(crate::util::basename(&o.path))))
+    {
+        return false;
+    }
+    let mut child = None;
+    let mut interpreter_of = None;
+    let mut mailed = false;
+    for o in opened {
+        let orphan = o.ppid == 0 && child.is_none_or(|c| c == o.pid);
+        if o.pid != pid && o.ppid != pid && !orphan {
+            continue;
+        }
+        child = Some(o.pid);
+        if interpreter_of.take() != Some(o.pid) {
+            if o.path != mailer && o.path != SENDMAIL {
+                return false;
+            }
+            mailed = true;
+        }
+        if o.script {
+            interpreter_of = Some(o.pid);
+        }
+    }
+    mailed
+}
+
 /// Directories only the system's administrator writes to.
 fn system_path(path: &str) -> bool {
     [
@@ -264,7 +339,7 @@ fn system_path(path: &str) -> bool {
 
 /// The command a shell was given, or why it is not known for certain.
 pub fn command_of(p: &ProcInfo) -> Result<String, String> {
-    let Some(s) = p.shell.as_deref() else {
+    let Some(s) = p.shell.as_deref().filter(|s| s.ended_after.is_empty()) else {
         return Err("it had already ended when its command was read".into());
     };
     if s.argv.is_empty() {
@@ -493,6 +568,7 @@ pub fn read_start(pid: u32, ppid: u32, start: u64) -> Option<tripvex_common::She
             name: super::procs::parse_stat(&stat)?.0,
             exe: exe.to_string_lossy().into_owned(),
             env: changed,
+            ended_after: String::new(),
         });
     }
     None
@@ -527,6 +603,7 @@ mod tests {
                 name: "sh".into(),
                 exe: "/usr/bin/dash".into(),
                 env: vec![],
+                ended_after: String::new(),
             })),
             ..Default::default()
         }
@@ -605,6 +682,41 @@ mod tests {
         assert!(ok("/usr/bin/convert") && ok("/usr/bin/convert a b"));
         assert!(!ok("/usr/bin/convert-evil") && !ok("/usr/bin/convert.sh a"));
         assert!(!ok("/usr/bin/convert\ta") && !ok("/usr/bin/convert;id"));
+    }
+
+    #[test]
+    fn a_shell_that_only_ran_the_mail_program() {
+        const EXIM: &str = "/usr/sbin/exim4";
+        const SH: &str = "/usr/bin/dash";
+        let mailed = |l: &[(u32, u32, &str)]| {
+            let l: Vec<Opened> = l
+                .iter()
+                .map(|(pid, ppid, path)| Opened {
+                    pid: *pid,
+                    ppid: *ppid,
+                    path: path.to_string(),
+                    script: *path == SENDMAIL,
+                })
+                .collect();
+            only_mailed(l.iter(), 7, EXIM)
+        };
+        assert!(mailed(&[(7, 1, SH), (7, 1, EXIM)]), "turned into it");
+        assert!(mailed(&[(7, 1, SH), (9, 1, "/usr/bin/id"), (8, 7, EXIM)]));
+        assert!(
+            mailed(&[(7, 1, SH), (8, 7, SENDMAIL), (8, 7, SH)]),
+            "a script"
+        );
+        assert!(!mailed(&[]));
+        assert!(!mailed(&[(7, 1, SH)]));
+        assert!(mailed(&[(7, 1, SH), (8, 0, EXIM)]), "already gone");
+        assert!(mailed(&[(7, 1, SH), (8, 0, SENDMAIL), (8, 0, SH)]));
+        assert!(mailed(&[(7, 1, SH), (8, 0, EXIM), (9, 0, "/usr/bin/id")]));
+        assert!(!mailed(&[(7, 1, SH), (9, 0, "/usr/bin/id"), (8, 0, EXIM)]));
+        assert!(!mailed(&[(8, 0, EXIM), (7, 1, SH)]), "before the shell");
+        assert!(!mailed(&[(7, 1, SH), (8, 7, "/tmp/sendmail")]));
+        assert!(!mailed(&[(7, 1, SH), (8, 7, "/usr/bin/id"), (7, 1, EXIM)]));
+        assert!(!mailed(&[(7, 1, SH), (8, 7, EXIM), (9, 7, "/usr/bin/id")]));
+        assert!(!mailed(&[(7, 1, EXIM), (7, 1, SH)]));
     }
 
     #[test]

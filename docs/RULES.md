@@ -107,7 +107,9 @@ How an entry is judged:
 - A shell can end before the agent reads its command, within about a
   millisecond. If the service has entries here, that is reported at high (it
   alerts at most once per `alert.dedup_secs`, but doesn't contain), because it
-  may have been one of them. If the service has none, it stays critical.
+  may have been one of them. The same goes for a shell PHP or Apache started
+  that ran `/usr/sbin/sendmail` and nothing else, which is what `mail()` does.
+  Every other one stays critical.
 - A script you allow should begin with `#!/bin/sh` or `#!/bin/bash`. With
   `#!/usr/bin/env bash` the service has a second shell, which never matches.
 

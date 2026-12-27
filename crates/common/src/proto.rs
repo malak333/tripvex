@@ -193,6 +193,9 @@ pub struct ShellStart {
     /// Environment variables that decide which code runs, where they differ
     /// from the parent's and point outside the system's directories.
     pub env: Vec<String>,
+    /// Set if it ended before any of this could be read, and only the program
+    /// it ran is known.
+    pub ended_after: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

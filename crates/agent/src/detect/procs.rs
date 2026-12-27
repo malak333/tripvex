@@ -386,7 +386,12 @@ fn evaluate_on(p: &ProcInfo, ancestors: &[&ProcInfo], cfg: &Config, windows: boo
         );
     }
 
-    if is_shell(&name) {
+    // A shell forks before it runs a command: for a moment there are two of
+    // it, and the first is judged.
+    let copy = ancestors.first().is_some_and(|a| {
+        !p.cmdline.is_empty() && (&a.name, &a.exe, &a.cmdline) == (&p.name, &p.exe, &p.cmdline)
+    });
+    if is_shell(&name) && !copy {
         for (i, a) in ancestors.iter().take(3).enumerate() {
             let an = norm_name(&a.name);
             // Two levels are looked at. Where the service may run commands,
@@ -414,7 +419,7 @@ fn evaluate_on(p: &ProcInfo, ancestors: &[&ProcInfo], cfg: &Config, windows: boo
                     .and_then(|c| shells::allowed(c, &an, i == 0, cfg));
                 out.push(match allowed {
                     Some(by) => allowed_shell(p, a, &by),
-                    None => service_shell(p, a, web, command, &an, cfg),
+                    None => service_shell(p, a, web, command, &an, i == 0, cfg),
                 });
                 break;
             }
@@ -527,12 +532,13 @@ fn service_shell(
     web: bool,
     command: Result<String, String>,
     service_name: &str,
+    direct: bool,
     cfg: &Config,
 ) -> Finding {
     // Which command it was will never be known. Where the service is expected
     // to run some, that is no reason to cut the host off.
     let linux = cfg!(any(target_os = "linux", test));
-    let unknown = linux && p.shell.is_none() && shells::expected(service_name, cfg);
+    let unknown = linux && shells::unread_but_likely_known(p, service_name, direct, cfg);
     let sev = if web && !unknown {
         Severity::Critical
     } else {
@@ -550,7 +556,7 @@ fn service_shell(
         // On a busy site this is one alert per `alert.dedup_secs`, not one
         // for every such shell; the log has them all.
         f = f.key(format!("unread|{}", service_name));
-        f.detail.push_str(" It ended before its command could be read. This service has commands in allow.service_shells and this may have been one of them, so the host is not contained for it.");
+        f.detail.push_str(" It ended before its command could be read. It may have been a command this service is known to run (one in allow.service_shells, or PHP's mail()), so the host is not contained for it.");
     }
     if !linux {
         return f;
@@ -580,7 +586,7 @@ fn service_shell(
         }
         Err(why) if unknown => {
             f = f.ev("not_allowable", &why);
-            "Look at the service's access log for this moment: a page known to run one of the allowed commands explains it, anything else does not.".into()
+            "Look at the service's access log for this moment: a page known to send mail or to run one of the allowed commands explains it, anything else does not.".into()
         }
         Err(why) => {
             f = f.ev("not_allowable", &why);
@@ -988,7 +994,12 @@ pub fn capture_opened(
         // Before anything else: some are gone within a millisecond.
         let until = match earlier {
             // The kernel opened a script, and now what it names in "#!".
-            Some(Some(script)) => Until::Named(basename(&script).chars().take(15).collect()),
+            // The script is what runs, also if it is over before it can be
+            // seen: that is the name the process-events connector shows.
+            Some(Some(script)) => {
+                p.name = basename(&script).chars().take(15).collect();
+                Until::Named(p.name.clone())
+            }
             _ if forked => Until::Run,
             // It runs something already, and this is the first we heard of
             // it: that is the shell.
@@ -1017,6 +1028,11 @@ pub fn capture_opened(
         ancestors,
         socket,
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn is_shell_name(name: &str) -> bool {
+    is_shell(&norm_name(name))
 }
 
 /// Note how a shell was started, while it is still there to be asked.
@@ -1098,10 +1114,6 @@ fn await_exec(p: &mut ProcInfo, until: &Until) {
                 .is_some_and(|now| (&now.exe, &now.cmdline) != (exe, cmdline)),
         };
         if there {
-            if matches!(until, Until::Named(_)) {
-                // As the process-events connector would show it.
-                p.name = name;
-            }
             fill_shell(p);
             p.cmdline = match &p.shell {
                 Some(s) if !s.argv.is_empty() => crate::util::clip(s.argv.join(" ").trim(), 4096),
@@ -2256,6 +2268,7 @@ mod tests {
                 name: "sh".into(),
                 exe: "/usr/bin/dash".into(),
                 env: vec![],
+                ended_after: String::new(),
             })),
             ..p(pid, ppid, "sh", "/usr/bin/dash", &argv.join(" "))
         }
@@ -2315,6 +2328,28 @@ mod tests {
         assert_eq!(sev(&gone, &fpm, &Config::default()), Severity::Critical);
         let nginx = named(50, 1, "nginx", "nginx: worker process");
         assert_eq!(sev(&gone, &nginx, &cfg), Severity::Critical);
+        // Seen by a pass, and gone before the rest could be read.
+        let seen = |cmd: &str| named(60, 50, "sh", cmd);
+        let mail = "sh -c -- /usr/sbin/sendmail -t -i";
+        assert_eq!(sev(&seen(mail), &fpm, &Config::default()), Severity::High);
+        assert_eq!(sev(&seen(mail), &nginx, &cfg), Severity::Critical);
+        let listed = seen("sh -c /usr/bin/convert a.png b.png");
+        assert_eq!(sev(&listed, &fpm, &cfg), Severity::High);
+        let other = seen("sh -c /usr/bin/id");
+        assert_eq!(sev(&other, &fpm, &cfg), Severity::Critical);
+        // Known only to have run the mail program: PHP's mail(), if PHP
+        // started it itself.
+        let mut mail = named(60, 50, "sh", "");
+        mail.shell = Some(Box::new(tripvex_common::ShellStart {
+            ended_after: shells::SENDMAIL.into(),
+            ..Default::default()
+        }));
+        let none = Config::default();
+        assert_eq!(sev(&mail, &fpm, &none), Severity::High);
+        assert_eq!(sev(&mail, &nginx, &none), Severity::Critical);
+        let helper = named(55, 50, "helper", "helper");
+        let f = evaluate(&mail, &[&helper, &fpm], &none);
+        assert_eq!(f[0].severity, Severity::Critical, "not PHP itself");
         let mut long = named(60, 50, "sh", "sh -c /usr/bin/convert xxxxxxxxxxxxx");
         long.shell = Some(Default::default());
         assert_eq!(sev(&long, &fpm, &cfg), Severity::Critical);
@@ -2437,6 +2472,31 @@ mod tests {
         assert_eq!(out[0].evidence["times_since_last_report"], "1001");
         assert!(!out[1].evidence.contains_key("times_since_last_report"));
         assert_eq!(m.allowed_shells.len(), 2);
+    }
+
+    /// The mail shell's own fork, seen before it runs the mail program.
+    #[test]
+    fn a_shell_and_its_fork_are_one() {
+        let cfg = Config::default();
+        let fpm = named(50, 1, "php-fpm8.2", "php-fpm: pool www");
+        let args = ["sh", "-c", "--", "/usr/sbin/sendmail -t -i"];
+        let (mail, fork) = (started(60, 50, &args), started(61, 60, &args));
+        assert_eq!(
+            rules(&evaluate(&mail, &[&fpm], &cfg)),
+            [shells::ALLOWED_RULE]
+        );
+        assert!(evaluate(&fork, &[&mail, &fpm], &cfg).is_empty());
+        // Of a shell that is not allowed, the first is still reported.
+        let args = ["sh", "-c", "id"];
+        let (bad, fork) = (started(60, 50, &args), started(61, 60, &args));
+        assert_eq!(
+            evaluate(&bad, &[&fpm], &cfg)[0].severity,
+            Severity::Critical
+        );
+        assert!(evaluate(&fork, &[&bad, &fpm], &cfg).is_empty());
+        // Another command is another shell.
+        let f = evaluate(&started(61, 60, &["sh", "-c", "id"]), &[&mail, &fpm], &cfg);
+        assert_eq!(f[0].severity, Severity::Critical);
     }
 
     #[test]
