@@ -12,7 +12,7 @@ done < <(grep -nE '^[[:space:]]*(- )?uses:' .github/workflows/*.yml)
 
 while IFS= read -r line; do
   [[ $line == *@sha256:* ]] || report "a container image" "$line"
-done < <(grep -nE '(^[[:space:]]*(image|UBUNTU): +[^ ]|driver-opts: image=|\bimage: "|goreleaser/nfpm)' .github/workflows/*.yml)
+done < <(grep -nE '(^[[:space:]]*(image|UBUNTU|ALPINE): +[^ ]|driver-opts: image=|\bimage: "|goreleaser/nfpm)' .github/workflows/*.yml)
 
 # Stages of the Dockerfile itself and `scratch` need no pin.
 stages="$(awk 'toupper($1) == "FROM" { print $NF }' Dockerfile)"

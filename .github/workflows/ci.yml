@@ -51,10 +51,16 @@ jobs:
           shellcheck --severity=warning install.sh scripts/soak-report.sh .github/scripts/*.sh scripts/tests/*.sh
           bash .github/scripts/check-pins.sh
           bash scripts/tests/install-test.sh dash
-          bash scripts/tests/install-test.sh busybox sh
           bash scripts/tests/publish-release-test.sh
           bash scripts/tests/tag-image-test.sh
           bash scripts/tests/soak-report-test.sh
+      # The shell of small systems is BusyBox's.
+      - name: The installer under BusyBox
+        env:
+          ALPINE: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src "$ALPINE" sh -c \
+            'apk add -q bash >/dev/null && bash scripts/tests/install-test.sh busybox sh'
 
   test:
     name: Test (${{ matrix.os }})
@@ -138,6 +144,22 @@ jobs:
         env:
           TRIPVEX_E2E_DATABASE_URL: postgres://tripvex:tripvex@127.0.0.1:5432/tripvex_e2e?sslmode=disable
         run: scripts/e2e.sh target/debug
+      # Servers are upgraded first, so for a while the agents are a release
+      # behind (docs/COMPATIBILITY.md). Move this to the last release of the
+      # previous minor version with each minor release.
+      - name: The previous release's agent with this server
+        env:
+          PREVIOUS: v0.4.4
+          PREVIOUS_SHA256: 9f6d01f6689b8e0e692097f8ad4c40ae66514a49313a80240a0630f1077c2673
+        run: |
+          mkdir skew
+          curl -fsSL -o skew/tripvex-agent "https://github.com/malak333/tripvex/releases/download/$PREVIOUS/tripvex-agent-x86_64-unknown-linux-musl"
+          echo "$PREVIOUS_SHA256  skew/tripvex-agent" | sha256sum -c
+          chmod +x skew/tripvex-agent
+          cp target/debug/tripvex-server skew/
+          # Without the settings that agent does not know yet.
+          sed '/^contain_server_host = /d' scripts/e2e.sh > skew/e2e.sh
+          bash skew/e2e.sh skew
       # The agent really cuts a (throwaway, privileged) container off the
       # network with iptables/ip6tables, the server stays reachable, and
       # `release` restores it.
@@ -356,10 +378,9 @@ jobs:
         run: |
           chmod +x dist/tripvex-server-x86_64-unknown-linux-musl
           built="$(dist/tripvex-server-x86_64-unknown-linux-musl version)"
-          case "$built" in
-            *" ${TAG#v}"*) ;;
-            *) echo "::error::the tag is $TAG but the binary says: $built"; exit 1 ;;
-          esac
+          if [ "$built" != "tripvex-server ${TAG#v}" ]; then
+            echo "::error::the tag is $TAG but the binary says: $built"; exit 1
+          fi
           mkdir -p imagebin/amd64 imagebin/arm64
           cp dist/tripvex-server-x86_64-unknown-linux-musl imagebin/amd64/tripvex-server
           cp dist/tripvex-server-aarch64-unknown-linux-musl imagebin/arm64/tripvex-server

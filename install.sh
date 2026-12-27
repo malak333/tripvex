@@ -33,8 +33,8 @@
 # TRIPVEX_REQUIRE_ATTESTATION=1 to install nothing that is not proven.
 # Releases before v0.5.0 have no provenance.
 #
-# While the repository is private, set GITHUB_TOKEN to a token that can read
-# it. Without --server, an agent that is already set up is upgraded; on a new
+# GITHUB_TOKEN is optional: set it when GitHub refuses because too many
+# requests came from your address. Without --server, an agent that is already set up is upgraded; on a new
 # host the binary is installed but not registered as a service: run
 # `tripvex-agent install --server <url>` afterwards.
 set -eu
@@ -57,8 +57,8 @@ usage: install.sh agent  --server <url> [--token <token>] [--ca-file <pem>] [--a
 The agent token can also come from TRIPVEX_TOKEN (preferred: it stays out of
 `ps`). Running it again upgrades and keeps the configuration.
 TRIPVEX_REQUIRE_ATTESTATION=1 refuses anything whose signed build provenance
-could not be checked (needs the GitHub CLI, gh). While the repository is
-private, set GITHUB_TOKEN.
+could not be checked (needs the GitHub CLI, gh). GITHUB_TOKEN is optional, for
+when GitHub refuses because of too many requests from your address.
 EOF_USAGE
     exit 2
 }
@@ -257,7 +257,7 @@ fi
 
 json=$(release_json) || {
     if [ -z "${GITHUB_TOKEN:-}" ]; then
-        die "could not read the release; while the repository is private, set GITHUB_TOKEN"
+        die "could not read the release ${version:-latest} from GitHub. Check the version and that this machine reaches api.github.com; after too many requests from your address, wait an hour or set GITHUB_TOKEN"
     fi
     die "could not read the release ${version:-latest}"
 }

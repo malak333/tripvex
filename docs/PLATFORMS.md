@@ -23,18 +23,27 @@ toolchain with the standard library compiled from source
 1.78.
 
 Tagging `vX.Y.Z` makes CI publish every binary with a `SHA256SUMS` file as a
-GitHub release.
+GitHub release, and sign them: [how to verify a
+release](../SECURITY.md#verifying-a-release). The server is built for Linux on
+x86_64 and arm64 (also as a container image, from the same binaries) and for
+macOS on Apple silicon.
+
+**The Linux agent is stable. The macOS and Windows agents are alpha**: they
+only alert by default (`response.action = "alert"`), and the
+[compatibility promise](COMPATIBILITY.md) does not cover them.
 
 ## What has actually been exercised
 
-Be clear-eyed about this table before relying on a platform.
+Be clear-eyed about this table before relying on a platform. It is a history:
+rows describe the version of their time, and later sections add to it. There
+is no long-run measurement on real hosts yet; see [SOAK.md](SOAK.md).
 
 | Platform | What was run | What was not |
 |---|---|---|
-| macOS (Apple silicon) | Live agent and server on a real machine: detection, honeytoken read detection, three-call delivery, notifications, dead-man switch, clean-stop alert. Response in dry-run | Real isolation (`pf`) and real shutdown; `install` as a launch daemon |
+| macOS (Apple silicon) | Live agent and server on a real machine: detection, honeytoken read detection, three-call delivery, notifications, dead-man switch, clean-stop alert. Response in dry-run. In a macOS 27.2 VM: `install` as a launch daemon and **real** isolation, see [below](#added-in-044-windows-11-and-macos-isolated-for-real) | Real shutdown, account lock, a restart while isolated; any version but 27.2 for isolation; Intel Macs (no build) |
 | Ubuntu 24.04 LTS (arm64 container) | One-command `install`, SysV service start, single-instance lock, honeytokens, high-certainty filtering, admin-group detection, **real** network isolation (iptables), account lock, `release`, and a **real** shutdown that powered the container off | systemd unit start (no systemd in the container); nftables-only path; a real VM or bare-metal host |
 | CentOS 5.11 userland, glibc 2.5 (x86_64 container) | Both the x86_64 and i686 static binaries: start-up, detection, file integrity, TLS to a public HTTPS site, alert-only logic | A real 2.6.18 kernel: since done in VMs, see "Added after 0.2.0" |
-| Windows 10+ (`x86_64-pc-windows-msvc`) | Built, unit-tested and linted on Windows in CI; the binary ran `version` and a full `check` pass (process snapshot, listeners, sessions) on a Windows Server runner | Event-log rules against real events, `install` (scheduled task), isolation (Windows Firewall), shutdown, account lock |
+| Windows 10+ (`x86_64-pc-windows-msvc`) | Built, unit-tested and linted on Windows in CI; the binary ran `version` and a full `check` pass (process snapshot, listeners, sessions) on a Windows Server runner. In a Windows 11 VM: `install` (scheduled task) and **real** isolation, see [below](#added-in-044-windows-11-and-macos-isolated-for-real) | Windows 10 and Windows Server on a real machine or VM; event-log rules against real events; shutdown, account lock, a restart while isolated |
 | Windows 7 (`*-win7-windows-msvc`) | Built in CI; both binaries ran `version` and `check` on a modern Windows runner | Anything on an actual Windows 7 machine |
 
 ## Added in 0.2
@@ -185,8 +194,25 @@ API itself (tested against a mock, a failing and an unreachable endpoint;
 needs an API key), and a real Windows Active Directory domain controller
 (Samba implements the same LDAP and `userAccountControl` semantics).
 
-Before production use on Windows, run
-`tripvex-agent check`, `test-alert`, and a `dry_run = true` rehearsal there.
+## Added in 0.4.4: Windows 11 and macOS, isolated for real
+
+Lab scenario 92 ([lab/scenarios/92-desktop-isolation.sh](../lab/scenarios/92-desktop-isolation.sh))
+on two virtual machines, each with the agent put in place by
+`tripvex-agent install`:
+
+| Machine | What was run |
+|---|---|
+| Windows 11 (Hyper-V) | A canary file is changed: the host is isolated with the Windows Firewall, outbound traffic stops and the host still reports. A second canary while isolated: isolated again, without losing the saved firewall policy. `release` on the console: network back and the firewall rules as before. Isolated a third time and released from the server |
+| macOS 27.2, Apple silicon (Tart) | The same with `pf`; also that the installed binary belongs to root |
+
+**Still never run on a real system:** Windows 10, Windows Server, Windows 7 and
+8; and on both Windows and macOS: shutdown, the account lock, and a restart
+while isolated (on macOS isolation is known not to survive one).
+
+That is why these agents only alert by default. Before you change that on a
+host, run `tripvex-agent check`, `test-alert` and a `dry_run = true` rehearsal
+there, make sure you can reach its console without the network, and try an
+isolation and a `release` while you sit at it.
 
 ## Added after 0.2.0: configuration management
 
@@ -249,4 +275,5 @@ them, the agent logs it, and changes under directories are not excused.
   namespace: in a WSL distribution or a container the agent polls instead.
 - **`allow.config_management`** needs kernel audit (Linux). Without it, every
   change is judged as before and the agent says so at start.
-- **The server** is supported on Linux and macOS.
+- **The server** is supported on Linux. It also runs on macOS, for trying
+  things out.
