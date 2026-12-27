@@ -358,6 +358,14 @@ pub fn default_state_dir() -> PathBuf {
     }
 }
 
+/// `state_dir = "..."`, read without the rest of the file.
+fn state_dir_line(line: &str) -> Option<PathBuf> {
+    let v = line.trim().strip_prefix("state_dir")?.trim_start();
+    let v = format!("v {}", v);
+    let v: toml::Table = toml::from_str(&v).ok()?;
+    v.get("v")?.as_str().map(PathBuf::from)
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Config, String> {
         let mut cfg: Config = toml::from_str(text).map_err(|e| e.to_string())?;
@@ -431,6 +439,22 @@ impl Config {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
         Config::parse(&text).map_err(|e| format!("{}: {}", path.display(), e))
+    }
+
+    /// `load`, for undoing things (`disarm`, `release`): that must not wait
+    /// for the config to be repaired. Of one that cannot be used only the
+    /// state directory is taken, and the error is returned as well.
+    pub fn load_for_undo(path: &Path) -> (Config, Option<String>) {
+        let e = match Config::load(path) {
+            Ok(c) => return (c, None),
+            Err(e) => e,
+        };
+        let mut cfg = Config::default();
+        let text = crate::util::read_lossy(path).unwrap_or_default();
+        if let Some(d) = text.lines().find_map(state_dir_line) {
+            cfg.agent.state_dir = d;
+        }
+        (cfg, Some(e))
     }
 
     /// Problems that should stop `run`, as opposed to parse errors.
@@ -565,6 +589,30 @@ mod tests {
             let c = Config::parse(text).unwrap_or_else(|e| panic!("{}: {}", name, e));
             assert_eq!(c.response.arming, ArmingMode::Manual, "{}", name);
         }
+    }
+
+    #[test]
+    fn undoing_finds_the_state_directory_of_a_broken_config() {
+        let f = std::env::temp_dir().join(format!("tripvex-undo-{}.toml", std::process::id()));
+        for (text, dir) in [
+            (
+                "[agent]\nstate_dir = \"/srv/tvx\" # ours\n[response\n",
+                "/srv/tvx",
+            ),
+            ("[agent]\n  state_dir='/srv/tvx'\nbogus = 1\n", "/srv/tvx"),
+            ("[agent]\nstate_dir = \"/srv/tvx\"\n", "/srv/tvx"),
+            ("[agent]\n# state_dir = \"/no\"\n[response\n", ""),
+        ] {
+            std::fs::write(&f, text).unwrap();
+            let want = match dir {
+                "" => default_state_dir(),
+                d => PathBuf::from(d),
+            };
+            let (c, e) = Config::load_for_undo(&f);
+            assert_eq!(c.agent.state_dir, want, "{}", text);
+            assert_eq!(e.is_some(), Config::parse(text).is_err());
+        }
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]

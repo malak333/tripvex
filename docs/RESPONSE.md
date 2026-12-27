@@ -16,7 +16,25 @@ Each incident produces exactly three signed calls sharing one incident id:
 | 3 | `action` | What the agent is doing about it, and why (or why not) |
 
 Calls are written to disk before they are sent. If the server is unreachable,
-or the machine powers off mid-incident, they are delivered on the next start.
+or the machine powers off mid-incident, they are delivered later: every
+minute the agent tries again, also after a restart.
+
+Waiting calls go out by severity, critical incidents first, and within an
+incident in order. When the server refuses calls because this host sends too
+many ([limits](API.md#limits-per-agent)):
+
+- the agent waits as long as the server says (`Retry-After`), at most an
+  hour, with the refused incident and with new ones of that severity or below;
+- more severe incidents, and the remaining calls of an incident that the
+  server already has, are still sent. A new critical or high incident is
+  always tried at once.
+
+At most 500 calls wait. Beyond that the agent drops whole incidents, the least
+severe first and of those the oldest, so a critical one goes only when nothing
+less severe is left. As soon as a server takes calls again it is told
+how many were lost, once for all of them and at most once an hour
+(`agent.alerts_dropped`, high). `agent.log` on the host still names every
+finding.
 
 ## Configuration
 
@@ -90,8 +108,16 @@ Good to know:
   the dashboard for older ones.
 - Arming is kept in the agent's state directory, not in the config. It
   survives upgrades, reinstalls, reboots and `baseline`. A host whose state
-  directory is deleted is a new host. If the state file cannot be read the
-  host is not armed, and the server is told (`agent.disarmed`).
+  directory is deleted is a new host. If only the state file is gone, or
+  cannot be read, the host is not armed, and the server is told
+  (`agent.disarmed`). With `alert_only_days = 0` or, once the days are over
+  again, `arming = "auto"` such a host arms as its config says: if you had
+  disarmed it, disarm it again.
+- `disarm` also counts for an incident being handled at that moment, up to
+  the point where the agent begins to isolate.
+- On a machine whose clock is wrong after a start (no battery, no time server
+  yet), an upgrade from 0.4 decides whether the host was armed only once the
+  clock is right. Until then the host only alerts.
 - **Going back to 0.4:** first take `arming` and `contain_server_host` out of
   `agent.toml` (0.4 refuses to start on settings it does not know). It arms by
   the calendar again, also a host you disarmed: set `action = "alert"` on
@@ -112,22 +138,33 @@ The agent takes a machine for the server's when any of these holds:
 
 - `server.urls` gives a loopback address or an address of one of the
   machine's own interfaces;
-- a `tripvex-server` that root installed is running (Linux; not one in a
+- a `tripvex-server` that root installed is running as root, as the account
+  `tripvex`, or as the system service `tripvex-server` (Linux; not one in a
   container);
-- `server.urls` gives a name, and since the agent started only this machine
-  has answered under it, with a valid certificate (`https://` only).
+- `server.urls` gives a name, and this machine answers under it, with a valid
+  certificate (`https://` only).
+
+It is remembered for an hour, so a server that restarts stays recognised.
 
 A name that merely resolves to this machine does not count, nor does a
-process that merely has the right name: neither may be enough to switch
-containment off. The agent says at start-up, and in `check`, what it found.
+process that merely has the right name, or a server program that some user
+started. And a name or address (other than loopback) that has answered from
+another machine within the last 7 days does not count either: whoever controls
+DNS or DHCP on the network could have moved it here. None of these may be
+enough to switch containment off. The agent says at start-up, and in `check`,
+what it found.
 
-Two cases to set by hand:
+Three cases to set by hand:
 
 - **Machines the server depends on**: a reverse proxy, a load balancer, the
   PostgreSQL host. The agent cannot recognise them, and isolating one cuts
   off the fleet just the same. Set `response.action = "alert"` there. The
   same goes for a server in a container when the agent reaches it through a
   load balancer elsewhere.
+- **A server in a container that you move to a machine which already has an
+  agent, or whose address moves between machines** (a shared or virtual IP):
+  for 7 days the agent there takes the server to be where it was. Set
+  `response.action = "alert"` there before the move.
 - **A host that reaches the server through a tunnel or proxy on itself**
   (`https://127.0.0.1:...`) looks like the server's machine and is not
   contained. Set `contain_server_host = true` there if it should be; once
@@ -150,6 +187,15 @@ server, which can ask Claude. By default the assessment is only recorded; with
 server cannot be reached, containment proceeds. See
 [AI-REVIEW.md](AI-REVIEW.md).
 
+The server judges the incident as it was reported to it, so what matters is
+what became of the first call:
+
+| The first call | What the agent does |
+|---|---|
+| Delivered | Asks for the review, also if the evidence call did not get through |
+| Refused, because this host is over its hourly limit | Contains without asking: the server stored nothing it could review. This also holds with `review_unreachable = "hold"`, so that a host cannot escape containment by reporting too much. The fleet brake is not asked either. The action call and the log say so |
+| Not delivered | Follows `review_unreachable`: `proceed` (default) contains, `hold` only alerts |
+
 ## Installing again
 
 `tripvex-agent install` (and the one-line installer) keeps an `agent.toml`
@@ -159,6 +205,17 @@ from the config's. `--replace-config` writes a new config instead, with every
 other setting back at its default; the old file stays beside it as
 `agent.toml.bak-<unix time>`, readable by root only. `--config <file>` installs
 that file, with the same backup when it differs.
+
+The packages keep a changed `agent.toml` too. But when the example in the new
+package differs from the old one, `dpkg` asks what to do, and without a
+terminal it stops half way: the old agent keeps running and the package is
+left unconfigured. In scripts, upgrade with
+
+```bash
+apt-get install -y -o Dpkg::Options::=--force-confold ./tripvex-agent_*.deb
+```
+
+If it has already stopped, `dpkg --configure -a --force-confold` finishes it.
 
 For a server with a certificate of your own making, add `--ca-file <pem>`: it
 is copied to `server-ca.pem` beside the config. A new config for a server on

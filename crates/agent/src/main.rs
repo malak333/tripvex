@@ -44,7 +44,7 @@ static ALERT_ONLY_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// What keeps this host from acting right now.
 fn current_hold(cfg: &Config, disp: &Dispatcher, state: &mut State, now: u64) -> respond::Hold {
     if !cfg.response.contain_server_host {
-        if let Some(sign) = serverhost::sign(cfg, disp.answered_here(), state, now) {
+        if let Some(sign) = serverhost::sign(cfg, &disp.heard(), state, now) {
             return respond::Hold::ServerHost(sign);
         }
     }
@@ -327,6 +327,9 @@ fn handle_incident(
     startup: bool,
     test: bool,
 ) {
+    // An `arm` or `disarm` that is waiting comes first: also before findings
+    // left over from the last run, and between the parts of a large batch.
+    arm::serve(cfg, &mut engine.state);
     let incident_id = alert::new_incident_id(&disp.agent.id);
     let mut findings = findings;
     let severity = findings
@@ -446,24 +449,29 @@ fn handle_incident(
     // Call 2: who is on the box and what is running.
     let mut evidence = envelope(Phase::Evidence, 2);
     evidence.context = Some(engine.context());
-    let told = disp.send_within(&evidence, left()) && told;
-    // Second opinion before containment: the server may hold it (AI review).
+    disp.send_within(&evidence, left());
+    // Second opinion before containment: the server may hold it (AI review,
+    // fleet brake).
     if ask_first {
-        // The server can only review what it has received.
-        let decision = if told {
+        let ask = action.clone();
+        second_opinion(cfg, &mut action, told, || {
             disp.review(
                 &incident_id,
-                &action,
+                &ask,
                 Duration::from_secs(cfg.response.review_timeout_secs),
             )
-        } else {
-            Err("the incident could not be delivered".into())
-        };
-        apply_review(cfg, &mut action, decision);
-        if action.response == ResponseKind::Alert {
-            // Held: there is nothing to release or bring back.
-            findings = plain_findings.clone();
+        });
+    }
+    // Whoever saw the first alert may have run `disarm` since.
+    if acting && arm::serve(cfg, &mut engine.state) {
+        let h = respond::arming_hold(cfg, &engine.state, tripvex_common::now());
+        if h != respond::Hold::None && action.response != ResponseKind::Alert {
+            hold(&mut action, &h.reason());
         }
+    }
+    if acting && action.response == ResponseKind::Alert {
+        // Held: there is nothing to release or bring back.
+        findings = plain_findings.clone();
     }
     let envelope = |phase: Phase, seq: u8| Envelope {
         incident_id: incident_id.clone(),
@@ -538,6 +546,37 @@ fn report_self(cfg: &Config, disp: &Dispatcher, engine: &mut Engine, f: Finding)
     if !f.is_empty() {
         util::alive();
         handle_incident(cfg, disp, engine, f, true, false);
+    }
+}
+
+/// Ask the server before containment, as far as it can answer. It judges the
+/// incident as it has it, so all that counts is whether the first call, with
+/// the findings, got there (`told`); without the evidence it only knows less.
+fn second_opinion(
+    cfg: &Config,
+    action: &mut Action,
+    told: alert::Sent,
+    ask: impl FnOnce() -> Result<tripvex_common::ReviewDecision, String>,
+) {
+    match told {
+        alert::Sent::Delivered => apply_review(cfg, action, ask()),
+        // The server is there, but stored nothing it could review: asking
+        // would only cost time. This is not `review_unreachable`: a host that
+        // reports too much must not become one that is never contained.
+        alert::Sent::Refused => {
+            crate::warn!(
+                "the server refused the report (over its limit): containing without a review"
+            );
+            action.reason = format!(
+                "{}. Not reviewed: the server takes no more reports from this host for now (over its hourly limit); proceeding",
+                action.reason
+            );
+        }
+        alert::Sent::Failed => apply_review(
+            cfg,
+            action,
+            Err("the incident could not be delivered".into()),
+        ),
     }
 }
 
@@ -756,11 +795,15 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             handle_incident(&cfg, &disp, &mut engine, part, startup, false);
         }
     }
-    if engine.state.lost
-        && cfg.response.action != ResponseKind::Alert
-        && respond::arming_hold(&cfg, &engine.state, tripvex_common::now()) != respond::Hold::None
-    {
-        report_self(&cfg, &disp, &mut engine, arm::lost_report());
+    if engine.state.lost {
+        if cfg.response.action != ResponseKind::Alert {
+            let hold = respond::arming_hold(&cfg, &engine.state, tripvex_common::now());
+            let armed = hold == respond::Hold::None;
+            report_self(&cfg, &disp, &mut engine, arm::lost_report(armed));
+        }
+        engine.state.lost = false;
+        engine.state.touch();
+        engine.state.save();
     }
     let mut last_reminder: Option<Instant> = None;
     while !STOP.load(Ordering::SeqCst) {
@@ -778,13 +821,21 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             }
         }
         // Forgotten only once they are on their way (or spooled).
-        for f in arm::reports(&engine.state) {
+        let reports = arm::reports(&engine.state);
+        let n = reports.len();
+        for f in reports {
             report_self(&cfg, &disp, &mut engine, f);
         }
-        if !engine.state.arming_reports.is_empty() {
-            engine.state.arming_reports.clear();
+        if n > 0 {
+            // (Not one that was added while these were sent.)
+            let had = &mut engine.state.arming_reports;
+            had.drain(..n.min(had.len()));
             engine.state.touch();
             engine.state.save();
+        }
+        if let Some(d) = disp.take_dropped() {
+            report_self(&cfg, &disp, &mut engine, alert::dropped_report(&d));
+            disp.dropped_reported();
         }
         if last_reminder.is_none_or(|t| t.elapsed() >= Duration::from_secs(86_400)) {
             if let Some(why) = arm::overdue(&cfg, &engine.state, hold, tripvex_common::now()) {
@@ -794,7 +845,9 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         }
         let findings = engine.tick();
         let now = tripvex_common::now();
-        recent.retain(|_, t| now.saturating_sub(*t) < cfg.alert.dedup_secs);
+        // (`abs_diff`: a clock that was put back must not silence a finding
+        // until it is the old time again.)
+        recent.retain(|_, t| now.abs_diff(*t) < cfg.alert.dedup_secs);
         let mut alertable = Vec::new();
         for f in findings {
             findings_total.fetch_add(1, Ordering::Relaxed);
@@ -962,7 +1015,7 @@ fn armed_line(cfg: &Config) -> String {
         State::default()
     };
     if !cfg.response.contain_server_host {
-        if let Some(sign) = serverhost::sign(cfg, false, &mut state, now) {
+        if let Some(sign) = serverhost::sign(cfg, &Default::default(), &mut state, now) {
             return format!("armed: no ({})", sign.reason());
         }
     }
@@ -1034,7 +1087,7 @@ fn cmd_test_alert(cfg_path: &std::path::Path) -> Result<(), String> {
             }),
             test: true,
         };
-        ok &= disp.send_envelope(&env);
+        ok &= disp.send_envelope(&env) == alert::Sent::Delivered;
     }
     if ok {
         println!("test incident {} delivered (3/3 calls).", id);
@@ -1096,7 +1149,14 @@ fn cmd_release(cfg_path: &std::path::Path, keep_accounts: bool) -> Result<(), St
     if !util::is_admin() {
         return Err("release must be run as root / an elevated Administrator".into());
     }
-    let cfg = Config::load(cfg_path).unwrap_or_default();
+    let (cfg, broken) = Config::load_for_undo(cfg_path);
+    if let Some(e) = broken {
+        println!(
+            "note: {}; using the state directory {}",
+            e,
+            cfg.agent.state_dir.display()
+        );
+    }
     prepare_state_dir(&cfg)?;
     let lock = open_lock(&cfg)?;
     let mut notes: Option<Vec<String>> = None;
@@ -1218,6 +1278,100 @@ mod review_tests {
                 &[ip("192.0.2.1"), ip(&format!("198.51.100.{}", i))],
             );
             assert!(st.server_ips.iter().any(|s| s == "192.0.2.1"));
+        }
+    }
+
+    /// With `hold`, only a server that cannot be reached holds containment.
+    #[test]
+    fn a_refused_report_does_not_hold_containment() {
+        use alert::Sent;
+        let mut cfg = Config::default();
+        cfg.response.review_unreachable = "hold".into();
+        let after = |cfg: &Config, told, proceed| {
+            let mut a = containing();
+            let mut asked = false;
+            second_opinion(cfg, &mut a, told, || {
+                asked = true;
+                Ok(tripvex_common::ReviewDecision {
+                    proceed,
+                    ..Default::default()
+                })
+            });
+            (asked, a)
+        };
+        let (asked, a) = after(&cfg, Sent::Refused, false);
+        assert!(!asked && a.response == ResponseKind::Isolate);
+        assert!(a.reason.contains("hourly limit"), "{}", a.reason);
+        let (asked, a) = after(&cfg, Sent::Failed, true);
+        assert!(!asked && a.response == ResponseKind::Alert);
+        cfg.response.review_unreachable = "proceed".into();
+        let (asked, a) = after(&cfg, Sent::Failed, true);
+        assert!(!asked && a.response == ResponseKind::Isolate);
+        // The server's own answer counts, whatever became of the evidence.
+        let (asked, a) = after(&cfg, Sent::Delivered, false);
+        assert!(asked && a.response == ResponseKind::Alert);
+        let (_, a) = after(&cfg, Sent::Delivered, true);
+        assert_eq!(a.response, ResponseKind::Isolate);
+    }
+
+    /// A disarm that waits is honoured before the next decision, and one that
+    /// comes while the server is asked before the containment.
+    #[test]
+    fn a_disarm_during_an_incident_stops_the_containment() {
+        for at_once in [true, false] {
+            let d = std::env::temp_dir().join(format!(
+                "tripvex-disarm-{}-{}",
+                at_once,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            let mut cfg = Config::default();
+            cfg.agent.state_dir = d.clone();
+            cfg.response.action = ResponseKind::Isolate;
+            cfg.response.alert_only_days = 0;
+            // Should this fail, nothing may happen to the machine.
+            cfg.response.dry_run = true;
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            // (An address of this machine would make it the server's.)
+            cfg.response.contain_server_host = true;
+            cfg.server.urls = vec![format!("http://{}", l.local_addr().unwrap())];
+            cfg.server.token = "t".repeat(32);
+            let request = d.join("arm.request");
+            if at_once {
+                std::fs::write(&request, "disarm\nalice\n").unwrap();
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                for mut s in l.incoming().flatten() {
+                    let mut buf = vec![0u8; 1 << 20];
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+                    let mut text = String::new();
+                    while let Ok(n) = s.read(&mut buf) {
+                        text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    if text.contains("\"seq\":1") && !at_once {
+                        std::fs::write(&request, "disarm\nalice\n").unwrap();
+                    }
+                    let _ = s.write_all(b"HTTP/1.1 200 X\r\nContent-Length: 0\r\n\r\n");
+                    let _ = tx.send(text);
+                }
+            });
+            let disp = Dispatcher::new(&cfg).unwrap();
+            let mut engine = Engine::new(cfg.clone(), State::load(&d));
+            let f = Finding::new("fim.sudoers", Severity::Critical, "x");
+            handle_incident(&cfg, &disp, &mut engine, vec![f], false, false);
+            let last = rx.iter().take(3).last().unwrap();
+            assert!(last.contains("\"seq\":3"));
+            assert!(last.contains("\"response\":\"alert\""), "{}", last);
+            assert!(last.contains("disarmed"), "{}", last);
+            assert_eq!(engine.state.last_response_ts, 0);
+            assert_eq!(engine.state.arming, Some(state::Arming::Disarmed));
+            let _ = std::fs::remove_dir_all(&d);
         }
     }
 

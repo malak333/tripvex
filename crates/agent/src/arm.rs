@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tripvex_common::{Finding, ResponseKind, Severity};
 
+/// How long a request is good for. The command waits a little over a minute.
+const REQUEST_SECS: u64 = 300;
+
 fn request_file(cfg: &Config) -> PathBuf {
     cfg.agent.state_dir.join("arm.request")
 }
@@ -42,7 +45,15 @@ pub fn serve(cfg: &Config, state: &mut State) -> bool {
     let what = lines.next().unwrap_or_default();
     let by = lines.next().unwrap_or_default();
     let now = tripvex_common::now();
+    // Left by a command that was killed: whoever ran it has long given up.
+    let old = lines
+        .next()
+        .and_then(|t| t.parse::<u64>().ok())
+        .is_some_and(|t| now.abs_diff(t) > REQUEST_SECS);
     let done = match what {
+        _ if old => {
+            Err("nothing changed: the request was an old one. Run the command again".into())
+        }
         "arm" => respond::set_arming(cfg, state, true, by, now),
         "disarm" => respond::set_arming(cfg, state, false, by, now),
         _ => Err("nothing changed: the request could not be read".into()),
@@ -83,8 +94,20 @@ pub fn reports(state: &State) -> Vec<Finding> {
         .collect()
 }
 
-/// The state file was unreadable, and with it whether the host was armed.
-pub fn lost_report() -> Finding {
+/// The state file was unreadable or gone, and with it whether the host was
+/// armed. `armed`: it is all the same, because its config says so.
+pub fn lost_report(armed: bool) -> Finding {
+    if armed {
+        let mut f = disarmed(
+            "This host is armed, but the agent's saved state could not be read",
+            "It is armed because its config says so (response.alert_only_days = 0). If someone had disarmed it with `tripvex-agent disarm`, that is forgotten. A damaged state file can be a disk problem, or someone's doing.",
+        );
+        f.next_steps = vec![
+            "If this host should only alert, run `tripvex-agent disarm` on it again.".into(),
+            "Find out what happened to the state file: look at the disk, and at who was on the host.".into(),
+        ];
+        return f;
+    }
     disarmed(
         "This host is not armed: the agent's saved state could not be read",
         "Whether it was armed before is not known, so it only alerts. Run `tripvex-agent arm` on it if it should be. A damaged state file can be a disk problem, or someone's doing.",
@@ -264,13 +287,17 @@ pub fn command(cfg_path: &Path, arm: bool, yes: bool) -> Result<(), String> {
             name
         ));
     }
-    let cfg = match Config::load(cfg_path) {
-        Ok(c) => c,
-        Err(e) if arm => return Err(e),
+    let cfg = match Config::load_for_undo(cfg_path) {
+        (c, None) => c,
+        (_, Some(e)) if arm => return Err(e),
         // Switching off must not wait for the config to be repaired.
-        Err(e) => {
-            println!("note: {}; using the default state directory", e);
-            Config::default()
+        (c, Some(e)) => {
+            println!(
+                "note: {}; using the state directory {}",
+                e,
+                c.agent.state_dir.display()
+            );
+            c
         }
     };
     crate::prepare_state_dir(&cfg)?;
@@ -284,7 +311,7 @@ pub fn command(cfg_path: &Path, arm: bool, yes: bool) -> Result<(), String> {
             println!("{}", line);
         }
         if !cfg.response.contain_server_host {
-            if let Some(sign) = serverhost::sign(&cfg, false, &mut state, now) {
+            if let Some(sign) = serverhost::sign(&cfg, &Default::default(), &mut state, now) {
                 println!("But {}.", sign.reason());
             }
         }
@@ -300,6 +327,12 @@ pub fn command(cfg_path: &Path, arm: bool, yes: bool) -> Result<(), String> {
         let mut state = State::load(&cfg.agent.state_dir);
         respond::settle_arming(&cfg, &mut state, now);
         let said = respond::set_arming(&cfg, &mut state, arm, &who(), now)?;
+        if state.unsaved() {
+            return Err(format!(
+                "nothing changed: the state in {} could not be saved (is the disk full or read-only?)",
+                cfg.agent.state_dir.display()
+            ));
+        }
         format!(
             "{}\nThe agent is not running: this applies when it starts.",
             said
@@ -315,7 +348,8 @@ pub fn command(cfg_path: &Path, arm: bool, yes: bool) -> Result<(), String> {
 fn ask_running_agent(cfg: &Config, what: &str, limit: Duration) -> Result<String, String> {
     let (req, done) = (request_file(cfg), answer_file(cfg));
     let _ = std::fs::remove_file(&done);
-    util::write_private(&req, format!("{}\n{}\n", what, who()).as_bytes())
+    let text = format!("{}\n{}\n{}\n", what, who(), tripvex_common::now());
+    util::write_private(&req, text.as_bytes())
         .map_err(|e| format!("cannot write {}: {}", req.display(), e))?;
     let wait = |limit: Duration| {
         let t = Instant::now();
@@ -334,7 +368,20 @@ fn ask_running_agent(cfg: &Config, what: &str, limit: Duration) -> Result<String
     // Taken back, so that it does not happen later, unannounced. If it is
     // gone, the agent has just taken it.
     if answer.is_none() && std::fs::remove_file(&req).is_err() {
-        answer = wait(Duration::from_secs(10));
+        answer = wait(limit.min(Duration::from_secs(10)));
+        if answer.is_none() {
+            // It died in between, or cannot write. The state says what came
+            // of it.
+            let is = match look(cfg, tripvex_common::now()).arming {
+                Some(crate::state::Arming::Armed) => "armed",
+                Some(crate::state::Arming::Disarmed) => "disarmed",
+                _ => "not armed",
+            };
+            return Err(format!(
+                "the running agent took the request but did not answer (it may have been restarted, or its disk is full). Its saved state says: {}. Look again in a minute with `tripvex-agent check`",
+                is
+            ));
+        }
     }
     let answer = answer.ok_or(
         "nothing changed: the running agent did not answer. It may be busy with an incident (try again), or still be a version before 0.5 (restart it, then try again)",
@@ -381,7 +428,12 @@ mod tests {
         let again = State::load(&cfg.agent.state_dir);
         assert_eq!(again.arming, Some(Arming::Armed));
         assert_eq!(again.arming_reports[0].by, "alice");
-        std::fs::write(request_file(&cfg), "disarm\nbob").unwrap();
+        // One that was left behind is not carried out later.
+        let now = tripvex_common::now();
+        std::fs::write(request_file(&cfg), format!("disarm\nbob\n{}\n", now - 3600)).unwrap();
+        assert!(serve(&cfg, &mut st) && !requested(&cfg));
+        assert_eq!(st.arming, Some(Arming::Armed));
+        std::fs::write(request_file(&cfg), format!("disarm\nbob\n{}\n", now)).unwrap();
         assert!(serve(&cfg, &mut st));
         assert_eq!(st.arming, Some(Arming::Disarmed));
         // Half a request, or none, changes nothing.
@@ -416,6 +468,29 @@ mod tests {
         let e = ask_running_agent(&cfg, "arm", Duration::from_millis(50)).unwrap_err();
         assert!(e.contains("did not answer"), "{}", e);
         assert!(!requested(&cfg));
+        std::fs::remove_dir_all(&cfg.agent.state_dir).unwrap();
+    }
+
+    /// The agent takes the request, does it, and dies before it answers.
+    #[test]
+    fn a_crash_between_request_and_answer_is_not_called_nothing_changed() {
+        let (cfg, mut st) = setup("crash");
+        let agent = {
+            let cfg = cfg.clone();
+            std::thread::spawn(move || {
+                while !requested(&cfg) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::fs::remove_file(request_file(&cfg)).unwrap();
+                respond::set_arming(&cfg, &mut st, true, "alice", NOW).unwrap();
+            })
+        };
+        let said = ask_running_agent(&cfg, "arm", Duration::from_secs(1));
+        agent.join().unwrap();
+        assert_eq!(look(&cfg, NOW).arming, Some(Arming::Armed));
+        let said = said.unwrap_or_else(|e| e);
+        assert!(!said.contains("nothing changed"), "{}", said);
+        assert!(said.contains("armed"), "{}", said);
         std::fs::remove_dir_all(&cfg.agent.state_dir).unwrap();
     }
 
@@ -485,7 +560,8 @@ mod tests {
         respond::set_arming(&cfg, &mut st, true, "alice", NOW).unwrap();
         respond::set_arming(&cfg, &mut st, false, "bob", NOW).unwrap();
         let mut all = reports(&st);
-        all.push(lost_report());
+        all.push(lost_report(false));
+        assert!(lost_report(true).title.contains("is armed"));
         let all = crate::detect::apply_rule_overrides(&cfg, all);
         let got: Vec<_> = all.iter().map(|f| (f.rule.as_str(), f.severity)).collect();
         assert_eq!(
