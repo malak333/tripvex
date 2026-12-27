@@ -168,9 +168,14 @@ pub fn taken(tx: &mut dyn Tx, item: &Item) -> Result<(), String> {
     done(tx, item.id)
 }
 
+/// Not delivered: again at `next_ms`. It goes to the end of the line, or the
+/// many retries of a notifier that hangs would come before what waits for one
+/// that works.
 pub fn retry(tx: &mut dyn Tx, id: i64, next_ms: u64, error: &str) -> Result<(), String> {
     tx.exec(
-        "UPDATE outbox SET next_ms = $2, lease_ms = 0, last_error = $3 WHERE id = $1",
+        "UPDATE outbox SET next_ms = $2, lease_ms = 0, last_error = $3,
+                turn = CASE WHEN turn < $2 THEN $2 ELSE turn END
+         WHERE id = $1",
         p![id, next_ms, crate::util::trunc(error, 500)],
     )?;
     Ok(())
@@ -340,6 +345,33 @@ mod tests {
             // A worker that dies leaves its lease; it expires and is retried.
             let later = claim(tx, 70_000, 130_000, 10)?;
             assert_eq!(later.len(), 2);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_notifier_that_hangs_does_not_hold_up_one_that_works() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            for i in 0..100 {
+                put(tx, &format!("h{}", i), "dead", &format!("d{}", i), 1000)?;
+                put(tx, &format!("h{}", i), "good", &format!("g{}", i), 1001)?;
+            }
+            // Ten places; each attempt at the dead one takes ten seconds.
+            let (mut now, mut left) = (2000, 100);
+            for _ in 0..20 {
+                for i in claim(tx, now, now + 60_000, 10)? {
+                    if i.notifier == "good" {
+                        done(tx, i.id)?;
+                        left -= 1;
+                    } else {
+                        retry(tx, i.id, now + 11_000, "timed out")?;
+                    }
+                }
+                now += 10_000;
+            }
+            assert_eq!(left, 0, "each of the dead one's went first only once");
             Ok(())
         })
         .unwrap();

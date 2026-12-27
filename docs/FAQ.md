@@ -5,9 +5,9 @@
 Not until you arm it. A new agent only alerts, however long it runs: review
 what it reported, then run `tripvex-agent arm` on the host. (With
 `response.arming = "auto"` it arms itself when `response.alert_only_days` are
-over, whether or not anyone looked at the alerts.) `response.dry_run = true`
-lets you rehearse: the dashboard shows "network isolated (dry run)" and nothing
-happens. See the
+over, whether or not anyone looked at the alerts.) To rehearse, set
+`response.dry_run = true` and arm the host: the dashboard shows "network
+isolated (dry run)" and nothing happens. See the
 [alert-only rollout example](../examples/alert-only-rollout/agent.toml).
 
 Once armed, it can. Containment only follows findings at or above

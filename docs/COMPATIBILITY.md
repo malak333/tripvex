@@ -41,7 +41,8 @@ fields within a major version. Both sides ignore fields they don't know.
 - An unknown setting is an error, on purpose: a typing mistake in a security
   setting must not pass unseen. So **going back** to an older version means
   taking out the settings that are newer than it. `tripvex-server
-  check-config` and `tripvex-agent check` name them.
+  check-config` and `tripvex-agent check --config /etc/tripvex/agent.toml` name
+  them (without `--config`, `check` before 0.5 hides the error).
 - Upgrades never change your config files, and ask nothing. The new example is
   next to yours as `.rpmnew` (rpm), or in `/usr/share/tripvex-agent` and
   `/usr/share/tripvex-server` (deb).

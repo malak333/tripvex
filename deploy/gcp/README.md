@@ -123,8 +123,9 @@ previous one as `tripvex-server.prev`), backup timer and Ops Agent config,
 restarts the server (which migrates the schema) and waits for `/readyz`.
 Agents spool their calls for the few seconds it is down.
 
-Which backups the bucket keeps (idempotent). Without `--run` it only lists what
-it would delete:
+Which backups the bucket keeps (idempotent). Without `--run` it sets up the
+workflow and its service account and lists what it would delete, but deletes
+and schedules nothing:
 
 ```bash
 P=my-gcp-project deploy/gcp/backup-retention.sh
@@ -198,9 +199,10 @@ Never copy a file over `tripvex.db` by hand: SQLite's leftover `-wal` file can
 undo that or damage the database.
 
 **From a backup.** The newest ones are on the VM in `/var/backups/tripvex`
-(`tripvex-<time>.db.gz` every six hours, `before-upgrade-<time>.db`). Older
-ones are in the bucket; fetch one with operator credentials and copy it to the
-VM:
+(`tripvex-<time>.db.gz` every six hours, `before-upgrade-<time>.db`). The
+bucket has the same ones, for when the VM or its disk is lost; one deleted in
+the last 7 days can be brought back with `gcloud storage restore`. Fetch one
+with operator credentials and copy it to the VM:
 
 ```bash
 gcloud storage cp gs://tvx-backups-my-gcp-project/tvx-server-a/<name>.db.gz .

@@ -115,7 +115,8 @@ How an entry is judged:
 - A shell can end before the agent reads its command, within about a
   millisecond. It is then judged by the programs it was seen to run. If those
   are all ones that the service's entries name, or `/usr/sbin/sendmail` from a
-  shell PHP or Apache started itself (which is what `mail()` does), it is
+  shell PHP or Apache started itself (which is what `mail()` does; on a host
+  without that program, `mail()` starts a shell that runs nothing), it is
   reported at high: it alerts, at most once per `alert.dedup_secs`, but
   doesn't contain. If it ran anything else, or nothing, it is critical. What
   one of those programs starts in turn (sendmail hands the message to another

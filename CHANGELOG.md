@@ -19,7 +19,8 @@ a backup of the database and `/etc/tripvex` before you start.
   `proc.service_shell` incidents first, and allow the commands you know with
   `[[allow.service_shells]]`.
 - Windows and macOS agents without a `response.action` line go from isolating
-  to alerting. Add `action = "isolate"` to keep isolation.
+  to alerting. To keep isolation, add `action = "isolate"` before you upgrade.
+  If you add it later, also run `tripvex-agent arm` on the host.
 - An agent on the Tripvex server's own machine no longer contains it. Set
   `action = "alert"` by hand on proxies, load balancers and database hosts the
   server depends on: the agent can't recognise those.
@@ -124,8 +125,9 @@ a backup of the database and `/etc/tripvex` before you start.
   `server.toml`, which stopped unattended upgrades half way. The example is now
   in `/usr/share/tripvex-agent` and `/usr/share/tripvex-server`.
 - GCP deployment: at most 10 backups are kept, on the VM and in the bucket: the
-  latest 3, and one a day for the 7 days before. For an existing deployment run
-  `deploy/gcp/backup-retention.sh`. The VM still can't delete backups.
+  latest 3, and one a day for the 7 days before. `deploy.sh` brings this to the
+  VM; for the bucket run `deploy/gcp/backup-retention.sh --run` (without `--run`
+  it only shows what it would delete). The VM still can't delete backups.
 - A fix released for an older version isn't marked as the latest release, so
   `install.sh` doesn't take newer installations back to it.
 - The first-deployment guide uses TLS from the first step, approves each agent,
@@ -166,6 +168,8 @@ a backup of the database and `/etc/tripvex` before you start.
   every other host.
 - After a PostgreSQL failover, connections to the old, now read-only, database
   failed until a restart.
+- `tripvex-agent check` answered from the defaults when `agent.toml` had an
+  error in it. It now names the error.
 - A log line longer than 1 MiB stopped the agent from reading that log.
 - Upgrading the server's `.deb` with `install.sh` stopped at a question about
   an edited `server.toml`.

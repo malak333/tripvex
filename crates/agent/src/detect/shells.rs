@@ -323,7 +323,7 @@ pub fn unread_but_likely_known(p: &ProcInfo, service: &str, direct: bool, cfg: &
             expected(service, cfg) || (direct && runs_php(service))
         }
         Some(s) => s.ended_after.lines().all(|program| {
-            (program == SENDMAIL && direct && runs_php(service))
+            ((program == SENDMAIL || program == NO_MAILER) && direct && runs_php(service))
                 || cfg.allow.service_shells.iter().any(|e| {
                     matches_any(service, &[norm_name(&e.service).as_str()])
                         && words(&e.command).any(|w| w == program)
@@ -342,6 +342,9 @@ pub(super) fn words(command: &str) -> impl Iterator<Item = &str> {
 
 /// What `ended_after` says of a shell that started no program.
 pub const NO_PROGRAM: &str = "no program";
+
+/// The same on a host that has no mail program.
+pub const NO_MAILER: &str = "no program, like mail() where no mail program is installed";
 
 /// What it says where the kernel does not report which programs are run
 /// (before Linux 5.0).
@@ -552,7 +555,7 @@ pub fn explain(p: &mut ProcInfo, t: &Trace, names: &Names) {
     p.shell = Some(Box::new(ShellStart {
         ended_after: match programs.is_empty() {
             // Nothing to run: without a mail program, mail() does that.
-            true if names.mailer.is_none() => SENDMAIL.into(),
+            true if names.mailer.is_none() => NO_MAILER.into(),
             true => NO_PROGRAM.into(),
             false => programs.join("\n"),
         },

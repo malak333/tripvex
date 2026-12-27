@@ -80,8 +80,10 @@ enum SendError {
     Unreachable(String),
     /// A server answered that it cannot take this call now (5xx, 404, 408).
     Transient(String),
-    /// Over the server's limit: come back after this long.
-    Refused(Duration, String),
+    /// Come back after this long. True: this host is over the server's limit
+    /// (429). False: whoever answered takes nothing from anybody now, such as
+    /// a proxy with a maintenance page (503).
+    Refused(Duration, String, bool),
     /// The server understood and refused; retrying cannot help.
     Rejected(String),
 }
@@ -91,7 +93,7 @@ impl SendError {
         match self {
             SendError::Unreachable(s)
             | SendError::Transient(s)
-            | SendError::Refused(_, s)
+            | SendError::Refused(_, s, _)
             | SendError::Rejected(s) => s,
         }
     }
@@ -101,8 +103,8 @@ impl SendError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sent {
     Delivered,
-    /// The server answers, but takes no more from this agent for now. The
-    /// call waits in the spool.
+    /// The server answers, but this agent is over its limit. The call waits
+    /// in the spool.
     Refused,
     /// Not delivered, or not known to be (yet).
     Failed,
@@ -142,9 +144,21 @@ struct Waits {
     faulty: HashSet<String>,
     /// When a server last accepted anything.
     accepted: Option<Instant>,
+    /// Was the last refusal about this host, or was nobody served?
+    over_limit: bool,
 }
 
 impl Waits {
+    /// What a call that has to wait counts as. Only the server's own limit is
+    /// `Refused`: anything else is a server that cannot be asked.
+    fn refusal(&self) -> Sent {
+        if self.over_limit {
+            Sent::Refused
+        } else {
+            Sent::Failed
+        }
+    }
+
     /// The server refused a call of this incident. It keeps more room for the
     /// more severe, so nothing of this severity or below would do better.
     fn refused(&mut self, id: &str, severity: Severity, wait: Duration, now: Instant) {
@@ -658,6 +672,7 @@ impl Dispatcher {
                                 r.status,
                                 wait.as_secs()
                             ),
+                            r.status == 429,
                         ));
                     }
                     // 404 too: a load balancer in the middle of a deploy.
@@ -729,7 +744,7 @@ impl Dispatcher {
                 env.seq,
                 env.incident_id
             );
-            return Sent::Refused;
+            return self.waits().refusal();
         }
         for attempt in 1..=2 {
             match self.post(API_EVENTS, &body) {
@@ -753,7 +768,7 @@ impl Dispatcher {
                     let _ = std::fs::remove_file(&file);
                     return Sent::Failed;
                 }
-                Err(SendError::Refused(wait, e)) => {
+                Err(SendError::Refused(wait, e, over_limit)) => {
                     crate::warn!(
                         "alert call {}/3 for incident {} refused, {}: {}",
                         env.seq,
@@ -765,9 +780,10 @@ impl Dispatcher {
                         },
                         e
                     );
-                    self.waits()
-                        .refused(&env.incident_id, env.severity, wait, Instant::now());
-                    return Sent::Refused;
+                    let mut w = self.waits();
+                    w.refused(&env.incident_id, env.severity, wait, Instant::now());
+                    w.over_limit = over_limit;
+                    return w.refusal();
                 }
                 Err(SendError::Transient(e) | SendError::Unreachable(e)) => {
                     crate::warn!(
@@ -901,10 +917,11 @@ impl Dispatcher {
                     crate::error!("spooled alert rejected, dropping: {}", e);
                     let _ = std::fs::remove_file(&c.path);
                 }
-                Err(SendError::Refused(wait, e)) => {
+                Err(SendError::Refused(wait, e, over_limit)) => {
                     crate::warn!("spooled incident {} ({}) waits: {}", i.id, i.severity, e);
-                    self.waits()
-                        .refused(&i.id, i.severity, wait, Instant::now());
+                    let mut w = self.waits();
+                    w.refused(&i.id, i.severity, wait, Instant::now());
+                    w.over_limit = over_limit;
                     return Ok(false);
                 }
                 Err(e) => return Err(e),
@@ -1662,6 +1679,21 @@ mod key_tests {
         *two.waits() = Waits::default();
         let c = call(&two, "other", 2, 1, Severity::Critical);
         assert_eq!(two.send_envelope(&c), Sent::Refused);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A proxy's maintenance page is a server that cannot be reached, which
+    /// `review_unreachable` is about, not one that this host has overrun.
+    #[test]
+    fn a_maintenance_page_is_not_the_hourly_limit() {
+        let (url, seen) = judging_server(|_, _| (503, Some(60)));
+        let (disp, d) = agent("maintenance", &url, true);
+        for seq in 1..=2 {
+            let c = call(&disp, "crit", 1, seq, Severity::Critical);
+            assert_eq!(disp.send_envelope(&c), Sent::Failed);
+        }
+        assert_eq!(taken(&seen), ["crit1"], "it still waits as long as asked");
+        assert_eq!(spooled(&d), 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 

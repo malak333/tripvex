@@ -20,6 +20,10 @@ use std::net::IpAddr;
 /// A sign seen this recently still counts: the server may be restarting.
 const REMEMBER_SECS: u64 = 3600;
 
+/// The same while one of the servers has not answered from anywhere since:
+/// after a longer time switched off, the agent can be up before the server.
+const REMEMBER_UNHEARD_SECS: u64 = 7 * 86_400;
+
 /// How long a server that answered from another machine is taken to be there.
 const ELSEWHERE_SECS: u64 = 7 * 86_400;
 
@@ -41,7 +45,7 @@ pub enum Sign {
     Process,
     /// The server's own certificate was presented from this machine.
     Answered,
-    /// One of the above, less than an hour ago.
+    /// One of the above, a while ago.
     Recent,
 }
 
@@ -51,7 +55,7 @@ impl Sign {
             Sign::Url => "server.urls points at this machine itself",
             Sign::Process => "a tripvex-server process runs here",
             Sign::Answered => "the server answered from an address of this machine",
-            Sign::Recent => "the server ran here within the last hour",
+            Sign::Recent => "the server ran here when it was last heard of",
         }
     }
 
@@ -90,7 +94,18 @@ fn sign_with(
     } else {
         None
     };
-    remembered(live, state, now)
+    let unheard = cfg
+        .server
+        .urls
+        .iter()
+        .filter_map(|u| tripvex_common::http::parse_url(u).ok())
+        .any(|u| !state.server_elsewhere.contains_key(&u.host));
+    let long = if unheard {
+        REMEMBER_UNHEARD_SECS
+    } else {
+        REMEMBER_SECS
+    };
+    remembered(live, state, now, long)
 }
 
 /// Keep, also for the next start, which servers are on other machines.
@@ -114,7 +129,7 @@ fn note_elsewhere(heard: &Heard, state: &mut State, now: u64) {
 
 /// `live`, or what was seen a short while ago. (`abs_diff`: a clock that was
 /// set back must not make it last.)
-fn remembered(live: Option<Sign>, state: &mut State, now: u64) -> Option<Sign> {
+fn remembered(live: Option<Sign>, state: &mut State, now: u64, long: u64) -> Option<Sign> {
     let age = now.abs_diff(state.server_seen_ts);
     if live.is_some() {
         if age >= REMEMBER_SECS / 6 {
@@ -123,7 +138,7 @@ fn remembered(live: Option<Sign>, state: &mut State, now: u64) -> Option<Sign> {
         }
         return live;
     }
-    (state.server_seen_ts != 0 && age < REMEMBER_SECS).then_some(Sign::Recent)
+    (state.server_seen_ts != 0 && age < long).then_some(Sign::Recent)
 }
 
 /// "localhost", or a loopback address.
@@ -492,6 +507,33 @@ mod tests {
         assert!(st.server_elsewhere.is_empty());
     }
 
+    /// Switched off over the weekend, and the agent is up before the server.
+    #[test]
+    fn it_is_still_known_after_a_long_time_switched_off() {
+        let mut cfg = Config::default();
+        cfg.server.urls = vec!["https://tripvex.example.com:8443".into()];
+        let look = |heard: &Heard, st: &mut State, now| {
+            sign_with(&cfg, heard, st, now, |_| false, || false)
+        };
+        let name = |n: &str| BTreeSet::from([n.to_string()]);
+        let here = Heard {
+            here: name("tripvex.example.com"),
+            ..Heard::default()
+        };
+        let (mut st, now) = (State::default(), 1_800_000_000);
+        assert_eq!(look(&here, &mut st, now), Some(Sign::Answered));
+        let monday = now + 3 * 86_400;
+        let quiet = Heard::default();
+        assert_eq!(look(&quiet, &mut st, monday), Some(Sign::Recent));
+        // Until it is heard from another machine, or for a week.
+        assert_eq!(look(&quiet, &mut st, now + 8 * 86_400), None);
+        let moved = Heard {
+            elsewhere: name("tripvex.example.com"),
+            ..Heard::default()
+        };
+        assert_eq!(look(&moved, &mut st, monday), None);
+    }
+
     #[test]
     fn the_servers_own_address_is_remembered_too() {
         let mut cfg = Config::default();
@@ -533,15 +575,24 @@ mod tests {
     fn a_server_that_restarts_is_remembered_for_an_hour() {
         let mut st = State::default();
         let now = 1_800_000_000;
-        assert_eq!(remembered(None, &mut st, now), None);
+        assert_eq!(remembered(None, &mut st, now, REMEMBER_SECS), None);
         assert_eq!(
-            remembered(Some(Sign::Process), &mut st, now),
+            remembered(Some(Sign::Process), &mut st, now, REMEMBER_SECS),
             Some(Sign::Process)
         );
-        assert_eq!(remembered(None, &mut st, now + 60), Some(Sign::Recent));
-        assert_eq!(remembered(None, &mut st, now + REMEMBER_SECS), None);
+        assert_eq!(
+            remembered(None, &mut st, now + 60, REMEMBER_SECS),
+            Some(Sign::Recent)
+        );
+        assert_eq!(
+            remembered(None, &mut st, now + REMEMBER_SECS, REMEMBER_SECS),
+            None
+        );
         // A clock set back by a year does not keep it for a year.
-        assert_eq!(remembered(None, &mut st, now - 365 * 86_400), None);
+        assert_eq!(
+            remembered(None, &mut st, now - 365 * 86_400, REMEMBER_SECS),
+            None
+        );
     }
 
     #[test]

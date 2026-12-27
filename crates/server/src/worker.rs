@@ -597,6 +597,27 @@ async fn deadman_portion(state: &Arc<AppState>, now: u64) -> Result<usize, Strin
     Ok(raised.len())
 }
 
+/// Wait until `works` has said yes, asked every `every`, for as long as
+/// `settle` without a no.
+async fn works_for<F: std::future::Future<Output = bool>>(
+    settle: Duration,
+    every: Duration,
+    works: impl Fn() -> F,
+) {
+    let mut since = None;
+    loop {
+        let asked = tokio::time::Instant::now();
+        since = match works().await {
+            true => Some(since.unwrap_or(asked)),
+            false => None,
+        };
+        if since.is_some_and(|t| t.elapsed() >= settle) {
+            return;
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
 /// Spawn every background loop.
 pub fn spawn_all(state: Arc<AppState>) {
     tokio::spawn(deliveries(state.clone()));
@@ -616,11 +637,11 @@ pub fn spawn_all(state: Arc<AppState>) {
             tokio::time::sleep(every).await;
             if let Err(e) = deadman_pass(&s, tripvex_common::now()).await {
                 crate::error!(
-                    "dead-man check failed, next one in {} s: {}",
+                    "dead-man check failed; the next one is {} s after the database works again: {}",
                     settle.as_secs(),
                     e
                 );
-                tokio::time::sleep(settle).await;
+                works_for(settle, every, || s.check_ready()).await;
             }
         }
     });
@@ -720,6 +741,19 @@ pub fn spawn_all(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_wait_begins_when_the_database_works() {
+        let ms = Duration::from_millis;
+        let began = std::time::Instant::now();
+        // Away for 300 ms, back for a moment, and away again until 500 ms.
+        works_for(ms(400), ms(20), || async move {
+            let t = began.elapsed();
+            t >= ms(500) || (t >= ms(300) && t < ms(400))
+        })
+        .await;
+        assert!(began.elapsed() >= ms(900), "{:?}", began.elapsed());
+    }
 
     #[test]
     fn heartbeats_that_could_not_be_written_are_kept() {

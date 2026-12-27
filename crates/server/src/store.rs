@@ -854,7 +854,19 @@ impl Store {
     pub fn ping(&self) -> Result<(), String> {
         let last = *self.written.lock().unwrap_or_else(|p| p.into_inner());
         if last.is_some_and(|t| t.elapsed() < WRITE_CHECK_EVERY) {
-            return self.tx(|tx| tx.query("SELECT 1", p![]).map(|_| ()));
+            // It may have become a standby since, also while this waited.
+            let writable = self.tx(|tx| match tx.dialect() {
+                Dialect::Sqlite => tx.query("SELECT 1", p![]).map(|_| true),
+                Dialect::Postgres => Ok(tx
+                    .one("SELECT current_setting('transaction_read_only')", p![])?
+                    .is_some_and(|r| r.text(0) == "off")),
+            });
+            if writable == Ok(true) {
+                return Ok(());
+            }
+            // Ask by writing, now and until that works.
+            *self.written.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            writable?;
         }
         let now = tripvex_common::now();
         self.tx(|tx| {

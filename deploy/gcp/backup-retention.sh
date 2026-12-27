@@ -42,8 +42,18 @@ done
 retry gcloud workflows deploy tvx-prune-backups --project "$P" --location "$R" --source "$HERE/prune-backups.yaml" \
   --service-account "$SA" --set-env-vars "BUCKET=$BUCKET,BACKUP_HOST=$BACKUP_HOST"
 
+# gcloud also exits 0 when the workflow failed. Tried again: the new role takes
+# a moment to work.
 prune() {
-  gcloud workflows run tvx-prune-backups --project "$P" --location "$R" --data "$1" --format 'value(state,result,error.payload)'
+  for _ in 1 2 3 4 5 6; do
+    OUT=$(gcloud workflows run tvx-prune-backups --project "$P" --location "$R" --data "$1" \
+      --format 'value(state,result,error.payload)')
+    echo "$OUT"
+    case $OUT in SUCCEEDED*) return 0 ;; esac
+    sleep 10
+  done
+  echo "The clean-up does not work (see above), so it is not scheduled. No backup is lost." >&2
+  return 1
 }
 if [ "${1:-}" != --run ]; then
   prune '{"dry_run": true}'

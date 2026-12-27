@@ -144,7 +144,9 @@ The agent takes a machine for the server's when any of these holds:
 - `server.urls` gives a name, and this machine answers under it, with a valid
   certificate (`https://` only).
 
-It is remembered for an hour, so a server that restarts stays recognised.
+It is remembered for an hour, so a server that restarts stays recognised, and
+for 7 days while a server in `server.urls` has not answered from elsewhere: after
+a longer time switched off, the agent can be up before the server.
 
 A name that merely resolves to this machine does not count, nor does a
 process that merely has the right name, or a server program that some user
@@ -201,7 +203,7 @@ what became of the first call:
 |---|---|
 | Delivered | Asks for the review, also if the evidence call did not get through |
 | Refused, because this host is over its hourly limit | Contains without asking: the server stored nothing it could review. This also holds with `review_unreachable = "hold"`, so that a host cannot escape containment by reporting too much. The fleet brake is not asked either. The action call and the log say so |
-| Not delivered | Follows `review_unreachable`: `proceed` (default) contains, `hold` only alerts |
+| Not delivered (also when a proxy in front answers 503) | Follows `review_unreachable`: `proceed` (default) contains, `hold` only alerts |
 
 ## Installing again
 

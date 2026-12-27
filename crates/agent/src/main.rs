@@ -462,9 +462,11 @@ fn handle_incident(
             )
         });
     }
-    // Whoever saw the first alert may have run `disarm` since.
-    if acting && arm::serve(cfg, &mut engine.state) {
-        let h = respond::arming_hold(cfg, &engine.state, tripvex_common::now());
+    // Whoever saw the first alert may have run `disarm` since, and the answer
+    // to it may have shown that this is the server's machine.
+    if acting {
+        arm::serve(cfg, &mut engine.state);
+        let h = current_hold(cfg, disp, &mut engine.state, tripvex_common::now());
         if h != respond::Hold::None && action.response != ResponseKind::Alert {
             hold(&mut action, &h.reason());
         }
@@ -928,10 +930,13 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
 /// One pass against a throwaway baseline: prints what the agent can see and
 /// anything suspicious that is running right now.
 fn cmd_check(cfg_path: &std::path::Path, explicit: bool) -> Result<(), String> {
-    let cfg = match Config::load(cfg_path) {
-        Ok(c) => c,
-        Err(e) if explicit => return Err(e),
-        Err(_) => Config::default(),
+    let cfg = if explicit || cfg_path.symlink_metadata().is_ok() {
+        // With an error in it the agent does not start: the defaults would
+        // say something else than what this host does.
+        Config::load(cfg_path)?
+    } else {
+        println!("no {}: checking with the defaults", cfg_path.display());
+        Config::default()
     };
     let mut engine = Engine::new(cfg.clone(), State::default());
     let findings = engine.tick();

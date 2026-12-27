@@ -304,8 +304,9 @@ It first lists what would have cut this machine off so far, and asks. Nothing
 arms by itself, however long you wait. Arm one machine, then a few, then the
 rest; `sudo tripvex-agent disarm` goes back to alerts, for example before
 unusual maintenance. If you want a rehearsal first, set `dry_run = true` under
-`[response]`: the dashboard then shows "network isolated (dry run)" where the
-agent would have acted.
+`[response]`, restart the agent, then arm it: the dashboard shows "network
+isolated (dry run)" where it would have acted. Set `dry_run = false` and
+restart to act for real.
 
 If a machine is ever isolated, investigate from its console, then press
 **Release host** in the dashboard (or run `sudo tripvex-agent release` on it).
