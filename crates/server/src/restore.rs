@@ -76,29 +76,42 @@ fn sync_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Give a file this process has just created to `owner`, best effort. Always
+/// by its descriptor: the directory belongs to the server's account, which
+/// must not be able to point a command run as root at some other file.
+fn give(file: &File, owner: Option<(u32, u32)>) {
+    #[cfg(unix)]
+    if let Some((uid, gid)) = owner {
+        let _ = std::os::unix::fs::fchown(file, Some(uid), Some(gid));
+    }
+    let _ = (file, owner);
+}
+
+/// A lock file that is locked. Unlocked explicitly in the end: closing it is
+/// not enough while a child process that is just being started shares it.
+pub struct Held(pub File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// The file that is locked while the database is in use: shared by everything
 /// that opens it, exclusive during a restore. It stays when they are done.
 pub fn lock_file(db: &Path) -> io::Result<File> {
     let db = real(db);
     let path = with(&db, ".lock");
-    let mut o = OpenOptions::new();
-    o.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let f = match o.open(&path) {
-        // Reading is enough to lock it.
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => File::open(&path)?,
-        r => r?,
-    };
-    // Made by a command run as root: the server's account needs it too.
-    #[cfg(unix)]
-    if let Some((uid, gid)) = owner_for(&db) {
-        use std::os::unix::fs::MetadataExt;
-        if f.metadata().is_ok_and(|m| m.uid() != uid) {
-            let _ = std::os::unix::fs::fchown(&f, Some(uid), Some(gid));
+    match create_private(&path) {
+        Ok(f) => {
+            // Made by a command run as root: the server needs it too.
+            give(&f, owner_for(&db));
+            Ok(f)
         }
+        // Reading is enough to lock it.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => File::open(&path),
+        Err(e) => Err(e),
     }
-    Ok(f)
 }
 
 /// Whose the database should be: its present owner's, or else its
@@ -124,8 +137,17 @@ fn owner_for(db: &Path) -> Option<(u32, u32)> {
         .or(dir)
 }
 
+#[cfg(not(unix))]
+fn owner_for(_: &Path) -> Option<(u32, u32)> {
+    None
+}
+
 /// Copy an open database into a new file, readable by its owner only.
 pub fn copy_database(conn: &Connection, dest: &Path) -> Result<(), String> {
+    copy_for(conn, dest, None)
+}
+
+fn copy_for(conn: &Connection, dest: &Path, owner: Option<(u32, u32)>) -> Result<(), String> {
     if dest.exists() {
         return Err(format!("{} already exists", dest.display()));
     }
@@ -134,6 +156,7 @@ pub fn copy_database(conn: &Connection, dest: &Path) -> Result<(), String> {
     let part = with(dest, ".partial");
     let _ = fs::remove_file(&part);
     let file = create_private(&part).map_err(at(&part, "create"))?;
+    give(&file, owner);
     let done = conn
         // (Into an empty file that exists, so its mode is kept.)
         .execute("VACUUM INTO ?1", [part.to_string_lossy()])
@@ -155,11 +178,7 @@ pub fn copy_before_migration(conn: &Connection, db: &Path, old: i64) -> Result<P
         let _ = fs::remove_file(p);
     }
     let to = with(&db, &format!(".before-v{}-{}", old, stamp()));
-    copy_database(conn, &to)?;
-    #[cfg(unix)]
-    if let Some((uid, gid)) = owner_for(&db) {
-        let _ = std::os::unix::fs::lchown(&to, Some(uid), Some(gid));
-    }
+    copy_for(conn, &to, owner_for(&db))?;
     Ok(to)
 }
 
@@ -248,7 +267,8 @@ fn refuse_if_open(db: &Path) -> Result<(), String> {
 }
 
 /// Copy the backup (with its own WAL, if it has one) next to the database.
-fn fetch(from: &Path, to: &Path) -> Result<(), String> {
+/// Returns the copy.
+fn fetch(from: &Path, to: &Path) -> Result<File, String> {
     let mut src = File::open(from).map_err(at(from, "read"))?;
     let mut head = Vec::new();
     src.by_ref()
@@ -274,7 +294,7 @@ fn fetch(from: &Path, to: &Path) -> Result<(), String> {
         let mut dst = create_private(&to).map_err(at(&to, "create"))?;
         io::copy(&mut src, &mut dst).map_err(at(&to, "write"))?;
     }
-    Ok(())
+    Ok(dst)
 }
 
 /// Is this a sound Tripvex database this binary can use? Returns its schema
@@ -419,26 +439,24 @@ pub fn restore(
     }
     // Kept to the end: no server can start in the middle.
     let lock = lock_file(&db).map_err(at(&with(&db, ".lock"), "open"))?;
-    match lock.try_lock() {
-        Ok(()) => {}
+    let _held = match lock.try_lock() {
+        Ok(()) => Some(Held(lock)),
         Err(fs::TryLockError::WouldBlock) => return Err(running(&db)),
         Err(fs::TryLockError::Error(e)) => {
             crate::warn!(
                 "this file system has no locks ({}): make sure that no server is running",
                 e
-            )
+            );
+            None
         }
-    }
+    };
     refuse_if_open(&db)?;
 
-    let new = Scratch(with(&db, &format!(".restoring-{}", std::process::id())));
-    fetch(&from, &new.0)?;
+    // (The lock is ours: one that exists is from a restore that was killed.)
+    drop(Scratch(with(&db, ".restoring")));
+    let new = Scratch(with(&db, ".restoring"));
+    let file = fetch(&from, &new.0)?;
     let schema = check(&new.0, &from)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&new.0)
-        .map_err(at(&new.0, "open"))?;
     like_old(&file, &new.0, &db)?;
     drop(file);
 
@@ -717,9 +735,34 @@ mod tests {
         // During a restore nobody else gets in.
         let l = lock_file(&db).unwrap();
         l.try_lock().unwrap();
+        let l = Held(l);
         assert!(open(&db).err().unwrap().contains("being restored"));
         drop(l);
         put_back_from(&db, &backup).unwrap();
+        open(&db).unwrap();
+    }
+
+    /// The data directory belongs to the server's account. A link it plants
+    /// must not make a command run as root create or take over other files.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_link_is_not_followed() {
+        let dir = Dir::new("restore-link");
+        let (db, other) = (dir.at("t.db"), dir.at("other"));
+        std::os::unix::fs::symlink(&other, with(&db, ".lock")).unwrap();
+        assert!(lock_file(&db).is_err());
+        assert!(!other.exists());
+        fs::write(&other, "mine").unwrap();
+        // Only opened for reading.
+        assert!(io::Write::write_all(&mut lock_file(&db).unwrap(), b"x").is_err());
+        fs::remove_file(with(&db, ".lock")).unwrap();
+        let s = open(&db).unwrap();
+        let backup = dir.at("b.db");
+        s.backup_to(&backup).unwrap();
+        drop(s);
+        std::os::unix::fs::symlink(&other, with(&db, ".restoring")).unwrap();
+        put_back_from(&db, &backup).unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"mine");
         open(&db).unwrap();
     }
 
@@ -778,7 +821,7 @@ mod tests {
             .any(|l| l.contains("mine")));
     }
 
-    /// A database as release 0.4 left it.
+    /// A database as an older release left it.
     fn old_database(db: &Path) {
         let c = Connection::open(db).unwrap();
         c.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_ts INTEGER NOT NULL);").unwrap();

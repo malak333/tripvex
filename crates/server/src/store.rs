@@ -163,7 +163,7 @@ pub struct Store {
     written: Arc<Mutex<Option<Instant>>>,
     /// Held (shared) while the SQLite database is open, so that a restore
     /// does not replace it underneath.
-    _lock: Option<Arc<std::fs::File>>,
+    _lock: Option<Arc<crate::restore::Held>>,
 }
 
 /// How long a write that went through counts as "the database takes writes".
@@ -898,7 +898,7 @@ pub fn in_memory(path: &str) -> bool {
     path == ":memory:" || path.starts_with("file:")
 }
 
-fn lock_shared(path: &str) -> Result<Option<std::fs::File>, String> {
+fn lock_shared(path: &str) -> Result<Option<crate::restore::Held>, String> {
     if in_memory(path) {
         return Ok(None);
     }
@@ -911,7 +911,7 @@ fn lock_shared(path: &str) -> Result<Option<std::fs::File>, String> {
         }
     };
     match file.try_lock_shared() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(crate::restore::Held(file))),
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
             "{} is being restored: try again when `tripvex-server restore` is done",
             path
