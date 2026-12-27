@@ -1234,7 +1234,7 @@ pub use other::*;
 mod linux {
     use super::*;
     use crate::config::{AuditMode, Config};
-    use crate::detect::procs;
+    use crate::detect::{proc_size, procs, Backlog};
     use std::collections::VecDeque;
     use std::io::{Read, Seek, SeekFrom};
     use std::os::unix::fs::MetadataExt;
@@ -1273,7 +1273,8 @@ mod linux {
     static TRUSTED: AtomicBool = AtomicBool::new(false);
     static SELF_SEEN: Mutex<Option<u32>> = Mutex::new(None);
     const MAX_EVENTS: usize = 4096;
-    static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+    const MAX_BYTES: usize = 16 << 20;
+    static EVENTS: Mutex<Backlog<Event>> = Mutex::new(Backlog::new());
     static DROPPED: AtomicU64 = AtomicU64::new(0);
     /// Dropped events or kernel losses since the last pass asked.
     static UNRELIABLE: AtomicBool = AtomicBool::new(false);
@@ -1296,7 +1297,7 @@ mod linux {
     static WATCH_REFUSED: Mutex<BTreeSet<(String, bool)>> = Mutex::new(BTreeSet::new());
     const MAX_WATCHES: usize = 1024;
     const MAX_WRITES: usize = 4096;
-    static WRITES: Mutex<VecDeque<Write>> = Mutex::new(VecDeque::new());
+    static WRITES: Mutex<Backlog<Write>> = Mutex::new(Backlog::new());
 
     fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1817,30 +1818,30 @@ mod linux {
     }
 
     fn push(e: Event) {
-        let mut q = lock(&EVENTS);
-        if q.len() >= MAX_EVENTS {
-            q.pop_front();
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            UNRELIABLE.store(true, Ordering::Relaxed);
-        }
-        q.push_back(e);
-        drop(q);
+        let target = match &e.kind {
+            Kind::Ptrace { target, .. } => proc_size(target),
+            _ => 0,
+        };
+        let size = proc_size(&e.proc) + e.parent.as_ref().map_or(0, proc_size) + target;
+        note_dropped(lock(&EVENTS).push(e, size, MAX_EVENTS, MAX_BYTES));
         crate::detect::kevents::wake();
     }
 
     fn push_write(w: Write) {
-        let mut q = lock(&WRITES);
-        if q.len() >= MAX_WRITES {
-            q.pop_front();
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+        let size = proc_size(&w.proc) + w.ancestors.iter().map(proc_size).sum::<usize>();
+        note_dropped(lock(&WRITES).push(w, size, MAX_WRITES, MAX_BYTES));
+    }
+
+    fn note_dropped(n: u64) {
+        if n > 0 {
+            DROPPED.fetch_add(n, Ordering::Relaxed);
             UNRELIABLE.store(true, Ordering::Relaxed);
         }
-        q.push_back(w);
     }
 
     /// Writes to watched paths reported since the last call.
     pub fn take_writes() -> Vec<Write> {
-        lock(&WRITES).drain(..).collect()
+        lock(&WRITES).take()
     }
 
     /// Keep a watch rule on each of these: a directory (no names) as a
@@ -2347,7 +2348,7 @@ mod linux {
     }
 
     pub fn take_events() -> Vec<Event> {
-        lock(&EVENTS).drain(..).collect()
+        lock(&EVENTS).take()
     }
 
     /// Were all events since the last call delivered?

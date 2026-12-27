@@ -120,6 +120,32 @@ pub struct AllowCfg {
     /// but never contained (Linux, with kernel audit): "puppet", "chef",
     /// "salt", each optionally "@<login user>"; "ansible@<login user>".
     pub config_management: Vec<String>,
+    /// Commands a service is known to run through a shell (Linux): reported
+    /// at low, never contained. See `detect::shells`.
+    pub service_shells: Vec<ServiceShell>,
+}
+
+/// One `[[allow.service_shells]]` entry.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceShell {
+    /// Process name of the service, as the alert shows it. "php-fpm" also
+    /// covers "php-fpm8.2".
+    pub service: String,
+    /// The command as the shell got it after `-c`.
+    pub command: String,
+    #[serde(default, rename = "match")]
+    pub how: ShellMatch,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellMatch {
+    /// The whole command (default).
+    #[default]
+    Exact,
+    /// The command and any plain arguments after it.
+    Prefix,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -350,6 +376,10 @@ impl Config {
             crate::detect::cm::Entry::parse(e)
                 .map_err(|why| format!("allow.config_management: {}", why))?;
         }
+        for e in &cfg.allow.service_shells {
+            crate::detect::shells::validate(e)
+                .map_err(|why| format!("allow.service_shells: {:?}: {}", e.command, why))?;
+        }
         Ok(cfg)
     }
 
@@ -409,6 +439,9 @@ impl Config {
             } else if self.detect.kernel_audit == AuditMode::Off {
                 w.push("allow.config_management needs kernel audit to name who changed a file; with detect.kernel_audit = \"off\" no change is excused".into());
             }
+        }
+        if !self.allow.service_shells.is_empty() && !cfg!(target_os = "linux") {
+            w.push("allow.service_shells works on Linux only: a shell started by a service is treated as an intrusion here, listed or not".into());
         }
         if self.response.action != ResponseKind::Alert
             && self.response.min_severity < Severity::High
@@ -509,6 +542,35 @@ mod tests {
         ] {
             let t = format!("[response]\nisolate_allow = [\"{}\"]", bad);
             assert!(Config::parse(&t).is_err(), "{} must be refused", bad);
+        }
+    }
+
+    #[test]
+    fn service_shell_entries() {
+        let c = Config::parse(
+            r#"
+            [[allow.service_shells]]
+            service = "php-fpm"
+            command = "/usr/bin/convert "
+            match = "prefix"
+            [[allow.service_shells]]
+            service = "apache2"
+            command = "/opt/app/report.sh --daily"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.allow.service_shells[0].how, ShellMatch::Prefix);
+        assert_eq!(c.allow.service_shells[1].how, ShellMatch::Exact);
+        for bad in [
+            "service = \"php-fpm\"",
+            "command = \"/usr/bin/id\"",
+            "service = \"php-fpm\"\ncommand = \"\"",
+            "service = \"php-fpm\"\ncommand = \"/bin/sh\"",
+            "service = \"php-fpm\"\ncommand = \"/usr/bin/id\"\nmatch = \"regex\"",
+            "service = \"php-fpm\"\ncommand = \"/usr/bin/id\"\nuser = \"x\"",
+        ] {
+            let t = format!("[[allow.service_shells]]\n{}", bad);
+            assert!(Config::parse(&t).is_err(), "{:?} must be refused", bad);
         }
     }
 

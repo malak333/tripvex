@@ -107,6 +107,7 @@ mod linux {
     use super::{wake, DecoyOpen, FIM_DIRTY};
     use crate::config::Config;
     use crate::detect::procs::{self, Captured};
+    use crate::detect::{proc_size, Backlog};
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::CString;
     use std::path::PathBuf;
@@ -118,7 +119,8 @@ mod linux {
     /// storm must not exhaust memory; what does not fit is still seen by the
     /// next poll if it lives that long.
     const MAX_EXECS: usize = 4096;
-    static EXECS: Mutex<VecDeque<Captured>> = Mutex::new(VecDeque::new());
+    const MAX_EXEC_BYTES: usize = 32 << 20;
+    static EXECS: Mutex<Backlog<Captured>> = Mutex::new(Backlog::new());
     static EXECS_DROPPED: AtomicU64 = AtomicU64::new(0);
     static EXEC_RUNNING: AtomicBool = AtomicBool::new(false);
     /// The connector reports process ids as the initial PID namespace sees
@@ -159,10 +161,7 @@ mod linux {
     }
 
     pub fn take_execs() -> Vec<Captured> {
-        let drained: Vec<Captured> = {
-            let mut q = EXECS.lock().unwrap_or_else(|e| e.into_inner());
-            q.drain(..).collect()
-        };
+        let drained: Vec<Captured> = { EXECS.lock().unwrap_or_else(|e| e.into_inner()).take() };
         drained
             .into_iter()
             .filter_map(|mut c| {
@@ -178,6 +177,7 @@ mod linux {
                     if let Some(now) = procs::read_proc(c.p.pid, &HashMap::new()) {
                         if now.start == c.p.start && now.exe == c.p.exe {
                             c.p.cmdline = now.cmdline;
+                            procs::fill_shell(&mut c.p);
                         }
                     }
                 }
@@ -331,7 +331,8 @@ mod linux {
                         users = crate::detect::accounts::uid_names();
                         users_at = Instant::now();
                     }
-                    if let Some(c) = procs::capture_opened(ev.pid as u32, &path, &users, me as u32)
+                    if let Some(c) =
+                        procs::capture_opened(ev.pid as u32, &path, &users, me as u32, &cfg)
                     {
                         queue(c, &cfg);
                     }
@@ -347,15 +348,15 @@ mod linux {
     }
 
     fn queue(c: Captured, cfg: &Config) {
-        if c.socket.is_some() || !procs::evaluate_captured(&c, cfg).is_empty() {
+        // An allowed command is only recorded: that can wait.
+        let urgent = |f: &tripvex_common::Finding| f.rule != crate::detect::shells::ALLOWED_RULE;
+        if c.socket.is_some() || procs::evaluate_captured(&c, cfg).iter().any(urgent) {
             wake();
         }
+        let size = proc_size(&c.p) + c.ancestors.iter().map(proc_size).sum::<usize>();
         let mut q = EXECS.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() >= MAX_EXECS {
-            q.pop_front();
-            EXECS_DROPPED.fetch_add(1, Ordering::Relaxed);
-        }
-        q.push_back(c);
+        let dropped = q.push(c, size, MAX_EXECS, MAX_EXEC_BYTES);
+        EXECS_DROPPED.fetch_add(dropped, Ordering::Relaxed);
     }
 
     // ------------------------------------------------ process-events connector

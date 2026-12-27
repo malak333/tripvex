@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod audit;
 pub mod cm;
+pub mod failures;
 pub mod fim;
 pub mod honeytokens;
 pub mod kevents;
@@ -10,6 +11,7 @@ pub mod logins;
 pub mod net;
 pub mod playbook;
 pub mod procs;
+pub mod shells;
 
 use crate::config::{Config, Profile};
 use crate::state::State;
@@ -18,6 +20,56 @@ use std::time::{Duration, Instant};
 use tripvex_common::{Context, Finding, Severity};
 
 const CONTEXT_MAX_PROCS: usize = 500;
+
+/// Events waiting for the next pass, bounded in number and in memory: a
+/// process start carries the command lines of its parents too, and any user
+/// can make those long and the starts many. The oldest go first.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct Backlog<T> {
+    items: std::collections::VecDeque<(usize, T)>,
+    bytes: usize,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl<T> Backlog<T> {
+    pub(crate) const fn new() -> Self {
+        Backlog {
+            items: std::collections::VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Returns how many older ones had to go.
+    pub(crate) fn push(&mut self, item: T, size: usize, max: usize, max_bytes: usize) -> u64 {
+        let mut dropped = 0;
+        while !self.items.is_empty() && (self.items.len() >= max || self.bytes + size > max_bytes) {
+            if let Some((n, _)) = self.items.pop_front() {
+                self.bytes -= n;
+                dropped += 1;
+            }
+        }
+        self.bytes += size;
+        self.items.push_back((size, item));
+        dropped
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<T> {
+        self.bytes = 0;
+        std::mem::take(&mut self.items)
+            .into_iter()
+            .map(|(_, i)| i)
+            .collect()
+    }
+}
+
+/// Roughly what one process takes in a backlog.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn proc_size(p: &tripvex_common::ProcInfo) -> usize {
+    let shell = p.shell.as_ref().map_or(0, |s| {
+        s.exe.len() + s.argv.iter().map(|a| a.len() + 24).sum::<usize>()
+    });
+    std::mem::size_of_val(p) + p.name.len() + p.exe.len() + p.cmdline.len() + p.user.len() + shell
+}
 
 pub struct Engine {
     cfg: Config,
@@ -629,6 +681,7 @@ pub const HIGH_CERTAINTY: &[&str] = &[
     "log.clear_attempt",
     "log.truncated",
     "proc.service_shell",
+    "proc.service_shell_allowed",
     "proc.socket_shell",
     "fim.sudoers",
     "fim.authorized_keys",
@@ -690,6 +743,35 @@ mod tests {
         // A certain one that follows is not taken for the same finding.
         assert_ne!(sure.key, unsure.key);
         assert_ne!(load.key, load_unsure.key);
+    }
+
+    #[test]
+    fn a_backlog_is_bounded_in_number_and_in_memory() {
+        let mut q = Backlog::new();
+        assert_eq!((0..5).map(|i| q.push(i, 10, 4, 1000)).sum::<u64>(), 1);
+        assert_eq!(q.push(5, 990, 4, 1000), 3, "the oldest make room");
+        assert_eq!(q.take(), [4, 5]);
+        assert_eq!(q.push(6, 5000, 4, 1000), 0, "one always fits");
+        assert_eq!(q.push(7, 1, 4, 1000), 1);
+        assert_eq!((q.take(), q.bytes), (vec![7], 0));
+    }
+
+    /// Someone who raised `proc.service_shell` did not mean the commands
+    /// they allowed.
+    #[test]
+    fn an_override_for_service_shells_leaves_allowed_ones_alone() {
+        let mut cfg = Config::default();
+        cfg.rules.insert(
+            "proc.service_shell".into(),
+            RuleCfg {
+                enabled: Some(true),
+                severity: Some(Severity::Critical),
+            },
+        );
+        let f = Finding::new(shells::ALLOWED_RULE, Severity::Low, "x");
+        let out = apply_rule_overrides(&cfg, vec![f]);
+        assert_eq!(out[0].severity, Severity::Low);
+        assert!(out[0].severity < cfg.alert.min_severity, "only logged");
     }
 
     #[test]
