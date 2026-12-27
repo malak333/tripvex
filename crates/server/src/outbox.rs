@@ -8,11 +8,13 @@
 //! lets many workers share the queue without blocking each other.
 //!
 //! **Fair order.** Every row belongs to a lane (the agent it came from) and
-//! has a turn: how many rows of its lane were waiting for the same notifier
-//! when it was queued. Rows go out by turn, then by age, so a host with
-//! thousands waiting stands behind the first alerts of every other host, and
-//! nothing is dropped to achieve it. Alarms the server raises itself have
-//! lanes of their own, one turn ahead.
+//! has a turn, a time: now, or a while (`APART_MS`) after the turn of the row
+//! before it in its lane, if one still waits for the same notifier. Rows go
+//! out by turn as fast as the notifier takes them, so a host with thousands
+//! waiting stands behind the first alerts of the others. Nothing is dropped to
+//! achieve it, and the rows of one lane stay in their order. A turn that has
+//! come is before every later one: no row waits for ever. Alarms the server
+//! raises itself have lanes of their own, one turn ahead.
 //!
 //! **Busy notifiers.** A notifier that asks for fewer requests (HTTP 429, or
 //! 503 with `Retry-After`) is paused for everyone, costs no attempt, and is
@@ -43,8 +45,9 @@ pub struct Lane {
     pub server: bool,
 }
 
-/// Waiting rows counted for a turn; beyond, all have the same one.
-const MAX_TURN: i64 = 10_000;
+/// Between the turns of two rows of one lane. (This much later in line, not
+/// this much later: a notifier that keeps up gets them all at once.)
+const APART_MS: i64 = 5 * 60 * 1000;
 
 /// One notification to queue.
 pub struct New<'a> {
@@ -55,20 +58,14 @@ pub struct New<'a> {
 }
 
 pub fn enqueue(tx: &mut dyn Tx, lane: &Lane, n: New, now_ms: u64) -> Result<(), String> {
-    let waiting = tx
+    let before = tx
         .one(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM outbox WHERE notifier = $1 AND lane = $2 LIMIT $3) q",
-            p![n.notifier, &lane.name, MAX_TURN],
+            "SELECT turn FROM outbox WHERE notifier = $1 AND lane = $2 ORDER BY turn DESC LIMIT 1",
+            p![n.notifier, &lane.name],
         )?
-        .map_or(0, |r| r.int(0));
-    let mut turn = if lane.server { waiting - 1 } else { waiting };
-    // The calls of one incident stay in their order.
-    if let Some(r) = tx.one(
-        "SELECT turn FROM outbox WHERE incident_id = $1 AND notifier = $2 ORDER BY turn DESC LIMIT 1",
-        p![n.incident_id, n.notifier],
-    )? {
-        turn = turn.max(r.int(0));
-    }
+        .map(|r| r.int(0) + APART_MS);
+    let now = now_ms as i64 - if lane.server { APART_MS } else { 0 };
+    let turn = now.max(before.unwrap_or(now));
     tx.exec(
         "INSERT INTO outbox(notifier, incident_id, phase, payload, next_ms, created_ts, lane, turn)
          VALUES($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -86,7 +83,9 @@ pub fn enqueue(tx: &mut dyn Tx, lane: &Lane, n: New, now_ms: u64) -> Result<(), 
     Ok(())
 }
 
-/// Lease up to `limit` due items until `lease_until_ms`.
+/// Lease up to `limit` due items until `lease_until_ms`, and one more for each
+/// notifier that was busy a short while ago: the queue of another notifier
+/// must not keep it waiting.
 pub fn claim(
     tx: &mut dyn Tx,
     now_ms: u64,
@@ -111,7 +110,7 @@ pub fn claim(
     let mut items = lease(tx, &which, &params)?;
     // Those that were busy, and are no longer paused: one at a time.
     for (n, until) in busy {
-        if until > now_ms || items.len() as u32 >= limit {
+        if until > now_ms {
             continue;
         }
         let which = "AND notifier = $4
@@ -155,6 +154,18 @@ fn lease(tx: &mut dyn Tx, which: &str, params: &[Val]) -> Result<Vec<Item>, Stri
 pub fn done(tx: &mut dyn Tx, id: i64) -> Result<(), String> {
     tx.exec("DELETE FROM outbox WHERE id = $1", p![id])?;
     Ok(())
+}
+
+/// Delivered. The next refusal of a notifier that was busy is then the first
+/// in a row again.
+pub fn taken(tx: &mut dyn Tx, item: &Item) -> Result<(), String> {
+    if item.careful {
+        tx.exec(
+            "UPDATE notifier_pauses SET strikes = 0 WHERE notifier = $1",
+            p![&item.notifier],
+        )?;
+    }
+    done(tx, item.id)
 }
 
 pub fn retry(tx: &mut dyn Tx, id: i64, next_ms: u64, error: &str) -> Result<(), String> {
@@ -358,8 +369,31 @@ mod tests {
         .unwrap();
     }
 
-    /// A backlog that has shrunk gives new rows a lower turn, but the calls of
-    /// one incident must not overtake each other.
+    /// A notifier that takes one a minute, and every minute the first alert of
+    /// some other host: what is waiting must still get its turn.
+    #[test]
+    fn first_alerts_do_not_starve_what_is_waiting() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            for i in 0..5 {
+                put(tx, "a:web-01", "pd", &format!("w{}", i), 1)?;
+            }
+            let mut order = Vec::new();
+            for i in 1..=100 {
+                let now = i * 60_000;
+                put(tx, &format!("a:h{}", i % 20), "pd", &format!("h{}", i), now)?;
+                let got = claim(tx, now, now + 1000, 1)?.remove(0);
+                done(tx, got.id)?;
+                order.push(got.incident_id);
+            }
+            let last = order.iter().position(|o| o == "w4");
+            assert!(last.is_some_and(|n| n < 30), "{:?}", order);
+            assert_eq!(order.iter().filter(|o| o.starts_with('w')).count(), 5);
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn one_incidents_calls_stay_in_order() {
         let s = Store::memory();
@@ -448,6 +482,85 @@ mod tests {
             let i = claim(tx, now, now + 1000, 1)?.remove(0);
             let d = defer(tx, &i, None, 5000, now, "http 429")?;
             assert_eq!((d.pause, d.busy_for), (Some(5000), 0));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The summary of a group carries the id of the incident that opened it,
+    /// which may be another host's: it must not drag that host's own calls to
+    /// the end of the line it stands in itself.
+    #[test]
+    fn a_group_summary_does_not_hold_up_the_host_that_opened_the_group() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            let new = |phase| New {
+                notifier: "pd",
+                incident_id: "victim",
+                phase,
+                payload: "{}",
+            };
+            enqueue(tx, &lane("a:web-01"), new("detected"), 1)?;
+            for i in 0..50 {
+                put(tx, "a:noisy", "pd", &format!("n{}", i), 1)?;
+            }
+            enqueue(tx, &lane("a:noisy"), new("group"), 1)?;
+            enqueue(tx, &lane("a:web-01"), new("action"), 1)?;
+            let mut order = Vec::new();
+            while let Some(i) = claim(tx, 10, 60_000, 1)?.pop() {
+                done(tx, i.id)?;
+                order.push((i.incident_id, i.phase));
+            }
+            let at = |phase: &str| order.iter().position(|o| o.1 == phase && o.0 == "victim");
+            assert!(at("action") < Some(5), "{:?}", at("action"));
+            assert_eq!(at("group"), Some(52), "in the lane that brought it about");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A long queue for one notifier must not keep all the slots from another
+    /// that was busy a moment ago.
+    #[test]
+    fn a_notifier_coming_back_is_not_kept_waiting_by_anothers_queue() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            for i in 0..20 {
+                put(tx, "a:noisy", "hook", &format!("n{}", i), 1)?;
+            }
+            put(tx, "a:web-01", "pd", "page", 1)?;
+            let page = claim(tx, 1000, 1001, 100)?
+                .into_iter()
+                .find(|i| i.notifier == "pd")
+                .unwrap();
+            defer(tx, &page, Some(1000), 5000, 1000, "http 429")?;
+            let got = claim(tx, 2000, 60_000, 4)?;
+            assert!(got.iter().any(|i| i.notifier == "pd"), "{:?}", got);
+            assert!(got.iter().any(|i| i.notifier == "hook"), "{:?}", got);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Only refusals in a row make the pauses longer: a notifier that takes
+    /// some of them in between is not left alone for ever longer.
+    #[test]
+    fn a_delivery_in_between_ends_the_row_of_refusals() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            let mut now = 1000;
+            for i in 0..8 {
+                put(tx, "a", "pd", &format!("a{}", i), 1)?;
+                put(tx, "a", "pd", &format!("b{}", i), 1)?;
+                let i = claim(tx, now, now + 1000, 1)?.remove(0);
+                let d = defer(tx, &i, None, 5000, now, "http 429")?;
+                assert_eq!(d.pause, Some(5000));
+                now += 5000;
+                let i = claim(tx, now, now + 1000, 1)?.remove(0);
+                assert!(i.careful);
+                taken(tx, &i)?;
+                now += 100;
+            }
             Ok(())
         })
         .unwrap();

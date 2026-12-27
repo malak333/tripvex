@@ -3563,6 +3563,40 @@ async fn a_change_on_every_host_does_not_isolate_every_host() {
     assert_eq!(audit["entries"].as_array().unwrap().len(), 2);
 }
 
+/// Hosts that wait for the brake's decision wait in one line, without a
+/// database connection each, and an attack does not stand in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_routine_changes_wait_for_the_fleet_brake() {
+    let (base, state) = spawn_server("").await;
+    let turn = state.brake_turn.lock().await;
+    let ask = |id: &'static str, rule: &'static str| {
+        let base = base.clone();
+        async move {
+            let mut e = incident_on(id, &format!("inc-{}", id), Phase::Detected);
+            e.findings[0].rule = rule.into();
+            let body = serde_json::to_vec(&e).unwrap();
+            let r = post_signed(&base, API_EVENTS, AGENT_TOKEN, body).await;
+            assert_eq!(r.status, 200, "{}", r.body);
+            let ask = tripvex_common::ReviewRequest {
+                agent: e.agent.clone(),
+                incident_id: e.incident_id.clone(),
+                action: Action {
+                    response: ResponseKind::Isolate,
+                    ..Action::default()
+                },
+            };
+            let body = serde_json::to_vec(&ask).unwrap();
+            post_signed(&base, tripvex_common::API_REVIEW, AGENT_TOKEN, body).await
+        }
+    };
+    assert_eq!(ask("web-01", "proc.reverse_shell").await.status, 200);
+    let mut waits = tokio::spawn(ask("web-02", "fim.sudoers"));
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut waits).await;
+    assert!(early.is_err(), "decided out of turn");
+    drop(turn);
+    assert_eq!(waits.await.unwrap().status, 200);
+}
+
 /// A database that answers but takes no writes (a full disk, a read-only
 /// file system, a standby) could not store an incident: not ready.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

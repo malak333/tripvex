@@ -101,9 +101,10 @@ async fn deliver(state: &Arc<AppState>, item: outbox::Item) {
                 phase,
                 attempts
             );
+            let it = item.clone();
             state
                 .tx(move |tx| {
-                    outbox::done(tx, id)?;
+                    outbox::taken(tx, &it)?;
                     db::record_delivery(tx, &name, &inc, &phase, true, attempts, "")
                 })
                 .await

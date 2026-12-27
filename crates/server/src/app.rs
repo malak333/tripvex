@@ -103,6 +103,10 @@ pub struct AppState {
     metrics_page: Mutex<Option<(u64, String)>>,
     /// The last readiness check. Held while checking: one at a time.
     ready: Arc<tokio::sync::Mutex<Option<(std::time::Instant, bool)>>>,
+    /// The fleet brake decides one at a time. Those that wait do so here, not
+    /// each with a database connection: a change that reaches a thousand hosts
+    /// at once would leave none for their incidents.
+    brake_turn: tokio::sync::Mutex<()>,
     /// Client connections of this process, and their limits.
     pub connections: Arc<crate::listener::Connections>,
     /// Enrollments refused by this process, by reason.
@@ -153,6 +157,7 @@ impl AppState {
         let connections = crate::listener::Connections::new(&cfg.server);
         Ok(Arc::new(AppState {
             connections,
+            brake_turn: Default::default(),
             refused_enrollments: Default::default(),
             cfg,
             store,
@@ -1185,15 +1190,26 @@ async fn review(
         .into_response()
     };
     if crate::ai::wants_containment(&req.action) && state.cfg.fleet_brake.enabled {
-        let st = state.clone();
         let (iid, agent) = (req.incident_id.clone(), req.agent.clone());
-        let held = state
-            .tx(move |tx| {
-                let now = tripvex_common::now();
-                brake::check(tx, &st.cfg, st.audit_key.as_deref(), &agent, &iid, now)
-            })
+        // An attack does not wait in the brake's line.
+        let (st, id, a) = (state.clone(), iid.clone(), agent.clone());
+        let concerned = state
+            .tx(move |tx| Ok(brake::concerned(tx, &st.cfg, &a, &id)?.is_some()))
             .await
             .map_err(internal)?;
+        let held = if concerned {
+            let _turn = state.brake_turn.lock().await;
+            let st = state.clone();
+            state
+                .tx(move |tx| {
+                    let now = tripvex_common::now();
+                    brake::check(tx, &st.cfg, st.audit_key.as_deref(), &agent, &iid, now)
+                })
+                .await
+                .map_err(internal)?
+        } else {
+            None
+        };
         if let Some(held) = held {
             crate::warn!(
                 "containment of {} HELD ({}): {}",

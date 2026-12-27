@@ -209,18 +209,23 @@ limit):
 - The evidence and action calls of an incident the server has are never
   refused for the number of incidents, and a repeated call costs nothing.
 - A refused call is answered 429 with `Retry-After` and stored nowhere. The
-  agent keeps it and sends it again. It keeps at most 500 calls; beyond that
+  agent keeps it and sends it again, critical calls first. It keeps at most 500 calls; beyond that
   it drops the least severe, oldest first, and reports how many
   (`agent.alerts_dropped`).
+- For agents on the shared token the budget is per agent and source address:
+  whoever holds the token can use any name, and must not use up the budget of
+  the real host.
 - The first refusal in an hour raises one `agent.flooding` incident (high)
   that names the host, or the address when the shared budget is used up.
 - Behind a load balancer, set `trusted_proxies`. Otherwise every new host
   seems to have the balancer's address, and they all share one budget.
 
 **Notifications take turns.** Each host's notifications wait in a line of
-their own, and the lines take turns: a host with a thousand waiting stands
-behind the first alert of every other host. Alarms of the server itself go
-first. Nothing is dropped or merged. A provider that answers 429 (or 503 with
+their own, and the lines take turns: while a notifier is too slow for all of
+them, each host gets about one place every five minutes, so a host with a
+thousand waiting delays the alerts of others by a few places, not by a
+thousand. Alarms of the server itself go first. Nothing is dropped or merged,
+and nothing waits for ever. A provider that answers 429 (or 503 with
 `Retry-After`) is left alone for as long as it asks, at most 15 minutes at a
 time, and this uses up none of the 15 attempts. Other notifiers carry on. If a
 provider keeps refusing for a whole day, notifications older than a day are
@@ -272,6 +277,10 @@ spreading: cut the held hosts off yourself.
 - Only hosts that have had their own key for at least a day count towards
   `max_hosts`, each once. On a server where all agents use the shared token
   the brake therefore never holds anything.
+- With `enrollment = "open"`, whoever has the shared token can enroll hosts
+  that do not exist, and after a day these count too. Set
+  `enrollment = "approval"`, and look through the Agents tab for hosts you do
+  not know.
 - It works without an AI provider, and is asked before one.
 - It cannot help when the agent does not ask: with `response.ai_review =
   false`, or while the server cannot be reached.
