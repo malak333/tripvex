@@ -164,11 +164,13 @@ mod linux {
     /// within a millisecond: note what the files opened to be run tell about
     /// them. Those reports can be a moment behind, so give them one, once for
     /// all of these shells.
-    fn note_programs(execs: &mut [Captured], cfg: &Config) {
+    pub fn note_programs<'a>(
+        started: impl Iterator<Item = &'a mut tripvex_common::ProcInfo>,
+        cfg: &Config,
+    ) {
         let fd = EXEC_FILES.load(Ordering::Relaxed);
-        let mut unread: Vec<&mut Captured> = execs
-            .iter_mut()
-            .filter(|c| procs::is_shell_name(&c.p.name) && shells::unclear(&c.p))
+        let unread: Vec<&mut tripvex_common::ProcInfo> = started
+            .filter(|p| procs::is_shell_name(&p.name) && shells::unclear(p))
             .collect();
         if unread.is_empty() || fd < 0 {
             return;
@@ -181,14 +183,16 @@ mod linux {
             let mut waiting: libc::c_int = 0;
             // SAFETY: asks how much is left to read, into a live integer.
             let asked = unsafe { libc::ioctl(fd, libc::FIONREAD as _, &mut waiting) };
-            if asked != 0 || waiting == 0 || began.elapsed() > Duration::from_millis(200) {
+            // Asked for after that: what was taken by then keeps it busy.
+            let idle = EXEC_FILES_IDLE.load(Ordering::SeqCst);
+            if asked != 0 || (idle && waiting == 0) || began.elapsed() > Duration::from_secs(1) {
                 break;
             }
         }
         let q = OPENED.lock().unwrap_or_else(|e| e.into_inner());
-        for c in &mut unread {
-            if let Some(t) = shells::trace(q.iter(), c.p.pid, c.p.start) {
-                shells::explain(&mut c.p, &t, &names);
+        for p in unread {
+            if let Some(t) = shells::trace(q.iter(), p.pid, p.start) {
+                shells::explain(p, &t, &names);
             }
         }
     }
@@ -197,7 +201,27 @@ mod linux {
     static JUDGED: Mutex<VecDeque<Captured>> = Mutex::new(VecDeque::new());
     const MAX_JUDGED: usize = 256;
 
+    /// Say so when starts were lost, at most once a minute: someone may be
+    /// making noise to hide one.
+    fn report_lost() {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        let lost = EXECS_DROPPED.swap(0, Ordering::Relaxed);
+        if lost > 0 {
+            *last = Some(Instant::now());
+            crate::warn!(
+                "process starts: more programs started than could be read, at least {} \
+                 were lost. Those still running are checked all the same",
+                lost
+            );
+        }
+    }
+
     pub fn take_execs(cfg: &Config) -> Vec<Captured> {
+        report_lost();
         let drained: Vec<Captured> = { EXECS.lock().unwrap_or_else(|e| e.into_inner()).take() };
         let mut execs: Vec<Captured> = drained
             .into_iter()
@@ -221,7 +245,7 @@ mod linux {
                 (!c.p.name.is_empty()).then_some(c)
             })
             .collect();
-        note_programs(&mut execs, cfg);
+        note_programs(execs.iter_mut().map(|c| &mut c.p), cfg);
         let mut judged = JUDGED.lock().unwrap_or_else(|e| e.into_inner());
         let execs = procs::one_report_each(execs, judged.iter());
         for c in execs.iter().filter(|c| procs::is_shell_name(&c.p.name)) {
@@ -251,6 +275,8 @@ mod linux {
     const MAX_OPENED: usize = 8192;
     /// The descriptor these reports are read from, or -1.
     static EXEC_FILES: AtomicI32 = AtomicI32::new(-1);
+    /// All reports read from it have been dealt with.
+    static EXEC_FILES_IDLE: AtomicBool = AtomicBool::new(false);
 
     /// The program this process started most recently (last 30 seconds).
     pub(crate) fn exec_path(pid: u32) -> Option<String> {
@@ -351,8 +377,20 @@ mod linux {
         let mut users = crate::detect::accounts::uid_names();
         let mut users_at = Instant::now();
         let mut trail = procs::Trail::default();
+        let mut doubles = procs::Doubles::default();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
+            // Idle only while nothing waits: the flag is taken back before
+            // the reports are, so none is ever out of sight.
+            EXEC_FILES_IDLE.store(true, Ordering::SeqCst);
+            let mut p = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one live pollfd.
+            unsafe { libc::poll(&mut p, 1, -1) };
+            EXEC_FILES_IDLE.store(false, Ordering::SeqCst);
             // SAFETY: reading into a buffer of the given length.
             let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n < 0 {
@@ -382,6 +420,9 @@ mod linux {
                     break;
                 }
                 off += len;
+                if ev.mask & libc::FAN_Q_OVERFLOW != 0 {
+                    EXECS_DROPPED.fetch_add(1, Ordering::Relaxed);
+                }
                 if ev.fd < 0 {
                     continue;
                 }
@@ -391,13 +432,18 @@ mod linux {
                 let mut head = [0u8; 256];
                 // SAFETY: into a buffer of the given length, from the open
                 // descriptor the kernel handed us, which is then closed.
-                let n = unsafe {
+                let (n, dev) = unsafe {
                     let n = libc::pread(ev.fd, head.as_mut_ptr() as *mut _, head.len(), 0);
+                    let mut st: libc::stat = std::mem::zeroed();
+                    let known = libc::fstat(ev.fd, &mut st) == 0;
                     libc::close(ev.fd);
-                    n.max(0) as usize
+                    (n.max(0) as usize, if known { st.st_dev as u64 } else { 0 })
                 };
                 let interpreter = shells::interpreter(&head[..n]);
                 if ev.pid == me || ev.pid <= 0 || path.is_empty() || is_loader(&path) {
+                    continue;
+                }
+                if doubles.second(ev.pid as u32, dev, &path) {
                     continue;
                 }
                 let connector = CONNECTOR_TRUSTED.load(Ordering::Relaxed);

@@ -293,7 +293,7 @@ pub fn expected(service: &str, cfg: &Config) -> bool {
 /// all of it is there. A command seen like this was not read argument by
 /// argument, but nothing else can look the same: what follows `-c` is what
 /// the shell runs, and further arguments only make it longer.
-fn given(cmdline: &str) -> Option<&str> {
+pub(super) fn given(cmdline: &str) -> Option<&str> {
     let (shell, rest) = cmdline.split_once(' ')?;
     let shell = norm_name(crate::util::basename(shell));
     let c = rest.strip_prefix("-c ")?;
@@ -346,15 +346,22 @@ pub struct Opened {
     /// When it was started, which tells it from another with the same id: 0
     /// if gone when the report was read.
     pub start: u64,
-    /// Its parent and grandparent: 0 if gone when the report was read.
+    /// Its parent, and those above it, the nearest first: 0 and none if gone
+    /// when the report was read.
     pub ppid: u32,
-    pub grandparent: u32,
+    pub above: Vec<u32>,
     pub path: String,
     /// It begins with "#!": the process opens its interpreter next.
     pub script: bool,
     /// The process's command line before: a child a shell has only just
     /// forked still has that of the shell.
     pub from: String,
+    /// The command line of its parent, which mostly waits for it: it is
+    /// still there when a late look finds the program's own in `from`.
+    pub parent: String,
+    /// What a shell just before it changed in the environment, as in
+    /// `ShellStart`: the program inherits that, and is there for longer.
+    pub env: Vec<String>,
 }
 
 /// What the reports say about one shell. `opened` is oldest first.
@@ -362,15 +369,18 @@ pub struct Opened {
 #[derive(Debug, Default, PartialEq)]
 pub struct Trace {
     /// The programs it ran, itself or in a child, up to the one it turned
-    /// into. What that one starts is not the shell's doing.
+    /// into.
     pub programs: Vec<String>,
+    /// Variables those had that can make them run other code.
+    pub env: Vec<String>,
     /// Programs whose process was gone before its parent was known. On a
     /// busy host they are mostly someone else's.
     pub lost: Vec<String>,
     /// Its command line, as one of its children still had it.
     pub cmdline: Option<String>,
-    /// Command lines the children started after it turned came from.
-    pub later: Vec<String>,
+    /// What those programs started themselves, each with the command line
+    /// of the one that did.
+    pub later: Vec<(String, String)>,
 }
 
 /// `None` if the shell itself was not reported.
@@ -386,11 +396,12 @@ pub fn trace<'a>(opened: impl Iterator<Item = &'a Opened>, pid: u32, start: u64)
         .filter(|o| shell(&o.path) || o.path.ends_with("/busybox"))?;
     let mut t = Trace::default();
     let mut interpreter_of = None;
-    let mut turned = false;
+    // Processes that have become a program, the shell perhaps among them.
+    let mut became: Vec<u32> = Vec::new();
     for o in opened {
         let lost = o.ppid == 0 && o.pid != pid;
         let left_behind = o.ppid == 1 && first.ppid != 1 && given(&o.from).is_some();
-        let child = o.ppid == pid || o.grandparent == pid;
+        let child = o.ppid == pid || o.above.contains(&pid);
         if o.pid != pid && !child && !lost && !left_behind {
             continue;
         }
@@ -406,13 +417,17 @@ pub fn trace<'a>(opened: impl Iterator<Item = &'a Opened>, pid: u32, start: u64)
             if !interpreter {
                 t.lost.push(o.path.clone());
             }
-        } else if turned {
-            if o.pid != pid && !interpreter {
-                t.later.push(o.from.clone());
-            }
         } else if !interpreter {
-            t.programs.push(o.path.clone());
-            turned = o.pid == pid;
+            let by = |p: &u32| *p != o.pid && (*p == o.ppid || o.above.contains(p));
+            if child && became.iter().any(by) {
+                let by = [&o.parent, &o.from].into_iter().find(|c| !c.is_empty());
+                t.later
+                    .push((o.path.clone(), by.cloned().unwrap_or_default()));
+            } else {
+                t.programs.push(o.path.clone());
+                t.env.extend(o.env.iter().cloned());
+            }
+            became.push(o.pid);
         }
     }
     Some(t)
@@ -441,6 +456,7 @@ pub fn unclear(p: &ProcInfo) -> bool {
 pub struct Names {
     mailer: Option<String>,
     programs: Vec<(String, String)>,
+    entries: Vec<ServiceShell>,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -457,11 +473,22 @@ impl Names {
             .flat_map(|e| words(&e.command))
             .filter_map(|w| Some((leads_to(w)?, w.to_string())))
             .collect();
-        Names { mailer, programs }
+        Names {
+            mailer,
+            programs,
+            entries: cfg.allow.service_shells.clone(),
+        }
     }
 
     fn knows(&self, name: &str) -> bool {
         name == SENDMAIL || self.programs.iter().any(|(_, n)| n == name)
+    }
+
+    /// Is this the command line of a program started with a known command? A
+    /// script has its interpreter in front.
+    fn started(&self, cmdline: &str) -> bool {
+        let known = |c: &str| php_mail(c) || self.entries.iter().any(|e| matches(e, c));
+        known(cmdline) || cmdline.split_once(' ').is_some_and(|(_, c)| known(c))
     }
 
     fn of(&self, path: &str) -> String {
@@ -489,12 +516,23 @@ pub fn explain(p: &mut ProcInfo, t: &Trace, names: &Names) {
             return;
         };
         let word = command.split(' ').next().unwrap_or_default();
-        let its_own = |from: &String| *from == s.argv.join(" ");
+        let its_own = |(_, from): &(String, String)| *from == s.argv.join(" ");
         if programs == [word] && t.later.iter().all(its_own) {
             p.cmdline = format!("sh -c {}", command);
         }
         return;
     }
+    // A program started with a known command may start others: sendmail does.
+    // With any other arguments it may have been told to.
+    let told = t.later.iter().filter(|(_, from)| !names.started(from));
+    programs.extend(told.map(|(o, _)| names.of(o)));
+    // Unless a listed command sets it, the service did.
+    let listed = |k: &str| {
+        let set = format!("{}=", k);
+        names.entries.iter().any(|e| e.command.contains(&set))
+    };
+    let changed = t.env.iter().filter(|k| !listed(k));
+    programs.extend(changed.map(|k| format!("something with {} changed", k)));
     if programs.is_empty() {
         // A guess, and good enough to alert without containing: nobody can
         // count on it, as nearly always more is known.
@@ -707,6 +745,10 @@ fn environment(raw: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Files and directories looked up for one shell.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MAX_LOOKUPS: usize = 1000;
+
 /// Variables that can turn a harmless command into any other: web shells set
 /// LD_PRELOAD and call `mail()`. One the service itself has is its
 /// administrator's doing (a preloaded allocator), and so is one that names
@@ -718,10 +760,17 @@ fn changed_environment(
     parent: &[u8],
     writable: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    let parent = environment(parent);
+    // Any user can start a shell with a hundred thousand variables, or as
+    // many directories in one: more than anyone needs is not looked at.
+    let parent: std::collections::HashSet<_> = environment(parent).into_iter().collect();
+    let left = std::cell::Cell::new(MAX_LOOKUPS);
+    let writable = |path: &str| {
+        left.set(left.get().saturating_sub(1));
+        left.get() == 0 || writable(path)
+    };
     let mut out: Vec<String> = Vec::new();
     for (k, v) in environment(shell) {
-        if v.is_empty() || parent.iter().any(|(pk, pv)| *pk == k && *pv == v) {
+        if v.is_empty() || out.len() >= 8 || parent.contains(&(k.clone(), v.clone())) {
             continue;
         }
         // An unpatched bash runs what follows a function in any variable.
@@ -750,8 +799,9 @@ fn changed_environment(
                 || k.starts_with("LD_")
                 || k.starts_with("BASH_FUNC_")
         };
-        if bad && !out.contains(&k) && out.len() < 8 {
-            out.push(crate::util::clip(&k, 64));
+        let k = crate::util::clip(&k, 64);
+        if bad && !out.contains(&k) {
+            out.push(k);
         }
     }
     out
@@ -816,11 +866,15 @@ fn owner(status: &str) -> Option<(u32, Vec<u32>)> {
 /// a process, by its /proc/<pid>/maps. A library loaded through a variable
 /// can wipe the variable, but not itself.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn foreign_code<'a>(maps: &'a str, writable: impl Fn(&str) -> bool) -> Option<&'a str> {
+fn foreign_code(maps: &str, writable: impl Fn(&str) -> bool) -> Option<&str> {
     maps.lines()
         .filter(|l| l.split(' ').nth(1).is_some_and(|perm| perm.contains('x')))
         .filter_map(|l| l.find('/').map(|i| &l[i..]))
-        .find(|p| !system_path(p) || writable(p.trim_end_matches(" (deleted)")))
+        .enumerate()
+        .find(|(i, p)| {
+            *i >= MAX_LOOKUPS || !system_path(p) || writable(p.trim_end_matches(" (deleted)"))
+        })
+        .map(|(_, p)| p)
 }
 
 /// Is `argv0` the program this process runs? A program is told its own name
@@ -854,6 +908,20 @@ pub(super) const SYSTEM_BIN: &[&str] = &[
     "/sbin",
     "/bin",
 ];
+
+/// What is changed in the environment of `pid` from that of `service`, if
+/// both can be read.
+#[cfg(target_os = "linux")]
+pub fn environment_changed(pid: u32, service: u32) -> Vec<String> {
+    use crate::util::{read_capped, read_lossy};
+    let read = |p: u32| read_capped(format!("/proc/{}/environ", p), 4 << 20);
+    let who = || owner(&read_lossy(format!("/proc/{}/status", pid))?);
+    let (Some(env), Some(theirs), Some(who)) = (read(pid), read(service), who()) else {
+        return Vec::new();
+    };
+    let root = format!("/proc/{}/root", pid);
+    changed_environment(&env, &theirs, |path| writable_by(&root, &who, path))
+}
 
 /// Read how process `pid`, a child of `ppid`, was started. `None` if it has
 /// ended, or has not got that far yet. No arguments: they are there, but too
@@ -890,14 +958,11 @@ pub fn read_start(pid: u32, ppid: u32, start: u64) -> Option<ShellStart> {
             continue;
         }
         let parent = read_capped(format!("/proc/{}/environ", ppid), MAX_ENV).unwrap_or_default();
-        let who = std::cell::OnceCell::new();
+        let who = owner(&read_lossy(format!("{}/status", dir))?)?;
+        let asked = std::cell::Cell::new(false);
         let writable = |path: &str| {
-            let who = who.get_or_init(|| {
-                read_lossy(format!("{}/status", dir))
-                    .and_then(|s| owner(&s))
-                    .unwrap_or_default()
-            });
-            writable_by(&format!("{}/root", dir), who, path)
+            asked.set(true);
+            writable_by(&format!("{}/root", dir), &who, path)
         };
         let mut changed = changed_environment(&env, &parent, writable);
         if env.len() as u64 >= MAX_ENV {
@@ -909,6 +974,11 @@ pub fn read_start(pid: u32, ppid: u32, start: u64) -> Option<ShellStart> {
             if !theirs.lines().any(|l| l.ends_with(lib)) {
                 changed.push(format!("the library {}", crate::util::clip(lib, 200)));
             }
+        }
+        // Its files are looked up through the process. Gone meanwhile, every
+        // directory would have seemed to be out of its reach.
+        if asked.get() {
+            image(&read_lossy(format!("{}/stat", dir))?).filter(|i| i.0 == start)?;
         }
         return Some(ShellStart {
             argv,
@@ -1043,10 +1113,11 @@ mod tests {
                 pid: *pid,
                 start: if *ppid == 0 { 0 } else { u64::from(*pid) * 10 },
                 ppid: *ppid,
-                grandparent: *grandparent,
+                above: vec![*grandparent],
                 path: path.to_string(),
                 script: path.ends_with(".sh"),
                 from: from.to_string(),
+                ..Default::default()
             })
             .collect()
     }
@@ -1054,6 +1125,10 @@ mod tests {
     #[test]
     fn the_programs_a_shell_ran() {
         let ran = |l: &[Row]| trace(opened(l).iter(), 7, 70).map(|t| t.programs);
+        let later = |l: &[Row]| -> Vec<String> {
+            let t = trace(opened(l).iter(), 7, 70).unwrap();
+            t.later.into_iter().map(|(path, _)| path).collect()
+        };
         let none: [&str; 0] = [];
         let web = "/usr/sbin/apache2 -k start";
         let sh: Row = (7, 5, 1, SH, web);
@@ -1080,9 +1155,27 @@ mod tests {
             (8, 7, 5, "/usr/sbin/postdrop", EXIM),
         ];
         assert_eq!(ran(&postfix).unwrap(), [EXIM]);
+        assert_eq!(later(&postfix), ["/usr/sbin/postdrop"]);
+        // The same in a child, as Debian 12's dash has it.
+        let postfix = [
+            sh,
+            (8, 7, 5, EXIM, ""),
+            (9, 8, 7, "/usr/sbin/postdrop", EXIM),
+        ];
+        assert_eq!(ran(&postfix).unwrap(), [EXIM]);
+        assert_eq!(later(&postfix), ["/usr/sbin/postdrop"]);
+        // Looked at late, the program has its own command line already.
+        let mut l = opened(&[sh, (8, 7, 5, EXIM, ""), (9, 8, 7, id, "/usr/bin/id")]);
+        l[2].parent = EXIM.into();
+        let t = trace(l.iter(), 7, 70).unwrap();
+        assert_eq!(t.later, [(id.to_string(), EXIM.to_string())]);
         // Before that, it is the shell's doing.
         let l = [sh, (8, 7, 5, id, ""), (7, 5, 1, EXIM, "")];
         assert_eq!(ran(&l).unwrap(), [id, EXIM]);
+        // However deep the subshells are.
+        let mut l = opened(&[sh, (8, 7, 5, EXIM, ""), (12, 11, 10, id, "")]);
+        l[2].above = vec![10, 9, 7, 5];
+        assert_eq!(trace(l.iter(), 7, 70).unwrap().programs, [EXIM, id]);
         // Started in a subshell, which runs no program of its own; and left
         // behind when the shell had ended.
         let l = [sh, (8, 7, 5, EXIM, ""), (9, 6, 7, id, "")];
@@ -1165,12 +1258,47 @@ mod tests {
             unread_but_likely_known(&p, "php-fpm", true, &c)
         };
         assert!(lost(&["/usr/bin/cat", EXIM]));
+        // What a listed program starts is its own business, unless it was
+        // started in another way than listed.
+        let then = |program: &str, from: &str| {
+            let mut p = sh(&[]);
+            p.cmdline.clear();
+            p.shell = None;
+            let t = Trace {
+                programs: vec![program.into()],
+                later: vec![("/usr/bin/id".into(), from.into())],
+                ..Default::default()
+            };
+            explain(&mut p, &t, &names);
+            unread_but_likely_known(&p, "php-fpm", true, &c)
+        };
+        assert!(then(EXIM, "/usr/sbin/sendmail -t -i"));
+        assert!(!then(EXIM, "/usr/sbin/sendmail -t -i -X/srv/x"));
+        assert!(!then(EXIM, ""));
+        let convert = "/usr/bin/convert-im6";
+        assert!(then(convert, "/usr/bin/convert a.jpg"));
+        assert!(then(convert, "/bin/sh /usr/bin/convert a.jpg"), "a script");
+        assert!(!then(convert, "/bin/sh -c id"));
         assert!(!lost(&["/usr/bin/cat"]) && !lost(&[]));
         // mail() where there is no mail program starts nothing.
         let none = Config::default();
         let bare = Names::new(None, &none, |_| None);
         assert!(likely(&[], &none, &bare));
         assert!(!likely(&["/usr/bin/id"], &none, &bare));
+        // The program had what the shell was started with.
+        let with = |k: &str, c: &Config| {
+            let mut l = opened(&[(7, 5, 1, SH, ""), (8, 7, 5, EXIM, "")]);
+            l[1].env = vec![k.into()];
+            let mut p = sh(&[]);
+            p.cmdline.clear();
+            p.shell = None;
+            let names = Names::new(Some(EXIM.into()), c, |_| None);
+            explain(&mut p, &trace(l.iter(), 7, 70).unwrap(), &names);
+            unread_but_likely_known(&p, "php-fpm", true, c)
+        };
+        assert!(!with("LD_PRELOAD", &c));
+        let sets = cfg(&[("LANG=C PATH=/srv/bin x", ShellMatch::Exact)]);
+        assert!(with("PATH", &sets) && !with("LD_PRELOAD", &sets));
         // Its command line turned up after all.
         let mut p = sh(&[]);
         p.cmdline.clear();
@@ -1386,7 +1514,7 @@ mod tests {
             let own = |l: &[&str]| l.iter().map(|p| p.to_string()).collect();
             let t = Trace {
                 programs: own(programs),
-                later: own(later),
+                later: own(later).into_iter().map(|l| ("/x".into(), l)).collect(),
                 ..Default::default()
             };
             explain(&mut p, &t, &names);
@@ -1563,6 +1691,29 @@ mod tests {
         }
     }
 
+    /// Any user can start a shell with as many variables as the kernel lets
+    /// them, from a program with as many. That must not keep the agent busy.
+    #[test]
+    fn a_huge_environment_is_checked_in_no_time() {
+        let many = |c: char| -> Vec<u8> {
+            (0..100_000)
+                .flat_map(|i| format!("{}{}=1\0", c, i).into_bytes())
+                .collect()
+        };
+        let began = std::time::Instant::now();
+        assert!(changed_environment(&many('a'), &many('b'), |_| false).is_empty());
+        let asked = std::cell::Cell::new(0);
+        let path = format!("PATH={}\0", "/usr/bin:".repeat(10_000) + "/bin");
+        let count = |_: &str| {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let found = changed_environment(path.repeat(20).as_bytes(), b"", count);
+        assert_eq!(found, ["PATH"], "too much to check is not fine");
+        assert!(asked.get() <= 1000, "{}", asked.get());
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+    }
+
     #[test]
     fn a_library_is_seen_where_it_is_loaded() {
         let maps = |lib: &str| {
@@ -1624,7 +1775,13 @@ mod tests {
             .spawn()
             .unwrap();
         let p = crate::detect::procs::read_proc(c.id(), &Default::default()).unwrap();
-        let s = read_start(p.pid, p.ppid, p.start).unwrap();
+        // Until the kernel has set it up, there is nothing to read.
+        let s = (0..500)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                read_start(p.pid, p.ppid, p.start)
+            })
+            .unwrap();
         assert_eq!(s.argv, ["/bin/sh", "-c", "read x; echo $x"]);
         assert_eq!(s.env, ["LD_LIBRARY_PATH"]);
         assert_eq!(read_start(p.pid, p.ppid, p.start + 1), None);

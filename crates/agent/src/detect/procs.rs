@@ -771,6 +771,17 @@ impl ProcMon {
             fill_cmdline(&mut procs[i]);
             fill_shell(&mut procs[i]);
         }
+        // Some of these ended in this moment, before the kernel's report of
+        // their start was taken up.
+        #[cfg(target_os = "linux")]
+        {
+            let some: HashSet<usize> = fresh.iter().copied().collect();
+            let new = procs.iter_mut().enumerate();
+            super::kevents::note_programs(
+                new.filter(|(i, _)| some.contains(i)).map(|(_, p)| p),
+                cfg,
+            );
+        }
         let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
         for &i in &fresh {
             let p = &procs[i];
@@ -927,6 +938,10 @@ pub(super) fn one_report_each<'a>(
     judged: impl IntoIterator<Item = &'a Captured>,
 ) -> Vec<Captured> {
     let read = |c: &Captured| c.p.shell.as_ref().is_some_and(|s| s.ended_after.is_empty());
+    // One of them may have come before a library was loaded.
+    let env = |c: &Captured| c.p.shell.as_ref().map_or(0, |s| s.env.len());
+    let argv = |c: &Captured| c.p.shell.as_ref().map(|s| (s.name.clone(), s.argv.clone()));
+    let better = |c: &Captured, k: &Captured| read(c) && (!read(k) || env(c) > env(k));
     let same = |a: &Captured, b: &Captured| {
         (a.p.pid, a.p.start) == (b.p.pid, b.p.start) && a.opened != b.opened
     };
@@ -949,16 +964,16 @@ pub(super) fn one_report_each<'a>(
         let other = (0..keep.len()).find(|&i| {
             !paired[i]
                 && same(&keep[i], &c)
-                && (!read(&keep[i]) || !read(&c) || keep[i].p.shell == c.p.shell)
+                && (!read(&keep[i]) || !read(&c) || argv(&keep[i]) == argv(&c))
         });
         match other {
-            // Judged without knowing the command, and now it is known: it
-            // counts again.
-            Some(i) if i < old && (read(&keep[i]) || !read(&c)) => paired[i] = true,
+            // Judged without knowing the command or its libraries, and now
+            // they are known: it counts again.
+            Some(i) if i < old && !better(&c, &keep[i]) => paired[i] = true,
             Some(i) if i >= old => {
                 paired[i] = true;
                 let (program, socket) = (c.program.clone(), c.socket.clone());
-                if read(&c) && !read(&keep[i]) {
+                if better(&c, &keep[i]) {
                     let first = std::mem::replace(&mut keep[i], c);
                     keep[i].program = program.or(first.program);
                     keep[i].socket = socket.or(first.socket);
@@ -1094,22 +1109,51 @@ pub fn capture_opened(
     let (ppid, start, user, old) = before
         .map(|b| (b.ppid, b.start, b.user, (b.exe, b.cmdline)))
         .unwrap_or_default();
-    let opened = shells::Opened {
+    let short = |c: String| Some(c).filter(|c| c.len() <= 1024).unwrap_or_default();
+    let mut opened = shells::Opened {
         pid,
         start,
         ppid,
-        grandparent: stat(ppid)
-            .filter(|_| ppid > 1)
-            .and_then(|s| parse_stat(&s))
-            .map_or(0, |s| s.1),
+        above: {
+            // A shell can have shells in it, each with one inside: go up
+            // through all of them.
+            let up = if shells::given(&old.1).is_some() {
+                16
+            } else {
+                1
+            };
+            let parent = |p: &u32| {
+                let up = Some(*p).filter(|p| *p > 1).and_then(stat);
+                up.and_then(|s| parse_stat(&s)).map(|s| s.1)
+            };
+            std::iter::successors(parent(&ppid), parent)
+                .take(up)
+                .collect()
+        },
         path: path.to_string(),
         script: interpreter.is_some(),
-        from: Some(old.1.clone())
-            .filter(|c| c.len() <= 1024)
-            .unwrap_or_default(),
+        from: short(old.1.clone()),
+        // Of the service's own children nobody asks.
+        parent: match ppid > 1 && trail.has(ppid) {
+            true => short(read_cmdline(ppid)),
+            false => String::new(),
+        },
+        env: Vec::new(),
     };
     let script = interpreter.map(|i| (path.to_string(), i));
+    let after = trail.has(ppid);
     let earlier = trail.note(pid, start, script);
+    if !shell {
+        // Started by a shell, or in its place: the service is one above.
+        let service = match after {
+            true => opened.above.first().copied().unwrap_or(0),
+            false if earlier.is_some() => ppid,
+            false => 0,
+        };
+        if service > 1 {
+            opened.env = shells::environment_changed(pid, service);
+        }
+    }
     if shells_only && !shell {
         return Some((opened, None));
     }
@@ -1208,6 +1252,30 @@ fn fill_shell(_p: &mut ProcInfo) {}
 /// A script and its interpreter, as named in "#!".
 type Script = (String, String);
 
+/// On newer kernels a program on an overlay (any container's) is reported
+/// twice as it starts: from there and from the disk below, by the same path.
+/// Taken for two, a shell would seem to have started another.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Default)]
+pub struct Doubles(std::collections::VecDeque<(u32, u64, String)>);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Doubles {
+    /// Is this the second report of one start? `dev`: where the file is.
+    pub fn second(&mut self, pid: u32, dev: u64, path: &str) -> bool {
+        let last = self.0.iter().position(|(p, _, _)| *p == pid);
+        let last = last.and_then(|i| self.0.remove(i));
+        if last.is_some_and(|(_, d, p)| d != dev && p == path) {
+            return true;
+        }
+        if self.0.len() >= 64 {
+            self.0.pop_front();
+        }
+        self.0.push_back((pid, dev, path.to_string()));
+        false
+    }
+}
+
 /// Processes that opened a program to run lately, with the script if that is
 /// what it was: its interpreter is opened next, and is no shell of its own.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1216,6 +1284,12 @@ pub struct Trail(std::collections::VecDeque<(u32, u64, Option<Script>)>);
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Trail {
+    /// Has this process started a program lately?
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn has(&self, pid: u32) -> bool {
+        self.0.iter().any(|(p, _, _)| *p == pid)
+    }
+
     /// What this process opened before: `None` if nothing is known.
     fn note(&mut self, pid: u32, start: u64, script: Option<Script>) -> Option<Option<Script>> {
         let at = self.0.iter().position(|(p, s, _)| (*p, *s) == (pid, start));
@@ -2681,6 +2755,30 @@ mod tests {
         assert_eq!(f[0].severity, Severity::Critical);
     }
 
+    #[test]
+    fn a_program_on_an_overlay_is_one() {
+        let mut d = Doubles::default();
+        let mut told = |l: &[(u32, u64, &str)]| -> Vec<bool> {
+            l.iter()
+                .map(|(p, dev, path)| !d.second(*p, *dev, path))
+                .collect()
+        };
+        let sh = "/usr/bin/dash";
+        // Another process in between, then the same shell once more.
+        let l = [
+            (7, 1, sh),
+            (8, 1, sh),
+            (7, 2, sh),
+            (8, 2, sh),
+            (7, 1, sh),
+            (7, 2, sh),
+        ];
+        assert_eq!(told(&l), [true, true, false, false, true, false]);
+        // On an ordinary disk nothing is doubled: each one counts.
+        assert_eq!(told(&[(9, 1, sh), (9, 1, sh), (9, 1, sh)]), [true; 3]);
+        assert_eq!(told(&[(10, 1, sh), (10, 2, "/usr/bin/id")]), [true; 2]);
+    }
+
     /// Two sources report each shell. None may get lost over that, whichever
     /// of the two could read it.
     #[test]
@@ -2730,6 +2828,25 @@ mod tests {
         assert_eq!(one(all, &[]), ["sh -c a", "?"]);
         let all = vec![c(f, 1, Some(a)), c(f, 1, None)];
         assert_eq!(one(all, &[]), ["sh -c a", "?"], "one source, two shells");
+        // Read before a library was loaded, and after.
+        let mut late = c(n, 1, Some(a));
+        late.p
+            .shell
+            .as_mut()
+            .unwrap()
+            .env
+            .push("the library /srv/x".into());
+        for l in [
+            vec![c(f, 1, Some(a)), late.clone()],
+            vec![late.clone(), c(f, 1, Some(a))],
+        ] {
+            let kept = one_report_each(l, &[]);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].p.shell.as_ref().unwrap().env.len(), 1);
+        }
+        assert_eq!(one(vec![late.clone()], &[c(f, 1, Some(a))]).len(), 1);
+        late.opened = true;
+        assert!(one(vec![c(n, 1, Some(a))], &[late]).is_empty());
         // Another process with the same id, and other programs.
         assert_eq!(one(vec![c(f, 1, None), c(n, 2, None)], &[]), ["?", "?"]);
         let mut id = c(n, 1, None);
