@@ -310,18 +310,21 @@ CREATE TABLE enroll_requests (
 /// Fair notification queue, intake budgets, the fleet brake, and whether an
 /// agent is armed.
 const V9: &str = "
--- `lane`: whose notification this is. `turn`: how many of the same lane were
--- waiting for the same notifier when it was queued; lower turns go first.
+-- `lane`: whose notification this is. `turn`: when it is its turn, in
+-- milliseconds; those of one lane are five minutes apart (see outbox.rs).
 ALTER TABLE outbox ADD COLUMN lane TEXT NOT NULL DEFAULT '';
 ALTER TABLE outbox ADD COLUMN turn {int} NOT NULL DEFAULT 0;
 UPDATE outbox SET lane = COALESCE(
   (SELECT CASE WHEN i.source = 'agent' THEN 'a:' || i.agent_id ELSE '!upgrade' END
    FROM incidents i WHERE i.incident_id = outbox.incident_id), '!upgrade');
-UPDATE outbox SET turn = q.turn FROM (
-  SELECT id, ROW_NUMBER() OVER (PARTITION BY notifier, lane ORDER BY id) - 1 AS turn FROM outbox
+UPDATE outbox SET turn = q.first + q.n * 300000 FROM (
+  SELECT id, MIN(created_ts) OVER (PARTITION BY notifier, lane) * 1000 AS first,
+         ROW_NUMBER() OVER (PARTITION BY notifier, lane ORDER BY id) - 1 AS n FROM outbox
 ) q WHERE q.id = outbox.id;
-CREATE INDEX outbox_turn ON outbox(turn, id);
-CREATE INDEX outbox_lane ON outbox(notifier, lane);
+-- With all that decides whether a row is due: rows that wait for a broken or
+-- paused notifier are passed over without being read.
+CREATE INDEX outbox_turn ON outbox(turn, id, next_ms, lease_ms, notifier);
+CREATE INDEX outbox_lane ON outbox(notifier, lane, turn);
 CREATE INDEX outbox_incident ON outbox(incident_id);
 
 -- Notifiers that asked for fewer requests (HTTP 429).
@@ -579,11 +582,11 @@ mod tests {
             })
             .unwrap();
         let want = [
-            ("n1", "a:noisy", 0),
-            ("q", "a:quiet", 0),
-            ("offline-1", "!upgrade", 0),
-            ("n2", "a:noisy", 1),
-            ("pruned", "!upgrade", 1),
+            ("n1", "a:noisy", 1000),
+            ("q", "a:quiet", 1000),
+            ("offline-1", "!upgrade", 1000),
+            ("n2", "a:noisy", 301_000),
+            ("pruned", "!upgrade", 301_000),
         ];
         assert_eq!(got, want.map(|(a, b, n)| (a.to_string(), b.to_string(), n)));
         let _ = std::fs::remove_dir_all(&dir);

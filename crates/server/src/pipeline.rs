@@ -150,7 +150,7 @@ pub fn ingest_in_lane(
         if let Some(senv) = correlate::summary_envelope(tx, &gid, now)? {
             // In the lane of the agent that brought it about.
             let payload = serde_json::to_string(&senv).map_err(|e| e.to_string())?;
-            out.queued += queue(tx, cfg, lane, &senv, "group", &payload)?;
+            out.queued += queue(tx, cfg, lane, &senv, outbox::GROUP, &payload)?;
         }
     }
     let (queued, refused) = directory::plan(tx, cfg, env, now)?;

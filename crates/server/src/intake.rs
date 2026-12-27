@@ -135,8 +135,13 @@ pub fn accept(
     now: u64,
 ) -> Result<Accepted, String> {
     let vouched = from.own_key && vouched(tx, cfg, &env.agent.id, now)?;
-    let own = format!("a:{}", env.agent.id);
     let source = source_of(from.ip);
+    // With the shared token anyone can use any agent's name: what is sent
+    // from one address must not count against the agent at another.
+    let own = match from.own_key {
+        true => format!("a:{}", env.agent.id),
+        false => format!("t:{}|{}", source, env.agent.id),
+    };
     let shared = format!("s:{}", source);
     let l = &cfg.limits;
     let mut budgets = vec![Budget {
@@ -175,7 +180,7 @@ pub fn accept(
                 let about = (b.scope == shared).then_some(source.as_str());
                 return Ok(Accepted::Refused {
                     retry_after: (hour + 1) * 3600 - now,
-                    alarm: flooding(tx, cfg, env, about, hour, now)?,
+                    alarm: flooding(tx, cfg, env, &b.scope, about, hour, now)?,
                 });
             }
         }
@@ -195,21 +200,21 @@ pub fn accept(
     Ok(Accepted::Stored(out))
 }
 
-/// The alarm that calls are being refused, once an hour for each budget.
+/// The alarm that calls are being refused, once an hour for each `budget`.
 /// `source`: the address, when it is the budget of the agents behind it.
 fn flooding(
     tx: &mut dyn Tx,
     cfg: &Config,
     env: &Envelope,
+    budget: &str,
     source: Option<&str>,
     hour: u64,
     now: u64,
 ) -> Result<Option<Box<Envelope>>, String> {
     let scope = source.unwrap_or(&env.agent.id);
-    let kind = if source.is_some() { "source" } else { "agent" };
     let id = format!(
         "flood-{}",
-        &tripvex_common::sha256_hex(format!("{}|{}|{}", kind, scope, hour).as_bytes())[..20]
+        &tripvex_common::sha256_hex(format!("{}|{}", budget, hour).as_bytes())[..20]
     );
     if tx
         .one("SELECT 1 FROM incidents WHERE incident_id = $1", p![&id])?
@@ -370,7 +375,7 @@ pub mod tests {
         // One alarm an hour, whatever the number of refusals, and it notifies.
         let alarms = "SELECT COUNT(*) FROM incidents WHERE incident_id LIKE 'flood-%' AND agent_id = 'web-01' AND severity = 'high'";
         assert_eq!(count(&s, alarms), 1);
-        let queued = "SELECT COUNT(*) FROM outbox WHERE incident_id LIKE 'flood-%' AND turn = -1";
+        let queued = "SELECT COUNT(*) FROM outbox WHERE incident_id LIKE 'flood-%' AND turn < (SELECT MIN(turn) FROM outbox WHERE lane = 'a:db-01')";
         assert_eq!(count(&s, queued), 1);
         // The next hour everything that was kept back is taken.
         assert!(send(&s, &c, &n(19, Severity::Medium), NOW + 3600));
@@ -479,6 +484,41 @@ pub mod tests {
             ),
             1
         );
+    }
+
+    /// Whoever holds the shared token can name any agent that has no key. That
+    /// must not use up what the real one may send from its own address, nor
+    /// what it may send once it has a key.
+    #[test]
+    fn a_borrowed_name_does_not_use_up_the_real_agents_budget() {
+        let s = Store::memory();
+        let c = cfg("incidents_per_hour = 4");
+        let crit = |id: String| call("web-01", &id, Severity::Critical, Phase::Detected);
+        let flood = (0..6)
+            .filter(|i| send_from(&s, &c, &crit(format!("f{}", i)), "192.0.2.66", false, NOW))
+            .count();
+        assert_eq!(flood, 4);
+        assert!(send_from(
+            &s,
+            &c,
+            &crit("real".into()),
+            "192.0.2.1",
+            false,
+            NOW
+        ));
+        s.tx(|tx| {
+            enrolled(tx, "web-01", NOW);
+            Ok(())
+        })
+        .unwrap();
+        assert!(send_from(
+            &s,
+            &c,
+            &crit("keyed".into()),
+            "192.0.2.1",
+            true,
+            NOW
+        ));
     }
 
     #[test]

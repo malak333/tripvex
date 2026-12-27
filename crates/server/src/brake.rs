@@ -14,7 +14,8 @@
 //! * the rules are those of the incident as stored, not of the question, and
 //!   any other critical finding in it lets containment go ahead;
 //! * a host counts towards the limit once, and only with a key of its own
-//!   for at least a day, so made-up hosts cannot use the limit up;
+//!   for at least a day, so hosts made up on the spot cannot use the limit up
+//!   (with open enrollment, ones made up a day before can: docs/API.md);
 //! * rules that show an attack (decoys, shells, cleared logs, ...) cannot be
 //!   put on the list (`NEVER_HELD`).
 //!
@@ -66,6 +67,21 @@ fn routine(rules: &[String], events: &[Envelope]) -> Option<BTreeSet<String>> {
     (!driving.is_empty() && driving.iter().all(|r| rules.contains(r))).then_some(driving)
 }
 
+/// The routine rules behind this incident of `agent`, if there is nothing
+/// else to it. `None`: not a matter for the brake.
+pub fn concerned(
+    tx: &mut dyn Tx,
+    cfg: &Config,
+    agent: &AgentInfo,
+    incident: &str,
+) -> Result<Option<BTreeSet<String>>, String> {
+    let events = crate::ai::load_events(tx, incident)?;
+    if events.iter().any(|e| e.agent.id != agent.id) {
+        return Ok(None); // not its own
+    }
+    Ok(routine(&cfg.fleet_brake.rules, &events))
+}
+
 /// Decide on the containment `agent` asks about. `None`: the brake does not
 /// hold it.
 pub fn check(
@@ -80,11 +96,7 @@ pub fn check(
     if !b.enabled {
         return Ok(None);
     }
-    let events = crate::ai::load_events(tx, incident)?;
-    if events.iter().any(|e| e.agent.id != agent.id) {
-        return Ok(None); // not its own
-    }
-    let Some(rules) = routine(&b.rules, &events) else {
+    let Some(rules) = concerned(tx, cfg, agent, incident)? else {
         return Ok(None);
     };
     let rules = rules.into_iter().collect::<Vec<_>>().join(", ");
