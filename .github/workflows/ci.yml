@@ -575,3 +575,49 @@ jobs:
           else
             echo "::warning title=The server image is private::$image cannot be pulled without signing in, although the docs tell people to use it. Make it public: Packages > tripvex-server > Package settings > Change visibility."
           fi
+
+  # From the last release to this version and back, with the real installer.
+  upgrade-e2e:
+    name: Upgrade and rollback (${{ matrix.database }})
+    needs: build-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [sqlite, postgres]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x86_64-unknown-linux-musl
+          path: dist
+      - name: Upgrade, then go back
+        env:
+          TRIPVEX_E2E_DB: ${{ matrix.database }}
+        run: |
+          mkdir bin
+          for p in server agent; do install -m 755 "dist/tripvex-$p-x86_64-unknown-linux-musl" "bin/tripvex-$p"; done
+          scripts/upgrade-e2e.sh bin
+
+  # Two servers, a primary and its standby: one of each is lost.
+  ha-e2e:
+    name: Failover of a server and of the database
+    needs: build-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x86_64-unknown-linux-musl
+          path: dist
+      - name: Lose a server, then the primary
+        run: |
+          mkdir bin
+          for p in server agent; do install -m 755 "dist/tripvex-$p-x86_64-unknown-linux-musl" "bin/tripvex-$p"; done
+          scripts/ha-e2e.sh bin
