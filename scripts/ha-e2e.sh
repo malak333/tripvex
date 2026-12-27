@@ -284,7 +284,7 @@ outage = sum(down <= int(t) <= up for t, _ in raised)
 # Acknowledged to the agent: it is in the database that took over.
 log = open(f"{work}/agent.log").read()
 acked = {(i, int(n)) for n, i in re.findall(r"alert call (\d)/3 \(\w+\) delivered for incident (\S+)", log)}
-spooled = {(i, int(n)) for i, n in re.findall(r"delivered spooled alert \d+-(\S+)-(\d)\.json", log)}
+spooled = {(i, int(n)) for n, i in re.findall(r"delivered spooled alert call (\d)/3 of incident (\S+)", log)}
 bad += [f"acknowledged, not stored: {i} call {n}" for i, n in (acked | spooled) - stored]
 calls = collections.Counter(i for i, _ in stored)
 bad += [f"incomplete: {i} has {n} of 3 calls" for i, n in calls.items() if n != 3 and not i.startswith("offline-")]

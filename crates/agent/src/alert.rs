@@ -132,57 +132,75 @@ const SERVER_WORKS: Duration = Duration::from_secs(150);
 /// The least time between two reports of dropped calls.
 const DROPPED_REPORT: Duration = Duration::from_secs(3600);
 
-/// What the servers' answers mean for the calls still to be sent.
-#[derive(Default)]
-struct Waits {
-    /// Refused incidents, until when each waits.
-    incidents: HashMap<String, Instant>,
-    /// Until when new incidents up to this severity would be refused.
-    new: [Option<Instant>; 5],
-    /// Incidents a working server failed on: they go last, so that one it
-    /// can never take does not hold up the others.
-    faulty: HashSet<String>,
-    /// When a server last accepted anything.
-    accepted: Option<Instant>,
-    /// Was the last refusal about this host, or was nobody served?
+/// Until when something waits, and why.
+#[derive(Clone, Copy, Debug)]
+struct Wait {
+    until: Instant,
+    /// This host is over the server's limit (or: nobody is served now).
     over_limit: bool,
 }
 
-impl Waits {
+impl Wait {
     /// What a call that has to wait counts as. Only the server's own limit is
     /// `Refused`: anything else is a server that cannot be asked.
-    fn refusal(&self) -> Sent {
+    fn sent(self) -> Sent {
         if self.over_limit {
             Sent::Refused
         } else {
             Sent::Failed
         }
     }
+}
 
+/// What the servers' answers mean for the calls still to be sent.
+#[derive(Default)]
+struct Waits {
+    /// Refused incidents, until when each waits.
+    incidents: HashMap<String, Wait>,
+    /// Until when new incidents up to this severity would be refused.
+    new: [Option<Wait>; 5],
+    /// Incidents a working server failed on: they go last, so that one it
+    /// can never take does not hold up the others.
+    faulty: HashSet<String>,
+    /// When a server last accepted anything.
+    accepted: Option<Instant>,
+}
+
+impl Waits {
     /// The server refused a call of this incident. It keeps more room for the
     /// more severe, so nothing of this severity or below would do better.
-    fn refused(&mut self, id: &str, severity: Severity, wait: Duration, now: Instant) {
-        self.incidents.retain(|_, t| *t > now);
-        let until = now + wait;
-        self.incidents.insert(id.to_string(), until);
-        for t in self.new.iter_mut().take(severity as usize + 1) {
-            *t = Some(t.map_or(until, |t| t.max(until)));
+    fn refused(&mut self, id: &str, severity: Severity, wait: Wait, now: Instant) {
+        self.incidents.retain(|_, w| w.until > now);
+        self.incidents.insert(id.to_string(), wait);
+        for w in self.new.iter_mut().take(severity as usize + 1) {
+            *w = Some(match *w {
+                // The limit still holds when a proxy has a break as well.
+                Some(old) if old.until > now => Wait {
+                    until: old.until.max(wait.until),
+                    over_limit: old.over_limit || wait.over_limit,
+                },
+                _ => wait,
+            });
         }
     }
 
-    /// Is there no point in sending this yet? `first`: its first call has not
-    /// been delivered, so to the server it is a new incident. (What follows an
-    /// incident the server has is not held to that limit.)
-    fn waiting(&self, id: &str, severity: Severity, first: bool, now: Instant) -> bool {
-        self.incidents.get(id).is_some_and(|t| *t > now)
-            || (first && self.new[severity as usize].is_some_and(|t| t > now))
+    /// The wait that makes it pointless to send this yet, if any. `first`: its
+    /// first call has not been delivered, so to the server it is a new
+    /// incident. (What follows an incident the server has is not held to that
+    /// limit.)
+    fn waiting(&self, id: &str, severity: Severity, first: bool, now: Instant) -> Option<Wait> {
+        let new = self.new[severity as usize].filter(|_| first);
+        [self.incidents.get(id).copied(), new]
+            .into_iter()
+            .flatten()
+            .find(|w| w.until > now)
     }
 
     /// A new incident was not even tried: its other calls wait with it, or
     /// they could arrive before the first.
     fn held_back(&mut self, id: &str, severity: Severity) {
-        if let Some(t) = self.new[severity as usize] {
-            self.incidents.entry(id.to_string()).or_insert(t);
+        if let Some(w) = self.new[severity as usize] {
+            self.incidents.entry(id.to_string()).or_insert(w);
         }
     }
 
@@ -664,6 +682,11 @@ impl Dispatcher {
                     }
                     Ok(r) if r.status == 429 || (r.status == 503 && r.retry_after.is_some()) => {
                         let wait = retry_after(r.retry_after.as_deref());
+                        // One that knows this host is over its limit counts
+                        // for more than a proxy in front of another.
+                        if r.status != 429 && refused.is_some() {
+                            break;
+                        }
                         refused = Some(SendError::Refused(
                             wait,
                             format!(
@@ -737,14 +760,14 @@ impl Dispatcher {
         let wait = self
             .waits()
             .waiting(&env.incident_id, env.severity, first, Instant::now());
-        if spooled && wait {
+        if let Some(wait) = wait.filter(|_| spooled) {
             self.waits().held_back(&env.incident_id, env.severity);
             crate::warn!(
                 "alert call {}/3 for incident {} waits in the spool: the server takes no more from this host for now",
                 env.seq,
                 env.incident_id
             );
-            return self.waits().refusal();
+            return wait.sent();
         }
         for attempt in 1..=2 {
             match self.post(API_EVENTS, &body) {
@@ -780,10 +803,14 @@ impl Dispatcher {
                         },
                         e
                     );
-                    let mut w = self.waits();
-                    w.refused(&env.incident_id, env.severity, wait, Instant::now());
-                    w.over_limit = over_limit;
-                    return w.refusal();
+                    let now = Instant::now();
+                    let wait = Wait {
+                        until: now + wait,
+                        over_limit,
+                    };
+                    self.waits()
+                        .refused(&env.incident_id, env.severity, wait, now);
+                    return wait.sent();
                 }
                 Err(SendError::Transient(e) | SendError::Unreachable(e)) => {
                     crate::warn!(
@@ -892,6 +919,7 @@ impl Dispatcher {
             if self
                 .waits()
                 .waiting(&i.id, i.severity, first, Instant::now())
+                .is_some()
             {
                 return Ok(false);
             }
@@ -919,9 +947,12 @@ impl Dispatcher {
                 }
                 Err(SendError::Refused(wait, e, over_limit)) => {
                     crate::warn!("spooled incident {} ({}) waits: {}", i.id, i.severity, e);
-                    let mut w = self.waits();
-                    w.refused(&i.id, i.severity, wait, Instant::now());
-                    w.over_limit = over_limit;
+                    let now = Instant::now();
+                    let wait = Wait {
+                        until: now + wait,
+                        over_limit,
+                    };
+                    self.waits().refused(&i.id, i.severity, wait, now);
                     return Ok(false);
                 }
                 Err(e) => return Err(e),
@@ -1215,8 +1246,12 @@ mod tests {
     fn a_refusal_holds_back_what_would_be_refused_too_and_only_that() {
         let mut w = Waits::default();
         let t = Instant::now();
-        let wait = Duration::from_secs(100);
-        w.refused("m", Severity::Medium, wait, t);
+        let secs = Duration::from_secs;
+        let wait = |n| Wait {
+            until: t + secs(n),
+            over_limit: true,
+        };
+        w.refused("m", Severity::Medium, wait(100), t);
         for (id, sev, first, waits) in [
             ("m", Severity::Medium, true, true),
             ("m", Severity::Medium, false, true),
@@ -1228,7 +1263,7 @@ mod tests {
             ("n", Severity::Low, false, false),
         ] {
             assert_eq!(
-                w.waiting(id, sev, first, t),
+                w.waiting(id, sev, first, t).is_some(),
                 waits,
                 "{} {} {}",
                 id,
@@ -1236,10 +1271,12 @@ mod tests {
                 first
             );
         }
-        assert!(!w.waiting("m", Severity::Medium, true, t + wait));
+        assert!(w
+            .waiting("m", Severity::Medium, true, t + secs(100))
+            .is_none());
         // A shorter wait does not end a longer one.
-        w.refused("l", Severity::Low, Duration::from_secs(5), t);
-        assert!(w.waiting("n", Severity::Low, true, t + Duration::from_secs(50)));
+        w.refused("l", Severity::Low, wait(5), t);
+        assert!(w.waiting("n", Severity::Low, true, t + secs(50)).is_some());
     }
 
     fn incident(id: &str, ts: u64, severity: Severity, calls: u8) -> SpooledIncident {
@@ -1682,6 +1719,22 @@ mod key_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn each_wait_keeps_its_reason() {
+        let (mut w, now) = (Waits::default(), Instant::now());
+        let wait = |secs, over_limit| Wait {
+            until: now + Duration::from_secs(secs),
+            over_limit,
+        };
+        w.refused("full", Severity::Medium, wait(3600, true), now);
+        w.refused("proxy", Severity::Low, wait(60, false), now);
+        let why = |id: &str, s| w.waiting(id, s, true, now).map(Wait::sent);
+        assert_eq!(why("full", Severity::Medium), Some(Sent::Refused));
+        assert_eq!(why("proxy", Severity::Low), Some(Sent::Failed));
+        assert_eq!(why("another", Severity::Low), Some(Sent::Refused));
+        assert_eq!(why("another", Severity::High), None);
+    }
+
     /// A proxy's maintenance page is a server that cannot be reached, which
     /// `review_unreachable` is about, not one that this host has overrun.
     #[test]
@@ -1694,6 +1747,16 @@ mod key_tests {
         }
         assert_eq!(taken(&seen), ["crit1"], "it still waits as long as asked");
         assert_eq!(spooled(&d), 2);
+        // With another server that does know this host to be over its limit,
+        // the order does not matter.
+        let (full, _seen) = judging_server(|_, _| (429, Some(60)));
+        for urls in [[url.clone(), full.clone()], [full, url]] {
+            let mut two = disp.clone();
+            two.urls = urls.to_vec();
+            *two.waits() = Waits::default();
+            let c = call(&two, "both", 2, 1, Severity::Critical);
+            assert_eq!(two.send_envelope(&c), Sent::Refused);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

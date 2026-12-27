@@ -168,15 +168,21 @@ pub fn taken(tx: &mut dyn Tx, item: &Item) -> Result<(), String> {
     done(tx, item.id)
 }
 
-/// Not delivered: again at `next_ms`. It goes to the end of the line, or the
-/// many retries of a notifier that hangs would come before what waits for one
+/// Not delivered: again at `next_ms`. From now on it stands where a new one
+/// would, or the many retries of a notifier that hangs would come before what waits for one
 /// that works.
-pub fn retry(tx: &mut dyn Tx, id: i64, next_ms: u64, error: &str) -> Result<(), String> {
+pub fn retry(
+    tx: &mut dyn Tx,
+    id: i64,
+    now_ms: u64,
+    next_ms: u64,
+    error: &str,
+) -> Result<(), String> {
     tx.exec(
         "UPDATE outbox SET next_ms = $2, lease_ms = 0, last_error = $3,
-                turn = CASE WHEN turn < $2 THEN $2 ELSE turn END
+                turn = CASE WHEN turn < $4 THEN $4 ELSE turn END
          WHERE id = $1",
-        p![id, next_ms, crate::util::trunc(error, 500)],
+        p![id, next_ms, crate::util::trunc(error, 500), now_ms],
     )?;
     Ok(())
 }
@@ -337,7 +343,7 @@ mod tests {
             assert!(got.iter().all(|i| i.attempts == 1));
             // Leased items are not handed out twice.
             assert!(claim(tx, 2000, 62_000, 10)?.is_empty());
-            retry(tx, got[0].id, 3000, "http 503")?;
+            retry(tx, got[0].id, 2000, 3000, "http 503")?;
             done(tx, got[1].id)?;
             let again = claim(tx, 3000, 63_000, 10)?;
             assert_eq!(again.len(), 1);
@@ -366,7 +372,7 @@ mod tests {
                         done(tx, i.id)?;
                         left -= 1;
                     } else {
-                        retry(tx, i.id, now + 11_000, "timed out")?;
+                        retry(tx, i.id, now + 10_000, now + 11_000, "timed out")?;
                     }
                 }
                 now += 10_000;

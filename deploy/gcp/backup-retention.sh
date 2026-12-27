@@ -47,12 +47,12 @@ retry gcloud workflows deploy tvx-prune-backups --project "$P" --location "$R" -
 prune() {
   for _ in 1 2 3 4 5 6; do
     OUT=$(gcloud workflows run tvx-prune-backups --project "$P" --location "$R" --data "$1" \
-      --format 'value(state,result,error.payload)')
+      --format 'value(state,result,error.payload)') || true
     echo "$OUT"
     case $OUT in SUCCEEDED*) return 0 ;; esac
     sleep 10
   done
-  echo "The clean-up does not work (see above), so it is not scheduled. No backup is lost." >&2
+  echo "The clean-up does not work (see above), so nothing was scheduled now. No backup is lost." >&2
   return 1
 }
 if [ "${1:-}" != --run ]; then

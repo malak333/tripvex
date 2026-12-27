@@ -61,10 +61,13 @@ async fn deliver(state: &Arc<AppState>, item: outbox::Item) {
     let Some(n) = state.cfg.notifiers.iter().find(|n| n.name == item.notifier) else {
         // Another server may already have the new config (rolling change):
         // leave it for that one, and only give up after the usual retries.
-        let (id, next) = (item.id, now_ms() + backoff(state, item.attempts).max(5_000));
+        let (id, now) = (item.id, now_ms());
+        let next = now + backoff(state, item.attempts).max(5_000);
         if item.attempts < notify::MAX_ATTEMPTS {
             let _ = state
-                .tx(move |tx| outbox::retry(tx, id, next, "notifier not configured on this server"))
+                .tx(move |tx| {
+                    outbox::retry(tx, id, now, next, "notifier not configured on this server")
+                })
                 .await;
             return;
         }
@@ -138,9 +141,12 @@ async fn deliver(state: &Arc<AppState>, item: outbox::Item) {
                 inc,
                 e
             );
-            let next = now_ms() + backoff(state, attempts);
+            let now = now_ms();
+            let next = now + backoff(state, attempts);
             let e = e.clone();
-            let r = state.tx(move |tx| outbox::retry(tx, id, next, &e)).await;
+            let r = state
+                .tx(move |tx| outbox::retry(tx, id, now, next, &e))
+                .await;
             // Wake up for the retry instead of waiting for the next poll.
             let st = state.clone();
             let wait = backoff(state, attempts);
@@ -598,19 +604,26 @@ async fn deadman_portion(state: &Arc<AppState>, now: u64) -> Result<usize, Strin
 }
 
 /// Wait until `works` has said yes, asked every `every`, for as long as
-/// `settle` without a no.
+/// `settle` without two noes in a row. (After one alone, the agents' reports
+/// are not old enough to matter, and a database that hiccups now and then must
+/// not keep the check off.)
 async fn works_for<F: std::future::Future<Output = bool>>(
     settle: Duration,
     every: Duration,
     works: impl Fn() -> F,
 ) {
-    let mut since = None;
+    let (mut since, mut noes) = (None, 0);
     loop {
         let asked = tokio::time::Instant::now();
-        since = match works().await {
-            true => Some(since.unwrap_or(asked)),
-            false => None,
-        };
+        if works().await {
+            since = Some(since.unwrap_or(asked));
+            noes = 0;
+        } else {
+            noes += 1;
+            if noes > 1 {
+                since = None;
+            }
+        }
         if since.is_some_and(|t| t.elapsed() >= settle) {
             return;
         }
@@ -642,6 +655,7 @@ pub fn spawn_all(state: Arc<AppState>) {
                     e
                 );
                 works_for(settle, every, || s.check_ready()).await;
+                crate::info!("the database works again: looking for silent agents as before");
             }
         }
     });
@@ -753,6 +767,13 @@ mod tests {
         })
         .await;
         assert!(began.elapsed() >= ms(900), "{:?}", began.elapsed());
+        // One that fails every fifth time does not keep the check off.
+        let asked = std::sync::atomic::AtomicU32::new(0);
+        let wait = works_for(ms(400), ms(20), || {
+            let n = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            async move { !n.is_multiple_of(5) }
+        });
+        assert!(tokio::time::timeout(ms(5000), wait).await.is_ok());
     }
 
     #[test]

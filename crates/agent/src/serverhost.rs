@@ -20,7 +20,7 @@ use std::net::IpAddr;
 /// A sign seen this recently still counts: the server may be restarting.
 const REMEMBER_SECS: u64 = 3600;
 
-/// The same while one of the servers has not answered from anywhere since:
+/// The same while no server has answered from another machine:
 /// after a longer time switched off, the agent can be up before the server.
 const REMEMBER_UNHEARD_SECS: u64 = 7 * 86_400;
 
@@ -94,12 +94,13 @@ fn sign_with(
     } else {
         None
     };
-    let unheard = cfg
-        .server
-        .urls
-        .iter()
-        .filter_map(|u| tripvex_common::http::parse_url(u).ok())
-        .any(|u| !state.server_elsewhere.contains_key(&u.host));
+    // (From a plain http server with a name, nothing would be known.)
+    let unheard = cfg.server.urls.iter().all(|u| {
+        tripvex_common::http::parse_url(u).is_ok_and(|u| {
+            (u.https || u.host.parse::<IpAddr>().is_ok())
+                && !state.server_elsewhere.contains_key(&u.host)
+        })
+    });
     let long = if unheard {
         REMEMBER_UNHEARD_SECS
     } else {
@@ -532,6 +533,23 @@ mod tests {
             ..Heard::default()
         };
         assert_eq!(look(&moved, &mut st, monday), None);
+        // One of several that answers from elsewhere is enough: the others
+        // are not asked then.
+        let mut cfg = cfg.clone();
+        cfg.server.urls.push("https://b.example.com:8443".into());
+        let look = |heard: &Heard, st: &mut State, now| {
+            sign_with(&cfg, heard, st, now, |_| false, || false)
+        };
+        let mut st = State::default();
+        assert_eq!(look(&here, &mut st, now), Some(Sign::Answered));
+        assert_eq!(look(&moved, &mut st, now + 7200), None);
+        // Nor is anything known of a plain http server.
+        cfg.server.urls = vec!["http://tripvex.example.com:8080".into()];
+        let mut st = State::default();
+        st.server_seen_ts = now;
+        let http = |st: &mut State, now| sign_with(&cfg, &quiet, st, now, |_| false, || false);
+        assert_eq!(http(&mut st, now + 60), Some(Sign::Recent));
+        assert_eq!(http(&mut st, now + 7200), None);
     }
 
     #[test]

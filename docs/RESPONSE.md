@@ -145,7 +145,7 @@ The agent takes a machine for the server's when any of these holds:
   certificate (`https://` only).
 
 It is remembered for an hour, so a server that restarts stays recognised, and
-for 7 days while a server in `server.urls` has not answered from elsewhere: after
+for 7 days while no server in `server.urls` has answered from elsewhere: after
 a longer time switched off, the agent can be up before the server.
 
 A name that merely resolves to this machine does not count, nor does a

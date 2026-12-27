@@ -210,7 +210,7 @@ on two virtual machines, each with the agent put in place by
 while isolated (on macOS isolation is known not to survive one).
 
 That is why these agents only alert by default. Before you change that on a
-host, run `tripvex-agent check`, `test-alert` and a `dry_run = true` rehearsal
+host, run `tripvex-agent check` (as administrator), `test-alert` and a `dry_run = true` rehearsal
 there, make sure you can reach its console without the network, and try an
 isolation and a `release` while you sit at it.
 

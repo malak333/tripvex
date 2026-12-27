@@ -326,7 +326,8 @@ pub fn unread_but_likely_known(p: &ProcInfo, service: &str, direct: bool, cfg: &
             ((program == SENDMAIL || program == NO_MAILER) && direct && runs_php(service))
                 || cfg.allow.service_shells.iter().any(|e| {
                     matches_any(service, &[norm_name(&e.service).as_str()])
-                        && words(&e.command).any(|w| w == program)
+                        && words(&e.command)
+                            .any(|w| w == program || (w == SENDMAIL && program == NO_MAILER))
                 })
         }),
         None => expected(service, cfg),

@@ -539,7 +539,7 @@ change `agent_tokens`, then `tripvex-server agent reject <id>` what is left.
 
 A newly installed agent only alerts until you arm it. Before you do:
 
-1. `tripvex-agent check` and `tripvex-agent test-alert` on each kind of host.
+1. `sudo tripvex-agent check` and `sudo tripvex-agent test-alert` on each kind of host.
 2. Leave the agents alerting for a few weeks of normal work: deployments,
    backups, patch days, a month's end. With `response.dry_run = true` an armed
    agent also reports what it would have done.

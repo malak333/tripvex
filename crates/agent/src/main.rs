@@ -930,7 +930,10 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
 /// One pass against a throwaway baseline: prints what the agent can see and
 /// anything suspicious that is running right now.
 fn cmd_check(cfg_path: &std::path::Path, explicit: bool) -> Result<(), String> {
-    let cfg = if explicit || cfg_path.symlink_metadata().is_ok() {
+    let missing = cfg_path
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let cfg = if explicit || !missing {
         // With an error in it the agent does not start: the defaults would
         // say something else than what this host does.
         Config::load(cfg_path)?
