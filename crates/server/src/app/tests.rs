@@ -3344,6 +3344,63 @@ async fn a_busy_notifier_loses_nothing_and_holds_nobody_up() {
     assert_eq!(ids, ["i0", "i1", "i2", "i3", "i4"], "in their order");
 }
 
+/// A provider that has refused everything for a day: what is older is given
+/// up and shows as failed, even while newer notifications go before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notifier_busy_for_a_day_does_not_keep_a_queue_forever() {
+    let (url, _got) = spawn_moody(Arc::new(Mutex::new((429, "600")))).await;
+    let (base, state) = spawn_server(&format!(
+        "[[notifier]]\ntype = \"webhook\"\nname = \"slow\"\nurl = \"{}\"\n",
+        url
+    ))
+    .await;
+    let day_ago = tripvex_common::now() - 25 * 3600;
+    let old = serde_json::to_string(&incident_on("web-01", "old", Phase::Detected)).unwrap();
+    state
+        .tx(move |tx| {
+            tx.exec(
+                "INSERT INTO outbox(notifier, incident_id, phase, payload, next_ms, created_ts, turn) VALUES('slow', 'old', 'detected', $2, 0, $1, 99)",
+                crate::p![day_ago, &old],
+            )?;
+            tx.exec(
+                "INSERT INTO notifier_pauses(notifier, until_ms, careful_ms, since_ms, strikes) VALUES('slow', 0, $1, $2, 9)",
+                crate::p![(day_ago + 26 * 3600) * 1000, day_ago * 1000],
+            )
+        })
+        .await
+        .unwrap();
+    let e = incident_on("web-01", "new", Phase::Detected);
+    let body = serde_json::to_vec(&e).unwrap();
+    let r = post_signed(&base, API_EVENTS, AGENT_TOKEN, body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let mut left = Vec::new();
+    for _ in 0..100 {
+        left = state
+            .tx(|tx| {
+                let rows = tx.query("SELECT incident_id FROM outbox", crate::p![])?;
+                Ok(rows.iter().map(|r| r.text(0)).collect::<Vec<_>>())
+            })
+            .await
+            .unwrap();
+        if left == ["new"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(left, ["new"]);
+    let failed = state
+        .tx(|tx| {
+            let r = tx.one(
+                "SELECT COUNT(*) FROM deliveries WHERE incident_id = 'old' AND status = 'failed'",
+                crate::p![],
+            )?;
+            Ok(r.map_or(0, |r| r.int(0)))
+        })
+        .await
+        .unwrap();
+    assert_eq!(failed, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_over_the_limit_is_told_to_come_back() {
     let (base, _state) = spawn_server("[limits]\nincidents_per_hour = 4\n").await;

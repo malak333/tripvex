@@ -30,8 +30,6 @@ pub struct Item {
     pub payload: String,
     /// Including the attempt this lease is for.
     pub attempts: u32,
-    /// Unix time it was queued.
-    pub created: u64,
     /// Its notifier was busy a short while ago: the next delivery to it waits
     /// for this one.
     pub careful: bool,
@@ -136,7 +134,7 @@ fn lease(tx: &mut dyn Tx, which: &str, params: &[Val]) -> Result<Vec<Item>, Stri
         "UPDATE outbox SET lease_ms = $1, attempts = attempts + 1
          WHERE id IN (SELECT id FROM outbox WHERE next_ms <= $2 AND lease_ms <= $2 {}
                       ORDER BY turn, id LIMIT $3 {})
-         RETURNING id, notifier, incident_id, phase, payload, attempts, created_ts",
+         RETURNING id, notifier, incident_id, phase, payload, attempts",
         which, lock
     );
     Ok(tx
@@ -149,7 +147,6 @@ fn lease(tx: &mut dyn Tx, which: &str, params: &[Val]) -> Result<Vec<Item>, Stri
             phase: r.text(3),
             payload: r.text(4),
             attempts: r.int(5).max(0) as u32,
-            created: r.uint(6),
             careful: false,
         })
         .collect())
@@ -262,7 +259,7 @@ pub fn expire(
             &format!(
                 "DELETE FROM outbox WHERE id IN (SELECT id FROM outbox
                    WHERE notifier = $1 AND created_ts < $2 AND lease_ms <= $4 ORDER BY id LIMIT $3 {})
-                 RETURNING id, incident_id, phase, attempts, created_ts",
+                 RETURNING id, incident_id, phase, attempts",
                 lock
             ),
             p![notifier, cutoff, EXPIRE_AT_ONCE, now_ms],
@@ -275,7 +272,6 @@ pub fn expire(
             phase: r.text(2),
             payload: String::new(),
             attempts: r.int(3).max(0) as u32,
-            created: r.uint(4),
             careful: true,
         })
         .collect())
