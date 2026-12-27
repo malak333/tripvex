@@ -701,15 +701,31 @@ impl Journal {
             return Vec::new();
         };
         self.since = started.saturating_sub(1);
-        let mut out = Vec::new();
-        for l in o.lines() {
-            if let Some((c, line)) = journal_entry(l) {
-                self.cursor = Some(c);
-                out.extend(line);
-            }
+        let (cursor, lines) = journal_entries_in(&o);
+        // Nothing in all of it could be read: one entry is larger than what
+        // is read at once, and any program can write one. After the same
+        // cursor it would come again, forever. Go on from now instead.
+        if cursor.is_some() || !o.trim().is_empty() {
+            self.cursor = cursor;
         }
-        out
+        lines
     }
+}
+
+/// The last cursor and the messages in the output of `journalctl -o json`.
+/// An entry of more than a megabyte is no login, and takes many times that
+/// to parse.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_entries_in(output: &str) -> (Option<String>, Vec<String>) {
+    let mut cursor = None;
+    let mut lines = Vec::new();
+    for l in output.lines().filter(|l| l.len() <= 1 << 20) {
+        if let Some((c, line)) = journal_entry(l) {
+            cursor = Some(c);
+            lines.extend(line);
+        }
+    }
+    (cursor, lines)
 }
 
 /// (cursor, "sshd[12]: message") from one line of `journalctl -o json`.
@@ -1593,6 +1609,23 @@ mod tests {
         );
         assert_eq!(out.len(), 1);
         assert!(out[0].key.len() < 500);
+    }
+
+    #[test]
+    fn a_huge_journal_entry_is_passed_over() {
+        let e = |c: &str, m: &str| {
+            format!(
+                r#"{{"__CURSOR":"{}","_COMM":"sshd","_PID":"1","MESSAGE":"{}"}}"#,
+                c, m
+            )
+        };
+        let (big, cut) = (e("b", &"x".repeat(2 << 20)), &e("c", "x")[..20]);
+        let all = [e("a", "one"), big.clone(), e("d", "two"), cut.to_string()].join("\n");
+        let (cursor, lines) = journal_entries_in(&all);
+        assert_eq!(cursor.as_deref(), Some("d"));
+        assert_eq!(lines, ["sshd[1]: one", "sshd[1]: two"]);
+        // No cursor to go on from: the caller must not keep the old one.
+        assert_eq!(journal_entries_in(&big), (None, vec![]));
     }
 
     #[test]
