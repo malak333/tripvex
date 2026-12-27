@@ -3,6 +3,7 @@
 //! host goes down mid-incident.
 
 use crate::config::Config;
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,6 +47,24 @@ pub struct Dispatcher {
     keys_off_until: Arc<AtomicU64>,
     flushing: Arc<AtomicBool>,
     asked_at: Arc<AtomicU64>,
+    /// Where the servers with a host name have answered from in this run.
+    answers: Arc<Mutex<HashMap<String, Answers>>>,
+}
+
+/// Where one server name has answered from, over TLS (so with the server's
+/// certificate).
+#[derive(Clone, Copy, Debug, Default)]
+struct Answers {
+    here: bool,
+    elsewhere: bool,
+}
+
+impl Answers {
+    /// Only ever from this machine. A name that also answered from elsewhere
+    /// proves nothing: whoever answers for DNS can point it back here.
+    fn only_here(self) -> bool {
+        self.here && !self.elsewhere
+    }
 }
 
 enum SendError {
@@ -78,6 +97,7 @@ impl Dispatcher {
             keys_off_until: Arc::new(AtomicU64::new(0)),
             flushing: Arc::new(AtomicBool::new(false)),
             asked_at: Arc::new(AtomicU64::new(0)),
+            answers: Arc::default(),
             urls: cfg
                 .server
                 .urls
@@ -100,6 +120,30 @@ impl Dispatcher {
 
     fn post(&self, api: &str, body: &[u8]) -> Result<(), SendError> {
         self.post_for_body(api, body).map(|_| ())
+    }
+
+    /// Remember whether the server at `base` answered from this machine.
+    fn note_answer(&self, base: &str, peer: Option<IpAddr>, own: impl Fn(IpAddr) -> bool) {
+        let (Some(peer), Ok(u)) = (peer, tripvex_common::http::parse_url(base)) else {
+            return;
+        };
+        if !u.https {
+            // Anyone can answer a plain http call.
+            return;
+        }
+        let mut g = self.answers.lock().unwrap_or_else(|p| p.into_inner());
+        let a = g.entry(u.host).or_default();
+        if own(peer) {
+            a.here = true;
+        } else {
+            a.elsewhere = true;
+        }
+    }
+
+    /// Does one of the servers answer from this very machine?
+    pub fn answered_here(&self) -> bool {
+        let g = self.answers.lock().unwrap_or_else(|p| p.into_inner());
+        g.values().any(|a| a.only_here())
     }
 
     fn current_key(&self) -> Option<AgentKey> {
@@ -290,7 +334,10 @@ impl Dispatcher {
                     .client
                     .post_json(&format!("{}{}", base, api), &headers, body)
                 {
-                    Ok(r) if r.ok() => return Ok(r.body),
+                    Ok(r) if r.ok() => {
+                        self.note_answer(base, r.peer, crate::serverhost::is_own_address);
+                        return Ok(r.body);
+                    }
                     Ok(r) if r.status == 401 && used.is_some() && !reenrolled && attempt == 1 => {
                         reenrolled = true;
                         if used.as_ref().is_some_and(|k| self.reenroll(k)) {
@@ -626,6 +673,40 @@ mod tests {
         let b = new_incident_id("h");
         assert_eq!(a.len(), 24);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_server_is_here_only_if_it_never_answered_from_elsewhere() {
+        let own = |ip: IpAddr| ip.is_loopback();
+        let (here, there): (IpAddr, IpAddr) =
+            ("127.0.0.1".parse().unwrap(), "192.0.2.1".parse().unwrap());
+        let after = |calls: &[(&str, Option<IpAddr>)]| {
+            let d = std::env::temp_dir().join(format!("tripvex-here-{}", std::process::id()));
+            let mut cfg = Config::default();
+            cfg.agent.state_dir = d;
+            let disp = Dispatcher::new(&cfg).unwrap();
+            for (base, peer) in calls {
+                disp.note_answer(base, *peer, own);
+            }
+            disp.answered_here()
+        };
+        let name = "https://tripvex.example.com:8443";
+        assert!(!after(&[]));
+        assert!(after(&[(name, Some(here)), (name, Some(here))]));
+        // The name suddenly leads here: not to be believed.
+        assert!(!after(&[(name, Some(there)), (name, Some(here))]));
+        assert!(!after(&[(name, Some(here)), (name, Some(there))]));
+        // Plain http proves nothing about who answered.
+        assert!(!after(&[("http://tripvex.example.com", Some(here))]));
+        assert!(!after(&[(name, None)]));
+        // One of several servers.
+        assert!(after(&[
+            ("https://b.example.com", Some(there)),
+            (name, Some(here))
+        ]));
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("tripvex-here-{}", std::process::id())),
+        );
     }
 }
 

@@ -5,7 +5,27 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tripvex_common::{ResponseKind, Severity};
 
-pub const EXAMPLE: &str = include_str!("../agent.example.toml");
+const EXAMPLE: &str = include_str!("../agent.example.toml");
+
+/// The starter configuration for the system this runs on.
+pub fn example() -> String {
+    example_for(ALERTS_BY_DEFAULT)
+}
+
+fn example_for(alerts_by_default: bool) -> String {
+    if !alerts_by_default {
+        return EXAMPLE.to_string();
+    }
+    EXAMPLE.replace(
+        "action = \"isolate\"",
+        "# The Windows and macOS agents are alpha: they only alert unless you choose\n\
+         # otherwise. Try \"isolate\" and `tripvex-agent release` on a test machine first.\n\
+         action = \"alert\"",
+    )
+}
+
+/// Windows and macOS agents are alpha: without `response.action` they alert.
+const ALERTS_BY_DEFAULT: bool = cfg!(any(windows, target_os = "macos"));
 
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields, default)]
@@ -57,11 +77,18 @@ pub struct AlertCfg {
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields, default)]
 pub struct ResponseCfg {
-    /// `isolate` (network cut-off, default), `shutdown` or `alert`.
+    /// `isolate` (network cut-off, default on Linux), `shutdown` or `alert`
+    /// (default on Windows and macOS).
     pub action: ResponseKind,
-    /// For this many days after the agent first runs it only alerts, so the
-    /// alerts can be reviewed before containment is armed. 0 = armed at once.
+    /// Who arms the host: an administrator, with `tripvex-agent arm`
+    /// (default), or the end of `alert_only_days`.
+    pub arming: ArmingMode,
+    /// The time to review alerts before containment is armed, counted from
+    /// the agent's first run. 0 = armed at once, whatever `arming` says.
     pub alert_only_days: u64,
+    /// Isolate or shut down even the machine that runs the Tripvex server,
+    /// which leaves every other host without it.
+    pub contain_server_host: bool,
     /// Also lock the account named in the triggering finding and end its
     /// sessions (never root / Administrator).
     pub lock_account: bool,
@@ -100,6 +127,17 @@ pub struct ResponseCfg {
     /// Local accounts never locked, whoever asks (root and uid 0 are
     /// always protected).
     pub never_lock: Vec<String>,
+}
+
+/// Who ends the alert-only time of a new host.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmingMode {
+    /// An administrator who has reviewed the alerts (default).
+    #[default]
+    Manual,
+    /// The clock: `alert_only_days` after the first run.
+    Auto,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -239,8 +277,14 @@ impl Default for AlertCfg {
 impl Default for ResponseCfg {
     fn default() -> Self {
         ResponseCfg {
-            action: ResponseKind::Isolate,
+            action: if ALERTS_BY_DEFAULT {
+                ResponseKind::Alert
+            } else {
+                ResponseKind::Isolate
+            },
+            arming: ArmingMode::Manual,
             alert_only_days: 14,
+            contain_server_host: false,
             lock_account: true,
             min_severity: Severity::Critical,
             dry_run: false,
@@ -378,8 +422,7 @@ impl Config {
         let mut w = Vec::new();
         for u in &self.server.urls {
             if let Ok(p) = tripvex_common::http::parse_url(u) {
-                let local = p.host == "localhost" || p.host == "127.0.0.1" || p.host == "::1";
-                if !p.https && !local {
+                if !p.https && !crate::serverhost::is_loopback_host(&p.host) {
                     w.push(format!(
                         "server url {} is plain http: alerts and the token travel unencrypted",
                         u
@@ -438,7 +481,9 @@ mod tests {
     fn example_parses() {
         let c = Config::parse(EXAMPLE).expect("example config must parse");
         assert_eq!(c.response.action, ResponseKind::Isolate);
+        assert_eq!(c.response.arming, ArmingMode::Manual);
         assert_eq!(c.response.alert_only_days, 14);
+        assert!(!c.response.contain_server_host);
         assert_eq!(c.detect.profile, Profile::HighCertainty);
         assert!(c.honeytokens.enabled);
         assert_eq!(c.alert.min_severity, Severity::Medium);
@@ -446,6 +491,40 @@ mod tests {
             c.validate_for_run().is_err(),
             "example token is a placeholder"
         );
+    }
+
+    #[test]
+    fn windows_and_macos_only_alert_unless_told_otherwise() {
+        let alpha = example_for(true);
+        let c = Config::parse(&alpha).unwrap();
+        assert_eq!(c.response.action, ResponseKind::Alert);
+        assert!(alpha.contains("alpha"), "says why");
+        let linux = Config::parse(&example_for(false)).unwrap();
+        assert_eq!(linux.response.action, ResponseKind::Isolate);
+        // The same without a line for it in the file...
+        let c = Config::parse("").unwrap();
+        let alerts = cfg!(any(windows, target_os = "macos"));
+        assert_eq!(c.response.action == ResponseKind::Alert, alerts);
+        let e = Config::parse(&example()).unwrap();
+        assert_eq!(e.response.action, c.response.action);
+        // ...while a file that asks for isolation keeps it everywhere.
+        let c = Config::parse("[response]\naction = \"isolate\"").unwrap();
+        assert_eq!(c.response.action, ResponseKind::Isolate);
+    }
+
+    #[test]
+    fn arming_is_manual_unless_asked() {
+        let mode = |t: &str| Config::parse(t).map(|c| c.response.arming);
+        assert_eq!(mode("").unwrap(), ArmingMode::Manual);
+        assert_eq!(
+            mode("[response]\narming = \"manual\"").unwrap(),
+            ArmingMode::Manual
+        );
+        assert_eq!(
+            mode("[response]\narming = \"auto\"").unwrap(),
+            ArmingMode::Auto
+        );
+        assert!(mode("[response]\narming = \"later\"").is_err());
     }
 
     #[test]

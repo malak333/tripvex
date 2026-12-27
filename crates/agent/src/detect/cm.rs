@@ -765,7 +765,7 @@ mod tests {
         cfg.watch.files = vec![d.join("sudoers.d").to_string_lossy().into_owned()];
         cfg.allow.config_management = vec!["puppet".into()];
         // Armed at high: capping the severity alone would not be enough.
-        cfg.response.alert_only_days = 0;
+        cfg.response.action = tripvex_common::ResponseKind::Isolate;
         cfg.response.min_severity = Severity::High;
         let fim = Fim::new(&cfg);
 
@@ -800,7 +800,7 @@ mod tests {
             let sit = crate::respond::Situation {
                 now: tripvex_common::now(),
                 last_response_ts: 0,
-                alert_only_until: 0,
+                hold: crate::respond::Hold::None,
                 startup: false,
                 test: false,
             };

@@ -633,6 +633,8 @@ pub const HIGH_CERTAINTY: &[&str] = &[
     "fim.sudoers",
     "fim.authorized_keys",
     "agent.stopped",
+    "agent.armed",
+    "agent.disarmed",
     "test.alert",
 ];
 

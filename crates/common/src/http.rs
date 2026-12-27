@@ -68,6 +68,8 @@ pub fn parse_url(u: &str) -> Result<Url, String> {
 
 #[derive(Debug, Clone)]
 pub struct Response {
+    /// The address that answered (the proxy's, when there is one).
+    pub peer: Option<IpAddr>,
     pub status: u16,
     pub body: String,
 }
@@ -196,6 +198,7 @@ impl HttpClient {
                 .map_err(|e| format!("proxy {}:{}: {}", p.host, p.port, e))?,
             None => connect(&u.host, u.port, self.timeout)?,
         };
+        let peer = tcp.peer_addr().ok().map(|a| a.ip());
         let mut tcp = Bounded { tcp, deadline };
         if let (Some(p), true) = (&self.proxy, u.https) {
             tunnel(&mut tcp, p, &u.host, u.port, deadline)?;
@@ -243,12 +246,12 @@ impl HttpClient {
                 let conn = rustls::ClientConnection::new(self.tls.clone(), name)
                     .map_err(|e| format!("tls: {}", e))?;
                 let mut s = rustls::StreamOwned::new(conn, tcp);
-                return exchange(&mut s, &bytes, deadline);
+                return exchange(&mut s, &bytes, deadline).map(|r| Response { peer, ..r });
             }
             #[cfg(not(feature = "tls"))]
             return Err("this build has no TLS support".into());
         }
-        exchange(&mut tcp, &bytes, deadline)
+        exchange(&mut tcp, &bytes, deadline).map(|r| Response { peer, ..r })
     }
 }
 
@@ -566,6 +569,7 @@ fn parse_response(buf: &[u8]) -> Result<Response, String> {
         body.truncate(n);
     }
     Ok(Response {
+        peer: None,
         status,
         body: String::from_utf8_lossy(&body).to_string(),
     })

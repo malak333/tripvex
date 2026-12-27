@@ -18,6 +18,41 @@ pub struct LockPrior {
     pub also: BTreeSet<String>,
 }
 
+/// What an administrator decided about containment on this host.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Arming {
+    /// Nobody armed it yet (`response.arming = "auto"` and
+    /// `alert_only_days = 0` can still make it act).
+    Waiting,
+    /// `tripvex-agent arm`, or armed before that command existed.
+    Armed,
+    /// `tripvex-agent disarm`: wins over every setting until the next `arm`.
+    Disarmed,
+}
+
+/// A finding that would have isolated or shut down this host, had it been
+/// armed. For the review that `tripvex-agent arm` asks for.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct WouldHave {
+    pub rule: String,
+    pub key: String,
+    pub title: String,
+    pub count: u64,
+    pub first_ts: u64,
+    pub last_ts: u64,
+}
+
+/// An `arm` or `disarm` that the server has not been told about yet.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct ArmingReport {
+    pub armed: bool,
+    pub by: String,
+    pub ts: u64,
+}
+
 #[derive(Serialize, Deserialize, Default, Debug)]
 #[serde(default)]
 pub struct State {
@@ -70,15 +105,54 @@ pub struct State {
     pub decoys: Vec<tripvex_common::Decoy>,
     /// The server has acknowledged `decoys`.
     pub decoys_registered: bool,
+    /// Whether this host may act (since 0.5). `None`: written by an earlier
+    /// version, and not judged yet (see `respond::settle_arming`).
+    pub arming: Option<Arming>,
+    /// Changes of `arming` still to be reported.
+    pub arming_reports: Vec<ArmingReport>,
+    /// What would have contained this host while it only alerted.
+    pub would_have: Vec<WouldHave>,
+    /// Since when `would_have` has been kept (0: the agent has not run).
+    pub would_have_since: u64,
+    /// Distinct findings that no longer fit in `would_have`.
+    pub would_have_more: u64,
+    /// When this machine was last seen to run the Tripvex server.
+    pub server_seen_ts: u64,
+    /// The state file was there but could not be read: what it said,
+    /// including whether the host was armed, is lost.
+    #[serde(skip)]
+    pub lost: bool,
     #[serde(skip)]
     path: PathBuf,
     #[serde(skip)]
     dirty: bool,
 }
 
+/// How many different findings `would_have` holds.
+const WOULD_HAVE_MAX: usize = 50;
+
+/// One line of at most `max` characters that is safe to print: names in
+/// findings are chosen by whoever caused them, and a terminal obeys control
+/// characters and text-direction marks.
+pub fn plain(s: &str, max: usize) -> String {
+    let shown = |c: char| {
+        !c.is_control()
+            && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{61c}' | '\u{feff}')
+    };
+    let clean: String = s.chars().map(|c| if shown(c) { c } else { '?' }).collect();
+    crate::util::clip(&clean, max)
+}
+
 impl State {
     pub fn load(state_dir: &Path) -> State {
         let path = state_dir.join("state.json");
+        // A host without a readable state is a new one: not armed.
+        let fresh = |lost: bool| State {
+            arming: Some(Arming::Waiting),
+            lost,
+            ..State::default()
+        };
         let mut s: State = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(s) => s,
@@ -88,12 +162,27 @@ impl State {
                         path.display(),
                         e
                     );
-                    State::default()
+                    fresh(true)
                 }
             },
-            Err(_) => State::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fresh(false),
+            Err(e) => {
+                crate::warn!(
+                    "state file {} cannot be read ({}); re-learning the baseline",
+                    path.display(),
+                    e
+                );
+                fresh(true)
+            }
         };
         s.path = path;
+        s
+    }
+
+    /// `load`, for looking only: `save` does nothing.
+    pub fn load_read_only(state_dir: &Path) -> State {
+        let mut s = State::load(state_dir);
+        s.path = PathBuf::new();
         s
     }
 
@@ -114,6 +203,52 @@ impl State {
         }
     }
 
+    /// Note findings that would have contained this host had it been armed:
+    /// at most 50 different ones, the rest are counted. When full, the rule
+    /// with the most entries gives up its oldest, so that one noisy rule
+    /// cannot push the others off the list.
+    pub fn note_would_have<'a>(
+        &mut self,
+        findings: impl Iterator<Item = &'a tripvex_common::Finding>,
+        now: u64,
+    ) {
+        for f in findings {
+            self.dirty = true;
+            let (rule, key) = (plain(&f.rule, 80), plain(&f.key, 300));
+            if let Some(w) = self
+                .would_have
+                .iter_mut()
+                .find(|w| w.rule == rule && w.key == key)
+            {
+                w.count = w.count.saturating_add(1);
+                w.last_ts = now;
+                continue;
+            }
+            self.would_have.push(WouldHave {
+                rule,
+                key,
+                title: plain(&f.title, 200),
+                count: 1,
+                first_ts: now,
+                last_ts: now,
+            });
+            if self.would_have.len() <= WOULD_HAVE_MAX {
+                continue;
+            }
+            let of = |rule: &str| self.would_have.iter().filter(|w| w.rule == rule).count();
+            let oldest = self
+                .would_have
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, w)| (of(&w.rule), std::cmp::Reverse(w.last_ts)))
+                .map(|(i, _)| i);
+            if let Some(i) = oldest {
+                self.would_have.remove(i);
+                self.would_have_more = self.would_have_more.saturating_add(1);
+            }
+        }
+    }
+
     /// Forget the learned baseline (keeps response bookkeeping).
     pub fn reset_baseline(&mut self) {
         self.baseline_ts = 0;
@@ -131,5 +266,93 @@ impl State {
         self.globs.clear();
         self.pending.clear();
         self.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tripvex_common::{Finding, Severity};
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tripvex-state-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn only_a_state_from_an_earlier_version_leaves_arming_open() {
+        let d = dir("arming");
+        let s = State::load(&d);
+        assert_eq!((s.arming, s.lost), (Some(Arming::Waiting), false), "new");
+        for bad in ["", "{", "{\"arming\":\"later\"}"] {
+            std::fs::write(d.join("state.json"), bad).unwrap();
+            let s = State::load(&d);
+            assert_eq!(
+                (s.arming, s.lost),
+                (Some(Arming::Waiting), true),
+                "corrupt: {:?}",
+                bad
+            );
+        }
+        std::fs::write(d.join("state.json"), "{\"first_seen_ts\":1790000000}").unwrap();
+        let mut s = State::load(&d);
+        assert_eq!((s.arming, s.lost), (None, false), "0.4");
+        s.arming = Some(Arming::Disarmed);
+        s.touch();
+        s.save();
+        assert_eq!(State::load(&d).arming, Some(Arming::Disarmed));
+        // Learning the baseline again does not arm or disarm.
+        let mut s = State::load(&d);
+        s.reset_baseline();
+        s.save();
+        assert_eq!(State::load(&d).arming, Some(Arming::Disarmed));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn repeated_findings_are_counted_once() {
+        let mut s = State::default();
+        let f = Finding::new("fim.sudoers", Severity::Critical, "sudoers changed").key("a");
+        s.note_would_have([&f, &f].into_iter(), 100);
+        s.note_would_have([&f].into_iter(), 200);
+        assert_eq!(s.would_have.len(), 1);
+        let w = &s.would_have[0];
+        assert_eq!((w.count, w.first_ts, w.last_ts), (3, 100, 200));
+    }
+
+    #[test]
+    fn a_noisy_rule_does_not_push_the_others_out() {
+        let mut s = State::default();
+        let quiet = Finding::new("fim.sudoers", Severity::Critical, "s").key("quiet");
+        s.note_would_have([&quiet].into_iter(), 1);
+        for i in 0..200u64 {
+            let f = Finding::new("proc.service_shell", Severity::Critical, "x").key(i.to_string());
+            s.note_would_have([&f].into_iter(), 10 + i);
+        }
+        assert_eq!(s.would_have.len(), WOULD_HAVE_MAX);
+        assert_eq!(s.would_have_more, 151);
+        assert!(s.would_have.iter().any(|w| w.key.ends_with("|quiet")));
+        assert!(
+            s.would_have.iter().any(|w| w.key.ends_with("|199")),
+            "the newest"
+        );
+    }
+
+    #[test]
+    fn names_from_findings_cannot_steer_the_terminal() {
+        let mut s = State::default();
+        let f = Finding::new(
+            "r",
+            Severity::Critical,
+            "a\u{1b}[2Jb\nc\u{202e}d\u{9b}e\u{7f}",
+        )
+        .key("k\r\u{1b}]0;x\u{7}");
+        s.note_would_have([&f].into_iter(), 1);
+        assert_eq!(s.would_have[0].title, "a?[2Jb?c?d?e?");
+        assert_eq!(s.would_have[0].key, "r|k??]0;x?");
+        assert!(plain(&"x".repeat(5000), 200).len() < 210);
+        assert_eq!(plain("Zoë: /etc/sudoers", 200), "Zoë: /etc/sudoers");
     }
 }
