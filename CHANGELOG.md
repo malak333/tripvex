@@ -8,14 +8,139 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+**Read before upgrading.** Upgrade the server first, then the agents, and take
+a backup of the database and `/etc/tripvex` before you start.
+
+- Agents that were already acting (the alert-only period was over) stay armed.
+  Every other host now only alerts until you run `tripvex-agent arm` on it.
+  `arming = "auto"` in `[response]` brings the old behaviour back.
+- An application that runs commands through a shell (`exec()`, image
+  conversion, PDF export) still isolates an armed web server. Look for
+  `proc.service_shell` incidents first, and allow the commands you know with
+  `[[allow.service_shells]]`.
+- Windows and macOS agents without a `response.action` line go from isolating
+  to alerting. Add `action = "isolate"` to keep isolation.
+- An agent on the Tripvex server's own machine no longer contains it. Set
+  `action = "alert"` by hand on proxies, load balancers and database hosts the
+  server depends on: the agent can't recognise those.
+- After 5 hosts in an hour were contained only for a routine admin change,
+  further hosts with only such findings alert but stay connected. Treat
+  `fleet.containment_held` as urgent.
+- The database moves to schema version 9. A copy of a SQLite database is made
+  first, so leave room for it. On PostgreSQL take a `pg_dump`: it is the only
+  way back.
+- If `/readyz` is your container's liveness probe, use `/healthz` instead:
+  `/readyz` now also fails on a full disk.
+- To go back to 0.4, see [Compatibility](docs/COMPATIBILITY.md). 0.4 refuses
+  settings it doesn't know and arms by the calendar.
+
+### Added
+
+- `tripvex-agent arm` and `tripvex-agent disarm`. `arm` first lists what would
+  have isolated or shut down this host so far, how isolation would work on it,
+  and which accounts are never locked. It asks before going on when the list is
+  not empty (`--yes` for scripts). `disarm` makes a host alert only again until
+  the next `arm`. Both are reported to the server (`agent.armed` low,
+  `agent.disarmed` medium), and the dashboard shows which hosts are armed.
+- `tripvex-agent install` and `install.sh agent` take `--ca-file` for a server
+  with a certificate of your own, `--replace-config` to write a new
+  configuration (the old one is kept), and `--allow-http`.
+- `[[allow.service_shells]]` names the commands an application is known to run
+  through a shell, exactly or by prefix. The alert shows the entry to paste.
+  Linux only. Rule `proc.service_shell_allowed` (low) records their use.
+- The fleet brake (`[fleet_brake]` on the server): a new administrator, sudoers
+  change or SSH key pushed to many hosts at once cuts off at most 5 of them an
+  hour, and one critical alarm lists the others. A host with any other
+  critical finding is contained as before.
+- Limits per agent (`[limits]` on the server): 300 new incidents and 100 MB an
+  hour. The agent keeps what is refused and sends it again, part of each limit
+  is kept for high and critical incidents, and one `agent.flooding` alarm an
+  hour names the host.
+- `tripvex-server restore --from <file>` puts a SQLite backup back. It refuses
+  while a server is running, checks the backup, and keeps the database it
+  replaces.
+- Before an upgrade changes the layout of a SQLite database, the server writes
+  a copy next to it and keeps the last three.
+- Connection limits and timeouts on the server: `max_connections`,
+  `max_connections_per_address`, `header_timeout_secs`, `idle_timeout_secs`,
+  with metrics for each.
+- Releases are signed: every binary, package, `SHA256SUMS` and the container
+  image has a build provenance attestation. `install.sh` checks it when the
+  GitHub CLI is installed; `TRIPVEX_REQUIRE_ATTESTATION=1` makes that
+  mandatory. [SECURITY.md](SECURITY.md) shows how to verify by hand.
+- The server's container image can be pulled without signing in, is published
+  for arm64 as well as amd64, and is tagged both `vX.Y.Z` and `X.Y.Z`.
+- [What stays compatible](docs/COMPATIBILITY.md) between versions, and
+  [the soak](docs/SOAK.md): how to measure false alarms on real hosts. The soak
+  has not been run yet.
+
+### Changed
+
+- A new host only alerts until someone arms it. It no longer arms by itself
+  after 14 days; from then on it says so in its log every day.
+- Windows and macOS agents only alert by default.
+- The packaged `server.toml` sets `enrollment = "approval"` and
+  `agent_auth = "per_agent"`. Existing files keep their meaning; a server with
+  open enrollment warns at start. After `agent-key reset`, the host's next
+  enrollment always waits for `tripvex-server agent approve`.
+- Notifications take turns by host, so a host with thousands waiting stands
+  behind the first alerts of every other host. Every incident still notifies on
+  its own.
+- A notifier that answers 429 is left alone for as long as it asks, without
+  using up delivery attempts or holding up others. After a whole day of
+  refusals, notifications older than a day are recorded as failed.
+- `/readyz` fails when the database takes no writes. systemd restarts the
+  server only when it hangs, not when the disk is full.
+- Where the kernel reports no process events, the agent learns of process
+  starts from fanotify. It sees short-lived processes it missed before, so
+  expect more findings on such hosts.
+- A shell that ended before its command could be read is high instead of
+  critical when the service has `allow.service_shells` entries, or when the
+  shell ran only the system's mail program under PHP or Apache.
+- The first-deployment guide uses TLS from the first step, approves each agent,
+  and arms by hand. New configurations for an `http://` server on another
+  machine need `--allow-http`.
+- The false-alarm report lists at most 200 rules. The totals still count every
+  incident.
+
 ### Fixed
 
+- Running the install command again reset `agent.toml` to defaults, so a host
+  set to alert only went back to isolating. The file is now kept, and running
+  the same command again is the way to upgrade.
+- Copying a backup over `tripvex.db`, as the documentation said to, could be
+  undone by a leftover `-wal` file or damage the database. Use
+  `tripvex-server restore`.
+- PHP's `mail()` isolated an armed web server.
+- The agent on the Tripvex server's own machine could isolate it, which cut off
+  every other host.
+- After a PostgreSQL failover, connections to the old, now read-only, database
+  failed until a restart.
+- A log line longer than 1 MiB stopped the agent from reading that log.
+- Upgrading the server's `.deb` with `install.sh` stopped at a question about
+  an edited `server.toml`.
 - Test lab: the dry-run scenario failed at times because it read the incident
   before the agent's last call; releasing the Windows VM could hang the run for
   good; cleanup steps stopped halfway and left test files and processes
   behind; and the agent's configuration, which holds the agent token, was
   readable by every user of the lab VMs. For a lab provisioned earlier, run
   `chmod 600 /opt/tvx/agent.toml` on each Linux target.
+
+### Security
+
+- One harmless change pushed to every host can no longer isolate the fleet.
+- One compromised host can no longer hold up everyone's alerts or fill the
+  database without limit. Everything an agent sends is cut to documented sizes.
+- Clients that open connections and send slowly or nothing can no longer tie up
+  the server.
+- Whoever has the agent token can no longer take over an agent id after its key
+  was reset, or fill the list of waiting enrollments.
+- The agent's memory for failed logins, process starts and audit events is
+  bounded, and password guessing is still reported during a flood.
+- A damaged state file leaves a host unarmed and is reported to the server.
+- Backups are readable by their owner only.
+- Everything the build uses is pinned to a commit, digest or hash, and each CI
+  job has only the permissions it needs.
 
 ## [0.4.4] - 2026-12-26
 
