@@ -135,9 +135,10 @@ for a version you already have, treat it as an attack and report it.
 - Rotate the enrollment token by listing old and new in `agent_tokens`,
   rolling the agents, then removing the old one. Reset an agent's key
   (`tripvex-server agent-key reset <id>`) if its host may have leaked it.
-- Keep `/etc/tripvex` (or `C:\ProgramData\Tripvex`) readable by
-  administrators only; the packages create it with mode 0700 and the configs
-  with 0600. Prefer `file:` / `env:` secrets and systemd credentials.
+- Keep the configs in `/etc/tripvex` (or `C:\ProgramData\Tripvex`) readable
+  by administrators only: `agent.toml` is created with mode 0600, and
+  `server.toml` with 0640 for root and the server's own account. Prefer
+  `file:` / `env:` secrets and systemd credentials.
 - Use TLS between agents and the server, always
   ([GETTING-STARTED.md](docs/GETTING-STARTED.md) sets it up), and restrict
   who can reach the admin API. Run `tripvex-server audit verify` regularly.

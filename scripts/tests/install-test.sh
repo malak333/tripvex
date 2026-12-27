@@ -11,10 +11,10 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 export W="$work"
 fail() { echo "FAIL: $*" >&2; sed 's/^/  | /' "$work/out" >&2; exit 1; }
-mkdir -p "$work/bin" "$work/etc" "$work/usr" "$work/cwd"
+mkdir -p "$work/bin" "$work/etc" "$work/usr/sbin" "$work/cwd"
 
 # Only these programs exist for the script; no real gh or curl.
-for t in awk sed tr grep cut head cat cp mv rm mkdir mktemp chmod dirname date \
+for t in awk sed tr grep cut head cat cp ln mv rm mkdir mktemp chmod dirname date \
          sha256sum shasum openssl "${SHELL_CMD[0]}"; do
   p="$(command -v "$t" || true)"
   [ -z "$p" ] || ln -s "$p" "$work/bin/$(basename "$t")"
@@ -67,6 +67,7 @@ release() { # release <tag> [bundle]
   cat > "$work/release/agent" <<'EOF'
 #!/bin/sh
 { for a in "$@"; do printf '[%s]' "$a"; done; echo " token=${TRIPVEX_TOKEN-unset}"; } >> "$W/agent-calls"
+echo "$0" > "$W/agent-path"
 cat > /dev/null
 EOF
   local names=(tripvex-agent-x86_64-unknown-linux-musl tripvex-agent-aarch64-apple-darwin tripvex-server-x86_64-unknown-linux-musl)
@@ -86,7 +87,7 @@ EOF
 }
 
 sed -e "s#/etc/tripvex/agent.toml#$work/etc/agent.toml#g" -e "s#/usr/sbin#$work/usr/sbin#g" \
-    -e "s#/usr/local/bin#$work/usr/local/bin#g" install.sh > "$work/install.sh"
+    -e "s#/usr/local/bin#$work/usr/local/bin#g" -e "s#/usr/local/sbin#$work/usr/local/sbin#g" install.sh > "$work/install.sh"
 if grep -nE '(>|cp|mv|place).* /(etc|usr)/' "$work/install.sh"; then echo "FAIL: a system path is left" >&2; exit 1; fi
 
 # As people run it: the script on standard input.
@@ -110,6 +111,17 @@ says "checksum ok"; says "only the checksum was checked"; says "(gh) is not inst
 says "gh attestation verify <file> --repo malak333/tripvex --source-ref refs/tags/v0.5.0"
 says "tripvex-server agent approve"
 if grep -q "$TRIPVEX_TOKEN" "$work/out"; then fail "printed the token"; fi
+# Many hardened hosts mount /tmp noexec.
+case "$(cat "$work/agent-path")" in "$work/usr/local/sbin/"*) ;; *) fail "ran the agent from $(cat "$work/agent-path")" ;; esac
+[ -z "$(ls "$work/usr/local/sbin")" ] || fail "left files in sbin"
+# RHEL's sudo looks in /usr/sbin, not in /usr/local/sbin.
+[ "$(readlink "$work/usr/sbin/tripvex-agent")" = "$work/usr/local/sbin/tripvex-agent" ] || fail "sudo will not find the agent"
+rm "$work/usr/sbin/tripvex-agent"; echo packaged > "$work/usr/sbin/tripvex-agent"
+run agent --server "$URL" || fail "beside a package"
+[ "$(cat "$work/usr/sbin/tripvex-agent")" = packaged ] || fail "touched the package's file"
+rm "$work/usr/sbin/tripvex-agent"
+
+if grep -q "arms by itself" "$work/out"; then fail "v0.5.0 does not"; fi
 
 echo "== options are passed on"
 printf -- '-----BEGIN CERTIFICATE-----\n' > "$work/my ca.pem"
@@ -166,7 +178,7 @@ unset TRIPVEX_REQUIRE_ATTESTATION
 echo "== releases from before signing still install"
 run agent --server "$URL" --version v0.4.4 || fail "0.4.4"
 called "[install][--server][$URL] token=$TRIPVEX_TOKEN"
-says "no signed provenance"
+says "no signed provenance"; says "arms by itself"
 if grep -q "attestation verify --repo" "$work/gh-calls"; then fail "asked gh for nothing"; fi
 run agent --server http://192.0.2.10:8443 --allow-http --version v0.4.4 || fail "0.4.4 over http"
 called "[install][--server][http://192.0.2.10:8443] token=$TRIPVEX_TOKEN"

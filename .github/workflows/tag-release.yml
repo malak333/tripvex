@@ -29,17 +29,22 @@ jobs:
             | jq -r '.packages[] | select(.name == "tripvex-agent") | .version')"
           tag="v$version"
           if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-            echo "$tag already exists; nothing to do."
-            exit 0
+            # Unless an earlier run of this job got no further than the tag.
+            if [ "$(git rev-parse "$tag^{commit}")" != "$(git rev-parse HEAD)" ] ||
+              [ -n "$(gh run list --workflow ci.yml --branch "$tag" --limit 1 --json databaseId --jq '.[].databaseId')" ]; then
+              echo "$tag already exists; nothing to do."
+              exit 0
+            fi
+          else
+            if ! grep -q "^## \[$version\]" CHANGELOG.md; then
+              echo "::error::CHANGELOG.md has no [$version] section. Prepare releases with scripts/release.sh."
+              exit 1
+            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" -m "Release $version"
+            git push origin "$tag"
           fi
-          if ! grep -q "^## \[$version\]" CHANGELOG.md; then
-            echo "::error::CHANGELOG.md has no [$version] section. Prepare releases with scripts/release.sh."
-            exit 1
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$tag" -m "Release $version"
-          git push origin "$tag"
           # A tag pushed with the workflow token doesn't start CI by itself.
           gh workflow run ci.yml --ref "$tag"
           echo "Tagged $tag and started CI on it."

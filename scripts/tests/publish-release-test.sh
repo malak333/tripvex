@@ -26,6 +26,7 @@ case "$1 $2" in
       */releases)
         printf 'v0.0.1\tfalse\t1\n'
         [ ! -e "$S/draft" ] || printf 'v9.9.9\t%s\t7\n' "$(cat "$S/draft")"
+        [ ! -e "$S/newer" ] || printf 'v9.10.0\tfalse\t9\n'
         [ ! -e "$S/twice" ] || printf 'v9.9.9\ttrue\t8\n' ;;
       */releases/7/assets)
         for f in "$S"/assets/*; do [ -e "$f" ] || continue; printf '%s\tsha256:%s\n' "$(basename "$f")" "$(sum "$f")"; done ;;
@@ -67,6 +68,7 @@ publish || fail "first run"
 published || fail "not complete"
 grep -q -- '--draft' "$S/calls" || fail "was visible before it was complete"
 grep -q -- '--verify-tag' "$S/calls" || fail "tag not verified"
+grep -q -- '--draft=false --latest=true' "$S/calls" || fail "install.sh would not find it"
 
 echo "== re-run of the failed jobs: same files, new signature"
 cp "$S/assets/bundle.json" "$work/first-bundle"
@@ -97,6 +99,11 @@ published || fail "draft not completed"
 fresh page-made-by-hand; build one; echo false > "$S/draft"
 publish || fail "could not fill it"
 published || fail "not filled"
+
+fresh fix-for-an-older-version; build one; touch "$S/newer"
+publish || fail "older version"
+published || fail "older version not complete"
+grep -q -- '--draft=false --latest=false' "$S/calls" || fail "install.sh would take everybody back to the older version"
 
 fresh github-down; build one; touch "$S/down"
 if publish; then fail "went on without knowing what is there"; fi

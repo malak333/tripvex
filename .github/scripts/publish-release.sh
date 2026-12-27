@@ -21,8 +21,15 @@ bundle_name="$(basename "$bundle")"
 
 sum() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 "$1" | cut -d' ' -f1; }
 
+# install.sh takes the release that GitHub calls "latest". Left alone, that is
+# the one published last: a fix for an older version would then take everybody
+# back to it.
 publish_draft() {
-  gh release edit "$tag" --repo "$repo" --draft=false
+  local newest latest=false
+  newest="$({ awk -F'\t' '$2 == "false" && $1 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { print $1 }' <<<"$states"
+    echo "$tag"; } | sort -V | tail -n 1)"
+  if [ "$newest" = "$tag" ]; then latest=true; fi
+  gh release edit "$tag" --repo "$repo" --draft=false --latest="$latest"
   echo "published $tag"
 }
 

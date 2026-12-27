@@ -181,6 +181,15 @@ place() { # place <file> <destination>
     mv -f "$2.new" "$2"
 }
 
+# RHEL's sudo does not look in /usr/local/sbin, and `sudo tripvex-agent
+# release` has to work there too.
+link_agent() {
+    [ "$os" = Linux ] || return 0
+    [ -e /usr/sbin/tripvex-agent ] || [ -L /usr/sbin/tripvex-agent ] ||
+        ln -s /usr/local/sbin/tripvex-agent /usr/sbin/tripvex-agent ||
+        say "note: with sudo, use the full path: /usr/local/sbin/tripvex-agent"
+}
+
 # Everything below runs only once the whole script has arrived.
 main() {
 
@@ -271,10 +280,10 @@ case "$tag" in *[!0-9A-Za-z.+-]*) die "unexpected release tag '$tag'" ;; esac
 [ -z "$version" ] || [ "$tag" = "$version" ] || die "asked for $version but GitHub answered $tag"
 ver=${tag#v}
 say "installing tripvex-$component $tag for $target"
-if [ "$component/$os" = agent/Darwin ]; then
+if [ "$component" = agent ]; then
     if before_0_5 "$tag"; then
-        say "NOTE: the macOS agent is alpha, and $tag isolates the host after 14 days unless response.action is \"alert\"."
-    else
+        say "NOTE: $tag arms by itself: a host that has had it, or a later version, for 14 days is cut off at the next critical finding. To only get alerts, set action = \"alert\" under [response] in $AGENT_CONFIG."
+    elif [ "$os" = Darwin ]; then
         say "NOTE: the macOS and Windows agents are alpha and only alert by default. Try them on test machines first."
     fi
 fi
@@ -292,7 +301,9 @@ if [ "$component" = agent ] && [ "$download_only" -eq 0 ] && before_0_5 "$tag"; 
 fi
 
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t tripvex)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+staged="/usr/local/sbin/tripvex-agent.install"
+trap 'rm -rf "$tmp" "$staged"' EXIT
+trap 'exit 1' INT TERM
 fetch SHA256SUMS "$tmp/SHA256SUMS"
 
 # The server installs from the .deb or .rpm where there is one: the package
@@ -325,9 +336,12 @@ fi
 # --- install ----------------------------------------------------------------
 
 if [ "$component" = agent ]; then
-    chmod 755 "$tmp/$asset"
     had_config=0
     [ ! -e "$AGENT_CONFIG" ] || had_config=1
+    # Started from there: hardened hosts allow no programs in /tmp (noexec).
+    if [ -n "$server_url" ] || [ "$had_config" -eq 1 ]; then
+        place "$tmp/$asset" "$staged"
+    fi
     if [ -n "$server_url" ]; then
         # `tripvex-agent install` copies itself into place, writes the config
         # (or keeps the one that is there), registers the boot service and
@@ -339,18 +353,20 @@ if [ "$component" = agent ]; then
             [ "$allow_http" -eq 0 ] || set -- "$@" --allow-http
             [ "$replace_config" -eq 0 ] || set -- "$@" --replace-config
         fi
-        TRIPVEX_TOKEN="$token" "$tmp/$asset" "$@" </dev/null
+        TRIPVEX_TOKEN="$token" "$staged" "$@" </dev/null
     elif [ "$had_config" -eq 1 ]; then
         # An upgrade: new binary and service, the config stays as it is.
-        (unset TRIPVEX_TOKEN; "$tmp/$asset" install </dev/null)
+        (unset TRIPVEX_TOKEN; "$staged" install </dev/null)
     else
-        bin=/usr/sbin
+        bin=/usr/local/sbin
         [ "$os" = Darwin ] && bin=/usr/local/bin
         place "$tmp/$asset" "$bin/tripvex-agent"
+        link_agent
         say "installed $bin/tripvex-agent (not registered as a service)."
         say "next: tripvex-agent install --server <url>   (token in TRIPVEX_TOKEN)"
         exit 0
     fi
+    link_agent
     if [ "$had_config" -eq 1 ] && [ "$replace_config" -eq 0 ]; then
         say "done: the agent is now $tag. $AGENT_CONFIG was kept (--replace-config writes a new one)."
     else
@@ -374,7 +390,8 @@ case "$pkg" in
         # next to it as server.toml.dpkg-dist.
         chmod 755 "$tmp"
         if command -v apt-get >/dev/null 2>&1; then
-            DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            # Going back is fine when that version was asked for by name.
+            DEBIAN_FRONTEND=noninteractive apt-get install -y ${version:+--allow-downgrades} \
                 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
                 "$tmp/$pkg" </dev/null
         else
