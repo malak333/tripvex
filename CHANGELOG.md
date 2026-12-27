@@ -8,6 +8,15 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Test lab: the dry-run scenario failed at times because it read the incident
+  before the agent's last call; releasing the Windows VM could hang the run for
+  good; cleanup steps stopped halfway and left test files and processes
+  behind; and the agent's configuration, which holds the agent token, was
+  readable by every user of the lab VMs. For a lab provisioned earlier, run
+  `chmod 600 /opt/tvx/agent.toml` on each Linux target.
+
 ## [0.4.4] - 2026-12-26
 
 ### Fixed

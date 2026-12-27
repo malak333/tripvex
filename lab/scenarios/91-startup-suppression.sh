@@ -15,7 +15,7 @@ sleep 2
 agent_rebaseline "$TGT"   # rm state + restart => the next scan is a start-up scan
 
 # the start-up scan should report the reverse shell as a finding...
-hit=""; for i in $(seq 1 30); do hit="$(find_inc proc.reverse_shell "")"; [ -n "$hit" ] && break; sleep 2; done
+hit="$(wait_inc proc.reverse_shell "")"
 read -r id resp dry host <<<"$hit"
 chain="$(op_ssh "$TGT" 'sudo iptables -S TRIPVEX_ISOLATE >/dev/null 2>&1 && echo yes || echo no')"
 
@@ -27,7 +27,8 @@ else
 fi
 
 # cleanup: stop the reverse shell and return the agent to a normal baseline
-op_sudo "$TGT" "pkill -f 'dev/tcp/$MYIP' 2>/dev/null; pkill -x sleep 2>/dev/null" 2>/dev/null || true
+pkill_f "$TGT" "dev/tcp/$MYIP" 2>/dev/null || true
+op_sudo "$TGT" 'pkill -x sleep' 2>/dev/null || true
 agent_rebaseline "$TGT"
 lab_release "$TGT"
 exit $R

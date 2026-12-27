@@ -34,5 +34,6 @@ else
   skip "exec/fileless" "no memfd_create on this kernel (needs Linux 3.17)"
 fi
 lab_release "$TGT"
-op_sudo "$TGT" 'pkill -f /tmp/.payload; pkill -f /root/.gone; pkill -x sleep' 2>/dev/null || true
+pkill_f "$TGT" /tmp/.payload /root/.gone 2>/dev/null || true
+op_sudo "$TGT" 'pkill -x sleep; rm -f /tmp/.payload' 2>/dev/null || true
 exit $R

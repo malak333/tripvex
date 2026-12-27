@@ -59,8 +59,11 @@ seg_udp()   { echo $((SEG_PORT + $(lab_names | grep -nx "$1" | cut -d: -f1))); }
 MONIP="$(seg_ip "$SEG_HUB")"
 
 # ---- operator SSH (host -> VM over the per-VM NAT NIC) --------------------
+# Give up on a dead connection after a minute: restoring the Windows firewall
+# drops the session that asked for the release, and ssh would wait for good.
+SSH_ALIVE=(-o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 _sshopts=(-i "$WORK/vmkey" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
-          -o LogLevel=ERROR -o ConnectTimeout=6 -o BatchMode=yes)
+          -o LogLevel=ERROR -o ConnectTimeout=6 -o BatchMode=yes "${SSH_ALIVE[@]}")
 if [ "$LAB_BACKEND" = hyperv ]; then
   # Old guests (CentOS 5's OpenSSH 4.3) need SHA-1 RSA and group14 key exchange.
   _legacy=(-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa -o KexAlgorithms=+diffie-hellman-group14-sha1)
@@ -68,7 +71,7 @@ if [ "$LAB_BACKEND" = hyperv ]; then
   [ -n "${TVX_HV_CTL:-}" ] && _hvssh+=(-o "ControlPath=$TVX_HV_CTL")
   _sshopts+=("${_legacy[@]}" -o "ProxyCommand=${_hvssh[*]} -W %h:%p ${TVX_HV_HOST:-}")
   _macopts=(-i "$WORK/vmkey" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
-            -o LogLevel=ERROR -o ConnectTimeout=6 -o BatchMode=yes)
+            -o LogLevel=ERROR -o ConnectTimeout=6 -o BatchMode=yes "${SSH_ALIVE[@]}")
   op_ssh() { local n="$1"; shift
              if is_mac "$n"; then ssh "${_macopts[@]}" "admin@$(macvm ip "$n")" "$@"; return; fi
              ssh "${_sshopts[@]}" "lab@$(seg_ip "$n")" "$@"; }
@@ -98,6 +101,13 @@ else
   OPERATOR_NET="10.0.2.0/24"  # QEMU user-net: the operator's per-VM NAT NIC
 fi
 op_sudo() { local n="$1"; shift; op_ssh "$n" "sudo bash -c $(printf '%q' "$*")"; }
+# pkill_f <host> <pattern>...: `pkill -f` for processes a scenario left behind.
+# The remote shell's own command line holds the pattern too, so a plain
+# `pkill -f` ends that shell and whatever was to run after it. `[x]yz` matches
+# xyz but not itself. Nothing else in the same command may name the pattern.
+pkill_f() { local n="$1" p c=""; shift
+            for p in "$@"; do c="${c}pkill -f '[${p:0:1}]${p:1}'; "; done
+            op_sudo "$n" "${c}true"; }
 
 # SSH options the attacker VM uses to reach a foothold over the segment,
 # interpolated into commands that run ON the attacker (as the `lab` user).
@@ -259,15 +269,22 @@ for it in incs:
 PY
 }
 
+# wait_inc <rule> <exclude_ids> [tries] -> find_inc's line, once the response is
+# known too: it arrives in the agent's third call, a second or two after the
+# incident opens, and until then reads "-" and dry_run False.
+wait_inc() {
+  local hit="" i
+  for i in $(seq 1 "${3:-60}"); do
+    hit="$(find_inc "$1" "$2")"; [ -n "$hit" ] && [ "$(echo "$hit" | awk '{print $2}')" != - ] && break; sleep 1
+  done
+  echo "$hit"
+}
+
 # assert_rule <label> <rule> <want_response> <exclude_ids> [tries]
 # Returns 0 on pass (incident for rule exists with matching response).
 assert_rule() {
-  local label="$1" rule="$2" want="$3" ex="$4" tries="${5:-90}" hit i
-  for i in $(seq 1 "$tries"); do
-    # Wait for the response too: it arrives in the agent's third call, which a
-    # distant server can receive a second or two after the incident opens.
-    hit="$(find_inc "$rule" "$ex")"; [ -n "$hit" ] && [ "$(echo "$hit" | awk '{print $2}')" != - ] && break; sleep 1
-  done
+  local label="$1" rule="$2" want="$3" ex="$4" hit
+  hit="$(wait_inc "$rule" "$ex" "${5:-90}")"
   if [ -z "$hit" ]; then
     printf '  [FAIL] %-22s no incident for rule %s\n' "$label" "$rule"; return 1
   fi

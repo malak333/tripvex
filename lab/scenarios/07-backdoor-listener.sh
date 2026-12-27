@@ -37,5 +37,5 @@ else
   assert_fired "listener/short_lived"   net.backdoor_port "$EX" || R=1
 fi
 lab_release "$TGT"
-op_sudo "$TGT" "pkill -f 'tvxhelp listen'" 2>/dev/null || true
+pkill_f "$TGT" 'tvxhelp listen' 2>/dev/null || true
 exit $R
