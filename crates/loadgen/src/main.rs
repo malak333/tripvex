@@ -10,7 +10,8 @@
 //!       --agents 100000 --heartbeat-secs 60 --incidents 5 --secs 60
 //!
 //! The server must accept the shared token for unknown agents
-//! (agent_auth = "mixed" or "shared").
+//! (agent_auth = "mixed" or "shared"), and all agents come from one address:
+//! set every limit in its [limits] section to 0, or it refuses incidents.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

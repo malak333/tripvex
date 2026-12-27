@@ -557,24 +557,75 @@ fn html_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// Blocking send. Errors never contain the request URL (it may hold a secret).
-pub fn send(client: &HttpClient, o: &Outbound) -> Result<(), String> {
-    let r = client.request("POST", &o.url, &o.headers, &o.body)?;
-    if r.ok() {
-        Ok(())
-    } else {
-        Err(format!("http {}: {}", r.status, trunc(r.body.trim(), 200)))
+/// Why a delivery did not work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub error: String,
+    pub kind: FailureKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    Failed,
+    /// The provider asks for fewer requests: come back in this many
+    /// milliseconds, if it said.
+    Busy(Option<u64>),
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Failure {
+        Failure {
+            error,
+            kind: FailureKind::Failed,
+        }
     }
 }
 
+/// How long a provider wants to be left alone, in milliseconds. In seconds
+/// in the header, or (Telegram, Discord) in the body.
+fn retry_after_ms(r: &tripvex_common::http::Response) -> Option<u64> {
+    let secs = r
+        .retry_after
+        .as_deref()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .or_else(|| {
+            let v: Value = serde_json::from_str(&r.body).ok()?;
+            v["parameters"]["retry_after"]
+                .as_f64()
+                .or_else(|| v["retry_after"].as_f64())
+        })?;
+    (secs.is_finite() && secs >= 0.0).then(|| (secs * 1000.0).ceil() as u64)
+}
+
+/// Blocking send. Errors never contain the request URL (it may hold a secret).
+pub fn send(client: &HttpClient, o: &Outbound) -> Result<(), Failure> {
+    let r = client.request("POST", &o.url, &o.headers, &o.body)?;
+    if r.ok() {
+        return Ok(());
+    }
+    let kind = match r.status {
+        429 => FailureKind::Busy(retry_after_ms(&r)),
+        503 if r.retry_after.is_some() => FailureKind::Busy(retry_after_ms(&r)),
+        _ => FailureKind::Failed,
+    };
+    Err(Failure {
+        error: format!("http {}: {}", r.status, trunc(r.body.trim(), 200)),
+        kind,
+    })
+}
+
 /// One delivery attempt (retries are scheduled by the queue worker).
-pub async fn deliver_once(state: &AppState, n: &NotifierCfg, env: &Envelope) -> Result<(), String> {
+pub async fn deliver_once(
+    state: &AppState,
+    n: &NotifierCfg,
+    env: &Envelope,
+) -> Result<(), Failure> {
     // Built per attempt so signed timestamps stay fresh.
     let out = build(n, env, state.cfg.server.public_url.as_deref())?;
     let client = state.http.clone();
     tokio::task::spawn_blocking(move || send(&client, &out))
         .await
-        .unwrap_or_else(|e| Err(format!("send task failed: {}", e)))
+        .unwrap_or_else(|e| Err(format!("send task failed: {}", e).into()))
 }
 
 #[cfg(test)]
@@ -860,5 +911,24 @@ pub mod tests {
             &o.body,
             &get(sign::HDR_SIGNATURE)
         ));
+    }
+
+    #[test]
+    fn a_busy_provider_says_for_how_long() {
+        let r = |retry_after: Option<&str>, body: &str| {
+            retry_after_ms(&tripvex_common::http::Response {
+                status: 429,
+                body: body.into(),
+                retry_after: retry_after.map(String::from),
+            })
+        };
+        assert_eq!(r(Some("30"), ""), Some(30_000));
+        let telegram = r#"{"ok":false,"parameters":{"retry_after":7}}"#;
+        assert_eq!(r(None, telegram), Some(7000));
+        assert_eq!(r(None, r#"{"retry_after": 0.25}"#), Some(250));
+        // A date, junk or nothing: the default.
+        assert_eq!(r(Some("Wed, 21 Oct 2026 07:28:00 GMT"), ""), None);
+        assert_eq!(r(Some("-5"), "busy"), None);
+        assert_eq!(r(None, ""), None);
     }
 }

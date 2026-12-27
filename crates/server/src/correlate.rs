@@ -68,9 +68,11 @@ pub fn assign(
     let Some(f) = primary(env) else {
         return Ok(None);
     };
-    // Each of these is about one particular host: a killed agent or a used
-    // decoy must never be folded into someone else's alarm.
-    if f.rule == "agent.offline"
+    // Each of these is about one particular host (or already about all of
+    // them): a killed agent or a used decoy must never be folded into someone
+    // else's alarm.
+    if f.rule.starts_with("agent.")
+        || f.rule.starts_with("fleet.")
         || f.rule.starts_with("honeytoken.")
         || f.rule.starts_with("directory.")
     {

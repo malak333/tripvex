@@ -164,7 +164,7 @@ tr.filters input.on, tr.filters select.on, .ms.on summary { border-color:var(--a
     <div class="muted" style="margin-top:8px">"Server connection" is whether the agent is reporting to this Tripvex server. An isolated host keeps that connection, so it can be watched and released from here.</div>
     <h2>Agents</h2>
     <div class="panel"><table>
-      <thead><tr><th>Host</th><th>Server connection</th><th>Network</th><th>Last breach</th><th>Armed response</th><th>Agent</th><th></th></tr></thead>
+      <thead><tr><th>Host</th><th>Server connection</th><th>Network</th><th>Last breach</th><th>Response</th><th>Agent</th><th></th></tr></thead>
       <tbody id="agents"></tbody>
     </table></div>
   </section>
@@ -661,7 +661,15 @@ async function loadAgents() {
       try { await api("/api/v1/agents/" + encodeURIComponent(g.id) + "/reset-key", { method: "POST" }); $("status").textContent = "Key reset for " + g.id; } catch (e) { problem(e); }
     }));
     const hc = el("td"); hc.append(el("div", host), el("div", [g.os_version || g.os, g.arch].filter(Boolean).join(" "), "muted"));
-    tr.append(hc, conn, net, br, el("td", g.response || "unknown"), el("td", g.version), td);
+    // Armed: would a critical finding really cut this host off?
+    const arm = el("td"); arm.style.whiteSpace = "normal"; arm.style.minWidth = "120px";
+    arm.append(el("div", g.response || "unknown"));
+    if (g.armed === true) arm.append(el("div", "armed", "good"));
+    else if (g.armed === false) {
+      arm.append(el("div", "alert only: not armed", "sev sev-medium"));
+      arm.append(el("div", g.response === "alert" ? "set response.action in its agent.toml, then run `tripvex-agent arm` on the host" : "review its alerts, then run `tripvex-agent arm` on the host", "muted"));
+    } else arm.append(el("div", "armed or not: unknown (the agent does not say)", "muted"));
+    tr.append(hc, conn, net, br, arm, el("td", g.version), td);
     at.append(tr);
   }
   if (!agents.length) empty(at, 7, "No agents have reported yet.");

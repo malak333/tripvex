@@ -3254,3 +3254,227 @@ async fn ai_key_from_the_dashboard_and_analysis_on_request() {
     );
     assert!(state.reviewer().is_none());
 }
+
+/// A webhook that answers what it is told to: (status, Retry-After).
+async fn spawn_moody(answer: Arc<Mutex<(u16, &'static str)>>) -> (String, Received) {
+    let got: Received = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new().route(
+        "/hook",
+        post({
+            let got = got.clone();
+            move |body: Bytes| {
+                let (got, (status, wait)) = (got.clone(), *answer.lock().unwrap());
+                async move {
+                    if status == 200 {
+                        got.lock()
+                            .unwrap()
+                            .push(serde_json::from_slice(&body).unwrap());
+                    }
+                    let mut r = StatusCode::from_u16(status).unwrap().into_response();
+                    if !wait.is_empty() {
+                        r.headers_mut()
+                            .insert(header::RETRY_AFTER, HeaderValue::from_static(wait));
+                    }
+                    r
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{}/hook", addr), got)
+}
+
+fn incident_on(agent: &str, id: &str, phase: Phase) -> Envelope {
+    let mut e = sample(phase);
+    e.agent.id = agent.into();
+    e.agent.hostname = agent.into();
+    e.incident_id = id.into();
+    e
+}
+
+/// A provider that refuses for lack of capacity gets everything later, however
+/// often it refuses, and another one is not held up meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_notifier_loses_nothing_and_holds_nobody_up() {
+    let mood = Arc::new(Mutex::new((429, "0")));
+    let (slow_url, slow) = spawn_moody(mood.clone()).await;
+    let (fast_url, fast) = spawn_moody(Arc::new(Mutex::new((200, "")))).await;
+    let one = |name: &str, url: &str| {
+        format!(
+            "[[notifier]]\ntype = \"webhook\"\nname = \"{}\"\nurl = \"{}\"\nphases = [\"detected\"]\n",
+            name, url
+        )
+    };
+    let extra = format!("{}{}", one("slow", &slow_url), one("fast", &fast_url));
+    let (base, state) = spawn_server(&extra).await;
+    for i in 0..5 {
+        let e = incident_on("web-01", &format!("i{}", i), Phase::Detected);
+        let r = post_signed(
+            &base,
+            API_EVENTS,
+            AGENT_TOKEN,
+            serde_json::to_vec(&e).unwrap(),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    // (The five calls are one group of one host: no summary.)
+    wait_for(&fast, 5).await;
+    // Far more refusals than a delivery has attempts.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let most = state
+        .tx(|tx| {
+            let r = tx.one("SELECT MAX(attempts), COUNT(*) FROM outbox", crate::p![])?;
+            Ok(r.map(|r| (r.int(0), r.int(1))))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(most.0 <= 1 && most.1 == 5, "{:?}", most);
+    *mood.lock().unwrap() = (200, "");
+    wait_for(&slow, 5).await;
+    let ids: Vec<String> = slow
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|n| n["envelope"]["incident_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, ["i0", "i1", "i2", "i3", "i4"], "in their order");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_over_the_limit_is_told_to_come_back() {
+    let (base, _state) = spawn_server("[limits]\nincidents_per_hour = 4\n").await;
+    let k: tripvex_common::AgentKey =
+        serde_json::from_str(&enroll_agent(&base, "web-01").await.body).unwrap();
+    let send = |id: String, sev, phase| {
+        let mut e = incident_on("web-01", &id, phase);
+        e.severity = sev;
+        let (base, key) = (base.clone(), k.key.clone());
+        async move {
+            post_as_agent(
+                &base,
+                API_EVENTS,
+                "web-01",
+                &key,
+                serde_json::to_vec(&e).unwrap(),
+            )
+            .await
+        }
+    };
+    use tripvex_common::Severity::{Critical, Low};
+    for i in 0..2 {
+        assert_eq!(
+            send(format!("l{}", i), Low, Phase::Detected).await.status,
+            200
+        );
+    }
+    let r = send("l2".into(), Low, Phase::Detected).await;
+    assert_eq!(r.status, 429, "{}", r.body);
+    let wait: u64 = r.retry_after.unwrap().parse().unwrap();
+    assert!((1..=3600).contains(&wait));
+    assert_eq!(send("l0".into(), Low, Phase::Evidence).await.status, 200);
+    assert_eq!(
+        send("c".into(), Critical, Phase::Detected).await.status,
+        200
+    );
+    let list = json_of(&admin_get(&base, "/api/v1/incidents?host=web-01", ADMIN_TOKEN).await);
+    let flood: Vec<_> = list["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["incident_id"].as_str().unwrap().starts_with("flood-"))
+        .collect();
+    assert_eq!(flood.len(), 1, "{}", list);
+    assert_eq!(flood[0]["source"], "server");
+}
+
+/// What is stored, shown and passed on is the clipped call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_calls_are_clipped_not_refused() {
+    let (url, got) = spawn_moody(Arc::new(Mutex::new((200, "")))).await;
+    let (base, _state) = spawn_server(&format!(
+        "[[notifier]]\ntype = \"webhook\"\nurl = \"{}\"\n",
+        url
+    ))
+    .await;
+    let mut e = incident_on("web-01", "big", Phase::Detected);
+    e.agent.hostname = "h".repeat(100_000);
+    e.summary = "s".repeat(100_000);
+    e.findings[0].rule = "<script>".into();
+    let r = post_signed(
+        &base,
+        API_EVENTS,
+        AGENT_TOKEN,
+        serde_json::to_vec(&e).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    wait_for(&got, 1).await;
+    let sent = got.lock().unwrap()[0]["envelope"].clone();
+    let d = json_of(&admin_get(&base, "/api/v1/incidents/big", ADMIN_TOKEN).await);
+    assert_eq!(d["events"][0]["envelope"], sent);
+    assert_eq!(
+        sent["agent"]["hostname"].as_str().unwrap().len(),
+        254 + "…".len()
+    );
+    assert_eq!(sent["findings"][0]["rule"], "other");
+
+    let mut hb: Heartbeat = serde_json::from_slice(&heartbeat_for("web-01", false)).unwrap();
+    hb.agent.version = "v".repeat(100_000);
+    hb.armed = Some(false);
+    let r = post_signed(
+        &base,
+        API_HEARTBEAT,
+        AGENT_TOKEN,
+        serde_json::to_vec(&hb).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let a = json_of(&admin_get(&base, "/api/v1/agents", ADMIN_TOKEN).await);
+    assert!(a["agents"][0]["version"].as_str().unwrap().len() < 100);
+    assert_eq!(a["agents"][0]["armed"], false);
+}
+
+/// The brake answers agents of any version, with no AI review set up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_on_every_host_does_not_isolate_every_host() {
+    let (base, state) = spawn_server("[fleet_brake]\nmax_hosts = 2\n").await;
+    let mut answers = Vec::new();
+    for i in 0..4 {
+        let id = format!("web-{:02}", i);
+        let k: tripvex_common::AgentKey =
+            serde_json::from_str(&enroll_agent(&base, &id).await.body).unwrap();
+        state
+            .tx(|tx| tx.exec("UPDATE agent_keys SET enrolled_ts = 1000", crate::p![]))
+            .await
+            .unwrap();
+        let mut e = incident_on(&id, &format!("inc-{}", id), Phase::Detected);
+        e.findings[0].rule = "fim.sudoers".into();
+        let body = serde_json::to_vec(&e).unwrap();
+        let r = post_as_agent(&base, API_EVENTS, &id, &k.key, body).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let ask = tripvex_common::ReviewRequest {
+            agent: e.agent.clone(),
+            incident_id: e.incident_id.clone(),
+            action: Action {
+                response: ResponseKind::Isolate,
+                ..Action::default()
+            },
+        };
+        let body = serde_json::to_vec(&ask).unwrap();
+        let r = post_as_agent(&base, tripvex_common::API_REVIEW, &id, &k.key, body).await;
+        let d: tripvex_common::ReviewDecision = serde_json::from_str(&r.body).unwrap();
+        answers.push((d.proceed, d.status, d.reason.is_empty()));
+    }
+    let yes = (true, "disabled".to_string(), true);
+    let no = (false, "fleet_brake".to_string(), false);
+    assert_eq!(answers, [yes.clone(), yes, no.clone(), no]);
+    let list = json_of(&admin_get(&base, "/api/v1/incidents?host=fleet", ADMIN_TOKEN).await);
+    assert_eq!(list["incidents"].as_array().unwrap().len(), 1, "{}", list);
+    assert_eq!(list["incidents"][0]["severity"], "critical");
+    let audit = json_of(&admin_get(&base, "/api/v1/audit?action=fleet", ADMIN_TOKEN).await);
+    assert_eq!(audit["entries"].as_array().unwrap().len(), 2);
+}

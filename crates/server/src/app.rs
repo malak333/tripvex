@@ -6,7 +6,7 @@ use crate::auth::{self, Perm, Principal, Role, Throttle};
 use crate::config::Config;
 use crate::store::{Options, Store, Tx};
 use crate::util::ct_eq;
-use crate::{admin, canary, db, pipeline};
+use crate::{admin, brake, canary, clip, db, intake};
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Request, State};
 use axum::http::request::Parts;
@@ -876,16 +876,25 @@ async fn ingest_event(
     body: Bytes,
 ) -> ApiResult {
     let who = agent_auth(&state, ip, &headers, &body).await?;
-    let env: Envelope = serde_json::from_slice(&body)
+    let mut env: Envelope = serde_json::from_slice(&body)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid envelope"))?;
     if !valid_id(&env.incident_id) || !valid_id(&env.agent.id) || !(1..=3).contains(&env.seq) {
         return Err(fail(StatusCode::BAD_REQUEST, "invalid envelope"));
     }
     bind_agent(&state, ip, &who, &env.agent.id).await?;
-    let raw = String::from_utf8_lossy(&body).to_string();
+    // What is stored and passed on is this, not what was sent.
+    clip::envelope(&mut env);
+    let raw = serde_json::to_string(&env).map_err(|e| internal(e.to_string()))?;
     let (st, stored) = (state.clone(), env.clone());
-    let out = state
-        .tx(move |tx| pipeline::ingest(tx, &st.cfg, &stored, &raw, tripvex_common::now(), true))
+    let from = intake::Sender {
+        ip,
+        own_key: matches!(who, AgentIdentity::Key(_)),
+    };
+    let accepted = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            intake::accept(tx, &st.cfg, &stored, &raw, &from, now)
+        })
         .await
         .map_err(|e| {
             if e == db::FOREIGN_INCIDENT {
@@ -898,6 +907,25 @@ async fn ingest_event(
                 internal(e)
             }
         })?;
+    let out = match accepted {
+        intake::Accepted::Stored(out) => out,
+        intake::Accepted::Refused { retry_after, alarm } => {
+            // The agent keeps the call and sends it again.
+            if let Some(alarm) = alarm {
+                crate::warn!("{} (agent {})", alarm.summary, env.agent.id);
+                state.wake();
+                state.review_in_background(&alarm);
+            }
+            let mut r = fail(
+                StatusCode::TOO_MANY_REQUESTS,
+                "over the hourly limit; keep this call and send it again later",
+            )
+            .into_response();
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
+            return Ok(r);
+        }
+    };
     if out.fresh {
         crate::info!(
             "incident {} {} ({}/3) from {} severity {}{}{}: {}",
@@ -929,12 +957,13 @@ async fn ingest_heartbeat(
     body: Bytes,
 ) -> ApiResult {
     let who = agent_auth(&state, ip, &headers, &body).await?;
-    let hb: Heartbeat = serde_json::from_slice(&body)
+    let mut hb: Heartbeat = serde_json::from_slice(&body)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid heartbeat"))?;
     if !valid_id(&hb.agent.id) {
         return Err(fail(StatusCode::BAD_REQUEST, "invalid heartbeat"));
     }
     bind_agent(&state, ip, &who, &hb.agent.id).await?;
+    clip::agent(&mut hb.agent);
     let now = tripvex_common::now();
     if hb.stopping {
         crate::info!("agent {} announced a clean stop", hb.agent.id);
@@ -973,12 +1002,13 @@ async fn register_decoys(
     body: Bytes,
 ) -> ApiResult {
     let who = agent_auth(&state, ip, &headers, &body).await?;
-    let reg: DecoyRegistration = serde_json::from_slice(&body)
+    let mut reg: DecoyRegistration = serde_json::from_slice(&body)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid registration"))?;
     if !valid_id(&reg.agent.id) {
         return Err(fail(StatusCode::BAD_REQUEST, "invalid registration"));
     }
     bind_agent(&state, ip, &who, &reg.agent.id).await?;
+    clip::agent(&mut reg.agent);
     let st = state.clone();
     let (agent, decoys) = (reg.agent.clone(), reg.decoys.clone());
     let n = state
@@ -1067,7 +1097,8 @@ async fn command_result(
 }
 
 /// The containment double-check: an agent about to isolate or shut down a
-/// host asks for a second opinion on the incident it already reported.
+/// host asks for a second opinion on the incident it already reported. The
+/// fleet brake answers first, then the AI review if there is one.
 async fn review(
     State(state): State<Arc<AppState>>,
     Caller(ip): Caller,
@@ -1087,6 +1118,36 @@ async fn review(
         })
         .into_response()
     };
+    if crate::ai::wants_containment(&req.action) && state.cfg.fleet_brake.enabled {
+        let st = state.clone();
+        let (iid, agent) = (req.incident_id.clone(), req.agent.clone());
+        let held = state
+            .tx(move |tx| {
+                let now = tripvex_common::now();
+                brake::check(tx, &st.cfg, st.audit_key.as_deref(), &agent, &iid, now)
+            })
+            .await
+            .map_err(internal)?;
+        if let Some(held) = held {
+            crate::warn!(
+                "containment of {} HELD ({}): {}",
+                req.agent.id,
+                req.incident_id,
+                held.reason
+            );
+            state.wake();
+            if let Some(report) = &held.report {
+                state.review_in_background(report);
+            }
+            return Ok(Json(tripvex_common::ReviewDecision {
+                proceed: false,
+                reason: held.reason,
+                status: "fleet_brake".into(),
+                ..Default::default()
+            })
+            .into_response());
+        }
+    }
     let Some(r) = state.reviewer() else {
         return Ok(disabled("disabled"));
     };
@@ -1113,6 +1174,13 @@ async fn review(
     let Ok(_slot) = state.gate_slots.clone().try_acquire_owned() else {
         let out = crate::ai::Outcome::Skipped("too many double-checks at once".into());
         let (proceed, reason) = r.decide(&out, &rules);
+        if !proceed {
+            let iid = req.incident_id.clone();
+            state
+                .tx(move |tx| brake::not_contained(tx, &iid))
+                .await
+                .map_err(internal)?;
+        }
         state
             .audit(
                 Entry::system("ai.gate", &req.incident_id)
@@ -1170,6 +1238,9 @@ async fn review(
         .tx(move |tx| {
             let now = tripvex_common::now();
             crate::ai::store(tx, &iid, "gate", &model, &out, ms, now)?;
+            if !proceed {
+                brake::not_contained(tx, &iid)?;
+            }
             audit::append(
                 tx,
                 key.as_deref(),

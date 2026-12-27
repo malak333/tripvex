@@ -45,6 +45,10 @@ pub struct Config {
     pub directories: Vec<DirectoryCfg>,
     #[serde(default)]
     pub ai: AiCfg,
+    #[serde(default)]
+    pub limits: LimitsCfg,
+    #[serde(default)]
+    pub fleet_brake: FleetBrakeCfg,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -284,6 +288,63 @@ impl Default for CorrelationCfg {
             enabled: true,
             window_secs: d_window(),
             notify_at_hosts: d_notify_at(),
+        }
+    }
+}
+
+/// What one agent may send in an hour (0 = no limit). A call over the limit
+/// is refused with 429 and sent again by the agent later. Of each limit the
+/// last quarter is for critical incidents only, and the one before for
+/// critical and high ones.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub struct LimitsCfg {
+    /// New incidents per agent.
+    pub incidents_per_hour: u64,
+    /// Stored bytes of incident calls per agent.
+    pub bytes_per_hour: u64,
+    /// New incidents of all hosts together that share a source address and
+    /// could be made up: on the shared token, or enrolled for less than a day
+    /// without an administrator's approval. (Together they may also store ten
+    /// times `bytes_per_hour`.)
+    pub new_hosts_incidents_per_hour: u64,
+}
+
+impl Default for LimitsCfg {
+    fn default() -> Self {
+        LimitsCfg {
+            incidents_per_hour: 300,
+            bytes_per_hour: 100_000_000,
+            new_hosts_incidents_per_hour: 3000,
+        }
+    }
+}
+
+/// When a routine kind of change contains one host after another, stop after
+/// a few and ask a person (see `brake.rs`).
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub struct FleetBrakeCfg {
+    pub enabled: bool,
+    /// Hosts contained for these rules within the window before others are
+    /// held.
+    pub max_hosts: u32,
+    pub window_minutes: u64,
+    /// Rules that are routine when an administrator is behind them.
+    pub rules: Vec<String>,
+}
+
+impl Default for FleetBrakeCfg {
+    fn default() -> Self {
+        FleetBrakeCfg {
+            enabled: true,
+            max_hosts: 5,
+            window_minutes: 60,
+            rules: vec![
+                "account.admin_added".into(),
+                "fim.sudoers".into(),
+                "fim.authorized_keys".into(),
+            ],
         }
     }
 }
@@ -799,6 +860,31 @@ impl Config {
         c.notify_at_hosts.dedup();
         c.notify_at_hosts.retain(|n| *n >= 2);
 
+        let b = &self.fleet_brake;
+        if b.max_hosts < 1 {
+            return Err(
+                "fleet_brake.max_hosts must be at least 1 (enabled = false switches the brake off)"
+                    .into(),
+            );
+        }
+        if !(1..=10_080).contains(&b.window_minutes) {
+            return Err("fleet_brake.window_minutes must be between 1 and 10080 (a week)".into());
+        }
+        if b.enabled && b.rules.is_empty() {
+            return Err("fleet_brake.rules must name at least one rule (enabled = false switches the brake off)".into());
+        }
+        for r in &b.rules {
+            if !crate::clip::plain_rule(r) {
+                return Err(format!("fleet_brake.rules: '{}' is not a rule name", r));
+            }
+            if crate::brake::NEVER_HELD.iter().any(|n| r.starts_with(n)) {
+                return Err(format!(
+                    "fleet_brake.rules: {} is never routine, and must always contain a host",
+                    r
+                ));
+            }
+        }
+
         let k = &mut self.canary;
         if !k.domain.is_empty() {
             let d = k.domain.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -1046,6 +1132,26 @@ pub mod tests {
         assert!(c.tls().is_none());
         assert_eq!(c.location(), Location::Sqlite(":memory:".into()));
         assert!(c.correlation.enabled);
+        // On by default, with room for a real host under attack.
+        assert_eq!(c.limits.incidents_per_hour, 300);
+        assert!(c.fleet_brake.enabled && c.fleet_brake.max_hosts == 5);
+    }
+
+    #[test]
+    fn fleet_brake_settings_are_checked() {
+        let p = |s: &str| Config::parse(&format!("{}[fleet_brake]\n{}\n", base(), s));
+        assert_eq!(p("max_hosts = 1").unwrap().fleet_brake.max_hosts, 1);
+        for bad in [
+            "max_hosts = 0",
+            "window_minutes = 0",
+            "rules = []",
+            "rules = [\"a b\"]",
+            "rules = [\"log.cleared\"]",
+            "hosts = 3",
+        ] {
+            assert!(p(bad).is_err(), "{}", bad);
+        }
+        assert!(p("enabled = false\nrules = []").is_ok());
     }
 
     #[test]

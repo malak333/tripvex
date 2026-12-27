@@ -108,7 +108,11 @@ async fn deliver(state: &Arc<AppState>, item: outbox::Item) {
                 })
                 .await
         }
-        Err(e) if attempts >= notify::MAX_ATTEMPTS => {
+        Err(notify::Failure {
+            error,
+            kind: notify::FailureKind::Busy(wait),
+        }) => busy(state, &item, *wait, error).await,
+        Err(notify::Failure { error: e, .. }) if attempts >= notify::MAX_ATTEMPTS => {
             crate::error!(
                 "notifier {} failed for incident {} ({}) after {} attempt(s): {}",
                 name,
@@ -125,7 +129,7 @@ async fn deliver(state: &Arc<AppState>, item: outbox::Item) {
                 })
                 .await
         }
-        Err(e) => {
+        Err(notify::Failure { error: e, .. }) => {
             crate::warn!(
                 "notifier {} attempt {} for incident {} failed, will retry: {}",
                 name,
@@ -149,6 +153,77 @@ async fn deliver(state: &Arc<AppState>, item: outbox::Item) {
     if let Err(e) = outcome {
         crate::error!("cannot record delivery: {}", e);
     }
+    if item.careful {
+        // The next one was waiting for this.
+        state.notify.notify_one();
+    }
+}
+
+/// Pause of a notifier that is busy and does not say for how long.
+const DEFAULT_PAUSE_STEPS: u64 = 5;
+
+/// The notifier asks for fewer requests: nothing is lost and no attempt is
+/// used up, but what it has not taken for a day is given up.
+async fn busy(
+    state: &Arc<AppState>,
+    item: &outbox::Item,
+    wait: Option<u64>,
+    error: &str,
+) -> Result<(), String> {
+    let (it, why, default) = (
+        item.clone(),
+        error.to_string(),
+        state.backoff_ms * DEFAULT_PAUSE_STEPS,
+    );
+    let (pause, gone) = state
+        .tx(move |tx| {
+            let now = now_ms();
+            let d = outbox::defer(tx, &it, wait, default, now, &why)?;
+            let cutoff = (now / 1000).saturating_sub(outbox::MAX_AGE_SECS);
+            // Whichever item was refused: the oldest are not next in line when
+            // new ones keep coming. (Not after an outage of the server itself:
+            // then everything is old, and still wanted.)
+            let gone = if d.pause.is_some() && d.busy_for / 1000 >= outbox::MAX_AGE_SECS {
+                outbox::expire(tx, &it.notifier, cutoff, now)?
+            } else {
+                Vec::new()
+            };
+            for g in &gone {
+                db::record_delivery(
+                    tx,
+                    &g.notifier,
+                    &g.incident_id,
+                    &g.phase,
+                    false,
+                    g.attempts,
+                    &format!("not taken within a day, given up: {}", why),
+                )?;
+            }
+            Ok((d.pause, gone.len()))
+        })
+        .await?;
+    if gone > 0 {
+        crate::error!(
+            "notifier {} has been refusing requests for a day: {} notification(s) given up ({})",
+            item.notifier,
+            gone,
+            error
+        );
+    }
+    if let Some(ms) = pause {
+        crate::warn!(
+            "notifier {} asks for fewer requests ({}): waiting {}s, its notifications stay queued",
+            item.notifier,
+            error,
+            ms.div_ceil(1000)
+        );
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            st.wake();
+        });
+    }
+    Ok(())
 }
 
 /// Carry out queued directory lockouts and restores.
@@ -552,6 +627,9 @@ pub fn spawn_all(state: Arc<AppState>) {
                     Ok(n) => crate::info!("retention: pruned {} incident(s)", n),
                     Err(e) => crate::error!("retention pruning failed: {}", e),
                 }
+            }
+            if let Err(e) = s.tx(move |tx| crate::intake::prune(tx, now)).await {
+                crate::error!("cannot clean up the hourly limits: {}", e);
             }
             if s.cfg.server.audit_retention_days > 0 {
                 let cutoff = now.saturating_sub(s.cfg.server.audit_retention_days * 86_400);
