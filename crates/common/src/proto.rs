@@ -176,6 +176,26 @@ pub struct ProcInfo {
     /// Opaque start marker used to tell re-used pids apart.
     #[serde(default)]
     pub start: u64,
+    /// How a shell was started, for the agent's own judgement. Never sent.
+    #[serde(skip)]
+    pub shell: Option<Box<ShellStart>>,
+}
+
+/// How a shell was started, read argument by argument: in `cmdline` the
+/// arguments are joined, and one cannot be told from the next.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShellStart {
+    pub argv: Vec<String>,
+    /// Name and program of the process when the arguments were read: a shell
+    /// often turns into the command it runs.
+    pub name: String,
+    pub exe: String,
+    /// Environment variables that decide which code runs, where they differ
+    /// from the parent's and point outside the system's directories.
+    pub env: Vec<String>,
+    /// Set if it ended before any of this could be read, and only the program
+    /// it ran is known.
+    pub ended_after: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

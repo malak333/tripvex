@@ -104,6 +104,15 @@ listen_ports = []
 # cron sets the login user). "ansible" always needs "@<the user it logs in
 # as>". Anyone who can start such a run as that user is trusted the same way.
 config_management = []
+# Linux: a shell started by a web server is treated as an intrusion. If your
+# application is known to run a command (PHP exec(), CGI), list that command
+# here: it is then only logged. Copy the entry from the alert, and only for a
+# command you can explain. `match` is "exact" (default) or "prefix" (any plain
+# arguments may follow). PHP's mail() needs no entry. See docs/RULES.md.
+# [[allow.service_shells]]
+# service = "php-fpm"
+# command = "/usr/bin/convert "
+# match = "prefix"
 
 [watch]
 # Extra files or directories to integrity-check (rule fim.watched, high).

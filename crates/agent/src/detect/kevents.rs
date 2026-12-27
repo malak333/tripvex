@@ -107,6 +107,7 @@ mod linux {
     use super::{wake, DecoyOpen, FIM_DIRTY};
     use crate::config::Config;
     use crate::detect::procs::{self, Captured};
+    use crate::detect::{proc_size, shells, Backlog};
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::CString;
     use std::path::PathBuf;
@@ -118,7 +119,8 @@ mod linux {
     /// storm must not exhaust memory; what does not fit is still seen by the
     /// next poll if it lives that long.
     const MAX_EXECS: usize = 4096;
-    static EXECS: Mutex<VecDeque<Captured>> = Mutex::new(VecDeque::new());
+    const MAX_EXEC_BYTES: usize = 32 << 20;
+    static EXECS: Mutex<Backlog<Captured>> = Mutex::new(Backlog::new());
     static EXECS_DROPPED: AtomicU64 = AtomicU64::new(0);
     static EXEC_RUNNING: AtomicBool = AtomicBool::new(false);
     /// The connector reports process ids as the initial PID namespace sees
@@ -158,12 +160,43 @@ mod linux {
         false
     }
 
+    /// Shells that ended before their command could be read: note those that
+    /// ran the mail program. What they ran is reported just
+    /// after the shell, so give it a moment, once for all of them.
+    fn note_mailers(execs: &mut [Captured]) {
+        let mut unread: Vec<&mut Captured> = execs
+            .iter_mut()
+            .filter(|c| c.p.shell.is_none() && procs::is_shell_name(&c.p.name))
+            .collect();
+        if unread.is_empty() {
+            return;
+        }
+        let mailer = std::fs::canonicalize(shells::SENDMAIL)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| shells::SENDMAIL.into());
+        let began = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            unread.retain_mut(|c| {
+                let q = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+                let mailed = shells::only_mailed(q.iter(), c.p.pid, &mailer);
+                if mailed {
+                    c.p.shell = Some(Box::new(tripvex_common::ShellStart {
+                        ended_after: shells::SENDMAIL.into(),
+                        ..Default::default()
+                    }));
+                }
+                !mailed
+            });
+            if unread.is_empty() || began.elapsed() > Duration::from_millis(200) {
+                return;
+            }
+        }
+    }
+
     pub fn take_execs() -> Vec<Captured> {
-        let drained: Vec<Captured> = {
-            let mut q = EXECS.lock().unwrap_or_else(|e| e.into_inner());
-            q.drain(..).collect()
-        };
-        drained
+        let drained: Vec<Captured> = { EXECS.lock().unwrap_or_else(|e| e.into_inner()).take() };
+        let mut execs: Vec<Captured> = drained
             .into_iter()
             .filter_map(|mut c| {
                 if c.p.exe.is_empty() {
@@ -181,9 +214,12 @@ mod linux {
                         }
                     }
                 }
+                procs::fill_shell(&mut c.p);
                 (!c.p.name.is_empty()).then_some(c)
             })
-            .collect()
+            .collect();
+        note_mailers(&mut execs);
+        execs
     }
 
     // ------------------------------------------------- executed files (5.0+)
@@ -194,6 +230,11 @@ mod linux {
     /// which. fanotify hands over the file itself, which outlives it.
     static EXEC_PATHS: Mutex<VecDeque<(u32, String, Instant)>> = Mutex::new(VecDeque::new());
     const MAX_EXEC_PATHS: usize = 8192;
+
+    /// Without the connector: the programs opened to be run lately. Short, so
+    /// that a process id is not met again in it.
+    static OPENED: Mutex<VecDeque<shells::Opened>> = Mutex::new(VecDeque::new());
+    const MAX_OPENED: usize = 1024;
 
     /// The program this process started most recently (last 30 seconds).
     pub(crate) fn exec_path(pid: u32) -> Option<String> {
@@ -284,6 +325,7 @@ mod linux {
         let me = std::process::id() as i32;
         let mut users = crate::detect::accounts::uid_names();
         let mut users_at = Instant::now();
+        let mut trail = procs::Trail::default();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             // SAFETY: reading into a buffer of the given length.
@@ -320,8 +362,14 @@ mod linux {
                 let path = std::fs::read_link(format!("/proc/self/fd/{}", ev.fd))
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                // SAFETY: the kernel handed us this descriptor to close.
-                unsafe { libc::close(ev.fd) };
+                let mut magic = [0u8; 2];
+                // SAFETY: two bytes into a buffer of two, from the open
+                // descriptor the kernel handed us, which is then closed.
+                let script = unsafe {
+                    let n = libc::pread(ev.fd, magic.as_mut_ptr() as *mut libc::c_void, 2, 0);
+                    libc::close(ev.fd);
+                    n == 2 && &magic == b"#!"
+                };
                 if ev.pid == me || ev.pid <= 0 || path.is_empty() || is_loader(&path) {
                     continue;
                 }
@@ -331,8 +379,25 @@ mod linux {
                         users = crate::detect::accounts::uid_names();
                         users_at = Instant::now();
                     }
-                    if let Some(c) = procs::capture_opened(ev.pid as u32, &path, &users, me as u32)
-                    {
+                    if let Some(c) = procs::capture_opened(
+                        ev.pid as u32,
+                        &path,
+                        script,
+                        &users,
+                        me as u32,
+                        &mut trail,
+                    ) {
+                        let mut q = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.len() >= MAX_OPENED {
+                            q.pop_front();
+                        }
+                        q.push_back(shells::Opened {
+                            pid: c.p.pid,
+                            ppid: c.p.ppid,
+                            path,
+                            script,
+                        });
+                        drop(q);
                         queue(c, &cfg);
                     }
                     continue;
@@ -347,15 +412,15 @@ mod linux {
     }
 
     fn queue(c: Captured, cfg: &Config) {
-        if c.socket.is_some() || !procs::evaluate_captured(&c, cfg).is_empty() {
+        // An allowed command is only recorded: that can wait.
+        let urgent = |f: &tripvex_common::Finding| f.rule != crate::detect::shells::ALLOWED_RULE;
+        if c.socket.is_some() || procs::evaluate_captured(&c, cfg).iter().any(urgent) {
             wake();
         }
+        let size = proc_size(&c.p) + c.ancestors.iter().map(proc_size).sum::<usize>();
         let mut q = EXECS.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() >= MAX_EXECS {
-            q.pop_front();
-            EXECS_DROPPED.fetch_add(1, Ordering::Relaxed);
-        }
-        q.push_back(c);
+        let dropped = q.push(c, size, MAX_EXECS, MAX_EXEC_BYTES);
+        EXECS_DROPPED.fetch_add(dropped, Ordering::Relaxed);
     }
 
     // ------------------------------------------------ process-events connector
@@ -854,10 +919,22 @@ mod linux {
                     ),
                 });
             }
-            Err(e) => status.push(format!(
-                "process starts: polling every {}s (process-events connector unavailable: {})",
-                cfg.agent.interval_secs, e
-            )),
+            // A container with a network of its own, or a kernel built without
+            // the connector: fanotify can do it alone.
+            Err(e) => status.push(match exec_fanotify() {
+                Ok((efd, n)) => {
+                    let c = cfg.clone();
+                    std::thread::spawn(move || exec_fanotify_thread(efd, c));
+                    format!(
+                        "process starts: kernel events (fanotify, {} mounts; process-events connector unavailable: {})",
+                        n, e
+                    )
+                }
+                Err(f) => format!(
+                    "process starts: polling every {}s (process-events connector unavailable: {}; fanotify exec events unavailable: {})",
+                    cfg.agent.interval_secs, e, f
+                ),
+            }),
         }
         match Inotify::new() {
             Ok(ino) => {
@@ -952,7 +1029,17 @@ mod linux {
                 unsafe { libc::close(fd) };
                 "process starts: kernel events available".to_string()
             }
-            Err(e) => format!("process starts: polling only ({})", e),
+            Err(e) => match exec_fanotify() {
+                Ok((efd, _)) => {
+                    // SAFETY: closing the probe descriptor.
+                    unsafe { libc::close(efd) };
+                    format!(
+                        "process starts: kernel events available from fanotify (connector: {})",
+                        e
+                    )
+                }
+                Err(f) => format!("process starts: polling only ({}; fanotify: {})", e, f),
+            },
         });
         out.push(match fanotify() {
             Ok(fd) => {

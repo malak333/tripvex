@@ -3,7 +3,7 @@
 
 use tripvex_common::Finding;
 
-fn steps(rule: &str) -> &'static [&'static str] {
+pub(super) fn steps(rule: &str) -> &'static [&'static str] {
     match rule {
         "honeytoken.tripped" | "canary.tripped" => &[
             "Look at the sessions and processes in this incident's evidence call to see who was on the host when it tripped.",
