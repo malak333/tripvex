@@ -13,25 +13,32 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: write
-  pull-requests: write
-  actions: write
+permissions: {}
 
 jobs:
   release-pr:
     name: Open the release pull request
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the release branch
+      pull-requests: write
+      actions: write # start CI on it
     env:
+      BASE: ${{ github.ref_name }}
       VERSION: ${{ inputs.version }}
       BRANCH: release-${{ inputs.version }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          # The version and its checksum are the ones this commit of the
+          # action lists; nothing else is accepted.
           tool: cargo-about
+          fallback: none
       - run: scripts/release.sh "$VERSION"
       - name: Commit, push and open the pull request
         run: |
@@ -48,7 +55,7 @@ jobs:
           tick='`'
           body="Version $VERSION. Merging this tags ${tick}v$VERSION${tick}; CI then builds and publishes the release with these notes:
           $notes"
-          gh pr create --base "${{ github.ref_name }}" --head "$BRANCH" \
+          gh pr create --base "$BASE" --head "$BRANCH" \
             --title "Release $VERSION" --body "$body"
       # A pull request opened with the workflow token doesn't start CI on
       # its own, so start it on the branch: its checks show on the PR.

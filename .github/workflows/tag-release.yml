@@ -8,18 +8,19 @@ on:
     branches: [main]
     paths: [Cargo.toml]
 
-permissions:
-  contents: write
-  actions: write
+permissions: {}
 
 jobs:
   tag:
     name: Tag the new version
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the tag
+      actions: write # start CI on it
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Tag if the version is new
