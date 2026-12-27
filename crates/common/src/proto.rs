@@ -395,7 +395,8 @@ pub struct ReviewDecision {
     pub proceed: bool,
     /// One plain sentence for the action call and the alerts.
     pub reason: String,
-    /// "ok", "unavailable", "disabled", "error".
+    /// "ok", "unavailable", "disabled", "error", or "fleet_brake" (held: the
+    /// same routine change is reaching the whole fleet).
     #[serde(default)]
     pub status: String,
     #[serde(default)]

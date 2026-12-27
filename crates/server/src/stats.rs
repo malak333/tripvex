@@ -89,7 +89,13 @@ impl Counts {
     }
 }
 
+/// Rules listed at most. Rule names come from the agents: one of them could
+/// otherwise make the report (and /metrics) as long as it likes.
+const MAX_RULES: i64 = 200;
+
 /// Overall and per-rule counts for incidents first seen at or after `since`.
+/// The overall counts cover every incident; beyond `MAX_RULES`, the rules
+/// with the fewest verdicts (then incidents) are left out.
 pub fn false_alarms(
     tx: &mut dyn Tx,
     since: u64,
@@ -104,8 +110,12 @@ pub fn false_alarms(
     let mut by_rule: Vec<(String, Counts)> = Vec::new();
     for r in tx.query(
         "SELECT ir.rule, i.verdict, COUNT(*) FROM incident_rules ir JOIN incidents i ON i.incident_id = ir.incident_id
-         WHERE i.test = FALSE AND i.first_ts >= $1 GROUP BY ir.rule, i.verdict ORDER BY ir.rule",
-        p![since],
+         WHERE i.test = FALSE AND i.first_ts >= $1 AND ir.rule IN (
+           SELECT r.rule FROM incident_rules r JOIN incidents j ON j.incident_id = r.incident_id
+           WHERE j.test = FALSE AND j.first_ts >= $1 GROUP BY r.rule
+           ORDER BY SUM(CASE WHEN j.verdict = '' THEN 0 ELSE 1 END) DESC, COUNT(*) DESC, r.rule LIMIT $2)
+         GROUP BY ir.rule, i.verdict ORDER BY ir.rule",
+        p![since, MAX_RULES],
     )? {
         let rule = r.text(0);
         if by_rule.last().map(|(n, _)| n != &rule).unwrap_or(true) {
@@ -161,6 +171,33 @@ mod tests {
         let (lo, hi) = wilson(0, 1000);
         assert_eq!(lo, 0.0);
         assert!(hi < 0.005);
+    }
+
+    /// Made-up rule names must not push out the rules people have judged, nor
+    /// change the totals.
+    #[test]
+    fn many_rules_are_cut_and_the_totals_stay_right() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            for i in 0..MAX_RULES + 50 {
+                let mut e = sample(Phase::Detected);
+                e.incident_id = format!("i{}", i);
+                e.findings[0].rule = format!("a{:04}", i);
+                store_event(tx, &e, "{}", 1000, true)?;
+            }
+            let mut e = sample(Phase::Detected);
+            e.incident_id = "real".into();
+            store_event(tx, &e, "{}", 1000, true)?;
+            set_verdict(tx, "real", "false_positive", "", "alice", 1100)?;
+            let (total, rules) = false_alarms(tx, 0)?;
+            assert_eq!(total.incidents as i64, MAX_RULES + 51);
+            assert_eq!(rules.len() as i64, MAX_RULES);
+            assert!(rules
+                .iter()
+                .any(|(r, c)| r == "proc.reverse_shell" && c.false_positive == 1));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

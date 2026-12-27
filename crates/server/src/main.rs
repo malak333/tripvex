@@ -9,12 +9,15 @@ mod ai;
 mod app;
 mod audit;
 mod auth;
+mod brake;
 mod canary;
+mod clip;
 mod commands;
 mod config;
 mod correlate;
 mod db;
 mod directory;
+mod intake;
 mod migrations;
 mod notify;
 mod outbox;
@@ -638,7 +641,8 @@ async fn test_notify(cfg: Config) -> Result<(), String> {
         let res = match out {
             Ok(o) => tokio::task::spawn_blocking(move || notify::send(&client, &o))
                 .await
-                .unwrap_or_else(|e| Err(format!("send task failed: {}", e))),
+                .unwrap_or_else(|e| Err(format!("send task failed: {}", e).into()))
+                .map_err(|f| f.error),
             Err(e) => Err(e),
         };
         match res {

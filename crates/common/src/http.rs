@@ -72,6 +72,8 @@ pub struct Response {
     pub peer: Option<IpAddr>,
     pub status: u16,
     pub body: String,
+    /// The `Retry-After` header as sent, if any.
+    pub retry_after: Option<String>,
 }
 
 impl Response {
@@ -572,6 +574,7 @@ fn parse_response(buf: &[u8]) -> Result<Response, String> {
         peer: None,
         status,
         body: String::from_utf8_lossy(&body).to_string(),
+        retry_after: header(&head, "retry-after").map(str::to_string),
     })
 }
 

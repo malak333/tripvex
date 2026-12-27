@@ -349,3 +349,26 @@ enabled = false
 # name = "all-hosts"
 # max_per_hour = 5
 # protect = ["deploy-ci"]
+
+## What one agent may send in an hour (0 = no limit). One compromised or
+## broken host then cannot fill the database or bury the alerts of others. A
+## call over a limit is refused (HTTP 429); the agent keeps it and sends it
+## again later. You get one agent.flooding alarm per host and hour. The last
+## quarter of each limit is for critical incidents only.
+# [limits]
+# incidents_per_hour = 300              # new incidents, per agent
+# bytes_per_hour = 100000000            # stored bytes, per agent
+## All hosts at one address together that are on the shared token, or
+## enrolled for less than a day without approval:
+# new_hosts_incidents_per_hour = 3000
+
+## When a routine admin change (new administrator, sudoers, SSH keys) reaches
+## many hosts at once, cut off only the first few, then hold the rest and ask
+## you: one critical alarm, fleet.containment_held, lists the held hosts. A
+## host with any other critical finding is cut off as always. Only hosts with
+## their own key for a day or more count towards max_hosts.
+# [fleet_brake]
+# enabled = true
+# max_hosts = 5
+# window_minutes = 60
+# rules = ["account.admin_added", "fim.sudoers", "fim.authorized_keys"]

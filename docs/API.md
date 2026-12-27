@@ -50,7 +50,7 @@ the minute is over. Failed sign-ins and refused actions are audited.
 | `POST /api/v1/ai/test` | manage | Send a made-up incident with the given settings (same body as `PUT`, or those in force): `{"ok", "status", "error", "model", "latency_ms"}` |
 | `GET /api/v1/groups` | read | Attacks seen on several hosts (`min_hosts`, default 2) |
 | `GET /api/v1/groups/{id}` | read | Hosts and incidents of one group |
-| `GET /api/v1/agents` | read | Paged (`limit`, `after`, `status`), with counts per status. Each agent has `connected` (still reporting to this server; an isolated host stays connected), `last_incident` (newest non-test incident: severity, summary, response, verdict, `rules` that fired) and `release` (status of its newest release) |
+| `GET /api/v1/agents` | read | Paged (`limit`, `after`, `status`), with counts per status. Each agent has `connected` (still reporting to this server; an isolated host stays connected), `armed` (`true`: a critical finding contains the host; `false`: it only alerts, until someone runs `tripvex-agent arm` on it; `null`: the agent does not say, or has not reported yet), `last_incident` (newest non-test incident: severity, summary, response, verdict, `rules` that fired) and `release` (status of its newest release) |
 | `POST /api/v1/agents/{id}/release` | respond | As `POST /api/v1/incidents/{id}/release-host`, for this host: filed under the newest incident that isolated it. 404 for an unknown agent |
 | `POST /api/v1/agents/{id}/block` | manage | Shut a compromised agent out until its key is reset. Rotate `agent_tokens` too: the shared token can still enroll new ids |
 | `POST /api/v1/agents/{id}/reset-key` | manage | Invalidate an agent's key so it enrolls again (with `enrollment = "approval"`, that enrollment waits for approval too) |
@@ -126,6 +126,8 @@ for; with another one the request is refused (400), as is any unknown value.
 - `coverage` is the share of incidents with a verdict. A rate is only as good
   as its coverage.
 - Test alerts are excluded.
+- At most 200 rules are listed, those with the most verdicts first. `overall`
+  always counts every incident.
 
 **Publishing it.** With `publish_false_alarm_rate = true` the same aggregate
 is served without authentication at `GET /api/v1/public/false-alarm-rate`
@@ -147,9 +149,9 @@ clock skew allowed). The key is either:
 | Method and path | What |
 |---|---|
 | `POST /api/v1/enroll` | Shared token. `{"agent": {...}, "proof": "..."}` returns `{"agent_id", "key"}` once per agent id; 409 if the id already has a key. With `enrollment = "approval"`: 202 `{"pending": true, "request": "..."}` until an administrator approves |
-| `POST /api/v1/events` | One of the three calls of an incident |
+| `POST /api/v1/events` | One of the three calls of an incident. 429 with `Retry-After` (seconds) over the hourly limit: keep the call and send it again ([limits](#limits-per-agent)) |
 | `POST /api/v1/heartbeat` | Liveness; the answer may carry signed `commands` (fleet lockout) |
-| `POST /api/v1/review` | Ask for the AI double-check before containment |
+| `POST /api/v1/review` | Ask before containment. The answer has `proceed`, `reason` and `status`: `fleet_brake` when the [fleet brake](#fleet-brake) holds it, otherwise that of the AI double-check |
 | `POST /api/v1/commands/result` | Report the outcome of a command |
 | `POST /api/v1/decoys` | Register planted canaries; the answer says which kinds the server supports |
 
@@ -183,6 +185,90 @@ until an administrator approves it:
 A key reset, a fresh database or a second host claiming an id all go through
 the same approval. Agents older than 0.3.0 log "unreadable enrollment
 answer" while they wait, and then enroll normally.
+
+### Limits per agent
+
+One compromised or broken host must not fill the database or bury everyone
+else's alerts. Each agent has an hourly budget, set in `[limits]` (0 = no
+limit):
+
+| Setting | Default | What |
+|---|---|---|
+| `incidents_per_hour` | 300 | New incidents, per agent |
+| `bytes_per_hour` | 100000000 | Stored bytes, per agent |
+| `new_hosts_incidents_per_hour` | 3000 | New incidents of all hosts together that share a source address and are on the shared token, or enrolled less than a day ago without an administrator's approval. Together they may also store ten times `bytes_per_hour` |
+
+- Low, medium and info incidents may use half of a budget, high ones three
+  quarters, critical ones all of it. Noise cannot keep a critical incident
+  out.
+- The evidence and action calls of an incident the server has are never
+  refused for the number of incidents, and a repeated call costs nothing.
+- A refused call is answered 429 with `Retry-After` and stored nowhere. The
+  agent keeps it and sends it again. It keeps at most 500 calls and drops the
+  oldest beyond that.
+- The first refusal in an hour raises one `agent.flooding` incident (high)
+  that names the host, or the address when the shared budget is used up.
+- Behind a load balancer, set `trusted_proxies`. Otherwise every new host
+  seems to have the balancer's address, and they all share one budget.
+
+**Notifications take turns.** Each host's notifications wait in a line of
+their own, and the lines take turns: a host with a thousand waiting stands
+behind the first alert of every other host. Alarms of the server itself go
+first. Nothing is dropped or merged. A provider that answers 429 (or 503 with
+`Retry-After`) is left alone for as long as it asks, at most 15 minutes at a
+time, and this uses up none of the 15 attempts. Other notifiers carry on. If a
+provider keeps refusing for a whole day, notifications older than a day are
+given up and recorded as failed deliveries.
+
+**Sizes.** Longer text is cut and ends in "…", and extra entries are left out.
+A call is not refused for this. What is stored, shown and passed on is the cut
+version.
+
+| Field | Limit |
+|---|---|
+| Host name, OS, OS version, architecture, agent version | 255, 64, 128, 32, 64 characters |
+| Summary | 500 characters |
+| Findings | 200, the most severe first |
+| Rule name | 64 of letters, digits, `.`, `_`, `-`; anything else is stored as `other` |
+| Finding title, detail, key | 500, 4000, 1000 characters |
+| Evidence | 40 entries; names 64, values 4000 characters |
+| Next steps | 20 of 1000 characters |
+| Sessions, processes, listeners | 200, 1000, 1000 |
+| Command line, program path | 1000 characters |
+| Action: reason, blocked items, accounts | 2000 characters, 50, 100 (a longer account name than 255 bytes is left out) |
+
+### Fleet brake
+
+A sudoers change rolled out to every host looks the same on each of them as a
+break-in. Without a brake, every armed host would cut itself off. So before
+containing, an agent asks the server, and the server says no when both are
+true:
+
+- everything that calls for containment is a routine admin change, by the
+  rules in `fleet_brake.rules` (default `account.admin_added`, `fim.sudoers`,
+  `fim.authorized_keys`), and
+- `max_hosts` (5) other hosts were already let through for such a change in
+  the last `window_minutes` (60).
+
+A held host still alerts, and stays connected. One critical incident per
+window, `fleet.containment_held`, lists the held hosts and says what to do. It
+is sent again as the list grows (at 2, 5, 10, 25, ... hosts), and each decision
+is in the audit log as `fleet.brake`.
+
+**Held hosts are not contained.** When this alarm comes, ask at once whether
+someone made the change on purpose. If nobody did, it is an attack that is
+spreading: cut the held hosts off yourself.
+
+- An incident with any other critical finding is never held. Rules that show
+  an attack (decoys, shells and other `proc.` rules, uid 0 accounts, cleared
+  logs) cannot be put on the list.
+- The rules are read from the incident as stored, not from the question.
+- Only hosts that have had their own key for at least a day count towards
+  `max_hosts`, each once. On a server where all agents use the shared token
+  the brake therefore never holds anything.
+- It works without an AI provider, and is asked before one.
+- It cannot help when the agent does not ask: with `response.ai_review =
+  false`, or while the server cannot be reached.
 
 ## Other endpoints
 
