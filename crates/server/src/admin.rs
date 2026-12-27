@@ -803,8 +803,8 @@ pub async fn block_agent(
     Ok(Json(json!({ "ok": true, "agent_id": id, "note": "if the host was compromised, rotate agent_tokens too: the shared token can still enroll new agent ids" })).into_response())
 }
 
-/// Invalidate an agent's key and let it enroll again (a host was rebuilt,
-/// or its key may have leaked).
+/// Invalidate an agent's key and let it ask for a new one, which waits for
+/// approval (a host was rebuilt, or its key may have leaked).
 pub async fn reset_agent_key(
     State(state): State<Arc<AppState>>,
     Caller(ip): Caller,
@@ -837,10 +837,11 @@ pub async fn reset_agent_key(
             "no enrolled agent with that id",
         ));
     }
-    Ok(Json(json!({ "ok": true, "agent_id": id, "note": "the old key no longer works; the agent re-enrolls with the shared token" })).into_response())
+    Ok(Json(json!({ "ok": true, "agent_id": id, "note": "the old key no longer works. The agent asks for a new one within ten minutes; it then waits for approval (tripvex-server agent approve, or POST /api/v1/enrollments/{id}/approve)" })).into_response())
 }
 
-/// Enrollments waiting for an administrator (server.enrollment = "approval").
+/// Enrollments waiting for an administrator (server.enrollment = "approval",
+/// or the agent's key was reset).
 pub async fn list_enrollments(
     State(state): State<Arc<AppState>>,
     Caller(ip): Caller,

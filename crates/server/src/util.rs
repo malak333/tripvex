@@ -112,6 +112,47 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
+/// Who an address stands for when connections or requests are counted: an
+/// IPv6 host usually has a whole /64 to choose from.
+pub fn network(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip.to_canonical() {
+        std::net::IpAddr::V6(v6) => {
+            std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64)).into()
+        }
+        v4 => v4,
+    }
+}
+
+/// Text from a host, safe to show on a terminal: control characters, and
+/// those that reorder or hide text, are written as escapes.
+pub fn printable(s: &str) -> String {
+    let hides = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+    };
+    s.chars()
+        .flat_map(|c| {
+            let (plain, escaped) = if hides(c) {
+                (None, Some(c.escape_unicode()))
+            } else {
+                (Some(c), None)
+            };
+            plain.into_iter().chain(escaped.into_iter().flatten())
+        })
+        .collect()
+}
+
+/// `s` as one word of a shell command an operator may copy: agents choose
+/// their own ids.
+pub fn shell_word(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._:@%+=/-".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        return s.to_string();
+    }
+    format!("'{}'", printable(s).replace('\'', "'\\''"))
+}
+
 /// Truncate to at most `max` characters, marking the cut.
 pub fn trunc(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -137,6 +178,16 @@ mod tests {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn text_from_hosts_is_harmless_on_a_terminal() {
+        assert_eq!(printable("web-01 (käse)"), "web-01 (käse)");
+        assert_eq!(printable("a\u{1b}[2Jb\nc"), "a\\u{1b}[2Jb\\u{a}c");
+        assert_eq!(printable("x\u{202e}y"), "x\\u{202e}y");
+        assert_eq!(shell_word("web-01.example.com"), "web-01.example.com");
+        assert_eq!(shell_word("a; reboot"), "'a; reboot'");
+        assert_eq!(shell_word("a'$(id)"), "'a'\\''$(id)'");
     }
 
     #[test]

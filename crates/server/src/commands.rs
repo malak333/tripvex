@@ -346,7 +346,7 @@ mod tests {
                     "online",
                     None,
                 )?;
-                crate::agentkeys::enroll(tx, id, "", "", 100)?;
+                crate::agentkeys::enroll(tx, id, &Default::default(), "", false, 100)?;
             }
             // Cannot receive commands (no key), or must not (blocked).
             for (id, blocked) in [("legacy", false), ("bad", true)] {

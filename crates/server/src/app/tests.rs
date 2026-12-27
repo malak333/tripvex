@@ -1135,6 +1135,27 @@ async fn enroll_agent(base: &str, id: &str) -> tripvex_common::http::Response {
     post_signed(base, tripvex_common::API_ENROLL, AGENT_TOKEN, body).await
 }
 
+/// After a key reset nobody gets the id's key, in open mode either, until an
+/// administrator says who.
+async fn enroll_after_reset(base: &str, id: &str) -> tripvex_common::AgentKey {
+    let (mine, theirs) = ("c".repeat(64), "d".repeat(64));
+    assert_eq!(enroll_with_proof(base, id, &theirs).await.status, 202);
+    assert_eq!(enroll_with_proof(base, id, &mine).await.status, 202);
+    let r = admin_send(
+        "POST",
+        base,
+        &format!("/api/v1/enrollments/{}/approve", id),
+        ADMIN_TOKEN,
+        json!({ "request": tripvex_common::sha256_hex(mine.as_bytes())[..12] }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(enroll_with_proof(base, id, &theirs).await.status, 409);
+    let r = enroll_with_proof(base, id, &mine).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    serde_json::from_str(&r.body).unwrap()
+}
+
 fn heartbeat_for(id: &str, stopping: bool) -> Vec<u8> {
     let mut agent = sample(Phase::Detected).agent;
     agent.id = id.into();
@@ -1236,7 +1257,7 @@ async fn per_agent_keys_stop_one_host_speaking_for_another() {
     .await;
     assert_eq!(r.status, 403);
 
-    // An admin reset invalidates the old key and lets the agent enroll again.
+    // An admin reset invalidates the old key; the next one takes an approval.
     let r = admin_send(
         "POST",
         &base,
@@ -1255,8 +1276,7 @@ async fn per_agent_keys_stop_one_host_speaking_for_another() {
     )
     .await;
     assert_eq!(r.status, 401, "the old key stops working");
-    let k3: tripvex_common::AgentKey =
-        serde_json::from_str(&enroll_agent(&base, "db-01").await.body).unwrap();
+    let k3 = enroll_after_reset(&base, "db-01").await;
     assert_ne!(k3.key, k2.key);
     assert_eq!(
         post_as_agent(
@@ -1681,7 +1701,9 @@ async fn enrollment_on_another_server_is_seen_at_once() {
     assert_eq!(state.agent_generation("web-77").await.unwrap(), None);
     // "The other server" enrolls it straight in the database.
     state
-        .tx(|tx| crate::agentkeys::enroll(tx, "web-77", "10.0.0.1", "", 1).map(|_| ()))
+        .tx(|tx| {
+            crate::agentkeys::enroll(tx, "web-77", &Default::default(), "", false, 1).map(|_| ())
+        })
         .await
         .unwrap();
     let key = crate::agentkeys::derive(&state.agent_secret().await.unwrap(), "web-77", 1);
@@ -1774,7 +1796,7 @@ async fn a_blocked_agent_stays_out() {
         .await
         .unwrap();
     assert_eq!(status().await.unwrap().as_deref(), Some("blocked"));
-    // ...only a reset does, and then it can enroll again.
+    // ...only a reset does, and then it can be approved again.
     let r = admin_send(
         "POST",
         &base,
@@ -1785,7 +1807,7 @@ async fn a_blocked_agent_stays_out() {
     .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(status().await.unwrap().as_deref(), Some("offline"));
-    assert_eq!(enroll_agent(&base, "web-66").await.status, 200);
+    enroll_after_reset(&base, "web-66").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1905,7 +1927,7 @@ async fn a_read_that_straddles_a_reset_is_not_cached() {
     let epoch = state.keys_epoch.load(std::sync::atomic::Ordering::SeqCst);
     state
         .tx(|tx| {
-            crate::agentkeys::enroll(tx, "web-1", "", "", 1)?;
+            crate::agentkeys::enroll(tx, "web-1", &Default::default(), "", false, 1)?;
             crate::agentkeys::reset(tx, "web-1", 2)
         })
         .await
@@ -1936,6 +1958,11 @@ async fn refused_enrollments_do_not_flood_the_audit_log() {
         .unwrap();
     assert_eq!(n, 1);
     assert!(state.audit_denied("web-44", tripvex_common::now() + 600));
+    // Every one is counted, for an alert rule.
+    let m = admin_get(&base, "/metrics", ADMIN_TOKEN).await;
+    let line = "tripvex_enrollments_refused_total{reason=\"taken\"} 5\n";
+    assert!(m.body.contains(line), "{}", m.body);
+    assert!(m.body.contains("tripvex_connections_open "), "{}", m.body);
 }
 
 /// CloudTrail events with the right token get in, whatever others at the
@@ -3253,4 +3280,26 @@ async fn ai_key_from_the_dashboard_and_analysis_on_request() {
         (Some(false), Some("none"))
     );
     assert!(state.reviewer().is_none());
+}
+
+/// A database that answers but takes no writes (a full disk, a read-only
+/// file system, a standby) could not store an incident: not ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_that_takes_no_writes_is_not_ready() {
+    let state = AppState::build(Config::parse(&base()).unwrap(), 10, 20).unwrap();
+    if state.store.dialect() != crate::store::Dialect::Sqlite {
+        return;
+    }
+    assert!(state.check_ready().await);
+    let read_only = |on: bool| {
+        let s = state.clone();
+        async move {
+            s.store.set_read_only(on);
+            // (Both answers are remembered for a moment.)
+            *s.ready.lock().await = None;
+            s.check_ready().await
+        }
+    };
+    assert!(!read_only(true).await);
+    assert!(read_only(false).await);
 }
