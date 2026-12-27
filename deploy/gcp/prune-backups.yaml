@@ -1,0 +1,128 @@
+# Google Cloud Workflow: thins out the backup bucket. It keeps the latest 3
+# backups and the last one of each of the 7 days before those, 10 at most (the
+# same rule as old_backups in tripvex-backup.sh). Set up by backup-retention.sh,
+# which also has it run after every scheduled backup.
+#
+# It runs here and not on the VM, with a service account of its own, because
+# the VM must not be able to delete backups.
+#
+# Run with {"dry_run": true} it only says what it would delete.
+main:
+  params: [args]
+  steps:
+    - init:
+        assign:
+          - bucket: ${sys.get_env("BUCKET")}
+          - host: ${sys.get_env("BACKUP_HOST")}
+          - dry_run: ${default(map.get(args, "dry_run"), false)}
+          - api: ${"https://storage.googleapis.com/storage/v1/b/" + bucket + "/o"}
+          - at: ${len(host) + len("/tripvex-")}
+          - names: []
+          - kept: []
+          - deleted: []
+          - ignored: []
+          - seen: {}
+          - days: 0
+    - list_objects:
+        call: http.get
+        args:
+          url: ${api}
+          auth:
+            type: OAuth2
+          query:
+            prefix: ${host + "/"}
+            maxResults: 1000
+            fields: "nextPageToken,items(name,timeCreated)"
+        result: page
+    # Listed by name, so the newest would be missing: delete nothing.
+    - too_many:
+        switch:
+          - condition: ${"nextPageToken" in page.body}
+            raise: "more than 1000 objects in the bucket: nothing deleted, look at what is there"
+    # The time in the name has to be about when the object was made. The VM
+    # chooses the names: made-up dates must not push out the real backups.
+    - check_names:
+        for:
+          value: o
+          in: ${default(map.get(page.body, "items"), [])}
+          steps:
+            - look:
+                assign:
+                  - ok: false
+            - parse:
+                try:
+                  steps:
+                    - by_name:
+                        switch:
+                          - condition: ${text.match_regex(o.name, "^" + host + "/tripvex-[0-9]{8}T[0-9]{6}Z\\.db\\.gz$")}
+                            steps:
+                              - times:
+                                  assign:
+                                    - s: ${text.substring(o.name, at, at + 16)}
+                                    - day: ${text.substring(s, 0, 4) + "-" + text.substring(s, 4, 6) + "-" + text.substring(s, 6, 8)}
+                                    - clock: ${text.substring(s, 9, 11) + ":" + text.substring(s, 11, 13) + ":" + text.substring(s, 13, 15)}
+                                    - late: ${time.parse(o.timeCreated) - time.parse(day + "T" + clock + "Z")}
+                                    - ok: ${late > -60 and late < 3600}
+                except:
+                  as: e
+                  steps:
+                    - not_a_time:
+                        assign:
+                          - ok: false
+            - sort_in:
+                switch:
+                  - condition: ${ok}
+                    assign:
+                      - names: ${list.concat(names, o.name)}
+                  - condition: true
+                    assign:
+                      - ignored: ${list.concat(ignored, o.name)}
+    # Newest first: the list is in the order of the names, and so of time.
+    - prune:
+        for:
+          value: name
+          index: i
+          in: ${names}
+          steps:
+            - pick:
+                assign:
+                  - n: ${names[len(names) - 1 - i]}
+                  - d: ${text.substring(n, at, at + 8)}
+            - decide:
+                switch:
+                  - condition: ${i < 3}
+                    next: keep
+                  - condition: ${not(d in seen) and days < 7}
+                    assign:
+                      - days: ${days + 1}
+                    next: keep
+                  - condition: ${dry_run}
+                    next: note
+            - delete:
+                call: http.delete
+                args:
+                  url: ${api + "/" + text.url_encode(n)}
+                  auth:
+                    type: OAuth2
+            - note:
+                assign:
+                  - deleted: ${list.concat(deleted, n)}
+                next: continue
+            - keep:
+                assign:
+                  - seen[d]: true
+                  - kept: ${list.concat(kept, n)}
+    - result:
+        assign:
+          - summary:
+              dry_run: ${dry_run}
+              kept: ${kept}
+              deleted: ${deleted}
+              ignored: ${ignored}
+    - log:
+        call: sys.log
+        args:
+          json: ${summary}
+          severity: INFO
+    - done:
+        return: ${summary}

@@ -62,7 +62,7 @@ mv /usr/bin/tripvex-server.new /usr/bin/tripvex-server
 
 systemctl enable tripvex-server
 systemctl restart tripvex-server
-for i in $(seq 1 60); do
+for _ in $(seq 1 60); do
   systemctl is-active -q tripvex-server && curl -fs --cacert /etc/tripvex/tls/ca.pem -m 3 https://127.0.0.1:8443/readyz >/dev/null && break
   sleep 1
 done

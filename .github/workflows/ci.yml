@@ -48,12 +48,13 @@ jobs:
           version: 1.7.12
       - name: Scripts people run as root, and the ones that publish
         run: |
-          shellcheck --severity=warning install.sh scripts/soak-report.sh .github/scripts/*.sh scripts/tests/*.sh
+          shellcheck --severity=warning install.sh scripts/soak-report.sh deploy/gcp/*.sh .github/scripts/*.sh scripts/tests/*.sh
           bash .github/scripts/check-pins.sh
           bash scripts/tests/install-test.sh dash
           bash scripts/tests/publish-release-test.sh
           bash scripts/tests/tag-image-test.sh
           bash scripts/tests/soak-report-test.sh
+          bash scripts/tests/backup-retention-test.sh
       # The shell of small systems is BusyBox's.
       - name: The installer under BusyBox
         env:

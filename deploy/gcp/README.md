@@ -32,7 +32,7 @@ only the server's resolved IPs reachable, so its address must not change.
 | Enrollment | `enrollment = "approval"`: a new agent, a key reset or a second host claiming an id waits for an administrator |
 | Secrets | Secret Manager `tvx-agent-token`, `tvx-admin-token`, `tvx-audit-key`, `tvx-agent-key-secret`, `tvx-metrics-token`, `tvx-tls-key`. `tripvex-secrets.service` copies them to `/etc/tripvex/secrets` (root, 0600) at boot; the server unit loads them as systemd credentials. `server.toml` holds none |
 | TLS | a private CA (`ca.pem`); server certificate for the IP and 127.0.0.1, 397 days (to 2028-01-04). Only TLS 1.2 and 1.3 |
-| Backups | `tripvex-backup.timer`: every six hours an online copy, gzipped, kept 7 days on the disk and sent to the bucket `tvx-backups-my-gcp-project` (the VM can add objects but not read, replace or delete them; deleted after 30 days, 7 days of soft delete). Snapshot schedule `tvx-daily`: the disk, daily, 7 kept |
+| Backups | `tripvex-backup.timer`: every six hours an online copy, gzipped, on the disk and in the bucket `tvx-backups-my-gcp-project`. Both keep the latest 3 and one a day for the 7 days before those, 10 at most. The VM can add objects to the bucket but not read, replace or delete them: the workflow `tvx-prune-backups` thins it out after each backup, with its own service account. What it deletes can be brought back for 7 days (soft delete), and nothing stays longer than 30 days. Snapshot schedule `tvx-daily`: the disk, daily, 7 kept |
 | Monitoring | Ops Agent: the journal to Cloud Logging, `/metrics` (with the metrics token) to Managed Service for Prometheus. Alert policies from `alerts/`, uptime check "Tripvex agent endpoint" from several regions. The hourly `audit chain head` lines also go to the log bucket `tvx-audit-anchors` (400 days) |
 
 The CA key, the server certificate and a copy of each secret stay on the
@@ -65,6 +65,7 @@ gcloud storage buckets create gs://$B --project $P --location $R --uniform-bucke
 echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}' > /tmp/lc.json
 gcloud storage buckets update gs://$B --lifecycle-file /tmp/lc.json
 gcloud storage buckets add-iam-policy-binding gs://$B --member serviceAccount:$SA --role roles/storage.objectCreator
+P=$P R=$R deploy/gcp/backup-retention.sh --run    # at most 10 backups are kept; see below
 
 gcloud compute instances create tvx-server-a --project $P --zone $Z --machine-type e2-small \
     --subnet tvx-subnet --address $IP --tags tvx-server --labels app=tripvex,role=server \
@@ -121,6 +122,20 @@ the last three are kept) and stops if it cannot. Then it installs the config, ce
 previous one as `tripvex-server.prev`), backup timer and Ops Agent config,
 restarts the server (which migrates the schema) and waits for `/readyz`.
 Agents spool their calls for the few seconds it is down.
+
+Which backups the bucket keeps (idempotent). Without `--run` it only lists what
+it would delete:
+
+```bash
+P=my-gcp-project deploy/gcp/backup-retention.sh
+P=my-gcp-project deploy/gcp/backup-retention.sh --run
+```
+
+The bucket holds an eleventh backup for the 25 minutes between a backup and the
+clean-up, and after a backup made by hand until the next clean-up. If the
+clean-up stops working, backups pile up until the bucket's 30 days are over;
+none is lost. `gcloud workflows executions list tvx-prune-backups` shows its
+runs.
 
 Monitoring (idempotent; run it again once notifiers or directories are
 configured, as Cloud Monitoring refuses policies on metrics it has never
