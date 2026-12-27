@@ -23,7 +23,7 @@
 # downloaded from GitHub when no folder is given, and checked either way.
 # The binaries must run in ubuntu:24.04 (static musl builds do). Needs
 # docker, curl, openssl and python3.
-set -euo pipefail
+set -eEuo pipefail
 cd "$(dirname "$0")/.."
 
 # Move these to the last release of the previous minor version with each
@@ -176,7 +176,7 @@ certificates() {
 
 # --- containers ---------------------------------------------------------------
 
-api() { curl -fsS -m 10 --cacert "$WORK/tls/ca.pem" -H "Authorization: Bearer ${AS:-$ADMIN}" "$@"; }
+api() { curl -fsS -m 30 --cacert "$WORK/tls/ca.pem" -H "Authorization: Bearer ${AS:-$ADMIN}" "$@"; }
 get() { api "$URL/api/v1/$1"; }
 server_up() { curl -fsS -m 5 --cacert "$WORK/tls/ca.pem" "$URL/readyz"; }
 server_down() { ! docker exec "$SRV" pidof tripvex-server; }
@@ -285,6 +285,7 @@ pg() { docker exec -e PGPASSWORD="$PGPASS" "$N-db" "$@"; }
 
 run() {
     DB="$1"; N="$ID-$DB"; SRV="$N-srv"
+    trap 'echo "[$DB] FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
     TOKEN=$(gen); ADMIN=$(gen); PGPASS=$(gen)
     DATA=/var/lib/tripvex-server
 

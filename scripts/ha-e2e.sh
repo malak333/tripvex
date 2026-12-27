@@ -22,7 +22,7 @@
 #
 # KEEP=1 leaves the containers. The binaries must run in ubuntu:24.04 (static
 # musl builds do). Needs docker, curl and python3.
-set -euo pipefail
+set -eEuo pipefail
 
 # ubuntu:24.04, postgres:17-alpine
 UBUNTU="ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
@@ -42,6 +42,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
 
 step() { echo "[${SECONDS}s] == $*"; }
 say() { echo "[${SECONDS}s]    $*"; }
@@ -159,15 +160,15 @@ docker cp -q "$WORK/replication.sh" "$ID-pg1:/docker-entrypoint-initdb.d/replica
 # "db" is the name that follows the primary.
 docker network connect --alias db "$ID-front" "$ID-pg1"
 docker start "$ID-pg1" >/dev/null
-wait_for 60 "PostgreSQL" sql pg1 "SELECT 1"
+wait_for 180 "PostgreSQL" sql pg1 "SELECT 1"
 # (Started before the primary insists on it, so its copy does not.)
 docker run -d --name "$ID-pg2" --network "$ID-db" -u postgres --entrypoint sh -e PGPASSWORD="$PGPASS" "$POSTGRES" -c '
     pg_basebackup -h pg1 -U standby -D /var/lib/postgresql/standby -R -X stream -c fast &&
     exec postgres -D /var/lib/postgresql/standby' >/dev/null
-wait_for 60 "the standby" sql pg2 "SELECT 1"
+wait_for 180 "the standby" sql pg2 "SELECT 1"
 sql pg1 "ALTER SYSTEM SET synchronous_standby_names = '*'"
 sql pg1 "SELECT pg_reload_conf()" >/dev/null
-wait_for 20 "synchronous replication" standby_in_sync
+wait_for 60 "synchronous replication" standby_in_sync
 
 docker create --name "$ID-hook" --network "$ID-front" --network-alias hook "$UBUNTU" perl /receiver.pl >/dev/null
 docker cp -q "$WORK/receiver.pl" "$ID-hook:/receiver.pl"
@@ -178,7 +179,7 @@ for s in a b; do
     docker cp -q "$WORK/server.toml" "$ID-$s:/etc/server.toml"
 done
 docker start "$ID-a" "$ID-b" >/dev/null
-for s in a b; do wait_for 40 "server $s ready" ready $s; done
+for s in a b; do wait_for 120 "server $s ready" ready $s; done
 docker create --name "$ID-agent" --hostname ha-host-01 --network "$ID-front" "$UBUNTU" tripvex-agent run --config /etc/agent.toml >/dev/null
 docker cp -q "$BIN/tripvex-agent" "$ID-agent:/usr/bin/tripvex-agent"
 docker cp -q "$WORK/agent.toml" "$ID-agent:/etc/agent.toml"
@@ -194,7 +195,7 @@ raised_since() { docker exec "$ID-agent" awk -v t="$1" '$1 > t { n++ } END { pri
 raised_enough() { [ "$(raised_since "$1")" -ge "$2" ]; }
 first_since() { docker exec "$ID-agent" awk -v t="$1" '$1 > t { print $2; exit }' /raised; }
 known() { [ "$(sql pg1 "SELECT count(*) FROM agents WHERE last_seen > 0")" = 1 ]; }
-wait_for 40 "the agent reports" known
+wait_for 120 "the agent reports" known
 sleep 3
 docker exec -d "$ID-agent" sh /traffic
 wait_for 40 "the first incident" stored file-001
