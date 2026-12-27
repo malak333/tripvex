@@ -177,10 +177,10 @@ mod linux {
                     if let Some(now) = procs::read_proc(c.p.pid, &HashMap::new()) {
                         if now.start == c.p.start && now.exe == c.p.exe {
                             c.p.cmdline = now.cmdline;
-                            procs::fill_shell(&mut c.p);
                         }
                     }
                 }
+                procs::fill_shell(&mut c.p);
                 (!c.p.name.is_empty()).then_some(c)
             })
             .collect()
@@ -284,6 +284,7 @@ mod linux {
         let me = std::process::id() as i32;
         let mut users = crate::detect::accounts::uid_names();
         let mut users_at = Instant::now();
+        let mut trail = procs::Trail::default();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             // SAFETY: reading into a buffer of the given length.
@@ -320,8 +321,14 @@ mod linux {
                 let path = std::fs::read_link(format!("/proc/self/fd/{}", ev.fd))
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                // SAFETY: the kernel handed us this descriptor to close.
-                unsafe { libc::close(ev.fd) };
+                let mut magic = [0u8; 2];
+                // SAFETY: two bytes into a buffer of two, from the open
+                // descriptor the kernel handed us, which is then closed.
+                let script = unsafe {
+                    let n = libc::pread(ev.fd, magic.as_mut_ptr() as *mut libc::c_void, 2, 0);
+                    libc::close(ev.fd);
+                    n == 2 && &magic == b"#!"
+                };
                 if ev.pid == me || ev.pid <= 0 || path.is_empty() || is_loader(&path) {
                     continue;
                 }
@@ -331,9 +338,14 @@ mod linux {
                         users = crate::detect::accounts::uid_names();
                         users_at = Instant::now();
                     }
-                    if let Some(c) =
-                        procs::capture_opened(ev.pid as u32, &path, &users, me as u32, &cfg)
-                    {
+                    if let Some(c) = procs::capture_opened(
+                        ev.pid as u32,
+                        &path,
+                        script,
+                        &users,
+                        me as u32,
+                        &mut trail,
+                    ) {
                         queue(c, &cfg);
                     }
                     continue;
@@ -855,10 +867,22 @@ mod linux {
                     ),
                 });
             }
-            Err(e) => status.push(format!(
-                "process starts: polling every {}s (process-events connector unavailable: {})",
-                cfg.agent.interval_secs, e
-            )),
+            // A container with a network of its own, or a kernel built without
+            // the connector: fanotify can do it alone.
+            Err(e) => status.push(match exec_fanotify() {
+                Ok((efd, n)) => {
+                    let c = cfg.clone();
+                    std::thread::spawn(move || exec_fanotify_thread(efd, c));
+                    format!(
+                        "process starts: kernel events (fanotify, {} mounts; process-events connector unavailable: {})",
+                        n, e
+                    )
+                }
+                Err(f) => format!(
+                    "process starts: polling every {}s (process-events connector unavailable: {}; fanotify exec events unavailable: {})",
+                    cfg.agent.interval_secs, e, f
+                ),
+            }),
         }
         match Inotify::new() {
             Ok(ino) => {
@@ -953,7 +977,17 @@ mod linux {
                 unsafe { libc::close(fd) };
                 "process starts: kernel events available".to_string()
             }
-            Err(e) => format!("process starts: polling only ({})", e),
+            Err(e) => match exec_fanotify() {
+                Ok((efd, _)) => {
+                    // SAFETY: closing the probe descriptor.
+                    unsafe { libc::close(efd) };
+                    format!(
+                        "process starts: kernel events available from fanotify (connector: {})",
+                        e
+                    )
+                }
+                Err(f) => format!("process starts: polling only ({}; fanotify: {})", e, f),
+            },
         });
         out.push(match fanotify() {
             Ok(fd) => {

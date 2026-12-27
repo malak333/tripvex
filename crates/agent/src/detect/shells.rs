@@ -179,10 +179,46 @@ fn runs_php(service: &str) -> bool {
     matches_any(service, &["php-fpm", "php-cgi", "apache2", "httpd"]) || service == "lsphp"
 }
 
+/// The command without what PHP's thread-safe builds (the official Docker
+/// images with Apache) put before each: `cd '<the script's directory>' ; `.
+/// Changing directory runs nothing, and the page could have done it itself.
+fn without_php_cd(command: &str) -> &str {
+    let after = |s: &str| -> Option<usize> {
+        let mut rest = s.strip_prefix("cd ")?;
+        if let Some(r) = rest.strip_prefix('/') {
+            rest = r;
+        } else {
+            // One word: '...', with '\'' for a quote in it.
+            rest = rest.strip_prefix('\'')?;
+            loop {
+                let (dir, r) = rest.split_once('\'')?;
+                if dir.chars().any(char::is_control) {
+                    return None;
+                }
+                match r.strip_prefix("\\''") {
+                    Some(more) => rest = more,
+                    None => {
+                        rest = r;
+                        break;
+                    }
+                }
+            }
+        }
+        rest = rest.strip_prefix(" ; ")?;
+        Some(s.len() - rest.len())
+    };
+    &command[after(command).unwrap_or(0)..]
+}
+
 /// Why this command of this service is allowed, if it is. `direct`: the
 /// service itself started the shell.
 pub fn allowed(command: &str, service: &str, direct: bool, cfg: &Config) -> Option<String> {
-    if direct && runs_php(service) && php_mail(command) {
+    let bare = if runs_php(service) {
+        without_php_cd(command)
+    } else {
+        command
+    };
+    if direct && runs_php(service) && php_mail(bare) {
         return Some("PHP's mail() with its default command".into());
     }
     cfg.allow
@@ -190,7 +226,7 @@ pub fn allowed(command: &str, service: &str, direct: bool, cfg: &Config) -> Opti
         .iter()
         .find(|e| {
             let svc = norm_name(&e.service);
-            matches_any(service, &[svc.as_str()]) && matches(e, command)
+            matches_any(service, &[svc.as_str()]) && (matches(e, command) || matches(e, bare))
         })
         .map(|e| {
             let how = match e.how {
@@ -199,6 +235,14 @@ pub fn allowed(command: &str, service: &str, direct: bool, cfg: &Config) -> Opti
             };
             format!("allow.service_shells{}: {}", how, e.command)
         })
+}
+
+/// Is this service expected to run commands at all?
+pub fn expected(service: &str, cfg: &Config) -> bool {
+    cfg.allow
+        .service_shells
+        .iter()
+        .any(|e| matches_any(service, &[norm_name(&e.service).as_str()]))
 }
 
 /// Directories only the system's administrator writes to.
@@ -220,12 +264,15 @@ fn system_path(path: &str) -> bool {
 
 /// The command a shell was given, or why it is not known for certain.
 pub fn command_of(p: &ProcInfo) -> Result<String, String> {
-    let Some(s) = p.shell.as_deref().filter(|s| !s.argv.is_empty()) else {
+    let Some(s) = p.shell.as_deref() else {
+        return Err("it had already ended when its command was read".into());
+    };
+    if s.argv.is_empty() {
         return Err(format!(
-            "its command could not be read in full: it had already ended, or is longer than {} bytes or not valid text",
+            "its command is longer than {} bytes or not valid text",
             MAX_COMMAND
         ));
-    };
+    }
     if !s.env.is_empty() {
         return Err(format!(
             "it was started with {} set differently from the service, which can make any command run other code",
@@ -263,7 +310,7 @@ pub fn command_of(p: &ProcInfo) -> Result<String, String> {
     let seen = p.cmdline.as_str();
     let given = seen
         .split_once(" -c ")
-        .map(|(_, c)| c.strip_prefix("-- ").unwrap_or(c));
+        .map(|(_, c)| without_php_cd(c.strip_prefix("-- ").unwrap_or(c)));
     let same = seen.is_empty() || seen == s.argv.join(" ") || given == Some(command.as_str());
     if same && s.argv.iter().all(|a| !a.is_empty() && a.chars().all(plain)) {
         return Ok(command);
@@ -273,6 +320,11 @@ pub fn command_of(p: &ProcInfo) -> Result<String, String> {
 
 /// The `[[allow.service_shells]]` entry for this command, ready to paste.
 pub fn entry_for(service: &str, command: &str) -> Option<String> {
+    let command = if runs_php(service) {
+        without_php_cd(command)
+    } else {
+        command
+    };
     let e = ServiceShell {
         service: service.chars().take(15).collect(),
         command: command.to_string(),
@@ -397,38 +449,53 @@ fn arguments(raw: &[u8]) -> Option<Vec<String>> {
         .collect()
 }
 
-/// Read how process `pid`, a child of `ppid`, was started. `None` once it is
-/// gone, or if its pid is now another process.
+/// What tells one program run by a process from the next: start time, and
+/// where the program and its stack are in memory. `None` while exec is still
+/// setting the process up (then arguments or environment may be missing).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn image(stat: &str) -> Option<(u64, u64, u64)> {
+    let f: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let n = |i: usize| f.get(i)?.parse::<u64>().ok();
+    let (start, code, stack) = (n(19)?, n(23)?, n(25)?);
+    (code > 1).then_some((start, code, stack))
+}
+
+/// Read how process `pid`, a child of `ppid`, was started. `None` if it has
+/// ended, or has not got that far yet. No arguments: they are there, but too
+/// long or not valid text.
 #[cfg(target_os = "linux")]
 pub fn read_start(pid: u32, ppid: u32, start: u64) -> Option<tripvex_common::ShellStart> {
-    use crate::util::read_capped;
+    use crate::util::{read_capped, read_lossy};
     // As long as the kernel lets all of it be.
     const MAX_ENV: u64 = 4 << 20;
     let dir = format!("/proc/{}", pid);
-    // The environment first: arguments read after it show that the process
-    // was still there, and an empty environment was a real one.
-    let env = read_capped(format!("{}/environ", dir), MAX_ENV)?;
-    let argv = arguments(&read_capped(
-        format!("{}/cmdline", dir),
-        MAX_COMMAND as u64 + 64,
-    )?)?;
-    let exe = std::fs::read_link(format!("{}/exe", dir)).ok()?;
-    let parent = read_capped(format!("/proc/{}/environ", ppid), MAX_ENV).unwrap_or_default();
-    let stat = crate::util::read_lossy(format!("{}/stat", dir))?;
-    let (name, _, now) = super::procs::parse_stat(&stat)?;
-    if now != start {
-        return None;
+    // Again if it turned into another program meanwhile: the arguments of
+    // one must not be judged with the environment of the other.
+    for _ in 0..3 {
+        let before = image(&read_lossy(format!("{}/stat", dir))?).filter(|i| i.0 == start)?;
+        let env = read_capped(format!("{}/environ", dir), MAX_ENV)?;
+        let raw = read_capped(format!("{}/cmdline", dir), MAX_COMMAND as u64 + 64)?;
+        let exe = std::fs::read_link(format!("{}/exe", dir)).ok()?;
+        let stat = read_lossy(format!("{}/stat", dir))?;
+        if raw.is_empty() {
+            return None;
+        }
+        if image(&stat)? != before {
+            continue;
+        }
+        let parent = read_capped(format!("/proc/{}/environ", ppid), MAX_ENV).unwrap_or_default();
+        let mut changed = changed_environment(&env, &parent);
+        if env.len() as u64 >= MAX_ENV {
+            changed.push("an environment too large to read".into());
+        }
+        return Some(tripvex_common::ShellStart {
+            argv: arguments(&raw).unwrap_or_default(),
+            name: super::procs::parse_stat(&stat)?.0,
+            exe: exe.to_string_lossy().into_owned(),
+            env: changed,
+        });
     }
-    let mut changed = changed_environment(&env, &parent);
-    if env.len() as u64 >= MAX_ENV {
-        changed.push("an environment too large to read".into());
-    }
-    Some(tripvex_common::ShellStart {
-        argv,
-        name,
-        exe: exe.to_string_lossy().into_owned(),
-        env: changed,
-    })
+    None
 }
 
 #[cfg(test)]
@@ -587,6 +654,44 @@ mod tests {
     }
 
     #[test]
+    fn what_thread_safe_php_puts_first_does_not_matter() {
+        let cut = without_php_cd;
+        for cd in [
+            "cd '/var/www/html' ; ",
+            "cd / ; ",
+            "cd '/srv/it'\\''s; x' ; ",
+        ] {
+            assert_eq!(cut(&format!("{}/usr/bin/id", cd)), "/usr/bin/id");
+        }
+        for whole in [
+            "cd /tmp ; /usr/bin/id",
+            "cd '/var/www' && /usr/bin/id",
+            "cd '/var/www'; /usr/bin/id",
+            "cd '/var/www'$(id) ; /usr/bin/id",
+            "cd '/var/www' x ; /usr/bin/id",
+            "cd '/var/www",
+            "cd 'a\nb' ; /usr/bin/id",
+            "cd ",
+            "/usr/bin/id",
+        ] {
+            assert_eq!(cut(whole), whole);
+        }
+        let c = cfg(&[("/usr/bin/convert ", ShellMatch::Prefix)]);
+        let ok = |cmd: &str, svc: &str| allowed(cmd, svc, true, &c).is_some();
+        assert!(ok(
+            "cd '/var/www/html' ; /usr/sbin/sendmail -t -i",
+            "apache2"
+        ));
+        assert!(ok("cd '/srv/www' ; /usr/bin/convert a b", "php-fpm"));
+        assert!(!ok("cd '/srv/www' ; /usr/bin/convert a; id", "php-fpm"));
+        assert!(!ok("cd '/x' ; cd '/y' ; /usr/bin/convert a", "php-fpm"));
+        assert_eq!(
+            entry_for("php-fpm", "cd '/srv/www' ; /usr/bin/id").unwrap(),
+            "[[allow.service_shells]]\nservice = \"php-fpm\"\ncommand = \"/usr/bin/id\""
+        );
+    }
+
+    #[test]
     fn only_a_shell_given_one_command_has_a_command() {
         let is = |argv: &[&str]| command_of(&sh(argv));
         assert_eq!(is(&["sh", "-c", "/usr/bin/id"]).unwrap(), "/usr/bin/id");
@@ -611,7 +716,9 @@ mod tests {
         // Nothing read, nothing allowed.
         let mut p = sh(&["sh", "-c", "/usr/bin/id"]);
         p.shell = None;
-        assert!(command_of(&p).unwrap_err().contains("could not be read"));
+        assert!(command_of(&p).unwrap_err().contains("already ended"));
+        p.shell = Some(Default::default());
+        assert!(command_of(&p).unwrap_err().contains("4096"));
         // The joined line looks like the entry; the arguments do not.
         let mut p = sh(&["sh", "-c", "evil", "-c", "/usr/bin/id"]);
         p.cmdline = "sh -c /usr/bin/id".into();
@@ -654,6 +761,7 @@ mod tests {
             "",
             "sh -c /usr/sbin/sendmail -t -i",
             "sh -c -- /usr/sbin/sendmail -t -i",
+            "sh -c cd '/srv/www' ; /usr/sbin/sendmail -t -i",
             "/usr/sbin/sendmail -t -i",
         ] {
             assert_eq!(
@@ -799,6 +907,19 @@ mod tests {
         let mut long = vec![b'x'; MAX_COMMAND + 1];
         long.push(0);
         assert_eq!(arguments(&long), None);
+    }
+
+    #[test]
+    fn a_program_is_known_by_where_it_is_in_memory() {
+        let stat = |code: u64| {
+            format!(
+                "7 (sh) S 1 7 7 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 1 0 9000 100 200 300 {} 401 500 0",
+                code
+            )
+        };
+        assert_eq!(image(&stat(400)), Some((9000, 400, 500)));
+        assert_eq!(image(&stat(0)), None, "still being set up, or ended");
+        assert_eq!(image("7 (sh) S 1"), None);
     }
 
     #[cfg(target_os = "linux")]

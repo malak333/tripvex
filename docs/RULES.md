@@ -40,7 +40,8 @@ enabled = true   # add one extended rule to the high-certainty profile
 |---|---|---|---|
 | `proc.reverse_shell` | critical | A command line matches a reverse-shell pattern: shell redirected to `/dev/tcp`, `nc -e`, `mkfifo` + netcat, `socat exec:`, python/perl/php/ruby socket one-liners, PowerShell `TCPClient` | all |
 | `proc.socket_shell` **HC** | critical | A shell (`sh`, `bash`, `dash`, ...) has a TCP connection it made to another machine as its standard input, output or error. Catches reverse shells however they were started, including `bash -i >& /dev/tcp/...` (whose redirection never appears in a command line), `nc -e`, and python/perl/php one-liners that hand a socket to `/bin/sh`. Connections accepted on a port this host listens on (inetd, socket-activated services) and connections to the host itself are not counted | Linux |
-| `proc.service_shell` **HC** | critical (web tier), high (databases and other daemons) | A shell is started by a network service (nginx, apache, php-fpm, IIS `w3wp`, tomcat, ... or mysqld, postgres, redis, ...). A shell script that is only named after a service, such as the `nginx-common.postinst` a package upgrade runs, is not counted as one. Extend with `detect.service_names` | all |
+| `proc.service_shell` **HC** | critical (web tier), high (databases and other daemons) | A shell is started by a network service (nginx, apache, php-fpm, IIS `w3wp`, tomcat, ... or mysqld, postgres, redis, ...). A shell script that is only named after a service, such as the `nginx-common.postinst` a package upgrade runs, is not counted as one. Extend with `detect.service_names`; name commands your application is known to run in `allow.service_shells` (see [below](#applications-that-run-commands)) | all |
+| `proc.service_shell_allowed` **HC** | low | A service ran a command named in `allow.service_shells`, or PHP's `mail()` with its default command. Only logged: when the command is first used, then at most once an hour with how often it was used since | Linux |
 | `proc.attack_tool` | critical (miners, mimikatz, implants), high (other offensive tools) | Process name matches a known tool, or the command line contains a `stratum+tcp://` mining URL. Extend with `detect.bad_process_names` | all |
 | `proc.ransomware_prep` | critical / high | Shadow copies or the backup catalog are being deleted, or Windows recovery is being disabled. Critical when the Windows tool itself runs from its system folder (`vssadmin`, `wmic`, `wbadmin`, `bcdedit`); high when `cmd` or PowerShell has the command on its command line, or a program of that name runs from elsewhere | Windows |
 | `proc.lolbin` | high | Built-in tools abused to fetch or run code: encoded PowerShell, `certutil -urlcache`, `mshta http`, `regsvr32 /i:http`, `bitsadmin /transfer`, `curl ... \| sh` | all |
@@ -51,6 +52,89 @@ enabled = true   # add one extended rule to the high-certainty profile
 
 `allow.process_names` and `allow.process_paths` exempt known-good software
 from every process rule.
+
+### Applications that run commands
+
+Some web applications start a shell in ordinary use: PHP's `exec()`,
+`shell_exec()`, `system()` and `popen()`, `subprocess` with `shell=True` in
+Python, backticks in Ruby. `proc.service_shell` can't tell these from an
+intruder's, so on an armed host **the first one isolates it**. Find them before
+arming: they show up as `proc.service_shell` incidents while the agent only
+alerts. Exercise the whole application in that time, including uploads,
+exports, password mails and scheduled jobs.
+
+For each command the application is known to run, add an entry to the agent's
+configuration and restart the agent. The alert's last step shows the entry for
+the command it saw, ready to paste:
+
+```toml
+[[allow.service_shells]]
+service = "php-fpm"                        # also covers php-fpm8.2
+command = "/usr/bin/git rev-parse HEAD"    # exactly this command
+
+[[allow.service_shells]]
+service = "php-fpm"
+command = "/usr/bin/convert "              # this program, with any arguments
+match = "prefix"
+```
+
+**Add an entry only if you know the application runs that command.** An alert
+shows whatever command was run, an intruder's as well. If nobody can explain
+it, treat it as an intrusion.
+
+How an entry is judged:
+
+- By what the shell was given after `-c`, read from the kernel as the shell
+  starts. An interactive shell, a shell with other options and a shell running
+  a script file never match.
+- `exact` (default) means the whole command, character for character.
+- With `prefix`, only plain arguments may follow. Anything a shell would act
+  on (`;`, `|`, `&`, `$`, backquotes, redirections, wildcards, line breaks and
+  other control characters) is still critical. File names quoted the way PHP's
+  `escapeshellarg()` does it are accepted, so quote every argument with it.
+- A prefix trusts the program with any argument. Don't use one for a program
+  that can start others or write files where it's told to (`find`, `tar`,
+  `git`, `curl`): put the exact call in a script and allow the script. Shells,
+  interpreters without a fixed script, and launchers such as `sudo` and `env`
+  are refused.
+- Name programs by their full path, in the application too.
+- PHP's thread-safe builds (the official Docker images with Apache among them)
+  put `cd '<directory>' ; ` before every command. You'll see it in the alert;
+  leave it out of the entry.
+- A shell started with `LD_PRELOAD`, `PATH` or a similar variable changed from
+  the service's own never matches. The alert says which one.
+- Commands longer than 4,096 bytes never match.
+- A shell can end before the agent reads its command, within about a
+  millisecond. If the service has entries here, that is reported at high (it
+  alerts at most once per `alert.dedup_secs`, but doesn't contain), because it
+  may have been one of them. If the service has none, it stays critical.
+- A script you allow should begin with `#!/bin/sh` or `#!/bin/bash`. With
+  `#!/usr/bin/env bash` the service has a second shell, which never matches.
+
+An entry covers one shell and no more. What that shell starts is judged by
+every rule as before. If a script you allowed runs commands in a shell of its
+own, those need entries too.
+
+PHP's `mail()` starts a shell too. Its default command (`/usr/sbin/sendmail -t
+-i`, with or without `-i` and one plain `-f` sender address) is known and only
+logged. Any other `sendmail_path` or extra parameter needs an entry.
+
+### Planned changes on an armed host
+
+Some things an administrator does look exactly like an intrusion: editing
+sudoers, adding an administrator, changing root's `authorized_keys`, trying a
+new version of an application that runs commands. On an armed host, disarm it
+first:
+
+1. `tripvex-agent disarm`: the agent keeps alerting and contains nothing.
+2. Make the change. Wait for its alerts (up to a minute) and check that they
+   show your change and nothing else.
+3. `tripvex-agent arm`.
+
+For a change to many hosts, do this on all of them before the first one
+changes, or make the change with configuration management named in
+`allow.config_management`. A host stays disarmed until you arm it again, so
+make step 3 part of the change.
 
 ## Network
 
@@ -238,7 +322,8 @@ current kernels and need no drivers, eBPF or kernel headers:
   millisecond is known by its path. The connector names processes as the
   initial PID namespace sees them: an agent in another one (a WSL
   distribution, a container) checks this at start and, if so, captures
-  starts from fanotify alone.
+  starts from fanotify alone. So does one that gets no connector at all (a
+  container with its own network, a kernel built without it).
 - **Changes to watched files** (inotify) bring the integrity and account
   checks forward instead of waiting `detect.fim_interval_secs`. With
   `allow.config_management`, kernel audit watch rules also name the process
@@ -279,7 +364,8 @@ it at start. Where one is refused (a container without `CAP_NET_ADMIN`, an
 old kernel without fanotify), the agent falls back to polling for it. What
 remains true:
 
-- Without the process-events connector, a process that starts and exits
+- Without the process-events connector and without fanotify exec events, a
+  process that starts and exits
   between two passes is not seen. With the connector but without fanotify
   exec events (kernels before 5.0, such as CentOS 5 to 7), one that exits
   within about a millisecond can still be missed: 14 of 20 were caught on
