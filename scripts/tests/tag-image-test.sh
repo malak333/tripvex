@@ -14,7 +14,12 @@ cat > "$work/bin/docker" <<'EOF'
 case "$3" in
   inspect)
     [ ! -e "$T/../down" ] || { echo "ERROR: unexpected status 503" >&2; exit 1; }
-    f="$T/${4##*:}"; [ -e "$f" ] || { echo "ERROR: $4: not found" >&2; exit 1; }; cat "$f" ;;
+    f="$T/${4##*:}"; [ -e "$f" ] || { echo "ERROR: $4: not found" >&2; exit 1; }
+    case "$6" in
+      "{{json .Manifest.Digest}}") echo "\"$(cat "$f")\"" ;;
+      # What buildx makes of a plain {{.Manifest...}}.
+      *) printf 'Name:      %s\nMediaType: application/vnd.oci.image.index.v1+json\nDigest:    %s\n' "$4" "$(cat "$f")" ;;
+    esac ;;
   create) echo "${6##*@}" > "$T/${5##*:}" ;;
 esac
 EOF

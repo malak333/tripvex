@@ -22,7 +22,9 @@ concurrency:
 # Everything from outside this repository is pinned: actions by commit,
 # container images by digest, build tools by version and hash. Dependabot
 # updates the actions, the Dockerfile and .github/zigbuild/requirements.txt;
-# the images named below and the nightly toolchain are moved by hand.
+# the images named below and the nightly toolchain are moved by hand. Not
+# pinned: the stable Rust toolchain, what apt and dnf install in the tests, and
+# GitHub's runner images.
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
@@ -53,6 +55,7 @@ jobs:
           bash scripts/tests/install-test.sh dash
           bash scripts/tests/publish-release-test.sh
           bash scripts/tests/tag-image-test.sh
+          bash scripts/tests/tag-release-test.sh
           bash scripts/tests/soak-report-test.sh
       # The shell of small systems is BusyBox's.
       - name: The installer under BusyBox

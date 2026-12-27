@@ -81,7 +81,8 @@ promise. Don't parse them.
 1. Before every upgrade, take a backup, and keep a copy of
    `/etc/tripvex`: `sudo -u tripvex tripvex-server backup --to <file>` for
    SQLite, `pg_dump` for PostgreSQL.
-2. To go back within the same minor version: install the older version. Done.
+2. To go back within the same minor version: install the older version
+   (`install.sh server --version <vX.Y.Z>`). Done.
 3. To go back across minor versions: stop the server, put the backup from
    before the upgrade back as [OPERATIONS.md](OPERATIONS.md) describes, take
    out settings the older version doesn't know, then install and start the

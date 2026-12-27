@@ -246,8 +246,8 @@ sudo cat /root/.aws/credentials.bak
 
 Within seconds a **critical** incident appears: which decoy was read, by
 which program and user, the processes and sessions on the machine at that
-moment, and what to do next. (That path is for Linux; the server's
-`GET /api/v1/decoys` lists every decoy and where it was planted.)
+moment, and what to do next. (That path is for Linux;
+[RULES.md](RULES.md) lists the decoys and where they are.)
 
 The incident says the response was **alert only**: a new machine is never cut
 off, however bad the alert, until you arm it. Mark this one "true positive" in

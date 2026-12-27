@@ -11,7 +11,10 @@ case "$digest" in sha256:???????????????????????????????????????????????????????
 
 todo=()
 for tag in "$@"; do
-  if out="$(docker buildx imagetools inspect "$image:$tag" --format '{{.Manifest.Digest}}' 2>&1)"; then
+  # As JSON: for a plain '{{.Manifest.Digest}}' buildx before 0.33 prints the
+  # whole description of the image instead.
+  if out="$(docker buildx imagetools inspect "$image:$tag" --format '{{json .Manifest.Digest}}' 2>&1)"; then
+    out="${out//\"/}"
     if [ "$out" = "$digest" ]; then
       echo "$image:$tag already is $digest"
     else
