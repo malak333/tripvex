@@ -296,6 +296,10 @@ pub struct Heartbeat {
     /// agents before 0.3.2, and before the agent has looked at its state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolated: Option<bool>,
+    /// Whether containment is armed: a critical finding would really isolate
+    /// or shut down this host. `None` from agents before 0.5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armed: Option<bool>,
 }
 
 /// One decoy credential planted on a host. `token` is the value that shows

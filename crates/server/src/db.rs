@@ -1513,6 +1513,7 @@ mod tests {
             alert_only_until: 0,
             stopping: false,
             isolated: None,
+            armed: None,
         };
         let id = hb.agent.id.clone();
         s.tx(|tx| {
@@ -1557,6 +1558,7 @@ mod tests {
             alert_only_until: 0,
             stopping: false,
             isolated: None,
+            armed: None,
         };
         s.tx(|tx| {
             heartbeats(tx, &[(hb.clone(), 100)])?;

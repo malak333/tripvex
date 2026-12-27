@@ -649,6 +649,7 @@ mod tests {
             alert_only_until: 0,
             stopping: false,
             isolated: None,
+            armed: None,
         };
         let waiting = std::sync::Mutex::new(std::collections::HashMap::from([(
             "a".to_string(),

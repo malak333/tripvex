@@ -516,6 +516,7 @@ async fn silent_agent_raises_offline_incident_once() {
         alert_only_until: 0,
         stopping: false,
         isolated: None,
+        armed: None,
     };
     let r = post_signed(
         &base,
@@ -562,6 +563,7 @@ async fn heartbeats_are_coalesced() {
         alert_only_until: 0,
         stopping: false,
         isolated: None,
+        armed: None,
     };
     let at = tripvex_common::now() - 10;
     for i in 0..5 {
@@ -1145,6 +1147,7 @@ fn heartbeat_for(id: &str, stopping: bool) -> Vec<u8> {
         alert_only_until: 0,
         stopping,
         isolated: None,
+        armed: None,
     })
     .unwrap()
 }

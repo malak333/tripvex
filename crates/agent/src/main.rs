@@ -553,6 +553,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             findings_total: total.load(Ordering::Relaxed),
             stopping,
             isolated: isolated(),
+            armed: None,
         };
     // Commands from heartbeat answers are carried out by the main loop,
     // which owns the agent's state.
