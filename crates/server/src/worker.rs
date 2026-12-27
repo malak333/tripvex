@@ -608,12 +608,19 @@ pub fn spawn_all(state: Arc<AppState>) {
     tokio::spawn(async move {
         let every = Duration::from_secs((s.cfg.server.offline_after_secs / 4).clamp(1, 30));
         // After a server outage every agent looks silent: give them time to
-        // report before judging, or each one would raise a false alarm.
-        tokio::time::sleep(Duration::from_secs(s.cfg.server.offline_after_secs)).await;
+        // report before judging, or each one would raise a false alarm. The
+        // same goes for an outage of the database.
+        let settle = Duration::from_secs(s.cfg.server.offline_after_secs);
+        tokio::time::sleep(settle).await;
         loop {
             tokio::time::sleep(every).await;
             if let Err(e) = deadman_pass(&s, tripvex_common::now()).await {
-                crate::error!("dead-man check failed: {}", e);
+                crate::error!(
+                    "dead-man check failed, next one in {} s: {}",
+                    settle.as_secs(),
+                    e
+                );
+                tokio::time::sleep(settle).await;
             }
         }
     });

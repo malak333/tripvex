@@ -693,7 +693,8 @@ PYXKNK09zN1OXtxEgC+I1ClIS0LeLLa/CrSK6e8cfe1oqhU007C5KLkP
         // The next header sent slowly counts as idle too.
         c.write_all(b"GET / HT").await.unwrap();
         let took = closed_after(&mut c).await;
-        assert!(took >= Duration::from_secs(2), "{:?}", took);
+        // (The server's clock starts a little before this one.)
+        assert!(took >= Duration::from_millis(1700), "{:?}", took);
         assert_eq!(r.all.slow.load(Ordering::Relaxed), 0);
         // A request may take longer than the idle time.
         let r = start(limits(100, 100, 60_000, 300), false).await;

@@ -172,7 +172,16 @@ mod linux {
         let unread: Vec<&mut tripvex_common::ProcInfo> = started
             .filter(|p| procs::is_shell_name(&p.name) && shells::unclear(p))
             .collect();
-        if unread.is_empty() || fd < 0 {
+        if unread.is_empty() {
+            return;
+        }
+        if fd < 0 {
+            for p in unread.into_iter().filter(|p| p.shell.is_none()) {
+                p.shell = Some(Box::new(tripvex_common::ShellStart {
+                    ended_after: shells::NOT_TOLD.into(),
+                    ..Default::default()
+                }));
+            }
             return;
         }
         let mailer = procs::leads_to(shells::SENDMAIL);

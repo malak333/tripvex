@@ -317,6 +317,11 @@ pub fn unread_but_likely_known(p: &ProcInfo, service: &str, direct: bool, cfg: &
                 && turned_into(s).is_some_and(|c| known(&c))
         }
         _ if !p.cmdline.is_empty() => given(&p.cmdline).is_some_and(known),
+        // Nothing to go by on this host, ever. PHP's mail() is by far the
+        // most likely then.
+        Some(s) if s.ended_after == NOT_TOLD => {
+            expected(service, cfg) || (direct && runs_php(service))
+        }
         Some(s) => s.ended_after.lines().all(|program| {
             (program == SENDMAIL && direct && runs_php(service))
                 || cfg.allow.service_shells.iter().any(|e| {
@@ -337,6 +342,10 @@ pub(super) fn words(command: &str) -> impl Iterator<Item = &str> {
 
 /// What `ended_after` says of a shell that started no program.
 pub const NO_PROGRAM: &str = "no program";
+
+/// What it says where the kernel does not report which programs are run
+/// (before Linux 5.0).
+pub const NOT_TOLD: &str = "not reported by this kernel";
 
 /// A program opened to be run, as fanotify reported it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1207,6 +1216,27 @@ mod tests {
     }
 
     /// What is learnt of a shell that was gone too soon, and what follows.
+    #[test]
+    fn an_unread_shell_on_an_old_kernel() {
+        let mut p = sh(&[]);
+        p.cmdline.clear();
+        p.shell = Some(Box::new(ShellStart {
+            ended_after: NOT_TOLD.into(),
+            ..Default::default()
+        }));
+        let none = Config::default();
+        // mail(), most likely.
+        assert!(unread_but_likely_known(&p, "php-fpm", true, &none));
+        assert!(unread_but_likely_known(&p, "apache2", true, &none));
+        // Not what mail() does, or not a service that has it.
+        assert!(!unread_but_likely_known(&p, "php-fpm", false, &none));
+        assert!(!unread_but_likely_known(&p, "nginx", true, &none));
+        assert!(!unread_but_likely_known(&p, "java", true, &none));
+        // A command line that was read counts as before.
+        p.cmdline = "sh -c id".into();
+        assert!(!unread_but_likely_known(&p, "php-fpm", true, &none));
+    }
+
     #[test]
     fn an_unread_shell_is_judged_by_what_it_ran() {
         let c = cfg(&[

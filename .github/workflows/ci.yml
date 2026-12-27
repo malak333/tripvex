@@ -353,7 +353,7 @@ jobs:
     name: Publish the server image
     if: startsWith(github.ref, 'refs/tags/v')
     # Nothing is published before the tests have passed.
-    needs: [lint, test, test-postgres, e2e, audit, build-linux, packages, docker, build-macos, build-windows]
+    needs: [lint, test, test-postgres, e2e, upgrade-e2e, ha-e2e, audit, build-linux, packages, docker, build-macos, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -512,7 +512,7 @@ jobs:
   release:
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint, test, test-postgres, e2e, audit, build-linux, packages, docker, image, build-macos, build-windows]
+    needs: [lint, test, test-postgres, e2e, upgrade-e2e, ha-e2e, audit, build-linux, packages, docker, image, build-macos, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -209,9 +209,9 @@ limit):
 - The evidence and action calls of an incident the server has are never
   refused for the number of incidents, and a repeated call costs nothing.
 - A refused call is answered 429 with `Retry-After` and stored nowhere. The
-  agent keeps it and sends it again, critical calls first. It keeps at most 500 calls; beyond that
-  it drops the least severe, oldest first, and reports how many
-  (`agent.alerts_dropped`).
+  agent keeps it and sends it again, critical calls first. It keeps at most
+  500 calls; beyond that it drops the least severe, oldest first, and reports
+  how many (`agent.alerts_dropped`).
 - For agents on the shared token the budget is per agent and source address:
   whoever holds the token can use any name, and must not use up the budget of
   the real host.

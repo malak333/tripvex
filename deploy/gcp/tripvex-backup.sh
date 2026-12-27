@@ -31,6 +31,7 @@ install -d -m 0700 "$D"
 # goes after a day (by ctime: a backup somebody has just unpacked here to
 # restore it has an old mtime, and stays).
 trap 'rm -f "$D/$NAME" "$D/$NAME".partial*' EXIT
+trap 'exit 1' HUP INT TERM
 find "$D" \( -name 'tripvex-*.db' -o -name 'tripvex-*.db.partial*' \) -ctime +0 -delete
 /usr/bin/tripvex-server backup --config /etc/tripvex/server.toml --to "$D/$NAME"
 gzip -9 "$D/$NAME" || { rm -f "$D/$NAME.gz"; exit 1; }

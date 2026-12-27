@@ -124,9 +124,9 @@ How an entry is judged:
   can hope for this: a changed variable such as `LD_PRELOAD` can go
   unnoticed in a shell that is over so soon. Don't dismiss these alerts on a
   site that sends no mail at that moment.
-  Kernels before 5.0 don't tell which programs a shell ran: there, every shell
-  that could not be read is high if the service has entries, and critical if
-  it has none, also after `mail()`.
+  Kernels before 5.0 don't tell which programs a shell ran. There, a shell that
+  could not be read is high if the service has entries or if PHP or Apache
+  started it itself, and critical otherwise.
 - A script you allow should begin with `#!/bin/sh` or `#!/bin/bash`. With
   `#!/usr/bin/env bash` the service has a second shell, which never matches.
 
