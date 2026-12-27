@@ -3,12 +3,86 @@
 Tripvex is security software that runs with full privileges on the machines it
 protects. Please treat suspected vulnerabilities accordingly.
 
+## Supported versions
+
+| Version | Security fixes |
+|---|---|
+| The latest release | Yes |
+| Anything older | No: upgrade. After 1.0, the last release of the previous minor version also gets fixes for critical problems, for three months after the next minor version came out |
+
+Fixes come as a new release and are described in the
+[changelog](CHANGELOG.md) under "Security" and in a GitHub security advisory.
+"Watch" this repository (Custom, then Releases and Security alerts) to hear of
+them. How to upgrade, and how versions fit together:
+[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+
+The Linux agent and the server are what production support means here. The
+macOS and Windows agents are alpha; reports about them are welcome and fixed
+with lower priority.
+
 ## Reporting
 
 Do not open a public issue. Use GitHub's private vulnerability reporting on
 this repository (Security tab, "Report a vulnerability"), or contact the
 repository owner directly. Include the affected version, platform, and steps
 to reproduce.
+
+One person maintains Tripvex, in their own time. What you can expect:
+
+| | Within |
+|---|---|
+| An answer that your report arrived | 7 days |
+| A first judgement: confirmed or not, how serious | 14 days |
+| A fix or a way to protect yourself, for a critical problem | 30 days, as the goal |
+| The same for anything else | 90 days, as the goal |
+
+If two weeks go by without an answer, write again: it was missed, not ignored.
+Please keep the details to yourself until a fix is out, or for 90 days,
+whichever comes first; if it needs longer, that will be agreed with you. You
+are credited in the advisory unless you would rather not be. There is no paid
+bounty.
+
+## Verifying a release
+
+Every file of a release from v0.5.0 on, and the server's container image, has
+a signed statement of where it was built (a [GitHub artifact
+attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations)):
+that this repository's `ci.yml` workflow made exactly this file from exactly
+this tag. There is no signing key that could be stolen: GitHub's identity for
+the workflow run is what is signed with, and each signature is in a public log.
+
+With the [GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify tripvex-server_0.5.0_amd64.deb --repo malak333/tripvex \
+  --signer-workflow malak333/tripvex/.github/workflows/ci.yml \
+  --source-ref refs/tags/v0.5.0
+```
+
+`--source-ref` matters: without it, a genuine but old file passes for a new
+one. It works the same for an installed `/usr/local/sbin/tripvex-agent`, which
+is the released file unchanged, and for the image:
+
+```bash
+gh attestation verify oci://ghcr.io/malak333/tripvex-server:0.5.0 --repo malak333/tripvex \
+  --source-ref refs/tags/v0.5.0
+```
+
+Without signing in to GitHub, download `tripvex-provenance.sigstore.json` from
+the release too and add `--bundle tripvex-provenance.sigstore.json`. For a
+machine without internet access, also fetch the trusted keys on one that has
+it (`gh attestation trusted-root > trusted_root.jsonl`) and add
+`--custom-trusted-root trusted_root.jsonl`.
+
+`SHA256SUMS` alone shows only that a download is intact: it comes from the same
+place as the files. `install.sh` checks both when `gh` is installed, and says
+so when it could only check the checksum; `TRIPVEX_REQUIRE_ATTESTATION=1` makes
+it refuse anything it cannot verify. The script itself comes from the `main`
+branch over HTTPS and is not signed: to rely on nothing but the signature,
+download the package, verify it as above and install it with `apt` or `dnf`.
+
+From v0.5.0 on, published files and image tags are never replaced. If a checksum ever changes
+for a version you already have, treat it as an attack and report it.
 
 ## Scope of particular interest
 
@@ -64,5 +138,6 @@ to reproduce.
 - Keep `/etc/tripvex` (or `C:\ProgramData\Tripvex`) readable by
   administrators only; the packages create it with mode 0700 and the configs
   with 0600. Prefer `file:` / `env:` secrets and systemd credentials.
-- Put the server behind TLS and restrict who can reach the admin API. Run
-  `tripvex-server audit verify` regularly.
+- Use TLS between agents and the server, always
+  ([GETTING-STARTED.md](docs/GETTING-STARTED.md) sets it up), and restrict
+  who can reach the admin API. Run `tripvex-server audit verify` regularly.

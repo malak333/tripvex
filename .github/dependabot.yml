@@ -1,20 +1,39 @@
+# New versions of everything CI and the Dockerfile are pinned to, as pull
+# requests that CI tests before they are merged. An update waits a week, so
+# that a release someone tampered with is likely to be found out before it is
+# proposed here; security updates are proposed at once.
 version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       cargo-minor:
         update-types: [minor, patch]
+  # Keeps the commit and the version comment next to it in step.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]
+  # The Dockerfile's base image, tag and digest.
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+  # cargo-zigbuild and zig, with their hashes.
+  - package-ecosystem: pip
+    directory: /.github/zigbuild
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

@@ -30,7 +30,9 @@ the agent armed (without `dry_run`), `scripts/e2e.sh` with
 | `crates/loadgen` | Load generator for the server |
 | `docs/` | User documentation; `docs/RULES.md` lists every rule |
 | `lab/` | Multi-VM attack lab and its scenarios |
-| `scripts/` | End-to-end tests and the release script |
+| `scripts/` | End-to-end tests, the release script and the soak report; `scripts/tests/` tests `install.sh` and the release scripts against stand-ins |
+| `.github/scripts/` | What the release workflow runs to publish files and image tags; it never replaces a published one |
+| `install.sh` | The installer people pipe into `sh` as root: POSIX `sh`, tested by `scripts/tests/install-test.sh` |
 | `examples/` | Example configurations |
 
 ## Before you finish a change
@@ -44,7 +46,10 @@ cargo test --workspace --locked
 Also, when relevant:
 
 - New or bumped dependency: `cargo deny check`.
-- Edited a workflow: `actionlint`.
+- Edited a workflow: `actionlint` and `.github/scripts/check-pins.sh` (actions
+  are pinned to a commit, container images to a digest).
+- Edited `install.sh` or a script in `.github/scripts/`: `shellcheck` and
+  `scripts/tests/*.sh`.
 - Changed the agent or server end to end: `cargo build -p tripvex-server -p tripvex-agent && scripts/e2e.sh target/debug`
   (dry run; safe on a developer machine).
 - Server SQL: the tests also run on PostgreSQL with

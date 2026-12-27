@@ -9,13 +9,20 @@ on:
   # release branch): pushes made with the workflow token don't start CI.
   workflow_dispatch:
 
+# Every job starts with read access to the code and nothing else. Only the two
+# jobs that publish (image, release) get more, and they run only on a tag.
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A release that is being published is never cut off halfway.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
+# Everything from outside this repository is pinned: actions by commit,
+# container images by digest, build tools by version and hash. Dependabot
+# updates the actions, the Dockerfile and .github/zigbuild/requirements.txt;
+# the images named below and the nightly toolchain are moved by hand.
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
@@ -25,15 +32,35 @@ jobs:
     name: Format and lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The workflow files themselves (with shellcheck on their scripts).
-      - uses: raven-actions/actionlint@v2
+      - uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+        with:
+          version: 1.7.12
+      - name: Scripts people run as root, and the ones that publish
+        run: |
+          shellcheck --severity=warning install.sh scripts/soak-report.sh .github/scripts/*.sh scripts/tests/*.sh
+          bash .github/scripts/check-pins.sh
+          bash scripts/tests/install-test.sh dash
+          bash scripts/tests/publish-release-test.sh
+          bash scripts/tests/tag-image-test.sh
+          bash scripts/tests/soak-report-test.sh
+      # The shell of small systems is BusyBox's.
+      - name: The installer under BusyBox
+        env:
+          ALPINE: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src "$ALPINE" sh -c \
+            'apk add -q bash >/dev/null && bash scripts/tests/install-test.sh busybox sh'
 
   test:
     name: Test (${{ matrix.os }})
@@ -43,11 +70,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The server targets Linux and macOS; on Windows only the agent ships.
       - if: runner.os != 'Windows'
         run: cargo test --workspace --locked
@@ -61,7 +91,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
         env:
           POSTGRES_USER: tripvex
           POSTGRES_PASSWORD: tripvex
@@ -71,9 +101,13 @@ jobs:
     env:
       TRIPVEX_TEST_POSTGRES_URL: postgres://tripvex:tripvex@127.0.0.1:5432/postgres?sslmode=disable
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Every server test, including two servers sharing one database.
       - run: cargo test -p tripvex-server --locked
 
@@ -81,9 +115,11 @@ jobs:
     name: Agent and server end to end
     # Pinned: the binaries built here also run inside ubuntu:24.04 containers.
     runs-on: ubuntu-24.04
+    env:
+      UBUNTU: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
         env:
           POSTGRES_USER: tripvex
           POSTGRES_PASSWORD: tripvex
@@ -92,28 +128,50 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U tripvex" --health-interval 2s --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --locked -p tripvex-server -p tripvex-agent
+      # The scripts below ask for ubuntu:24.04: give them the pinned one.
+      - run: docker pull -q "$UBUNTU" && docker tag "$UBUNTU" ubuntu:24.04
       - name: End to end on SQLite
         run: scripts/e2e.sh target/debug
       - name: End to end on PostgreSQL
         env:
           TRIPVEX_E2E_DATABASE_URL: postgres://tripvex:tripvex@127.0.0.1:5432/tripvex_e2e?sslmode=disable
         run: scripts/e2e.sh target/debug
+      # Servers are upgraded first, so for a while the agents are a release
+      # behind (docs/COMPATIBILITY.md). Move this to the last release of the
+      # previous minor version with each minor release.
+      - name: The previous release's agent with this server
+        env:
+          PREVIOUS: v0.4.4
+          PREVIOUS_SHA256: 9f6d01f6689b8e0e692097f8ad4c40ae66514a49313a80240a0630f1077c2673
+        run: |
+          mkdir skew
+          curl -fsSL -o skew/tripvex-agent "https://github.com/malak333/tripvex/releases/download/$PREVIOUS/tripvex-agent-x86_64-unknown-linux-musl"
+          echo "$PREVIOUS_SHA256  skew/tripvex-agent" | sha256sum -c
+          chmod +x skew/tripvex-agent
+          cp target/debug/tripvex-server skew/
+          # Without the settings that agent does not know yet.
+          sed '/^contain_server_host = /d' scripts/e2e.sh > skew/e2e.sh
+          bash skew/e2e.sh skew
       # The agent really cuts a (throwaway, privileged) container off the
       # network with iptables/ip6tables, the server stays reachable, and
       # `release` restores it.
       - name: Real network isolation and release
         run: |
-          docker run --rm --privileged -v "$PWD:/src" -w /src ubuntu:24.04 bash -c '
+          docker run --rm --privileged -v "$PWD:/src" -w /src "$UBUNTU" bash -c '
             apt-get update -qq && apt-get install -y -qq curl openssl python3 iptables ca-certificates >/dev/null
             TRIPVEX_E2E_REAL_ISOLATION=1 TRIPVEX_E2E_EXPECT=iptables scripts/e2e.sh target/debug'
       # The same on a host that has nftables only (RHEL 9, minimal Debian).
       - name: Real network isolation and release (nftables only)
         run: |
-          docker run --rm --privileged -v "$PWD:/src" -w /src ubuntu:24.04 bash -c '
+          docker run --rm --privileged -v "$PWD:/src" -w /src "$UBUNTU" bash -c '
             apt-get update -qq && apt-get install -y -qq curl openssl python3 nftables ca-certificates >/dev/null
             if command -v iptables; then exit 1; fi
             TRIPVEX_E2E_REAL_ISOLATION=1 TRIPVEX_E2E_EXPECT=nftables scripts/e2e.sh target/debug'
@@ -127,15 +185,22 @@ jobs:
       # protected and unknown accounts, restore.
       - name: Active Directory lockout against a real domain controller
         run: scripts/ad-e2e.sh target/debug
+      # Web applications that start a shell for ordinary work, and one that
+      # is really being attacked.
+      - name: Web server shells, benign and hostile
+        if: hashFiles('scripts/webshell-e2e.sh') != ''
+        run: scripts/webshell-e2e.sh target/debug
 
   audit:
     name: Dependency audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # RustSec advisories (as cargo audit), licenses, banned and duplicate
       # crates, and crate sources, all set in deny.toml.
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check all
 
@@ -150,15 +215,21 @@ jobs:
           - { target: aarch64-unknown-linux-musl, server: true }
           - { target: i686-unknown-linux-musl, server: false }
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      # A release is built from the sources alone, not from a cache.
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
       # zig supplies the C cross toolchain; the result is fully static.
-      - run: pip install cargo-zigbuild
+      - run: |
+          pip install --require-hashes --only-binary=:all: -r .github/zigbuild/requirements.txt
       - run: cargo zigbuild --release --locked -p tripvex-agent --target ${{ matrix.target }}
       - if: matrix.server
         run: cargo zigbuild --release --locked -p tripvex-server --target ${{ matrix.target }}
@@ -189,29 +260,31 @@ jobs:
           for pkg in agent server; do
             for fmt in deb rpm; do
               docker run --rm -v "$PWD:/src" -w /src -e VERSION="$VERSION" -e ARCH="$ARCH" \
-                goreleaser/nfpm:v2.43.0 pkg -f packaging/nfpm-$pkg.yaml -p $fmt -t dist/
+                goreleaser/nfpm:v2.43.0@sha256:929e1056ba69bf1da57791e851d210e9d6d4f528fede53a55bd43cf85674450c pkg -f packaging/nfpm-$pkg.yaml -p $fmt -t dist/
             done
           done
           ls -la dist/
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
   packages:
-    name: Install packages (${{ matrix.image }})
+    name: Install packages (${{ matrix.name }})
     needs: build-linux
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { image: "ubuntu:24.04", fmt: deb }
-          - { image: "rockylinux:9", fmt: rpm }
+          - { name: "ubuntu:24.04", fmt: deb, image: "ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09" }
+          - { name: "rockylinux:9", fmt: rpm, image: "rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4" }
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-x86_64-unknown-linux-musl
           path: dist
@@ -239,53 +312,136 @@ jobs:
           '
 
   docker:
-    name: Server container image
+    name: Server container image (${{ matrix.arch }})
+    needs: build-linux
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { arch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-${{ matrix.target }}
+          path: dist
+      - name: The released binaries start on this processor
+        run: |
+          chmod +x dist/tripvex-agent-${{ matrix.target }} dist/tripvex-server-${{ matrix.target }}
+          dist/tripvex-agent-${{ matrix.target }} version
+          dist/tripvex-server-${{ matrix.target }} version
+      - name: Image from the released binary, as published
+        run: |
+          mkdir -p imagebin/${{ matrix.arch }}
+          cp dist/tripvex-server-${{ matrix.target }} imagebin/${{ matrix.arch }}/tripvex-server
+          docker build --target server-prebuilt -t tripvex-server:prebuilt .
+          .github/scripts/image-smoke.sh tripvex-server:prebuilt
+      - name: Image from source, as users build it
+        run: |
+          docker build -q -t tripvex-server:source .
+          .github/scripts/image-smoke.sh tripvex-server:source
+
+  image:
+    name: Publish the server image
+    if: startsWith(github.ref, 'refs/tags/v')
     # Nothing is published before the tests have passed.
-    needs: [lint, test, test-postgres, e2e, audit]
+    needs: [lint, test, test-postgres, e2e, audit, build-linux, packages, docker, build-macos, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+      # The signed statement of where the image was built (attestation).
+      id-token: write
+      attestations: write
     env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/tripvex-server
+      TAG: ${{ github.ref_name }}
       # No build-record artifact: the release job collects every artifact of
       # the run, and this one is not an archive it can extract.
       DOCKER_BUILD_RECORD_UPLOAD: false
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The binaries that were tested above, for both processors. Nothing is
+      # compiled here.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+      - name: Lay out the binaries
+        run: |
+          chmod +x dist/tripvex-server-x86_64-unknown-linux-musl
+          built="$(dist/tripvex-server-x86_64-unknown-linux-musl version)"
+          if [ "$built" != "tripvex-server ${TAG#v}" ]; then
+            echo "::error::the tag is $TAG but the binary says: $built"; exit 1
+          fi
+          mkdir -p imagebin/amd64 imagebin/arm64
+          cp dist/tripvex-server-x86_64-unknown-linux-musl imagebin/amd64/tripvex-server
+          cp dist/tripvex-server-aarch64-unknown-linux-musl imagebin/arm64/tripvex-server
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - uses: docker/build-push-action@v7
+      # Pushed without a tag, then signed, and only then given its tags: a
+      # tag never points at something unsigned. The timestamps are fixed, so
+      # running this job again gives the same image.
+      - name: Push by digest
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          target: server
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/tripvex-server:${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'ci' }}
-      - name: The image starts and refuses a missing config
-        run: |
-          docker build -q --target server -t tripvex-server:ci .
-          docker run --rm tripvex-server:ci version
-          ! docker run --rm tripvex-server:ci check-config --config /nope.toml
+          target: server-prebuilt
+          platforms: linux/amd64,linux/arm64
+          labels: |
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          # The signature below replaces buildx's own (unsigned) records.
+          provenance: false
+          sbom: false
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true,oci-mediatypes=true
+      - name: Sign
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Tag vX.Y.Z and X.Y.Z
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: .github/scripts/tag-image.sh "$IMAGE" "$DIGEST" "$TAG" "${TAG#v}"
 
   build-macos:
     name: Build macOS (aarch64)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      # A release is built from the sources alone, not from a cache.
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release --locked -p tripvex-agent -p tripvex-server
       - run: |
           mkdir dist
           cp target/release/tripvex-agent dist/tripvex-agent-aarch64-apple-darwin
           cp target/release/tripvex-server dist/tripvex-server-aarch64-apple-darwin
           dist/tripvex-agent-aarch64-apple-darwin check
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-aarch64
           path: dist/*
@@ -304,14 +460,23 @@ jobs:
           - { target: x86_64-win7-windows-msvc, win7: true }
           - { target: i686-win7-windows-msvc, win7: true }
     steps:
-      - uses: actions/checkout@v7
-      - if: ${{ !matrix.win7 }}
-        uses: dtolnay/rust-toolchain@stable
-      - if: ${{ matrix.win7 }}
-        uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - if: ${{ !matrix.win7 }}
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - if: ${{ matrix.win7 }}
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          # The nightly that built 0.4.4. When moving it, take a date whose
+          # channel has rust-src and check that the .exe files still start.
+          toolchain: nightly-2026-12-26
           components: rust-src
-      - uses: Swatinem/rust-cache@v2
+      # A release is built from the sources alone, not from a cache.
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
       - if: ${{ !matrix.win7 }}
@@ -334,7 +499,7 @@ jobs:
           if dlls=$(grep -aoiE '(vcruntime|msvcp|msvcr|ucrtbase|api-ms-win-crt)[a-z0-9_-]*\.dll' "$exe" | sort -u); then
             echo "::error::$exe needs ${dlls//$'\n'/, }"; exit 1
           fi
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-${{ matrix.target }}
           path: dist/*
@@ -343,43 +508,70 @@ jobs:
   release:
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint, test, test-postgres, e2e, audit, build-linux, packages, docker, build-macos, build-windows]
+    needs: [lint, test, test-postgres, e2e, audit, build-linux, packages, docker, image, build-macos, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # The signed statement of where the files were built (attestation).
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      BUNDLE: tripvex-provenance.sigstore.json
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           # Only the binaries and packages (linux-*, windows-*, macos-*).
           pattern: "{linux,windows,macos}-*"
           merge-multiple: true
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           path: src
-          sparse-checkout: CHANGELOG.md
+          sparse-checkout: |
+            CHANGELOG.md
+            .github/scripts/publish-release.sh
           sparse-checkout-cone-mode: false
       - run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      # Keyless: GitHub vouches that these exact files came out of this
+      # workflow on this tag. There is no signing key to keep or to lose.
+      - name: Sign the binaries, the packages and SHA256SUMS
+        id: sign
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      # What install.sh will do, before anyone downloads anything.
+      - name: Check the signatures
+        env:
+          SIGNED: ${{ steps.sign.outputs.bundle-path }}
+        run: |
+          cp "$SIGNED" "$BUNDLE"
+          for f in dist/*; do
+            gh attestation verify "$f" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --source-ref "$GITHUB_REF"
+            echo "signed: $f"
+          done
       # Release notes: this version's CHANGELOG.md section, then GitHub's
       # list of merged pull requests.
       - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
           awk -v v="${TAG#v}" '
             $0 ~ "^## \\[" v "\\]" { on = 1; next }
             on && /^## \[/ { exit }
             on && /^\[[^]]*\]: / { exit }
             on { print }' src/CHANGELOG.md > notes.md
-          if [ -s notes.md ] && grep -q '[^[:space:]]' notes.md; then
-            notes=(--notes-file notes.md)
+          bash src/.github/scripts/publish-release.sh "$TAG" dist "$BUNDLE" notes.md
+      # As a stranger would: no login. The package's visibility is a setting
+      # on GitHub that a workflow cannot change, so this only warns.
+      - name: The image can be pulled without signing in
+        run: |
+          image="ghcr.io/$GITHUB_REPOSITORY_OWNER/tripvex-server:${TAG#v}"
+          DOCKER_CONFIG="$(mktemp -d)"
+          export DOCKER_CONFIG
+          if docker pull -q "$image"; then
+            docker run --rm "$image" version
           else
-            notes=()
-          fi
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" \
-              --verify-tag --generate-notes "${notes[@]}"
+            echo "::warning title=The server image is private::$image cannot be pulled without signing in, although the docs tell people to use it. Make it public: Packages > tripvex-server > Package settings > Change visibility."
           fi
