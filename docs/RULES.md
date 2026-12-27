@@ -120,7 +120,10 @@ How an entry is judged:
   doesn't contain. If it ran anything else, or nothing, it is critical. What
   one of those programs starts in turn (sendmail hands the message to another
   program) counts too, unless that program was itself started with a listed
-  command or the way `mail()` does. The alert shows what it `ran`.
+  command or the way `mail()` does. The alert shows what it `ran`. An intruder
+  can hope for this: a changed variable such as `LD_PRELOAD` can go
+  unnoticed in a shell that is over so soon. Don't dismiss these alerts on a
+  site that sends no mail at that moment.
   Kernels before 5.0 don't tell which programs a shell ran: there, every shell
   that could not be read is high if the service has entries, and critical if
   it has none, also after `mail()`.

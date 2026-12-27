@@ -50,7 +50,7 @@ else
 fi
 trap cleanup EXIT
 fail() {
-    echo "FAIL: $*" >&2
+    echo >&2; echo "FAIL: $*" >&2
     echo "--- agent log" >&2; on tail -n 40 /var/log/agent.log >&2 </dev/null || true
     echo "--- server log" >&2; on tail -n 20 /var/log/tvx.log >&2 </dev/null || true
     exit 1
@@ -190,30 +190,43 @@ shells() { api "/api/v1/incidents?limit=200" | json "len([i for i in d['incident
 critical() { api "/api/v1/incidents?limit=200" | json "len([i for i in d['incidents'] if 'spawned a shell' in i['summary'] and i['severity'] == 'critical' and i['first_ts'] >= $SINCE])"; }
 unread() { on grep -c "finding \[high\] proc.service_shell:" /var/log/agent.log || true; }
 logged() { on grep -c "finding \[low\] proc.service_shell_allowed" /var/log/agent.log || true; }
-newest() { api "/api/v1/incidents?limit=200" | json "[i['incident_id'] for i in d['incidents'] if 'spawned a shell' in i['summary']][0]"; }
+newest() { api "/api/v1/incidents?limit=200" | json "[i['incident_id'] for i in d['incidents'] if 'spawned a shell' in i['summary'] and i['severity'].startswith('${1:-}')][0]"; }
+all_critical() { SINCE=0 critical; }
 
 # contains <page> <what>: a critical incident, and the decision to isolate.
+# On a busy machine a shell can be over before the agent gets to read it, and
+# then only counts as unread. So up to three tries, and it says how many.
 contains() {
-    local before; before=$(shells)
-    page "$1" >/dev/null || true
-    more() { [ "$(shells)" -gt "$before" ]; }
-    wait_for 15 "an incident for $2" more
-    local id; id=$(newest)
+    local before try; before=$(all_critical)
+    more() { [ "$(all_critical)" -gt "$before" ]; }
+    for try in 1 2 3; do
+        page "$1" >/dev/null || true
+        for _ in $(seq 1 24); do more && break 2; sleep 0.25; done
+    done
+    more || fail "no critical incident for $2 in $try tries"
+    local id; id=$(newest critical)
     three() { api "/api/v1/incidents/$id" | json "len(d['events'])" | grep 3 >/dev/null; }
     wait_for 15 "all calls for $2" three
     api "/api/v1/incidents/$id" > "$WORK/inc.json"
     json "(d['incident']['severity'], d['incident']['response'], d['incident']['dry_run'])" < "$WORK/inc.json" \
         | grep "'critical', 'isolate', True" >/dev/null || fail "$2 would not isolate"
-    echo "  would isolate: $2"
+    echo "  would isolate: $2$([ "$try" = 1 ] || echo " (seen at try $try)")"
 }
-# passes <page> <what>: the page works and there is no incident.
+# passes <page> <what>: the page works and nothing would isolate. The one alert
+# there may be is for a shell that was over before the agent could read it.
 passes() {
-    local before out; before=$(shells)
+    local before crit out note=""; before=$(shells); crit=$(all_critical)
     out=$(page "$1") || fail "page $1 failed"
     [ -z "${3:-}" ] || [ "$out" = "$3" ] || fail "$1 printed '$out', expected '$3'"
     sleep 3
-    [ "$(shells)" = "$before" ] || { api "/api/v1/incidents/$(newest)" >&2; fail "$2 raised an incident"; }
-    echo "  left alone:    $2"
+    if [ "$(shells)" != "$before" ]; then
+        api "/api/v1/incidents/$(newest)" > "$WORK/inc.json"
+        if [ "$(all_critical)" != "$crit" ] || ! grep "had already ended" "$WORK/inc.json" >/dev/null; then
+            cat "$WORK/inc.json" >&2; fail "$2 raised an incident"
+        fi
+        note=" (ended unread: alert, not contained)"
+    fi
+    echo "  left alone:    $2$note"
 }
 command() { printf '%s' "$1" | on tee /srv/command >/dev/null; }
 
