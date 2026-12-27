@@ -5,8 +5,8 @@
 Tripvex changes the machines it runs on: it can cut a host off the network,
 power it off and lock user accounts, locally and through Okta, Entra ID or
 Active Directory. Install it only on systems you own or administer, with
-the agreement of whoever depends on them. Rehearse first: agents alert only
-for their first 14 days, and `response.dry_run = true` shows what would have
+the agreement of whoever depends on them. Rehearse first: agents only alert
+until someone runs `tripvex-agent arm` on the host, and `response.dry_run = true` shows what would have
 happened without doing it.
 
 The lab and test scripts in this repository (`lab/`, `scripts/*e2e.sh`)

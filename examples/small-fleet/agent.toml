@@ -11,8 +11,10 @@ min_severity = "medium"
 
 [response]
 action = "isolate"          # cut the host off, keep the server reachable
+                            # (an agent on the server's own machine only alerts)
 min_severity = "critical"
-alert_only_days = 14        # alert only for the first two weeks
+arming = "manual"           # only alert until someone runs `tripvex-agent arm`
+alert_only_days = 14        # after two weeks unarmed, the agent's log reminds you
 lock_account = true
 fleet_lockout = true
 remote_release = true       # allow "Release host" from the dashboard

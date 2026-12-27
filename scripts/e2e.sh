@@ -76,6 +76,8 @@ heartbeat_secs = 5
 action = "isolate"
 min_severity = "critical"
 alert_only_days = 0
+# Server and agent share this machine, which is otherwise never contained.
+contain_server_host = true
 dry_run = $DRY
 lock_account = false
 # A network, and an address inside it: firewalls differ in what they accept.

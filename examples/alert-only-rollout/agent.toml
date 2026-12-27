@@ -1,11 +1,13 @@
 # A cautious rollout, in three stages. Change the marked lines as you go.
 #
-# Stage 1, weeks 1-2: alerts only. Every incident reaches the dashboard and
+# Stage 1, weeks 1-2: alerts only, because nobody has armed the host. Every incident reaches the dashboard and
 #   your notifiers; nothing is contained. Mark each one true positive,
 #   benign or false positive, and add allow-list entries for the benign ones.
-# Stage 2: rehearse. dry_run = true logs exactly what would have been done
-#   ("network isolated (dry run)" on the dashboard) without doing it.
-# Stage 3: arm. dry_run = false; keep alert_only_days for new hosts.
+# Stage 2: rehearse. With dry_run = true, run `tripvex-agent arm` on the host:
+#   it lists what would have cut the host off so far. From then on the
+#   dashboard shows "network isolated (dry run)" where it would have acted.
+# Stage 3: act. Set dry_run = false and restart the agent. The host is armed
+#   already; new hosts still wait for their own `tripvex-agent arm`.
 #
 # The dashboard's "False alarms" tab shows the rate per rule as you go.
 
@@ -19,8 +21,9 @@ min_severity = "medium"
 [response]
 action = "isolate"
 min_severity = "critical"
-alert_only_days = 14   # stage 1: alerts only for 14 days after first start
-dry_run = true         # stage 2: rehearse; set to false to arm (stage 3)
+arming = "manual"      # stage 1: alerts only until `tripvex-agent arm`
+alert_only_days = 14   # after this long unarmed, the agent's log reminds you
+dry_run = true         # stage 2: rehearse; set to false to act (stage 3)
 lock_account = true
 
 [allow]
