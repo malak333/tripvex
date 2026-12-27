@@ -135,7 +135,7 @@ impl Engine {
         fix_first_seen(&mut self.state, tripvex_common::now(), CLOCK_PATIENCE);
 
         // Started since the last pass, captured as they started.
-        let started = kevents::take_execs();
+        let started = kevents::take_execs(&self.cfg);
         // Listeners, module loads and ptrace, as the kernel's audit
         // subsystem reported them.
         let heard = audit::take_events();

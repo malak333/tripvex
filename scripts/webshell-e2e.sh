@@ -13,24 +13,46 @@
 # --target binaries --output dist .` makes them). Needs docker. Takes about
 # a minute and removes its container afterwards.
 #
-# In a container the agent learns of process starts from fanotify. With
-# TRIPVEX_E2E_HOST_PID=1 the container shares the Docker host's process ids
-# and network (loopback ports 18480 and 18443), and they come from the
-# process-events connector, as on a real host. The agent is still in dry run,
-# but it does look at every process there. Docker Desktop's kernel has no
-# connector.
+# In a container the agent learns of process starts from fanotify. On a real
+# host they come from the process-events connector, which Docker Desktop's
+# kernel does not have. To test that, name a THROWAWAY Debian virtual machine
+# with apache2, php and curl installed, and the command that reaches it as root:
+#
+#   TRIPVEX_E2E_VM="ssh -p 2222 root@127.0.0.1" scripts/webshell-e2e.sh <dir>
+#
+# The test changes its web server and its /usr/sbin/sendmail, and leaves them so.
+# With TRIPVEX_E2E_HOST_PID=1 and a Docker host whose kernel has the connector,
+# the container shares that host's process ids and network (loopback ports
+# 18480 and 18443) instead. The agent is still in dry run, but it does look at
+# every process there.
 set -euo pipefail
 BIN="${1:?usage: scripts/webshell-e2e.sh <bin dir>}"
 # php:8-apache
 IMAGE="php@sha256:e3165d36189834070b41574d388dbd831cc5ecfefe0e925e2bcc49dfdf42fca5"
 C="tvx-webshell-$$"
 WORK="$(mktemp -d)"
-cleanup() { docker rm -f "$C" >/dev/null 2>&1 || true; rm -rf "$WORK"; }
+read -ra VM <<< "${TRIPVEX_E2E_VM:-}"
+# on <command...>: run it on the test machine, with this standard input.
+# bg <script>: start it there and leave it. put <file> <path there>.
+if [ "${#VM[@]}" -gt 0 ]; then
+    on() { "${VM[@]}" "$(printf '%q ' "$@")"; }
+    bg() { on bash -c "setsid bash -c $(printf '%q' "$1") </dev/null >/dev/null 2>&1 &"; }
+    put() { on bash -c "cat > $2.new && chmod 755 $2.new && mv $2.new $2" < "$1"; }
+    cleanup() {
+        on bash -c 'for f in agent server; do kill "$(cat /run/tvx-$f.pid)"; done' </dev/null >/dev/null 2>&1 || true
+        rm -rf "$WORK"
+    }
+else
+    on() { docker exec -i "$C" "$@"; }
+    bg() { docker exec -d "$C" bash -c "$1"; }
+    put() { docker cp -q "$1" "$C:$2"; }
+    cleanup() { docker rm -f "$C" >/dev/null 2>&1 || true; rm -rf "$WORK"; }
+fi
 trap cleanup EXIT
 fail() {
-    echo "FAIL: $*" >&2
-    echo "--- agent log" >&2; docker exec "$C" tail -n 40 /var/log/agent.log >&2 || true
-    echo "--- server log" >&2; docker exec "$C" tail -n 20 /var/log/tvx.log >&2 || true
+    echo >&2; echo "FAIL: $*" >&2
+    echo "--- agent log" >&2; on tail -n 40 /var/log/agent.log >&2 </dev/null || true
+    echo "--- server log" >&2; on tail -n 20 /var/log/tvx.log >&2 </dev/null || true
     exit 1
 }
 step() { echo "== $*"; }
@@ -40,6 +62,7 @@ T=$(gen); A=$(gen)
 OPTS=(--privileged)
 SOURCE=fanotify
 if [ "${TRIPVEX_E2E_HOST_PID:-0}" = 1 ]; then OPTS+=(--pid=host --network=host); SOURCE=connector; fi
+[ "${#VM[@]}" -eq 0 ] || SOURCE=connector
 WEB=18480; API=18443
 
 cat > "$WORK/server.toml" <<EOF
@@ -64,6 +87,8 @@ action = "isolate"
 min_severity = "critical"
 alert_only_days = 0
 dry_run = true
+# The server runs beside the agent here, which would otherwise only alert.
+contain_server_host = true
 lock_account = false
 cooldown_secs = 0
 [honeytokens]
@@ -106,22 +131,32 @@ printf '#!/bin/sh\necho report\nsh -c "/usr/bin/uname; sleep 1"\n' > "$WORK/repo
 chmod 755 "$WORK/sendmail" "$WORK/report.sh"
 
 step "start a PHP site, a server and an agent (dry run)"
-docker run -d --name "$C" "${OPTS[@]}" --entrypoint sleep "$IMAGE" infinity >/dev/null
-docker exec "$C" mkdir -p /var/lib/tvx /srv/decoys /opt/app
-for f in server.toml agent.toml allow.toml; do docker cp -q "$WORK/$f" "$C:/etc/$f"; done
-docker cp -q "$WORK/www/." "$C:/var/www/html/"
-docker cp -q "$WORK/sendmail" "$C:/usr/sbin/sendmail"
-docker cp -q "$WORK/report.sh" "$C:/opt/app/report.sh"
-docker cp -q "$BIN/tripvex-server" "$C:/usr/bin/"
-docker cp -q "$BIN/tripvex-agent" "$C:/usr/sbin/"
-docker exec "$C" bash -c "chown -R root:root /opt/app /usr/sbin/sendmail
+if [ "${#VM[@]}" -gt 0 ]; then
+    on bash -c 'command -v apache2 php curl && [ -d /etc/apache2/sites-available ]' </dev/null >/dev/null \
+        || fail "the machine needs apache2, php and curl"
+    on bash -c 'systemctl stop apache2; rm -rf /var/lib/tvx /var/lib/tripvex /srv/decoys /var/log/agent.log /var/www/html/*' </dev/null
+else
+    docker run -d --name "$C" "${OPTS[@]}" --entrypoint sleep "$IMAGE" infinity >/dev/null
+fi
+on mkdir -p /var/lib/tvx /srv/decoys /opt/app </dev/null
+for f in server.toml agent.toml allow.toml; do put "$WORK/$f" "/etc/$f"; done
+for f in "$WORK"/www/*; do put "$f" "/var/www/html/${f##*/}"; done
+put "$WORK/sendmail" /usr/sbin/sendmail
+put "$WORK/report.sh" /opt/app/report.sh
+put "$BIN/tripvex-server" /usr/bin/tripvex-server
+put "$BIN/tripvex-agent" /usr/sbin/tripvex-agent
+on bash -c "chown -R root:root /opt/app /usr/sbin/sendmail
     sed -i 's/^Listen .*/Listen 127.0.0.1:$WEB/' /etc/apache2/ports.conf
-    sed -i 's/\*:80/*:$WEB/' /etc/apache2/sites-available/000-default.conf"
-docker exec -d "$C" bash -c 'exec tripvex-server run --config /etc/server.toml > /var/log/tvx.log 2>&1'
-docker exec -d "$C" bash -c 'exec apache2-foreground > /var/log/web.log 2>&1'
+    sed -i 's/\*:80/*:$WEB/' /etc/apache2/sites-available/000-default.conf" </dev/null
+bg 'echo $$ > /run/tvx-server.pid; exec tripvex-server run --config /etc/server.toml > /var/log/tvx.log 2>&1'
+if [ "${#VM[@]}" -gt 0 ]; then
+    on systemctl start apache2 </dev/null
+else
+    bg 'exec apache2-foreground > /var/log/web.log 2>&1'
+fi
 
-api() { docker exec "$C" curl -fsS -m 10 -H "Authorization: Bearer $A" "http://127.0.0.1:$API$1"; }
-page() { docker exec "$C" curl -fsS -m 10 "http://127.0.0.1:$WEB/$1"; }
+api() { on curl -fsS -m 10 -H "Authorization: Bearer $A" "http://127.0.0.1:$API$1"; }
+page() { on curl -fsS -m 10 "http://127.0.0.1:$WEB/$1"; }
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1"; }
 wait_for() { local secs="$1" what="$2"; shift 2
     for _ in $(seq 1 $((secs * 4))); do "$@" >/dev/null 2>&1 && return 0; sleep 0.25; done
@@ -131,10 +166,10 @@ wait_for 30 "site up" page index.php
 
 # The agent on its first pass learns; what it finds then never contains.
 start_agent() {
-    docker exec -d "$C" bash -c 'echo $$ > /run/agent.pid; exec tripvex-agent run --config /etc/agent.toml > /var/log/agent.log 2>&1'
-    online() { docker exec "$C" test -s /var/lib/tripvex/agent.key && api /api/v1/agents | json "[a['status'] for a in d['agents']]" | grep online >/dev/null; }
+    bg 'echo $$ > /run/tvx-agent.pid; exec tripvex-agent run --config /etc/agent.toml > /var/log/agent.log 2>&1'
+    online() { on test -s /var/lib/tripvex/agent.key && api /api/v1/agents | json "[a['status'] for a in d['agents']]" | grep online >/dev/null; }
     wait_for 30 "agent online" online
-    local how; how=$(docker exec "$C" grep -m1 "process starts:" /var/log/agent.log | sed 's/.*process starts: //')
+    local how; how=$(on grep -m1 "process starts:" /var/log/agent.log | sed 's/.*process starts: //')
     echo "  process starts: $how"
     case "$how" in
         "kernel events ($SOURCE"*|"kernel events (process-events $SOURCE;"*) ;;
@@ -145,42 +180,55 @@ start_agent() {
 # By its pid: with the host's process ids in view, a name could be another
 # agent's.
 stop_agent() {
-    docker exec "$C" bash -c 'kill -TERM "$(cat /run/agent.pid)"'
-    gone() { ! docker exec "$C" bash -c 'kill -0 "$(cat /run/agent.pid)"'; }
+    on bash -c 'kill -TERM "$(cat /run/tvx-agent.pid)"'
+    gone() { ! on bash -c 'kill -0 "$(cat /run/tvx-agent.pid)"'; }
     wait_for 30 "agent stopped" gone
 }
 # Incidents about shells: how many, and the newest one's facts.
 shells() { api "/api/v1/incidents?limit=200" | json "len([i for i in d['incidents'] if 'spawned a shell' in i['summary']])"; }
 # Critical ones since $SINCE.
 critical() { api "/api/v1/incidents?limit=200" | json "len([i for i in d['incidents'] if 'spawned a shell' in i['summary'] and i['severity'] == 'critical' and i['first_ts'] >= $SINCE])"; }
-unread() { docker exec "$C" grep -c "finding \[high\] proc.service_shell:" /var/log/agent.log || true; }
-logged() { docker exec "$C" grep -c "finding \[low\] proc.service_shell_allowed" /var/log/agent.log || true; }
-newest() { api "/api/v1/incidents?limit=200" | json "[i['incident_id'] for i in d['incidents'] if 'spawned a shell' in i['summary']][0]"; }
+unread() { on grep -c "finding \[high\] proc.service_shell:" /var/log/agent.log || true; }
+logged() { on grep -c "finding \[low\] proc.service_shell_allowed" /var/log/agent.log || true; }
+newest() { api "/api/v1/incidents?limit=200" | json "[i['incident_id'] for i in d['incidents'] if 'spawned a shell' in i['summary'] and i['severity'].startswith('${1:-}')][0]"; }
+all_critical() { SINCE=0 critical; }
 
 # contains <page> <what>: a critical incident, and the decision to isolate.
+# On a busy machine a shell can be over before the agent gets to read it, and
+# then only counts as unread. So up to three tries, and it says how many.
 contains() {
-    local before; before=$(shells)
-    page "$1" >/dev/null || true
-    more() { [ "$(shells)" -gt "$before" ]; }
-    wait_for 15 "an incident for $2" more
-    local id; id=$(newest)
+    local before try; before=$(all_critical)
+    more() { [ "$(all_critical)" -gt "$before" ]; }
+    for try in 1 2 3; do
+        page "$1" >/dev/null || true
+        for _ in $(seq 1 24); do more && break 2; sleep 0.25; done
+    done
+    more || fail "no critical incident for $2 in $try tries"
+    local id; id=$(newest critical)
     three() { api "/api/v1/incidents/$id" | json "len(d['events'])" | grep 3 >/dev/null; }
     wait_for 15 "all calls for $2" three
     api "/api/v1/incidents/$id" > "$WORK/inc.json"
     json "(d['incident']['severity'], d['incident']['response'], d['incident']['dry_run'])" < "$WORK/inc.json" \
         | grep "'critical', 'isolate', True" >/dev/null || fail "$2 would not isolate"
-    echo "  would isolate: $2"
+    echo "  would isolate: $2$([ "$try" = 1 ] || echo " (seen at try $try)")"
 }
-# passes <page> <what>: the page works and there is no incident.
+# passes <page> <what>: the page works and nothing would isolate. The one alert
+# there may be is for a shell that was over before the agent could read it.
 passes() {
-    local before out; before=$(shells)
+    local before crit out note=""; before=$(shells); crit=$(all_critical)
     out=$(page "$1") || fail "page $1 failed"
     [ -z "${3:-}" ] || [ "$out" = "$3" ] || fail "$1 printed '$out', expected '$3'"
     sleep 3
-    [ "$(shells)" = "$before" ] || { api "/api/v1/incidents/$(newest)" >&2; fail "$2 raised an incident"; }
-    echo "  left alone:    $2"
+    if [ "$(shells)" != "$before" ]; then
+        api "/api/v1/incidents/$(newest)" > "$WORK/inc.json"
+        if [ "$(all_critical)" != "$crit" ] || ! grep "had already ended" "$WORK/inc.json" >/dev/null; then
+            cat "$WORK/inc.json" >&2; fail "$2 raised an incident"
+        fi
+        note=" (ended unread: alert, not contained)"
+    fi
+    echo "  left alone:    $2$note"
 }
-command() { printf '%s' "$1" | docker exec -i "$C" tee /srv/command >/dev/null; }
+command() { printf '%s' "$1" | on tee /srv/command >/dev/null; }
 
 step "no settings: mail() is known, any other command would isolate"
 start_agent
@@ -189,10 +237,10 @@ passes mailfrom.php "mail() with a sender address"
 # The mail program here ends as soon as it has read the mail: faster than a
 # real one, so now and then the agent is too late to read the command. That may
 # alert, but must not isolate.
-SINCE=$(docker exec "$C" date +%s)
+SINCE=$(on date +%s)
 before=$(shells)
 MAILS=300
-docker exec "$C" bash -c "for ((i = 0; i < $MAILS; i++)); do curl -fsS -m 10 -o /dev/null http://127.0.0.1:$WEB/mail.php || exit 1; done" \
+on bash -c "for ((i = 0; i < $MAILS; i++)); do curl -fsS -m 10 -o /dev/null http://127.0.0.1:$WEB/mail.php || exit 1; done" \
     || fail "mail.php does not work"
 sleep 3
 [ "$(critical)" = 0 ] || { api "/api/v1/incidents/$(newest)" >&2; fail "$(critical) of $MAILS mails would isolate"; }
@@ -206,8 +254,8 @@ echo "$STEP" | grep '^command = "/bin/sleep 1"$' >/dev/null || fail "the alert s
 stop_agent
 
 step "with entries: those commands pass, and nothing else"
-docker exec "$C" bash -c 'cat /etc/allow.toml >> /etc/agent.toml'
-SINCE=$(docker exec "$C" date +%s)
+on bash -c 'cat /etc/allow.toml >> /etc/agent.toml'
+SINCE=$(on date +%s)
 start_agent
 command "/bin/sleep 1"
 passes run.php "exec(\"/bin/sleep 1\"), listed"

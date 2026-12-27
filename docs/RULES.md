@@ -97,19 +97,36 @@ How an entry is judged:
   `git`, `curl`): put the exact call in a script and allow the script. Shells,
   interpreters without a fixed script, and launchers such as `sudo` and `env`
   are refused.
+- A program also reads settings of its own (ImageMagick and git in the home
+  directory of their user, for example). An entry trusts those as well: keep
+  that directory out of the application's reach.
 - Name programs by their full path, in the application too.
 - PHP's thread-safe builds (the official Docker images with Apache among them)
   put `cd '<directory>' ; ` before every command. You'll see it in the alert;
   leave it out of the entry.
-- A shell started with `LD_PRELOAD`, `PATH` or a similar variable changed from
-  the service's own never matches. The alert says which one.
+- A shell started with a variable that can make programs run other code
+  (`LD_PRELOAD`, `PHPRC`, `OPENSSL_CONF` and others) never matches, unless the
+  service has the same value or it names only system files that the service's
+  user can't change. The same goes for a `PATH` with a directory that user can
+  write to, and for a shell with a library loaded from such a place. The alert
+  says which it was. If the application needs such a variable, set it for the
+  service itself.
 - Commands longer than 4,096 bytes never match.
 - A shell can end before the agent reads its command, within about a
-  millisecond. If the service has entries here, that is reported at high (it
-  alerts at most once per `alert.dedup_secs`, but doesn't contain), because it
-  may have been one of them. The same goes for a shell PHP or Apache started
-  that ran `/usr/sbin/sendmail` and nothing else, which is what `mail()` does.
-  Every other one stays critical.
+  millisecond. It is then judged by the programs it was seen to run. If those
+  are all ones that the service's entries name, or `/usr/sbin/sendmail` from a
+  shell PHP or Apache started itself (which is what `mail()` does), it is
+  reported at high: it alerts, at most once per `alert.dedup_secs`, but
+  doesn't contain. If it ran anything else, or nothing, it is critical. What
+  one of those programs starts in turn (sendmail hands the message to another
+  program) counts too, unless that program was itself started with a listed
+  command or the way `mail()` does. The alert shows what it `ran`. An intruder
+  can hope for this: a changed variable such as `LD_PRELOAD` can go
+  unnoticed in a shell that is over so soon. Don't dismiss these alerts on a
+  site that sends no mail at that moment.
+  Kernels before 5.0 don't tell which programs a shell ran: there, every shell
+  that could not be read is high if the service has entries, and critical if
+  it has none, also after `mail()`.
 - A script you allow should begin with `#!/bin/sh` or `#!/bin/bash`. With
   `#!/usr/bin/env bash` the service has a second shell, which never matches.
 
@@ -275,6 +292,10 @@ rename is then seen once, finished. Canaries are never excused.
 | `kernel.module_loaded` | low | A kernel module is loaded after the agent started (Linux). With kernel audit it is reported as it happens, names the process that loaded it (and its parent and login uid), and is reported even if the module was unloaded again before the list was read (on kernels before 4.x, which do not name the module in the audit record, as loaded and unloaded by its loader) |
 | `agent.stopped` **HC** | medium | The agent received a termination signal (sent by the agent on its way out) |
 | `agent.alerts_dropped` **HC** | high | More than 500 calls were waiting for a server that was unreachable or refused them, and the agent gave some up, the least severe first. Sent once a server takes calls again, at most once an hour. It never contains the host |
+| `agent.armed` **HC** | low | An administrator ran `tripvex-agent arm` on the host: from now on a finding that reaches `response.min_severity` contains it. Names who asked and when. The server keeps it on record; notifiers get it only if they ask for low |
+| `agent.disarmed` **HC** | medium | An administrator ran `tripvex-agent disarm`, so the host only alerts until someone runs `tripvex-agent arm` on it. Also sent when the agent's saved state cannot be read: whether the host was armed is then not known, and it only alerts (with `alert_only_days = 0` it is armed again: the alert says so, disarm it if it should not be). If nobody on your team did this, someone else is root on the host: treat it as compromised |
+| `agent.flooding` | high | Raised by the **server** when one agent, or all new hosts at one address together, went over an hourly limit in the server's `[limits]`. Further calls are refused until the next full hour; agents keep them and send them again. At most one alarm per host (or address) and hour. Either something harmless sets off a rule again and again, or someone is burying real alerts: look at the host's newest incidents |
+| `fleet.containment_held` | critical | Raised by the **server** when a routine kind of administrative change (`fleet_brake.rules`: new administrators, sudoers, authorized keys) has cut off `fleet_brake.max_hosts` hosts within `fleet_brake.window_minutes`, and another host reports one. The hosts it lists as held are **not contained**. If nobody made this change on purpose, it is an attack spreading over the fleet: cut them off yourself. Sent again as the number of held hosts grows |
 | `agent.offline` | high | Raised by the **server** when an agent stops sending heartbeats without a clean stop or an announced containment |
 | `honeytoken.used_elsewhere` | critical | Raised by the **server** when a canary decoy planted on a host is used from anywhere (DNS lookup, HTTPS request, or a CloudTrail call with a decoy AWS key). See [HONEYTOKENS.md](HONEYTOKENS.md) |
 | `correlation.multi_host` | as the group | Raised by the **server** as a summary when the same rule and indicator have fired on 2, 5, 10, ... hosts within `correlation.window_secs`. It is sent in addition to each host's own alert, never instead of it |
@@ -322,10 +343,10 @@ current kernels and need no drivers, eBPF or kernel headers:
   process rule. A start that looks suspicious brings the next pass forward.
   On Linux 5.0 and later, fanotify also reports every file opened to be
   executed; it holds on to the file, so even a program that exits within a
-  millisecond is known by its path. The connector names processes as the
-  initial PID namespace sees them: an agent in another one (a WSL
-  distribution, a container) checks this at start and, if so, captures
-  starts from fanotify alone. So does one that gets no connector at all (a
+  millisecond is known by its path. A shell is read as soon as either reports
+  it. The connector names processes as the initial PID namespace sees them: an
+  agent in another one (a WSL distribution, a container) checks this at start
+  and, if so, captures starts from fanotify alone. So does one that gets no connector at all (a
   container with its own network, a kernel built without it).
 - **Changes to watched files** (inotify) bring the integrity and account
   checks forward instead of waiting `detect.fim_interval_secs`. With
@@ -368,11 +389,14 @@ old kernel without fanotify), the agent falls back to polling for it. What
 remains true:
 
 - Without the process-events connector and without fanotify exec events, a
-  process that starts and exits
-  between two passes is not seen. With the connector but without fanotify
-  exec events (kernels before 5.0, such as CentOS 5 to 7), one that exits
-  within about a millisecond can still be missed: 14 of 20 were caught on
-  CentOS 5 in a test, 20 of 20 on kernels with fanotify.
+  process that starts and exits between two passes is not seen. With the
+  connector but without fanotify exec events (kernels before 5.0, such as
+  CentOS 5 to 7), one that exits within about a millisecond can still be
+  missed: 14 of 20 were caught on CentOS 5 in a test. With fanotify, shells that ran a single short command
+  one after the other were caught 589 times of 600 on a quiet Debian 12
+  machine, and 516 times when the machine under it was overloaded.
+- On a host so busy that the agent falls behind, more short-lived shells go
+  unread or unseen. Its log says when process starts were lost.
 - A reverse shell that never gives the shell the socket as its standard
   input or output (a loop reading from a separate descriptor, or a pty
   spawned by a script) is found only by its command line.
