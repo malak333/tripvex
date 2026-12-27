@@ -424,7 +424,8 @@ fn start_hint() -> &'static str {
     if cfg!(windows) {
         "schtasks /run /tn TripvexAgent"
     } else if cfg!(target_os = "macos") {
-        "sudo launchctl kickstart -k system/com.tripvex.agent"
+        // The first where it is not loaded yet, the second where it runs.
+        "sudo launchctl bootstrap system /Library/LaunchDaemons/com.tripvex.agent.plist || sudo launchctl kickstart -k system/com.tripvex.agent"
     } else if Path::new("/run/systemd/system").exists() {
         "systemctl start tripvex-agent"
     } else {
@@ -525,8 +526,8 @@ esac
 const PLIST: &str = "/Library/LaunchDaemons/com.tripvex.agent.plist";
 
 #[cfg(target_os = "macos")]
-fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
-    let plist = format!(
+fn launchd_plist(bin: &Path, cfg: &Path) -> String {
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -534,17 +535,25 @@ fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
   <key>Label</key><string>com.tripvex.agent</string>
   <key>ProgramArguments</key>
   <array><string>{}</string><string>run</string><string>--config</string><string>{}</string></array>
-  <key>RunAtLoad</key><{}/>
-  <key>KeepAlive</key><{}/>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
   <key>StandardErrorPath</key><string>/var/log/tripvex-agent.log</string>
 </dict>
 </plist>
 "#,
         bin.display(),
         cfg.display(),
-        if start { "true" } else { "false" },
-        if start { "true" } else { "false" },
-    );
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
+    let plist = launchd_plist(bin, cfg);
+    if !start {
+        // As on Linux: it starts at the next boot, or by hand. An agent that
+        // is running now goes on with the config it has read.
+        return io("writing the launchd plist", std::fs::write(PLIST, plist));
+    }
     let _ = cmd_ok("/bin/launchctl", &["bootout", "system/com.tripvex.agent"]);
     io("writing the launchd plist", std::fs::write(PLIST, plist))?;
     if !(cmd_ok("/bin/launchctl", &["bootstrap", "system", PLIST])
@@ -669,6 +678,17 @@ pub fn uninstall() -> Result<(), String> {
 
 #[cfg(test)]
 mod unit_tests {
+    /// It used to say `false` when the config was not finished at the time of
+    /// the install: the agent then never came back after a reboot.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_launch_daemon_starts_at_every_boot() {
+        let p = super::launchd_plist(std::path::Path::new("/b"), std::path::Path::new("/c"));
+        for k in ["RunAtLoad", "KeepAlive"] {
+            assert!(p.contains(&format!("<key>{}</key><true/>", k)), "{}", p);
+        }
+    }
+
     #[test]
     fn unit_points_at_the_install() {
         let u = super::systemd_unit(

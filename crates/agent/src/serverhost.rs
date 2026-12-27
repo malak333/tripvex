@@ -6,13 +6,31 @@
 //! containment off, so every sign counted here is one that only root, or
 //! whoever holds the server's certificate, can give: a host name alone, or a
 //! process that merely has the right name, is not enough.
+//!
+//! Names and addresses can be moved by whoever runs DNS or DHCP on the
+//! network, and this machine can pass calls on to the real server. So a
+//! server that has answered from another machine lately is not taken to be
+//! here, whatever its name or address leads to now.
 
 use crate::config::Config;
 use crate::state::State;
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 /// A sign seen this recently still counts: the server may be restarting.
 const REMEMBER_SECS: u64 = 3600;
+
+/// How long a server that answered from another machine is taken to be there.
+const ELSEWHERE_SECS: u64 = 7 * 86_400;
+
+/// Where the servers have answered from, by the host in their URL.
+#[derive(Clone, Debug, Default)]
+pub struct Heard {
+    /// Last from this machine, with the server's certificate.
+    pub here: BTreeSet<String>,
+    /// From another machine since this was last asked.
+    pub elsewhere: BTreeSet<String>,
+}
 
 /// What gave the server away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,18 +65,51 @@ impl Sign {
     }
 }
 
-/// The sign that this is the server's machine, if there is one. `answered`:
-/// see `alert::Dispatcher::answered_here`.
-pub fn sign(cfg: &Config, answered: bool, state: &mut State, now: u64) -> Option<Sign> {
-    if names_this_machine(&cfg.server.urls, is_own_address) {
-        return Some(Sign::Url);
-    }
-    let live = if server_process_runs() {
+/// The sign that this is the server's machine, if there is one. `heard`: see
+/// `alert::Dispatcher::heard`.
+pub fn sign(cfg: &Config, heard: &Heard, state: &mut State, now: u64) -> Option<Sign> {
+    sign_with(cfg, heard, state, now, is_own_address, server_process_runs)
+}
+
+fn sign_with(
+    cfg: &Config,
+    heard: &Heard,
+    state: &mut State,
+    now: u64,
+    own: impl Fn(IpAddr) -> bool,
+    process: impl Fn() -> bool,
+) -> Option<Sign> {
+    note_elsewhere(heard, state, now);
+    let away = |host: &str| state.server_elsewhere.contains_key(host);
+    let live = if names_this_machine(&cfg.server.urls, own, away) {
+        Some(Sign::Url)
+    } else if process() {
         Some(Sign::Process)
+    } else if heard.here.iter().any(|h| !away(h)) {
+        Some(Sign::Answered)
     } else {
-        answered.then_some(Sign::Answered)
+        None
     };
     remembered(live, state, now)
+}
+
+/// Keep, also for the next start, which servers are on other machines.
+fn note_elsewhere(heard: &Heard, state: &mut State, now: u64) {
+    let known = state.server_elsewhere.len();
+    state
+        .server_elsewhere
+        .retain(|_, t| now.abs_diff(*t) < ELSEWHERE_SECS);
+    let mut changed = state.server_elsewhere.len() != known;
+    for h in &heard.elsewhere {
+        let t = state.server_elsewhere.entry(h.clone()).or_insert(0);
+        if now.abs_diff(*t) >= 3600 {
+            *t = now;
+            changed = true;
+        }
+    }
+    if changed {
+        state.touch();
+    }
 }
 
 /// `live`, or what was seen a short while ago. (`abs_diff`: a clock that was
@@ -89,15 +140,20 @@ fn is_loopback(ip: IpAddr) -> bool {
 }
 
 /// Does a URL give, as a number, an address of this machine? Names are not
-/// looked up: whoever answers for DNS must not decide this.
-fn names_this_machine(urls: &[String], own: impl Fn(IpAddr) -> bool) -> bool {
+/// looked up: whoever answers for DNS must not decide this. `away`: a server
+/// known to be on another machine (this one was given its address).
+fn names_this_machine(
+    urls: &[String],
+    own: impl Fn(IpAddr) -> bool,
+    away: impl Fn(&str) -> bool,
+) -> bool {
     urls.iter()
         .filter_map(|u| tripvex_common::http::parse_url(u).ok())
         .any(|u| {
             is_loopback_host(&u.host)
                 || u.host
                     .parse::<IpAddr>()
-                    .is_ok_and(|ip| own(ip.to_canonical()))
+                    .is_ok_and(|ip| own(ip.to_canonical()) && !away(&u.host))
         })
 }
 
@@ -155,7 +211,8 @@ fn interface_addresses() -> Vec<IpAddr> {
 /// Is a server that root installed running on this system? One in a container
 /// is not seen here: root in a container is not root on this machine, and
 /// could name a file as it likes. (Such a server is recognised by its URL or
-/// its answers.)
+/// its answers.) Nor is one that some user started: anybody may run an
+/// installed program.
 #[cfg(target_os = "linux")]
 fn server_process_runs() -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -164,6 +221,15 @@ fn server_process_runs() -> bool {
     };
     let ns = |pid: &str, kind: &str| std::fs::read_link(format!("/proc/{}/ns/{}", pid, kind)).ok();
     let (own_pid, own_user) = (ns("self", "pid"), ns("self", "user"));
+    let started_by_root = |pid: &str| {
+        let read = |f: &str| crate::util::read_lossy(format!("/proc/{}/{}", pid, f));
+        let account = || crate::detect::accounts::current()?.get("tripvex").copied();
+        // (The owner of /proc/<pid> does not say it: a process can have that
+        // shown as root.)
+        read("status")
+            .and_then(|s| real_uid(&s))
+            .is_some_and(|uid| is_service(uid, account(), &read("cgroup").unwrap_or_default()))
+    };
     rd.flatten().any(|e| {
         let pid = e.file_name().to_string_lossy().into_owned();
         if !pid.bytes().all(|b| b.is_ascii_digit()) {
@@ -184,6 +250,7 @@ fn server_process_runs() -> bool {
         };
         ns(&pid, "pid") == own_pid
             && ns(&pid, "user") == own_user
+            && started_by_root(&pid)
             && only_root_put_it_there(&link, (file.uid(), file.mode()), |dir| {
                 std::fs::metadata(dir).ok().map(|m| (m.uid(), m.mode()))
             })
@@ -193,6 +260,26 @@ fn server_process_runs() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn server_process_runs() -> bool {
     false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn real_uid(status: &str) -> Option<u32> {
+    let ids = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+    ids.split_whitespace().next()?.parse().ok()
+}
+
+/// Is a server that runs as `uid` one that root started: as root, as the
+/// account the package makes for it (`account`), or as a system service of
+/// that name under another account?
+#[cfg(any(target_os = "linux", test))]
+fn is_service(uid: u32, account: Option<u32>, cgroup: &str) -> bool {
+    uid == 0
+        || Some(uid) == account
+        || cgroup.lines().any(|l| {
+            l.splitn(3, ':')
+                .nth(2)
+                .is_some_and(|p| p.starts_with("/system.slice/tripvex-server"))
+        })
 }
 
 /// The path of a running program, also after an upgrade replaced its file.
@@ -242,6 +329,7 @@ mod tests {
     #[test]
     fn a_url_with_an_address_of_this_machine_is_the_server() {
         let own = |ip: IpAddr| ip == "192.0.2.10".parse::<IpAddr>().unwrap();
+        let names_this_machine = |u: &[String], own| super::names_this_machine(u, own, |_| false);
         for u in [
             "http://127.0.0.1:8443",
             "https://127.8.9.1",
@@ -358,6 +446,87 @@ mod tests {
         ] {
             assert!(!is_server_name(link), "{}", link);
         }
+    }
+
+    /// Whoever hands out names or addresses on the network must not be able to
+    /// switch containment off by moving the server's here.
+    #[test]
+    fn a_server_known_to_be_elsewhere_does_not_move_here() {
+        let now = 1_800_000_000;
+        let host = "192.0.2.10";
+        let mut cfg = Config::default();
+        cfg.server.urls = urls(&["https://192.0.2.10:8443", "https://tripvex.example.com"]);
+        let set = |h: &[&str]| h.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        let name = "tripvex.example.com";
+        let look = |heard: &Heard, own: bool, st: &mut State, now| {
+            sign_with(&cfg, heard, st, now, |_| own, || false)
+        };
+        // The server's machine: its address, or its answers under a name.
+        let quiet = Heard::default();
+        assert_eq!(
+            look(&quiet, true, &mut State::default(), now),
+            Some(Sign::Url)
+        );
+        let here = Heard {
+            here: set(&[name]),
+            ..Heard::default()
+        };
+        assert_eq!(
+            look(&here, false, &mut State::default(), now),
+            Some(Sign::Answered)
+        );
+        // Another host: both servers have answered from their own machines...
+        let mut st = State::default();
+        let away = Heard {
+            elsewhere: set(&[name, host]),
+            ..Heard::default()
+        };
+        assert_eq!(look(&away, false, &mut st, now), None);
+        // ...so neither an address given to this one, nor a name led here,
+        // makes it the server's, also after the agent was restarted.
+        assert_eq!(look(&quiet, true, &mut st, now + 60), None);
+        assert_eq!(look(&here, true, &mut st, now + 120), None);
+        // A server that was really moved here is recognised in the end.
+        let later = now + ELSEWHERE_SECS + 3600;
+        assert_eq!(look(&here, false, &mut st, later), Some(Sign::Answered));
+        assert!(st.server_elsewhere.is_empty());
+    }
+
+    #[test]
+    fn the_servers_own_address_is_remembered_too() {
+        let mut cfg = Config::default();
+        cfg.server.urls = urls(&["http://192.0.2.10:8443"]);
+        let mut st = State::default();
+        let quiet = Heard::default();
+        let now = 1_800_000_000;
+        let s = sign_with(&cfg, &quiet, &mut st, now, |_| true, || false);
+        assert_eq!(s, Some(Sign::Url));
+        // Its interface is down for a moment.
+        let s = sign_with(&cfg, &quiet, &mut st, now + 60, |_| false, || false);
+        assert_eq!(s, Some(Sign::Recent));
+    }
+
+    /// Anybody may run a program that root installed.
+    #[test]
+    fn a_server_that_a_user_started_does_not_count() {
+        let status = "Name:\ttripvex-server\nUid:\t1000\t0\t0\t0\nGid:\t0\t0\t0\t0\n";
+        assert_eq!(real_uid(status), Some(1000));
+        assert_eq!(real_uid("Name:\tx\n"), None);
+        let unit = |p: &str| format!("1:name=systemd:{}\n0::{}\n", p, p);
+        let own = unit("/system.slice/tripvex-server.service");
+        assert!(is_service(0, None, ""));
+        assert!(is_service(990, Some(990), ""));
+        assert!(is_service(991, Some(990), &own), "User= changed");
+        for p in [
+            "/user.slice/user-1000.slice/session-1.scope",
+            // Services of one's own can have any name.
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/tripvex-server.service",
+            "/system.slice/apache2.service",
+            "/x:/system.slice/tripvex-server.service",
+        ] {
+            assert!(!is_service(1000, Some(990), &unit(p)), "{}", p);
+        }
+        assert!(!is_service(1000, None, ""));
     }
 
     #[test]

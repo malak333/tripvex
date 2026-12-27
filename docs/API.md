@@ -209,8 +209,9 @@ limit):
 - The evidence and action calls of an incident the server has are never
   refused for the number of incidents, and a repeated call costs nothing.
 - A refused call is answered 429 with `Retry-After` and stored nowhere. The
-  agent keeps it and sends it again. It keeps at most 500 calls and drops the
-  oldest beyond that.
+  agent keeps it and sends it again. It keeps at most 500 calls; beyond that
+  it drops the least severe, oldest first, and reports how many
+  (`agent.alerts_dropped`).
 - The first refusal in an hour raises one `agent.flooding` incident (high)
   that names the host, or the address when the shared budget is used up.
 - Behind a load balancer, set `trusted_proxies`. Otherwise every new host

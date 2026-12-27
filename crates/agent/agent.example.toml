@@ -73,7 +73,9 @@ ai_review = true
 review_timeout_secs = 20
 # When the server cannot be asked: "proceed" (default) or "hold". "hold"
 # means anyone who can block this host's traffic to the server can stop
-# containment, so leave it at "proceed" unless you have a reason.
+# containment, so leave it at "proceed" unless you have a reason. (A server
+# that is there but refuses this host's reports for being too many is not
+# waited for: containment goes ahead.)
 review_unreachable = "proceed"
 # Lock local accounts on this host when the server asks, because the same
 # account was compromised on another host (directory type "fleet").

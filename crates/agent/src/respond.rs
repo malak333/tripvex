@@ -94,9 +94,11 @@ const CLOCK_SANE: u64 = 1_700_000_000;
 
 /// Judge a state written before arming was recorded: a host that was armed
 /// under the rule of that time stays armed, any other waits to be armed.
-/// With an unset clock the judgement is put off. True when it was made.
+/// With an unset clock, or one that is behind (a machine without a battery
+/// starts at some earlier date until NTP answers), the judgement is put off.
+/// True when it was made.
 pub fn settle_arming(cfg: &Config, state: &mut State, now: u64) -> bool {
-    if state.arming.is_some() || now < CLOCK_SANE {
+    if state.arming.is_some() || now < CLOCK_SANE || now < state.first_seen_ts {
         return false;
     }
     let was_armed = state.first_seen_ts != 0
@@ -152,6 +154,8 @@ pub fn set_arming(
     }
     let want = if arm { Arming::Armed } else { Arming::Disarmed };
     let changed = state.arming != Some(want);
+    // Whatever a damaged state file said, this is the answer now.
+    state.lost = false;
     if changed {
         state.arming = Some(want);
         state.arming_reports.push(ArmingReport {
@@ -173,6 +177,11 @@ pub fn set_arming(
     state.touch();
     state.save();
     let already = if changed { "" } else { "already " };
+    let unsaved = if state.unsaved() {
+        "\nBut this could NOT be saved (is the disk full or read-only?): it is forgotten when the agent stops. Make room, then run this again."
+    } else {
+        ""
+    };
     if !arm {
         let mut s = format!(
             "{}disarmed: this host only alerts until someone runs `tripvex-agent arm`.",
@@ -181,6 +190,7 @@ pub fn set_arming(
         if !state.isolation.is_empty() {
             s.push_str("\nIt is still isolated: `tripvex-agent release` reconnects it.");
         }
+        s.push_str(unsaved);
         return Ok(s);
     }
     let mut s = format!(
@@ -196,6 +206,7 @@ pub fn set_arming(
     if cfg.response.dry_run {
         s.push_str("\nBut dry_run is on: it only logs what it would do.");
     }
+    s.push_str(unsaved);
     Ok(s)
 }
 
@@ -311,12 +322,17 @@ pub fn decide(cfg: &Config, s: Situation, max: Severity) -> Action {
             r.action
         ));
     }
-    if s.last_response_ts != 0 && s.now.saturating_sub(s.last_response_ts) < r.cooldown_secs {
+    // Fired "later" than now: the clock was ahead then. That must not hold
+    // containment back until it gets there, only while the clock is not set.
+    let since = if s.now < CLOCK_SANE {
+        s.now.saturating_sub(s.last_response_ts)
+    } else {
+        s.now.abs_diff(s.last_response_ts)
+    };
+    if s.last_response_ts != 0 && since < r.cooldown_secs {
         return alert(format!(
             "'{}' already fired {}s ago (cooldown {}s): alerting only",
-            r.action,
-            s.now.saturating_sub(s.last_response_ts),
-            r.cooldown_secs
+            r.action, since, r.cooldown_secs
         ));
     }
     Action {
@@ -2223,6 +2239,48 @@ mod tests {
         assert_ne!(arming_hold(&c, &st, 60), Hold::None);
         assert!(settle_arming(&c, &mut st, NOW));
         assert_eq!(arming_hold(&c, &st, NOW), Hold::None);
+    }
+
+    /// A dead battery and no NTP yet: systemd starts the clock at its own
+    /// build date, which looks sane but is years ago.
+    #[test]
+    fn a_clock_that_is_behind_does_not_cost_a_host_its_arming() {
+        let c = cfg(ResponseKind::Isolate);
+        let mut st = host(None, NOW - 100 * DAY);
+        assert!(!settle_arming(&c, &mut st, NOW - 700 * DAY), "not judged");
+        assert_ne!(arming_hold(&c, &st, NOW - 700 * DAY), Hold::None);
+        assert!(settle_arming(&c, &mut st, NOW));
+        assert_eq!(arming_hold(&c, &st, NOW), Hold::None);
+    }
+
+    /// Contained once while the clock was years ahead: the cooldown must not
+    /// last until then.
+    #[test]
+    fn a_response_from_the_future_does_not_switch_containment_off() {
+        let c = cfg(ResponseKind::Isolate);
+        let at = |now, last_response_ts| {
+            let s = Situation {
+                last_response_ts,
+                ..sit(now)
+            };
+            decide(&c, s, Severity::Critical).response
+        };
+        assert_eq!(at(NOW, NOW + 3000 * DAY), ResponseKind::Isolate);
+        assert_eq!(at(NOW, NOW + 60), ResponseKind::Alert, "a small correction");
+        assert_eq!(at(60, NOW), ResponseKind::Alert, "the clock is not set yet");
+    }
+
+    #[test]
+    fn arming_that_cannot_be_saved_is_not_called_done() {
+        let c = cfg(ResponseKind::Isolate);
+        let d = std::env::temp_dir().join(format!("tripvex-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // Nowhere to write.
+        let mut st = State::load(&d.join("gone"));
+        for arm in [true, false] {
+            let said = set_arming(&c, &mut st, arm, "alice", NOW).unwrap();
+            assert!(said.contains("could NOT be saved"), "{}", said);
+        }
     }
 
     #[test]

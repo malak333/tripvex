@@ -118,14 +118,26 @@ pub struct State {
     pub would_have_more: u64,
     /// When this machine was last seen to run the Tripvex server.
     pub server_seen_ts: u64,
-    /// The state file was there but could not be read: what it said,
-    /// including whether the host was armed, is lost.
-    #[serde(skip)]
+    /// When each server (by the host in its URL) last answered from another
+    /// machine: see `serverhost`.
+    pub server_elsewhere: BTreeMap<String, u64>,
+    /// An earlier state file could not be read, or was gone: what it said,
+    /// including whether the host was armed, is lost. Kept until that has
+    /// been reported.
     pub lost: bool,
+    /// Since when, in this run, the clock has been behind `first_seen_ts`.
+    #[serde(skip)]
+    pub behind_since: Option<std::time::Instant>,
     #[serde(skip)]
     path: PathBuf,
     #[serde(skip)]
     dirty: bool,
+}
+
+/// Says that there has been a state file: without one, the host is new only if
+/// this is missing too.
+fn had_state(state_file: &Path) -> PathBuf {
+    state_file.with_file_name("state.known")
 }
 
 /// How many different findings `would_have` holds.
@@ -165,7 +177,16 @@ impl State {
                     fresh(true)
                 }
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fresh(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let had_one = had_state(&path).exists();
+                if had_one {
+                    crate::warn!(
+                        "state file {} is gone; re-learning the baseline",
+                        path.display()
+                    );
+                }
+                fresh(had_one)
+            }
             Err(e) => {
                 crate::warn!(
                     "state file {} cannot be read ({}); re-learning the baseline",
@@ -196,11 +217,22 @@ impl State {
         }
         match serde_json::to_vec(self) {
             Ok(bytes) => match crate::util::write_private(&self.path, &bytes) {
-                Ok(()) => self.dirty = false,
+                Ok(()) => {
+                    self.dirty = false;
+                    let mark = had_state(&self.path);
+                    if !mark.exists() {
+                        let _ = crate::util::write_private(&mark, b"");
+                    }
+                }
                 Err(e) => crate::error!("cannot save state to {}: {}", self.path.display(), e),
             },
             Err(e) => crate::error!("cannot serialise state: {}", e),
         }
+    }
+
+    /// Did the last `save` fail? Then a restart forgets what changed.
+    pub fn unsaved(&self) -> bool {
+        self.dirty && !self.path.as_os_str().is_empty()
     }
 
     /// Note findings that would have contained this host had it been armed:
@@ -308,6 +340,35 @@ mod tests {
         s.reset_baseline();
         s.save();
         assert_eq!(State::load(&d).arming, Some(Arming::Disarmed));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Killed between saving the new state and telling the server.
+    #[test]
+    fn a_lost_state_is_remembered_until_it_was_reported() {
+        let d = dir("lost");
+        std::fs::write(d.join("state.json"), "{").unwrap();
+        let mut s = State::load(&d);
+        assert!(s.lost);
+        s.touch();
+        s.save();
+        assert!(State::load(&d).lost, "forgotten before anyone was told");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_state_file_is_not_a_new_host() {
+        let d = dir("deleted");
+        let mut s = State::load(&d);
+        assert!(!s.lost, "a new host");
+        s.arming = Some(Arming::Armed);
+        s.touch();
+        s.save();
+        assert!(!s.unsaved());
+        assert!(!State::load(&d).lost);
+        std::fs::remove_file(d.join("state.json")).unwrap();
+        let s = State::load(&d);
+        assert_eq!((s.arming, s.lost), (Some(Arming::Waiting), true));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

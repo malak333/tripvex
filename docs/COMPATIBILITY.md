@@ -43,7 +43,8 @@ fields within a major version. Both sides ignore fields they don't know.
   taking out the settings that are newer than it. `tripvex-server
   check-config` and `tripvex-agent check` name them.
 - Upgrades never change your config files. Packages put a new example next to
-  yours (`.dpkg-dist`, `.rpmnew`).
+  yours (`.dpkg-dist`, `.rpmnew`). `dpkg` asks first; in scripts, tell it to
+  keep yours: see [RESPONSE.md](RESPONSE.md#installing-again).
 
 ## HTTP API
 

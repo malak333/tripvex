@@ -102,7 +102,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(cfg: Config, mut state: State) -> Engine {
-        fix_first_seen(&mut state, tripvex_common::now());
+        fix_first_seen(&mut state, tripvex_common::now(), CLOCK_PATIENCE);
         let cm = cm::entries(&cfg.allow.config_management);
         Engine {
             fim: fim::Fim::new(&cfg),
@@ -132,7 +132,7 @@ impl Engine {
     /// One detection pass.
     pub fn tick(&mut self) -> Vec<Finding> {
         let mut out = Vec::new();
-        fix_first_seen(&mut self.state, tripvex_common::now());
+        fix_first_seen(&mut self.state, tripvex_common::now(), CLOCK_PATIENCE);
 
         // Started since the last pass, captured as they started.
         let started = kevents::take_execs();
@@ -632,13 +632,27 @@ const LEFTOVER_SECS: u64 = 600;
 /// Before this the clock has not been set (no battery, no NTP yet).
 const CLOCK_SANE: u64 = 1_700_000_000;
 
+/// How long the clock may be behind before that is taken for the truth.
+const CLOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(86_400);
+
 /// The alert-only period counts from the first start. A first start with a
 /// wrong clock (1970, or far ahead) must neither end it at once when the
 /// clock is corrected, nor make it last for years.
-fn fix_first_seen(state: &mut State, now: u64) {
+///
+/// "Far ahead" can also mean that the clock is behind right now, until NTP
+/// answers. Counting from there would end the period as soon as it is
+/// corrected, so that is believed only once it has lasted for `patience`.
+fn fix_first_seen(state: &mut State, now: u64, patience: std::time::Duration) {
+    if now < CLOCK_SANE || state.first_seen_ts <= now + 86_400 {
+        state.behind_since = None;
+    } else {
+        state
+            .behind_since
+            .get_or_insert_with(std::time::Instant::now);
+    }
     let wrong = state.first_seen_ts == 0
-        || (now >= CLOCK_SANE
-            && (state.first_seen_ts < CLOCK_SANE || state.first_seen_ts > now + 86_400));
+        || (now >= CLOCK_SANE && state.first_seen_ts < CLOCK_SANE)
+        || state.behind_since.is_some_and(|t| t.elapsed() >= patience);
     if wrong {
         state.first_seen_ts = now;
         state.touch();
@@ -688,6 +702,7 @@ pub const HIGH_CERTAINTY: &[&str] = &[
     "agent.stopped",
     "agent.armed",
     "agent.disarmed",
+    "agent.alerts_dropped",
     "test.alert",
 ];
 
@@ -814,7 +829,7 @@ mod tests {
         let first = |seen: u64, now: u64| {
             let mut st = State::default();
             st.first_seen_ts = seen;
-            fix_first_seen(&mut st, now);
+            fix_first_seen(&mut st, now, std::time::Duration::ZERO);
             st.first_seen_ts
         };
         assert_eq!(first(0, NOW), NOW);
@@ -823,6 +838,14 @@ mod tests {
         assert_eq!(first(NOW * 2, NOW), NOW, "started in the far future");
         assert_eq!(first(NOW - 5 * 86_400, NOW), NOW - 5 * 86_400);
         assert_eq!(first(NOW + 600, NOW), NOW + 600, "small corrections");
+        // The clock is two years behind until NTP answers: the day the agent
+        // was installed is not forgotten over it.
+        let mut st = State::default();
+        st.first_seen_ts = NOW;
+        fix_first_seen(&mut st, NOW - 700 * 86_400, CLOCK_PATIENCE);
+        assert_eq!(st.first_seen_ts, NOW);
+        fix_first_seen(&mut st, NOW + 60, CLOCK_PATIENCE);
+        assert_eq!((st.first_seen_ts, st.behind_since), (NOW, None));
     }
 
     #[test]
