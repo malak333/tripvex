@@ -70,7 +70,8 @@ pub struct Dispatcher {
 /// Where one server has answered from.
 #[derive(Clone, Copy, Debug, Default)]
 struct Answers {
-    here: bool,
+    /// When it last answered from this machine, if that was its last answer.
+    here: Option<Instant>,
     elsewhere: bool,
 }
 
@@ -129,6 +130,9 @@ const FLUSH_FAILURES: usize = 5;
 /// A server that took anything this recently works: when it fails on a call,
 /// that is the call's fault.
 const SERVER_WORKS: Duration = Duration::from_secs(150);
+/// A server that has not answered from this machine for so long may be gone
+/// from it. (`serverhost` remembers it for a while longer.)
+const HERE_FOR: Duration = Duration::from_secs(600);
 /// The least time between two reports of dropped calls.
 const DROPPED_REPORT: Duration = Duration::from_secs(3600);
 
@@ -136,15 +140,24 @@ const DROPPED_REPORT: Duration = Duration::from_secs(3600);
 #[derive(Clone, Copy, Debug)]
 struct Wait {
     until: Instant,
-    /// This host is over the server's limit (or: nobody is served now).
-    over_limit: bool,
+    /// This host is over the server's limit until then. (None: nobody is
+    /// served now.)
+    limit: Option<Instant>,
 }
 
 impl Wait {
+    fn new(wait: Duration, over_limit: bool, now: Instant) -> Wait {
+        let until = now + wait;
+        Wait {
+            until,
+            limit: over_limit.then_some(until),
+        }
+    }
+
     /// What a call that has to wait counts as. Only the server's own limit is
     /// `Refused`: anything else is a server that cannot be asked.
-    fn sent(self) -> Sent {
-        if self.over_limit {
+    fn sent(self, now: Instant) -> Sent {
+        if self.limit.is_some_and(|t| t > now) {
             Sent::Refused
         } else {
             Sent::Failed
@@ -177,7 +190,7 @@ impl Waits {
                 // The limit still holds when a proxy has a break as well.
                 Some(old) if old.until > now => Wait {
                     until: old.until.max(wait.until),
-                    over_limit: old.over_limit || wait.over_limit,
+                    limit: old.limit.max(wait.limit),
                 },
                 _ => wait,
             });
@@ -447,16 +460,20 @@ impl Dispatcher {
         }
         let mut g = self.answers.lock().unwrap_or_else(|p| p.into_inner());
         let a = g.entry(u.host).or_default();
-        a.here = here;
+        a.here = here.then(Instant::now);
         a.elsewhere |= !here;
     }
 
     /// Where the servers answer from, for `serverhost::sign`.
     pub fn heard(&self) -> crate::serverhost::Heard {
+        self.heard_within(HERE_FOR)
+    }
+
+    fn heard_within(&self, time: Duration) -> crate::serverhost::Heard {
         let mut g = self.answers.lock().unwrap_or_else(|p| p.into_inner());
         let mut out = crate::serverhost::Heard::default();
         for (host, a) in g.iter_mut() {
-            if a.here {
+            if a.here.is_some_and(|t| t.elapsed() < time) {
                 out.here.insert(host.clone());
             }
             if std::mem::take(&mut a.elsewhere) {
@@ -681,22 +698,23 @@ impl Dispatcher {
                         last = SendError::Unreachable(format!("{} refused this agent's key", base));
                     }
                     Ok(r) if r.status == 429 || (r.status == 503 && r.retry_after.is_some()) => {
-                        let wait = retry_after(r.retry_after.as_deref());
-                        // One that knows this host is over its limit counts
-                        // for more than a proxy in front of another.
-                        if r.status != 429 && refused.is_some() {
-                            break;
+                        let mut wait = retry_after(r.retry_after.as_deref());
+                        let mut over_limit = r.status == 429;
+                        let mut why = format!(
+                            "{} takes no more from this host for now (HTTP {}), try again in {}s",
+                            base,
+                            r.status,
+                            wait.as_secs()
+                        );
+                        // Each is asked again after the shortest wait. One
+                        // that knows this host to be over its limit counts for
+                        // more than a proxy in front of another.
+                        if let Some((w, limit, before)) = refused {
+                            wait = wait.min(w);
+                            over_limit |= limit;
+                            why = format!("{}; {}", before, why);
                         }
-                        refused = Some(SendError::Refused(
-                            wait,
-                            format!(
-                                "{} takes no more from this host for now (HTTP {}), try again in {}s",
-                                base,
-                                r.status,
-                                wait.as_secs()
-                            ),
-                            r.status == 429,
-                        ));
+                        refused = Some((wait, over_limit, why));
                     }
                     // 404 too: a load balancer in the middle of a deploy.
                     Ok(r) if r.status >= 500 || matches!(r.status, 404 | 408) => {
@@ -731,7 +749,9 @@ impl Dispatcher {
             }
         }
         // One that is only full for now will take it later.
-        Err(refused.unwrap_or(last))
+        Err(refused.map_or(last, |(wait, over_limit, why)| {
+            SendError::Refused(wait, why, over_limit)
+        }))
     }
 
     /// Deliver one incident call. It is written to the spool first, so a
@@ -757,9 +777,10 @@ impl Dispatcher {
         // What the server has just refused, it would refuse again. A new
         // critical or high incident is always worth a try.
         let first = env.seq == 1 && env.severity < Severity::High;
+        let now = Instant::now();
         let wait = self
             .waits()
-            .waiting(&env.incident_id, env.severity, first, Instant::now());
+            .waiting(&env.incident_id, env.severity, first, now);
         if let Some(wait) = wait.filter(|_| spooled) {
             self.waits().held_back(&env.incident_id, env.severity);
             crate::warn!(
@@ -767,7 +788,7 @@ impl Dispatcher {
                 env.seq,
                 env.incident_id
             );
-            return wait.sent();
+            return wait.sent(now);
         }
         for attempt in 1..=2 {
             match self.post(API_EVENTS, &body) {
@@ -804,13 +825,10 @@ impl Dispatcher {
                         e
                     );
                     let now = Instant::now();
-                    let wait = Wait {
-                        until: now + wait,
-                        over_limit,
-                    };
+                    let wait = Wait::new(wait, over_limit, now);
                     self.waits()
                         .refused(&env.incident_id, env.severity, wait, now);
-                    return wait.sent();
+                    return wait.sent(now);
                 }
                 Err(SendError::Transient(e) | SendError::Unreachable(e)) => {
                     crate::warn!(
@@ -948,10 +966,7 @@ impl Dispatcher {
                 Err(SendError::Refused(wait, e, over_limit)) => {
                     crate::warn!("spooled incident {} ({}) waits: {}", i.id, i.severity, e);
                     let now = Instant::now();
-                    let wait = Wait {
-                        until: now + wait,
-                        over_limit,
-                    };
+                    let wait = Wait::new(wait, over_limit, now);
                     self.waits().refused(&i.id, i.severity, wait, now);
                     return Ok(false);
                 }
@@ -1207,6 +1222,7 @@ mod tests {
             }
             let h = disp.heard();
             assert!(disp.heard().elsewhere.is_empty(), "told once");
+            assert!(disp.heard_within(Duration::ZERO).here.is_empty(), "gone");
             (h.here.len(), h.elsewhere.len())
         };
         let name = "https://tripvex.example.com:8443";
@@ -1247,10 +1263,7 @@ mod tests {
         let mut w = Waits::default();
         let t = Instant::now();
         let secs = Duration::from_secs;
-        let wait = |n| Wait {
-            until: t + secs(n),
-            over_limit: true,
-        };
+        let wait = |n| Wait::new(secs(n), true, t);
         w.refused("m", Severity::Medium, wait(100), t);
         for (id, sev, first, waits) in [
             ("m", Severity::Medium, true, true),
@@ -1722,17 +1735,25 @@ mod key_tests {
     #[test]
     fn each_wait_keeps_its_reason() {
         let (mut w, now) = (Waits::default(), Instant::now());
-        let wait = |secs, over_limit| Wait {
-            until: now + Duration::from_secs(secs),
-            over_limit,
-        };
-        w.refused("full", Severity::Medium, wait(3600, true), now);
+        let wait = |secs, limit| Wait::new(Duration::from_secs(secs), limit, now);
+        w.refused("full", Severity::Medium, wait(100, true), now);
         w.refused("proxy", Severity::Low, wait(60, false), now);
-        let why = |id: &str, s| w.waiting(id, s, true, now).map(Wait::sent);
+        let at = |id: &str, s, t| w.waiting(id, s, true, t).map(|w| w.sent(t));
+        let why = |id: &str, s| at(id, s, now);
         assert_eq!(why("full", Severity::Medium), Some(Sent::Refused));
         assert_eq!(why("proxy", Severity::Low), Some(Sent::Failed));
         assert_eq!(why("another", Severity::Low), Some(Sent::Refused));
         assert_eq!(why("another", Severity::High), None);
+        // The proxy is away for longer than the limit holds.
+        w.refused("long", Severity::High, wait(3600, false), now);
+        let at = |t: u64| {
+            let t = now + Duration::from_secs(t);
+            w.waiting("another", Severity::Medium, true, t)
+                .map(|w| w.sent(t))
+        };
+        assert_eq!(at(50), Some(Sent::Refused));
+        assert_eq!(at(200), Some(Sent::Failed));
+        assert_eq!(at(3600), None);
     }
 
     /// A proxy's maintenance page is a server that cannot be reached, which
@@ -1750,12 +1771,22 @@ mod key_tests {
         // With another server that does know this host to be over its limit,
         // the order does not matter.
         let (full, _seen) = judging_server(|_, _| (429, Some(60)));
-        for urls in [[url.clone(), full.clone()], [full, url]] {
+        for urls in [[url.clone(), full.clone()], [full, url.clone()]] {
             let mut two = disp.clone();
             two.urls = urls.to_vec();
             *two.waits() = Waits::default();
             let c = call(&two, "both", 2, 1, Severity::Critical);
             assert_eq!(two.send_envelope(&c), Sent::Refused);
+        }
+        // The shortest wait counts: the other may be back by then.
+        let (long, _seen) = judging_server(|_, _| (503, Some(3600)));
+        for urls in [[url.clone(), long.clone()], [long, url]] {
+            let mut two = disp.clone();
+            two.urls = urls.to_vec();
+            let Err(SendError::Refused(wait, _, false)) = two.post(API_EVENTS, b"{}") else {
+                panic!("not refused");
+            };
+            assert_eq!(wait.as_secs(), 60);
         }
         let _ = std::fs::remove_dir_all(&d);
     }

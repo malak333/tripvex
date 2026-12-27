@@ -10,6 +10,7 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tripvex_common::{Envelope, Finding, Phase, Severity};
 
 /// How long a worker may hold a queue item before another may retry it.
@@ -603,29 +604,30 @@ async fn deadman_portion(state: &Arc<AppState>, now: u64) -> Result<usize, Strin
     Ok(raised.len())
 }
 
-/// Wait until `works` has said yes, asked every `every`, for as long as
-/// `settle` without two noes in a row. (After one alone, the agents' reports
-/// are not old enough to matter, and a database that hiccups now and then must
-/// not keep the check off.)
+/// Wait until `works`, asked every `every`, has said yes for as long as
+/// `settle`. A no in between that is over by the next question does not count:
+/// the agents' reports are not old enough by then to matter, and a database
+/// that hiccups now and then must not keep the check off.
 async fn works_for<F: std::future::Future<Output = bool>>(
     settle: Duration,
     every: Duration,
     works: impl Fn() -> F,
 ) {
-    let (mut since, mut noes) = (None, 0);
+    let gap = every * 5 / 2;
+    // The first and the last yes of those without a gap. The time of the
+    // answer counts: a question can hang for most of a minute.
+    let mut yes: Option<(Instant, Instant)> = None;
     loop {
-        let asked = tokio::time::Instant::now();
         if works().await {
-            since = Some(since.unwrap_or(asked));
-            noes = 0;
-        } else {
-            noes += 1;
-            if noes > 1 {
-                since = None;
+            let now = Instant::now();
+            let first = match yes {
+                Some((first, last)) if now - last <= gap => first,
+                _ => now,
+            };
+            if now - first >= settle {
+                return;
             }
-        }
-        if since.is_some_and(|t| t.elapsed() >= settle) {
-            return;
+            yes = Some((first, now));
         }
         tokio::time::sleep(every).await;
     }
@@ -756,24 +758,39 @@ pub fn spawn_all(state: Arc<AppState>) {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    /// How long `works_for` waits, with the default times, when the question
+    /// asked at a second takes so long and is answered so.
+    async fn waited(answer: impl Fn(u64) -> (u64, bool)) -> u64 {
+        let began = Instant::now();
+        let secs = Duration::from_secs;
+        let asked = || {
+            let (takes, yes) = answer(began.elapsed().as_secs());
+            async move {
+                tokio::time::sleep(secs(takes)).await;
+                yes
+            }
+        };
+        let wait = works_for(secs(180), secs(30), asked);
+        tokio::time::timeout(secs(3600), wait)
+            .await
+            .expect("it ends");
+        began.elapsed().as_secs()
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_wait_begins_when_the_database_works() {
-        let ms = Duration::from_millis;
-        let began = std::time::Instant::now();
-        // Away for 300 ms, back for a moment, and away again until 500 ms.
-        works_for(ms(400), ms(20), || async move {
-            let t = began.elapsed();
-            t >= ms(500) || (t >= ms(300) && t < ms(400))
-        })
-        .await;
-        assert!(began.elapsed() >= ms(900), "{:?}", began.elapsed());
-        // One that fails every fifth time does not keep the check off.
-        let asked = std::sync::atomic::AtomicU32::new(0);
-        let wait = works_for(ms(400), ms(20), || {
-            let n = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            async move { !n.is_multiple_of(5) }
-        });
-        assert!(tokio::time::timeout(ms(5000), wait).await.is_ok());
+        assert_eq!(waited(|_| (0, true)).await, 180);
+        // Away for 5 minutes, back for one, and away again until 600.
+        let twice = |t| (0, t >= 600 || (300..360).contains(&t));
+        assert_eq!(waited(twice).await, 780);
+        // A short hiccup now and then does not keep the check off.
+        assert_eq!(waited(|t| (0, t % 150 != 120)).await, 180);
+        // But one no that took a minute was a real outage...
+        let slow = |t| if t == 120 { (60, false) } else { (0, true) };
+        assert_eq!(waited(slow).await, 210 + 180);
+        // ...and the time a yes took is not time that it worked.
+        let hung = |t| (if t == 0 { 100 } else { 0 }, true);
+        assert_eq!(waited(hung).await, 280);
     }
 
     #[test]

@@ -199,10 +199,13 @@ Never copy a file over `tripvex.db` by hand: SQLite's leftover `-wal` file can
 undo that or damage the database.
 
 **From a backup.** The newest ones are on the VM in `/var/backups/tripvex`
-(`tripvex-<time>.db.gz` every six hours, `before-upgrade-<time>.db`). The
-bucket has the same ones, for when the VM or its disk is lost; one deleted in
-the last 7 days can be brought back with `gcloud storage restore`. Fetch one
-with operator credentials and copy it to the VM:
+(`tripvex-<time>.db.gz` every six hours, `before-upgrade-<time>.db`). For
+when the VM or its disk is lost, the bucket has the six-hourly ones too, but
+not the `before-upgrade` copies: before an upgrade,
+`sudo systemctl start tripvex-backup.service` puts a current backup there. One
+deleted from the bucket in the last 7 days can be brought back with
+`gcloud storage restore`. Fetch one with operator credentials and copy it to
+the VM:
 
 ```bash
 gcloud storage cp gs://tvx-backups-my-gcp-project/tvx-server-a/<name>.db.gz .

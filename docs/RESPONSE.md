@@ -146,7 +146,9 @@ The agent takes a machine for the server's when any of these holds:
 
 It is remembered for an hour, so a server that restarts stays recognised, and
 for 7 days while no server in `server.urls` has answered from elsewhere: after
-a longer time switched off, the agent can be up before the server.
+a longer time switched off, the agent can be up before the server. (The 7 days
+need `https://` or an IP address in every entry of `server.urls`. With a name
+over plain `http://` it is one hour: set `response.action = "alert"` there.)
 
 A name that merely resolves to this machine does not count, nor does a
 process that merely has the right name, or a server program that some user

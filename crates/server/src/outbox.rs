@@ -12,7 +12,8 @@
 //! before it in its lane, if one still waits for the same notifier. Rows go
 //! out by turn as fast as the notifier takes them, so a host with thousands
 //! waiting stands behind the first alerts of the others. Nothing is dropped to
-//! achieve it, and the rows of one lane stay in their order. A turn that has
+//! achieve it. The rows of one lane are first tried in their order; one that
+//! failed goes back in line and may be overtaken by the next. A turn that has
 //! come is before every later one: no row waits for ever. Alarms the server
 //! raises itself have lanes of their own, one turn ahead.
 //!
@@ -169,8 +170,8 @@ pub fn taken(tx: &mut dyn Tx, item: &Item) -> Result<(), String> {
 }
 
 /// Not delivered: again at `next_ms`. From now on it stands where a new one
-/// would, or the many retries of a notifier that hangs would come before what waits for one
-/// that works.
+/// would (the server's own ahead of the agents'), or the many retries of a
+/// notifier that hangs would come before what waits for one that works.
 pub fn retry(
     tx: &mut dyn Tx,
     id: i64,
@@ -179,11 +180,19 @@ pub fn retry(
     error: &str,
 ) -> Result<(), String> {
     tx.exec(
-        "UPDATE outbox SET next_ms = $2, lease_ms = 0, last_error = $3,
-                turn = CASE WHEN turn < $4 THEN $4 ELSE turn END
-         WHERE id = $1",
-        p![id, next_ms, crate::util::trunc(error, 500), now_ms],
+        "UPDATE outbox SET next_ms = $2, lease_ms = 0, last_error = $3 WHERE id = $1",
+        p![id, next_ms, crate::util::trunc(error, 500)],
     )?;
+    for (server, turn) in [(false, now_ms as i64), (true, now_ms as i64 - APART_MS)] {
+        let not = if server { "" } else { "NOT" };
+        tx.exec(
+            &format!(
+                "UPDATE outbox SET turn = $2 WHERE id = $1 AND turn < $2 AND lane {} LIKE '!%'",
+                not
+            ),
+            p![id, turn],
+        )?;
+    }
     Ok(())
 }
 
@@ -378,6 +387,27 @@ mod tests {
                 now += 10_000;
             }
             assert_eq!(left, 0, "each of the dead one's went first only once");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_retried_alarm_of_the_server_stays_ahead_of_the_agents() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            let min = 60_000;
+            put(tx, "!alarm", "pd", "alarm", 100 * min)?;
+            let i = claim(tx, 100 * min, 101 * min, 1)?.remove(0);
+            put(tx, "h1", "pd", "earlier", 98 * min)?;
+            put(tx, "h2", "pd", "agent", 100 * min)?;
+            retry(tx, i.id, 101 * min, 102 * min, "timed out")?;
+            put(tx, "!alarm", "pd", "next", 102 * min)?;
+            put(tx, "h3", "pd", "later", 102 * min)?;
+            assert_eq!(
+                drain(tx, 102 * min),
+                ["alarm", "earlier", "agent", "next", "later"]
+            );
             Ok(())
         })
         .unwrap();
