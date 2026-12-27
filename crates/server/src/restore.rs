@@ -581,6 +581,10 @@ mod tests {
 
     /// Every row of every table.
     fn dump(s: &Store) -> Vec<String> {
+        try_dump(s).unwrap()
+    }
+
+    fn try_dump(s: &Store) -> Result<Vec<String>, String> {
         s.tx(|tx| {
             let mut out = Vec::new();
             for t in tx.query(
@@ -594,7 +598,6 @@ mod tests {
             out.sort();
             Ok(out)
         })
-        .unwrap()
     }
 
     #[cfg(unix)]
@@ -661,11 +664,12 @@ mod tests {
         assert_eq!(mode(&backup), 0o600);
         crash(&db);
 
-        // What the documentation used to say: the old log undoes it.
+        // What the documentation used to say: the old log undoes it, or
+        // damages the database, depending on what the log holds.
         let naive = dir.at("naive.db");
         fs::copy(&backup, &naive).unwrap();
         fs::copy(with(&db, "-wal"), with(&naive, "-wal")).unwrap();
-        assert_ne!(open(&naive).map(|s| dump(&s)), Ok(before.clone()));
+        assert_ne!(open(&naive).and_then(|s| try_dump(&s)), Ok(before.clone()));
 
         let r = put_back_from(&db, &backup).unwrap();
         assert_eq!((r.schema, r.not_audited), (migrations::LATEST, None));

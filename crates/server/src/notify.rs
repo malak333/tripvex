@@ -917,6 +917,7 @@ pub mod tests {
     fn a_busy_provider_says_for_how_long() {
         let r = |retry_after: Option<&str>, body: &str| {
             retry_after_ms(&tripvex_common::http::Response {
+                peer: None,
                 status: 429,
                 body: body.into(),
                 retry_after: retry_after.map(String::from),
