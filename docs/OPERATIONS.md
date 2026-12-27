@@ -300,6 +300,9 @@ What happened after the backup is forgotten. So after a restore:
   run `tripvex-server agent-key reset <agent id>` and approve it.
 - Incidents since then are gone from the server; agents do not send again what
   was delivered.
+- What was waiting when the backup was made happens now, a second time:
+  notifications, account lockouts, host releases. Check that no account is
+  locked that you had restored since.
 
 In a container, run `restore` with the same mounts while the server's
 container is stopped:

@@ -52,8 +52,10 @@ systemctl daemon-reload
 systemctl enable tripvex-secrets.service
 systemctl restart tripvex-secrets.service
 
-# Binary: keep the previous one for a rollback.
-[ -f /usr/bin/tripvex-server ] && cp -p /usr/bin/tripvex-server /usr/bin/tripvex-server.prev
+# Binary: keep the previous one for a rollback (not when this is run again with
+# the same one: then it is the previous one already).
+[ -f /usr/bin/tripvex-server ] && ! cmp -s tripvex-server /usr/bin/tripvex-server &&
+  cp -p /usr/bin/tripvex-server /usr/bin/tripvex-server.prev
 install -m 0755 tripvex-server /usr/bin/tripvex-server.new
 mv /usr/bin/tripvex-server.new /usr/bin/tripvex-server
 /usr/bin/tripvex-server version
