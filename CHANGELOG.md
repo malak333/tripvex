@@ -8,6 +8,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
 **Read before upgrading.** Upgrade the server first, then the agents, and take
 a backup of the database and `/etc/tripvex` before you start.
 
@@ -498,7 +500,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/malak333/tripvex/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/malak333/tripvex/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/malak333/tripvex/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/malak333/tripvex/compare/v0.4.1...v0.4.2
