@@ -2770,8 +2770,9 @@ mod linux {
 mod tests {
     use super::*;
 
+    #[track_caller]
     fn rec(rtype: u16, text: &str) -> Record {
-        parse_body(rtype, text).expect(text)
+        parse_body(rtype, text).expect("a record")
     }
 
     #[test]

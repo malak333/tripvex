@@ -255,7 +255,6 @@ stop_agent
 
 step "with entries: those commands pass, and nothing else"
 on bash -c 'cat /etc/allow.toml >> /etc/agent.toml'
-SINCE=$(on date +%s)
 start_agent
 command "/bin/sleep 1"
 passes run.php "exec(\"/bin/sleep 1\"), listed"
@@ -263,10 +262,10 @@ passes quoted.php "a listed prefix with escapeshellarg()" "photo (1).jpg"
 # Over in a millisecond, often before the agent has read what it was: such a
 # shell may alert, but must not isolate.
 command "/usr/bin/id -u"
-before=$(shells)
+before=$(shells); crit=$(all_critical)
 for _ in $(seq 40); do [ "$(page run.php)" = 33 ] || fail "run.php does not work"; done
 sleep 3
-[ "$(critical)" = 0 ] || fail "a listed command that ended quickly would isolate"
+[ "$(all_critical)" = "$crit" ] || fail "a listed command that ended quickly would isolate"
 alerts=$(($(shells) - before))
 [ "$alerts" -le 1 ] || fail "$alerts alerts for the same command within ten minutes"
 echo "  left alone:    exec(\"/usr/bin/id -u\"), 40 times ($(unread) ended unread: $alerts alert, not contained)"
