@@ -401,6 +401,38 @@ enabled = false
 # max_per_hour = 5
 # protect = ["deploy-ci"]
 
+## Ban the attacker's address in CrowdSec when a host was contained, so that it
+## cannot try the other hosts. `url` is the one local API (LAPI) that all your
+## bouncers read; https:// unless it is on this machine. Make the account with
+## `cscli machines add tripvex --auto -f /root/tripvex-lapi.yaml`, then check
+## with `tripvex-server test-crowdsec`. Needs server.public_url, so that this
+## server's own address is never banned. See docs/CROWDSEC.md.
+# [crowdsec]
+# enabled = true
+## Only record what would be banned. Take this out when that looks right.
+# dry_run = true
+# url = "http://127.0.0.1:8080"
+# machine_id = "tripvex"
+# password = "file:/etc/tripvex/crowdsec-password"
+# ca_file = "/etc/tripvex/tls/crowdsec-ca.pem"
+## From "1m" to "167h".
+# duration = "4h"
+## Your office, VPN, jump hosts, DNS servers and gateways. Addresses that
+## operators and agents connect from are never banned anyway.
+# never_ban = ["198.51.100.0/24"]
+## Also ban private addresses. A forged report can then cut your hosts off
+## from each other.
+# ban_private = false
+## Different addresses per hour; one host can cause half of them.
+# max_per_hour = 10
+## Also ban for hosts that only alert (findings from min_severity up, and
+## guessed logins). This includes incidents where the fleet brake or an AI
+## review kept the host connected. A guessed login is a high alert and does
+## not contain a host by default, so on its own it bans no one unless this is
+## true, whether the host is armed or not.
+# ban_without_containment = false
+# min_severity = "critical"
+
 ## What one agent may send in an hour (0 = no limit). One compromised or
 ## broken host then cannot fill the database or bury the alerts of others. A
 ## call over a limit is refused (HTTP 429); the agent keeps it and sends it

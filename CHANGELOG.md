@@ -27,7 +27,17 @@ a backup of the database and `/etc/tripvex` before you start.
 - After 5 hosts in an hour were contained only for a routine admin change,
   further hosts with only such findings alert but stay connected. Treat
   `fleet.containment_held` as urgent.
-- The database moves to schema version 9. A copy of a SQLite database is made
+- Where you set `response.min_severity = "high"`, new rules can isolate or shut
+  down an armed Linux host: `auth.guessed_login`, `proc.kills_rivals` and
+  `proc.suid_crash`; in the extended profile also `proc.piped_shell`,
+  `proc.service_dropped_exe`, `proc.hidden_exe`, and `proc.lolbin` for more
+  commands, such as an installer run as `curl ... | sudo bash`. To only be
+  alerted by one of them, lower it, for example
+  `[rules."auth.guessed_login"]` with `severity = "medium"`.
+- On Linux `auth.bruteforce_success` now reports only logins with a password, and
+  one that looks guessed arrives as `auth.guessed_login` instead. Adjust your
+  `[rules]` overrides and SIEM filters for it.
+- The database moves to schema version 10. A copy of a SQLite database is made
   first, so leave room for it. On PostgreSQL take a `pg_dump`: it is the only
   way back.
 - With `enrollment = "open"`, look through the Agents tab for hosts you don't
@@ -45,6 +55,17 @@ a backup of the database and `/etc/tripvex` before you start.
 
 ### Added
 
+- `[crowdsec]` on the server bans the attacker's address in CrowdSec when a
+  host was contained, so that it cannot try the others. Off by default, and
+  needs `server.public_url`. Private addresses, the networks you list in
+  `never_ban`, the addresses operators and agents connect from, and CrowdSec's
+  allowlists are never banned. Tripvex does not know your public office, VPN
+  and server addresses: put them into `never_ban`. Bans end by themselves (4
+  hours) and are capped per hour. A guessed login alone bans no one unless you
+  set `ban_without_containment`. The incident shows them with an **Unban**
+  button (`POST /api/v1/incidents/{id}/unban-addresses`), a ban that failed
+  raises `crowdsec.ban_failed` (high), and `tripvex-server test-crowdsec`
+  checks the connection. See [CROWDSEC.md](docs/CROWDSEC.md).
 - `tripvex-agent arm` and `tripvex-agent disarm`. `arm` first lists what would
   have isolated or shut down this host so far, how isolation would work on it,
   and which accounts are never locked. It asks before going on when the list is
@@ -54,6 +75,15 @@ a backup of the database and `/etc/tripvex` before you start.
 - `tripvex-agent install` and `install.sh agent` take `--ca-file` for a server
   with a certificate of your own, `--replace-config` to write a new
   configuration (the old one is kept), and `--allow-http`.
+- `auth.guessed_login` (high, on by default, Linux): an address that failed to
+  log in as several accounts, or was banned by fail2ban or CrowdSec after many
+  failures, then got in with a password. Like every high finding it contains
+  the host only where `response.min_severity` was lowered to `high`.
+- `auth.login_from_banned` (medium, extended profile, Linux): a password login
+  from an address that was banned within the last day. Often the same person
+  after a lockout.
+- High and critical findings about a process in an SSH session name the address
+  the session came from (`session_source`, Linux).
 - `[[allow.service_shells]]` names the commands an application is known to run
   through a shell, exactly or by prefix. The alert shows the entry to paste.
   Linux only. Rule `proc.service_shell_allowed` (low) records their use.
@@ -67,6 +97,23 @@ a backup of the database and `/etc/tripvex` before you start.
   hour names the host.
 - `agent.alerts_dropped` (high) says how many alerts an agent had to give up
   because more than 500 were waiting. It never contains the host.
+- Rule `proc.kills_rivals` (high, on by default, Linux): one process kills 3 or
+  more different known miners and bots by name within 30 seconds.
+- Rule `proc.suid_crash` (on by default, Linux, needs kernel audit): a setuid
+  program such as `su` or `sudo` crashed for a user who is not root. One crash
+  is only logged (low); 3 within a minute are high. Like `proc.kills_rivals`, it
+  contains a host only where `response.min_severity` was lowered to `high`.
+- Rule `proc.piped_shell` (high, extended profile, Linux): a download or decoded
+  data piped into a shell or interpreter, found by the pipe itself, so also when
+  typed at a prompt or run inside a script.
+- Rule `proc.service_dropped_exe` (high, extended profile, Linux): a network
+  service runs a program or script from a temp directory, with or without a
+  shell.
+- Rule `proc.hidden_exe` (high, extended profile, Linux): a program with a hidden
+  name or directory among the system's own files.
+- `proc.lolbin` also finds `| /bin/sh`, `| sudo bash`, `| env bash`, downloads
+  piped into Python, Perl, Ruby or PHP, `base64 --decode`, `openssl` and `xxd`
+  as decoders, and `sh <(curl ...)`.
 - `tripvex-server restore --from <file>` puts a SQLite backup back. It refuses
   while a server is running, checks the backup, and keeps the database it
   replaces.
@@ -87,12 +134,25 @@ a backup of the database and `/etc/tripvex` before you start.
 - [What stays compatible](docs/COMPATIBILITY.md) between versions, and
   [the soak](docs/SOAK.md): how to measure false alarms on real hosts. The soak
   has not been run yet.
+- `response.contain_hypervisor = false` makes the agent on a Proxmox VE node only
+  alert. Without it a node is contained like any other host, as before, which
+  can cut off its guests and its cluster: see
+  [Proxmox VE](docs/RESPONSE.md#proxmox-ve).
+- Test lab: NixOS and Proxmox VE targets on Hyper-V, CrowdSec on the monitor,
+  and scenarios for guessed logins and banned addresses (20), bans in CrowdSec
+  (21) and droppers (22). `TVX_LAB_HOSTS` limits `labctl` to some of the hosts.
 
 ### Changed
 
 - A new host only alerts until someone arms it. It no longer arms by itself
   after 14 days; from then on it says so in its log every day.
 - Windows and macOS agents only alert by default.
+- `auth.bruteforce_success` on Linux fires only for logins with a password. A
+  login with a key after failures from the same address is no longer reported:
+  a key is not guessed.
+- Wrong passwords that go through PAM's conversation (`keyboard-interactive`)
+  are counted from the first one. The only line read before is one that sshd
+  writes for existing accounts after several failures on one connection.
 - The packaged `server.toml` sets `enrollment = "approval"` and
   `agent_auth = "per_agent"`. Existing files keep their meaning; a server with
   open enrollment warns at start. After `agent-key reset`, the host's next
@@ -145,6 +205,8 @@ a backup of the database and `/etc/tripvex` before you start.
   undone by a leftover `-wal` file or damage the database. Use
   `tripvex-server restore`.
 - PHP's `mail()` isolated an armed web server.
+- `proc.lolbin` took `curl ... | sha256sum` (also `| shuf`, and `|| sh`) for a
+  download piped into a shell.
 - Web shells of services with a private `/tmp` (Apache on Debian) were missed
   where the agent relies on fanotify alone.
 - One very large entry in the systemd journal stopped the login checks for good.
@@ -166,8 +228,21 @@ a backup of the database and `/etc/tripvex` before you start.
   failure after writing the file.
 - The agent on the Tripvex server's own machine could isolate it, which cut off
   every other host.
+- On Proxmox VE nodes, losing or regaining quorum changed the mode of root's
+  `authorized_keys`, and a restart of the cluster file system could make it
+  seem deleted. Both were critical and could isolate an armed node, or one node
+  of a small cluster after the other. Changed keys are still critical.
+  `/etc/cron.d/vzdump` was reported as changed in the same way (`fim.cron`,
+  medium).
+- `pct exec` and `pct enter` on Proxmox VE, and `lxc-attach` elsewhere, were
+  reported as `proc.fileless`.
 - After a PostgreSQL failover, connections to the old, now read-only, database
   failed until a restart.
+- A signal that arrived while the agent or the server waited for an answer made
+  the call fail (a false "heartbeat failed" in the agent's log).
+- Where the agent relies on fanotify alone (containers, WSL), it missed a program
+  that ran from memory, or from a disk mounted after the agent started, when the
+  process had been another program just before.
 - `tripvex-agent check` answered from the defaults when `agent.toml` had an
   error in it. It now names the error.
 - A log line longer than 1 MiB stopped the agent from reading that log.
@@ -192,6 +267,10 @@ a backup of the database and `/etc/tripvex` before you start.
 - A local user can't switch containment off by starting the installed
   `tripvex-server`, nor can someone who controls DNS or DHCP by pointing the
   server's address at the host.
+- Where logins are read from the journal, a local user could forge them with a
+  program named `sshd`. Only entries of an `sshd` run by root count now.
+- A command logged by `sudo`, or a user name logged by a mail or FTP server,
+  could pass for a login or a failed login by `sshd` when it quoted such a line.
 - A local user could keep the agent busy for minutes with a shell that had a
   huge environment.
 - The agent's memory for failed logins, process starts and audit events is

@@ -6,7 +6,8 @@
 //! 3. queue notifications: for the incident itself, as configured per
 //!    notifier, whether or not it joined a group; plus a group summary when
 //!    the group reaches a host-count threshold,
-//! 4. queue directory lockouts for accounts the agent locked.
+//! 4. queue directory lockouts for accounts the agent locked,
+//! 5. queue bans of the attacker's address in CrowdSec.
 //!
 //! Because the queueing is part of the same transaction, an acknowledged
 //! call can never lose its notification.
@@ -16,7 +17,7 @@ use crate::config::Config;
 use crate::correlate::{self, Assignment};
 use crate::outbox::{self, Lane};
 use crate::store::Tx;
-use crate::{db, directory, intake};
+use crate::{crowdsec, db, directory, intake};
 use std::sync::Arc;
 use tripvex_common::Envelope;
 
@@ -27,6 +28,7 @@ pub struct Outcome {
     /// Notifications queued (summaries included).
     pub queued: usize,
     pub directory_queued: usize,
+    pub bans_queued: usize,
 }
 
 pub fn now_ms() -> u64 {
@@ -113,11 +115,12 @@ pub fn ingest(
         name: format!("a:{}", env.agent.id),
         server: false,
     });
-    ingest_in_lane(tx, cfg, env, raw, now, lane.as_ref())
+    ingest_in_lane(tx, cfg, env, raw, now, lane.as_ref(), false)
 }
 
 /// `lane`: the agent's in the notification queue; none for an incident the
-/// server raises itself.
+/// server raises itself. `trusted`: the call was signed with the agent's own
+/// key, and the agent is vouched for.
 pub fn ingest_in_lane(
     tx: &mut dyn Tx,
     cfg: &Config,
@@ -125,6 +128,7 @@ pub fn ingest_in_lane(
     raw: &str,
     now: u64,
     lane: Option<&Lane>,
+    trusted: bool,
 ) -> Result<Outcome, String> {
     let stored = db::store_event(tx, env, raw, now, lane.is_some())?;
     if !stored.fresh {
@@ -153,6 +157,7 @@ pub fn ingest_in_lane(
             out.queued += queue(tx, cfg, lane, &senv, "group", &payload)?;
         }
     }
+    crowdsec::take_turn(tx, cfg, env)?;
     let (queued, refused) = directory::plan(tx, cfg, env, now)?;
     out.directory_queued = queued;
     if !refused.is_empty() {
@@ -166,6 +171,20 @@ pub fn ingest_in_lane(
         a.findings[0]
             .evidence
             .insert("incident".into(), env.incident_id.clone());
+        let raw = serde_json::to_string(&a).map_err(|e| e.to_string())?;
+        out.queued += ingest(tx, cfg, &a, &raw, now, false)?.queued;
+    }
+    let (queued, refused) = crowdsec::plan(tx, cfg, env, trusted, now)?;
+    out.bans_queued = queued;
+    if !refused.is_empty() {
+        let a = crowdsec::alarm(
+            env.agent.clone(),
+            &format!("skipped|{}", env.incident_id),
+            &env.incident_id,
+            format!("Address NOT banned, limit reached: {}", refused.join(", ")),
+            "ban",
+            now,
+        );
         let raw = serde_json::to_string(&a).map_err(|e| e.to_string())?;
         out.queued += ingest(tx, cfg, &a, &raw, now, false)?.queued;
     }
@@ -293,6 +312,7 @@ mod tests {
             "agent.offline",
             "honeytoken.tripped",
             "directory.lockout_failed",
+            "crowdsec.ban_failed",
         ] {
             for h in ["a", "b", "c"] {
                 let mut e = on_host(&sample(Phase::Detected), &format!("{}-{}", rule, h), h);

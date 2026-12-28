@@ -78,6 +78,7 @@ echo "canary do-not-touch"    | sudo tee /root/.tvx-canary  >/dev/null
 sudo useradd -m -s /bin/bash appsvc 2>/dev/null || true
 sudo mkdir -p /home/appsvc/.ssh
 sudo cp /tmp/atk.pub /home/appsvc/.ssh/authorized_keys
+if [ ! -e /etc/NIXOS ]; then   # (NixOS: in lab/nixos/configuration.nix)
 # A deliberately over-broad sudo rule (a GTFOBin) standing in for a real
 # privesc. Present at baseline, so using it during an attack is not itself the
 # signal — the honeytoken read / admin change it enables is.
@@ -89,6 +90,34 @@ sudo mkdir -p /etc/sudoers.d
 sudo install -m 0440 -o root -g root /tmp/appsvc.sudo /etc/sudoers.d/appsvc
 rm -f /tmp/appsvc.sudo
 sudo grep -q '^#includedir /etc/sudoers.d' /etc/sudoers || echo '#includedir /etc/sudoers.d' | sudo tee -a /etc/sudoers >/dev/null
+fi
+
+# ---- fail2ban and CrowdSec, for who is banned here (scenario 20) -----------
+# The other hosts have neither: there scenario 20 writes fail2ban's log line
+# itself. fail2ban only records its bans (a jail without an action), and only
+# those it is told to make: a source that is really blocked could not log in.
+case "$NAME" in app1|d13)
+  sudo DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban python3-systemd >/dev/null
+  sudo tee /etc/fail2ban/jail.d/tvx-lab.local >/dev/null <<'F2B'
+[sshd]
+enabled = true
+backend = systemd
+maxretry = 1000
+bantime = 1h
+action =
+F2B
+  sudo systemctl enable fail2ban >/dev/null 2>&1
+  sudo systemctl restart fail2ban ;;
+esac
+if [ "$NAME" = app1 ]; then
+  # CrowdSec, not registered with its Central API (see monitor.sh).
+  sudo mkdir -p /etc/crowdsec
+  [ -s /etc/crowdsec/online_api_credentials.yaml ] || \
+    echo '# no thanks: test lab' | sudo tee /etc/crowdsec/online_api_credentials.yaml >/dev/null
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y crowdsec >/dev/null
+  sudo systemctl enable crowdsec >/dev/null 2>&1
+fi
 
 if [ "$NAME" = web1 ]; then
   # Monitored web stack + a command-injection endpoint (the "CVE").
@@ -111,6 +140,13 @@ NG
 // Simulated vulnerable endpoint: user input reaches a shell (CVE-class RCE).
 $c = isset($_GET['c']) ? $_GET['c'] : 'echo ok';
 system($c);
+PHP
+  sudo tee /var/www/html/run.php >/dev/null <<'PHP'
+<?php
+// The same mistake without a shell: runs the program it is given.
+$p = proc_open([$_GET['p'], '20'], [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['file', '/dev/null', 'w']], $pipes);
+echo $p === false ? 'failed' : 'started';
+if ($p !== false) { proc_close($p); }
 PHP
   # Resolve the real php-fpm unit (e.g. php8.3-fpm) — `php*-fpm` is not a glob
   # systemd expands, and it won't match a file in the cwd either.

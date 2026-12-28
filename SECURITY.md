@@ -115,6 +115,13 @@ for a version you already have, treat it as an attack and report it.
   `audit chain head` log lines in an external log store as anchors.
 - **Directory and fleet lockouts** are limited by `protect`, `max_per_hour`,
   the agents' own `never_lock` lists and, never, root / uid 0 / Administrator.
+- **Address bans** (CrowdSec) use only the evidence that names an attacker's
+  address, from agents with their own key that an administrator approved or
+  that is a day old. Even an unprivileged user on a host can make its agent
+  name an innocent address, so `never_ban`, private ranges, and the addresses
+  operators and agents connect from are refused, `max_per_hour` caps the rest
+  (half of it for one host), and every ban ends by itself. For the same reason
+  a stolen agent key keeps the address it is used from off the ban list.
 - **Release from the dashboard** needs the `respond` permission, is audited
   (`host.release.requested`, then the host's `host.release` report), reaches
   only the incident's own host, signed with that host's key, and can be

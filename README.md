@@ -192,6 +192,9 @@ rules about five seconds later and served pages again.
   Okta, Entra ID or Active Directory, and as a local account on every other
   host, with protected accounts and an hourly cap
   ([account lockout](docs/DIRECTORY.md)).
+- **Ban the attacker everywhere** (optional). When a host is contained, the
+  address the attacker came from is banned in CrowdSec, for every host whose
+  firewall reads it ([CrowdSec](docs/CROWDSEC.md)).
 - **A second opinion from Claude** before a host is cut off. By default it is
   only recorded; if the API is unreachable, containment goes ahead
   ([AI review](docs/AI-REVIEW.md)).
@@ -261,6 +264,10 @@ does not cover them. Try them on test machines, not on hosts you depend on.
   every other host would lose its server. The agent can't recognise a separate
   database, load balancer or proxy that the server needs: set
   `action = "alert"` there.
+- **Proxmox VE nodes** are cut off like any other host, which can take their
+  guests and cluster with them.
+  [Read this](docs/RESPONSE.md#proxmox-ve) before you arm one.
+  Tested on one node, never on a cluster of several.
 - **macOS:** network isolation is not restored after a reboot, so a
   contained host comes back online when it restarts.
 - **Windows and macOS:** isolation and release were tested on one Windows 11
@@ -277,8 +284,9 @@ does not cover them. Try them on test machines, not on hosts you depend on.
   short-lived listeners and kernel modules can be missed. Remove that rule
   to get them; see [docs/RULES.md](docs/RULES.md).
 - **Not tested against real systems:** Okta and Microsoft Entra ID (tested
-  against mocks of their APIs), and real Puppet, Chef, Salt and Ansible
-  runs (tested with simulated ones). See [docs/PLATFORMS.md](docs/PLATFORMS.md).
+  against mocks of their APIs), CrowdSec newer than 1.4.6 (against a
+  stand-in), and real Puppet, Chef, Salt and Ansible runs (tested with
+  simulated ones). See [docs/PLATFORMS.md](docs/PLATFORMS.md).
 - **Not built yet:** single sign-on for the dashboard (people sign in with
   API keys today), credential rotation during recovery (recovery re-enables
   accounts but does not rotate passwords or keys), and multi-tenant hosting
@@ -314,6 +322,7 @@ versions get fixes and how to verify a release.
 - [Detection rules](docs/RULES.md): every rule, its severity and profile, and the limits of detection.
 - [Decoy credentials](docs/HONEYTOKENS.md): canary hostnames and decoy AWS keys.
 - [Account lockout](docs/DIRECTORY.md): Okta, Entra ID, Active Directory and fleet-wide local accounts.
+- [CrowdSec](docs/CROWDSEC.md): banning an attacker's address on every host.
 - [AI review](docs/AI-REVIEW.md): a second opinion from Claude or ChatGPT.
 - [Server API](docs/API.md): endpoints, API keys and roles.
 - [Platforms](docs/PLATFORMS.md) and [roadmap](docs/ROADMAP.md): what is tested where, and what is planned.

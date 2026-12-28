@@ -15,7 +15,7 @@ op_sudo "$TGT" "
   mkdir -p /root/.ssh /home/stranger/.ssh
   cat /tmp/atk.pub >> /root/.ssh/authorized_keys
   cat /tmp/atk.pub >> /home/stranger/.ssh/authorized_keys
-  chmod 700 /root/.ssh /home/stranger/.ssh; chown -R stranger:stranger /home/stranger/.ssh
+  chmod 700 /root/.ssh /home/stranger/.ssh; chown -R stranger: /home/stranger/.ssh
   # a login policy: only these users / only the mgmt network are expected
   grep -q '^\[allow\]' /opt/tvx/agent.toml || printf '\\n[allow]\\nusers = [\"lab\",\"appsvc\",\"root\"]\\nlogin_sources = [\"$OPERATOR_NET\"]\\n' >> /opt/tvx/agent.toml
 " 2>/dev/null || true

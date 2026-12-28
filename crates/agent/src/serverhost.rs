@@ -314,7 +314,7 @@ fn is_server_name(link: &str) -> bool {
 /// root's, but only in a directory of their own. Owners and modes are given
 /// as (uid, mode).
 #[cfg(any(target_os = "linux", test))]
-fn only_root_put_it_there(
+pub fn only_root_put_it_there(
     link: &str,
     file: (u32, u32),
     dir: impl Fn(&std::path::Path) -> Option<(u32, u32)>,

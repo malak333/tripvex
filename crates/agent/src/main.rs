@@ -7,6 +7,7 @@ mod arm;
 mod commands;
 mod config;
 mod detect;
+mod hypervisor;
 mod install;
 mod respond;
 mod serverhost;
@@ -43,12 +44,10 @@ static ALERT_ONLY_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 /// What keeps this host from acting right now.
 fn current_hold(cfg: &Config, disp: &Dispatcher, state: &mut State, now: u64) -> respond::Hold {
-    if !cfg.response.contain_server_host {
-        if let Some(sign) = serverhost::sign(cfg, &disp.heard(), state, now) {
-            return respond::Hold::ServerHost(sign);
-        }
+    match respond::machine_hold(cfg, &disp.heard(), state, now) {
+        respond::Hold::None => respond::arming_hold(cfg, state, now),
+        hold => hold,
     }
-    respond::arming_hold(cfg, state, now)
 }
 
 /// `current_hold`, also noted for the heartbeats.
@@ -759,7 +758,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     disp.remember_servers(&known);
     // Before anything on the network: a rebooted host is isolated again.
     serve_release(&cfg, &mut engine.state);
-    if !matches!(hold, respond::Hold::ServerHost(_)) {
+    if !hold.is_about_this_machine() {
         respond::maintain(&cfg, &mut engine.state);
     }
     note_isolation(&engine.state);
@@ -816,9 +815,10 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         if asked || last_upkeep.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
             last_upkeep = Some(Instant::now());
             hold = note_hold(&cfg, &disp, &mut engine.state);
-            // A server's machine that an earlier version isolated is not cut
-            // off again once its rules are gone.
-            if !matches!(hold, respond::Hold::ServerHost(_)) {
+            // A server's machine that an earlier version isolated, or a
+            // hypervisor from before it was exempted, is not cut off again
+            // once its rules are gone.
+            if !hold.is_about_this_machine() {
                 respond::maintain(&cfg, &mut engine.state);
             }
         }
@@ -1022,10 +1022,9 @@ fn armed_line(cfg: &Config) -> String {
     } else {
         State::default()
     };
-    if !cfg.response.contain_server_host {
-        if let Some(sign) = serverhost::sign(cfg, &Default::default(), &mut state, now) {
-            return format!("armed: no ({})", sign.reason());
-        }
+    let hold = respond::machine_hold(cfg, &Default::default(), &mut state, now);
+    if hold != respond::Hold::None {
+        return format!("armed: no ({})", hold.reason());
     }
     if !root {
         return "armed: run this as root to see".into();
@@ -1343,6 +1342,7 @@ mod review_tests {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             // (An address of this machine would make it the server's.)
             cfg.response.contain_server_host = true;
+            cfg.response.contain_hypervisor = true;
             cfg.server.urls = vec![format!("http://{}", l.local_addr().unwrap())];
             cfg.server.token = "t".repeat(32);
             let request = d.join("arm.request");

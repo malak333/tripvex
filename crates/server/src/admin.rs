@@ -4,7 +4,7 @@
 use crate::app::{authorize, fail, internal, ApiResult, AppState, Caller};
 use crate::audit::{self, Entry};
 use crate::auth::{self, Perm, Role};
-use crate::{canary, correlate, db, directory, stats};
+use crate::{canary, correlate, crowdsec, db, directory, stats};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -304,6 +304,59 @@ pub async fn restore_accounts(
     };
     state.wake();
     Ok(Json(json!({ "ok": true, "queued": queued })).into_response())
+}
+
+/// Take back the address bans this incident brought about.
+pub async fn unban_addresses(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Respond).await?;
+    if !state.cfg.crowdsec.enabled {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "CrowdSec is not enabled on this server ([crowdsec] in its configuration): remove the ban on the CrowdSec machine with `cscli decisions delete --ip <address>`",
+        ));
+    }
+    let key = state.audit_key.clone();
+    let (actor, role, ipstr, iid) = (p.actor.clone(), p.role, p.ip.clone(), id.clone());
+    let undone = state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            if tx
+                .one(
+                    "SELECT 1 FROM incidents WHERE incident_id = $1",
+                    crate::p![&iid],
+                )?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            let u = crowdsec::plan_unban(tx, &iid, &actor, now)?;
+            audit::append(
+                tx,
+                key.as_deref(),
+                &Entry::new(&actor, role.as_str(), "crowdsec.unban.requested", &iid)
+                    .ip(&ipstr)
+                    .details(
+                        json!({ "queued": u.queued, "cancelled": u.cancelled, "kept": u.kept }),
+                    ),
+                now,
+            )?;
+            Ok(Some(u))
+        })
+        .await
+        .map_err(internal)?;
+    let Some(u) = undone else {
+        return Err(fail(StatusCode::NOT_FOUND, "no such incident"));
+    };
+    state.wake();
+    Ok(
+        Json(json!({ "ok": true, "queued": u.queued, "cancelled": u.cancelled, "kept": u.kept }))
+            .into_response(),
+    )
 }
 
 #[derive(Deserialize, Default)]

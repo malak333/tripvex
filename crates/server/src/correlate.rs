@@ -75,6 +75,7 @@ pub fn assign(
         || f.rule.starts_with("fleet.")
         || f.rule.starts_with("honeytoken.")
         || f.rule.starts_with("directory.")
+        || f.rule.starts_with("crowdsec.")
     {
         return Ok(None);
     }

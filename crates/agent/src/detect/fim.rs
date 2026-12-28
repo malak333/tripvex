@@ -2,6 +2,7 @@
 //! directories (persistence locations) and user-defined canaries.
 
 use crate::config::Config;
+use crate::hypervisor::ClusterFs;
 use crate::state::State;
 use sha2::{Digest, Sha256};
 use std::cell::OnceCell;
@@ -942,10 +943,16 @@ fn check_watch(wt: &Watch, state: &mut State, out: &mut Vec<Finding>) {
     } else {
         Vec::new()
     };
-    check_watch_with(wt, &root, state, out);
+    check_watch_with(wt, &root, &ClusterFs::here(), state, out);
 }
 
-fn check_watch_with(wt: &Watch, root_homes: &[PathBuf], state: &mut State, out: &mut Vec<Finding>) {
+fn check_watch_with(
+    wt: &Watch,
+    root_homes: &[PathBuf],
+    pve: &ClusterFs,
+    state: &mut State,
+    out: &mut Vec<Finding>,
+) {
     let as_root = Watch {
         severity: Severity::Critical,
         ..wt.clone()
@@ -958,12 +965,13 @@ fn check_watch_with(wt: &Watch, root_homes: &[PathBuf], state: &mut State, out: 
     let appeared = glob && state.globs.contains(&wt.path);
     for path in paths {
         if path.is_dir() {
-            check_dir(wt, &path, state, out);
+            check_dir(wt, &path, pve, state, out);
             continue;
         }
         let new = appeared && !state.files.contains_key(&*path.to_string_lossy());
         let of_root = root_homes.iter().any(|h| path.starts_with(h));
-        check_file(if of_root { &as_root } else { wt }, &path, state, out);
+        let wt_here = if of_root { &as_root } else { wt };
+        check_file(wt_here, &path, pve, state, out);
         if new {
             if let Some(fp) = state.files.get(&*path.to_string_lossy()) {
                 if fp != ABSENT && fp != UNKNOWN {
@@ -991,14 +999,54 @@ fn same_but_older_format(old: &str, new: &str) -> bool {
         || (new == "special" && mode_of(split_fp(old).1).is_some_and(|m| m & 0o170000 != 0o100000))
 }
 
-fn check_file(wt: &Watch, path: &Path, state: &mut State, out: &mut Vec<Finding>) {
+/// `fingerprint`, but a file on Proxmox VE's cluster file system (root's
+/// authorized_keys is a link into it) is UNKNOWN, not deleted, while that is
+/// not mounted: at boot, and when its service restarts.
+fn fingerprint_with(path: &Path, pve: &ClusterFs) -> String {
+    let fp = fingerprint(path);
+    if (fp != ABSENT && !fp.starts_with("unreadable:")) || !pve.is_named_by(path) {
+        return fp;
+    }
+    let Some(mounted) = (pve.mounted)() else {
+        return fp;
+    };
+    // It may have come or gone while it was read. What is at that place now
+    // is reported, also if it cannot be read: sshd may be able to.
+    let fp = fingerprint(path);
+    if fp == ABSENT && !mounted {
+        return UNKNOWN.to_string();
+    }
+    fp
+}
+
+/// Files on Proxmox VE's cluster file system are shown read-only while the node
+/// has no quorum: 0600 as 0400 (root's keys), 0640 as 0440 (the backup jobs).
+/// Nobody changed them: same content, same owner and group.
+fn quorum_changed(old: &str, new: &str) -> bool {
+    let ((oc, om), (nc, nm)) = (split_fp(old), split_fp(new));
+    let owner = |m| str::split_once(m, '|').map(|(_, o)| o);
+    oc == nc
+        && owner(om).is_some()
+        && owner(om) == owner(nm)
+        && matches!(
+            (mode_of(om), mode_of(nm)),
+            (Some(a), Some(b)) if a & 0o170000 == 0o100000 && a ^ b == 0o200
+        )
+}
+
+/// Is a fingerprint that differs from the stored one still no change?
+fn no_change(path: &Path, old: &str, new: &str, pve: &ClusterFs) -> bool {
+    same_but_older_format(old, new) || (quorum_changed(old, new) && pve.holds(path))
+}
+
+fn check_file(wt: &Watch, path: &Path, pve: &ClusterFs, state: &mut State, out: &mut Vec<Finding>) {
     let key = path.to_string_lossy().to_string();
-    let new = fingerprint(path);
+    let new = fingerprint_with(path, pve);
     if new == UNKNOWN {
         return;
     }
     match state.files.get(&key) {
-        Some(old) if same_but_older_format(old, &new) => {
+        Some(old) if no_change(path, old, &new, pve) => {
             state.files.insert(key, new);
             state.touch();
         }
@@ -1016,7 +1064,7 @@ fn check_file(wt: &Watch, path: &Path, state: &mut State, out: &mut Vec<Finding>
     }
 }
 
-fn check_dir(wt: &Watch, dir: &Path, state: &mut State, out: &mut Vec<Finding>) {
+fn check_dir(wt: &Watch, dir: &Path, pve: &ClusterFs, state: &mut State, out: &mut Vec<Finding>) {
     let dir_key = dir.to_string_lossy().to_string();
     // A watched directory that did not exist when the baseline was taken
     // was recorded as an absent file. Everything in it now is new: an
@@ -1046,7 +1094,7 @@ fn check_dir(wt: &Watch, dir: &Path, state: &mut State, out: &mut Vec<Finding>) 
             };
             let p = e.path();
             let key = p.to_string_lossy().to_string();
-            let new = fingerprint(&p);
+            let new = fingerprint_with(&p, pve);
             present.insert(key.clone());
             match state.files.get(&key) {
                 _ if new == UNKNOWN => {
@@ -1057,7 +1105,7 @@ fn check_dir(wt: &Watch, dir: &Path, state: &mut State, out: &mut Vec<Finding>) 
                         state.touch();
                     }
                 }
-                Some(old) if old == UNKNOWN || same_but_older_format(old, &new) => {
+                Some(old) if old == UNKNOWN || no_change(&p, old, &new, pve) => {
                     state.files.insert(key, new);
                     state.touch();
                 }
@@ -1106,6 +1154,23 @@ fn check_dir(wt: &Watch, dir: &Path, state: &mut State, out: &mut Vec<Finding>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // On a host that is no Proxmox VE node.
+    const NO_PVE: fn() -> ClusterFs = || ClusterFs {
+        dir: "/etc/pve".into(),
+        mounted: || None,
+    };
+    #[cfg(unix)]
+    fn check_watch_with(wt: &Watch, r: &[PathBuf], st: &mut State, out: &mut Vec<Finding>) {
+        super::check_watch_with(wt, r, &NO_PVE(), st, out)
+    }
+    #[cfg(unix)]
+    fn check_file(wt: &Watch, path: &Path, st: &mut State, out: &mut Vec<Finding>) {
+        super::check_file(wt, path, &NO_PVE(), st, out)
+    }
+    fn check_dir(wt: &Watch, dir: &Path, st: &mut State, out: &mut Vec<Finding>) {
+        super::check_dir(wt, dir, &NO_PVE(), st, out)
+    }
 
     fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("tw-fim-{}-{}", name, std::process::id()));
@@ -1968,6 +2033,205 @@ mod tests {
         let sev: Vec<_> = out.iter().map(|f| f.severity).collect();
         assert_eq!(sev, [Severity::Critical, Severity::High]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Root's authorized_keys as Proxmox VE sets it up: a link to a file on
+    /// its cluster file system, here a directory of the test's.
+    #[cfg(unix)]
+    struct Pve {
+        d: PathBuf,
+        fs: ClusterFs,
+        st: State,
+    }
+
+    #[cfg(unix)]
+    impl Pve {
+        fn new(name: &str) -> Pve {
+            let d = tmpdir(name).canonicalize().unwrap();
+            let fs = ClusterFs {
+                dir: d.join("pve"),
+                mounted: || Some(true),
+            };
+            let mut t = Pve {
+                d,
+                fs,
+                st: State::default(),
+            };
+            std::fs::create_dir_all(t.target().parent().unwrap()).unwrap();
+            t.write(&t.target(), "ssh-ed25519 AAAA root@pve1\n", 0o600);
+            std::os::unix::fs::symlink(t.target(), t.link()).unwrap();
+            assert!(t.pass().is_empty(), "the baseline is quiet");
+            t
+        }
+        fn target(&self) -> PathBuf {
+            self.d.join("pve/priv/authorized_keys")
+        }
+        fn link(&self) -> PathBuf {
+            self.d.join("authorized_keys")
+        }
+        fn write(&self, p: &Path, text: &str, mode: u32) {
+            let _ = std::fs::remove_file(p);
+            std::fs::write(p, text).unwrap();
+            self.chmod(p, mode);
+        }
+        fn chmod(&self, p: &Path, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        fn away(&mut self) {
+            std::fs::rename(self.d.join("pve/priv"), self.d.join("priv.away")).unwrap();
+            self.fs.mounted = || Some(false);
+        }
+        fn back(&mut self) {
+            std::fs::rename(self.d.join("priv.away"), self.d.join("pve/priv")).unwrap();
+            self.fs.mounted = || Some(true);
+        }
+        /// What changed, each of it critical.
+        fn pass(&mut self) -> Vec<String> {
+            let wt = w(
+                self.link().to_str().unwrap(),
+                "fim.authorized_keys",
+                Severity::Critical,
+                "root SSH authorized keys",
+            );
+            let mut out = Vec::new();
+            super::check_watch_with(&wt, &[], &self.fs, &mut self.st, &mut out);
+            assert!(out.iter().all(|f| f.severity == Severity::Critical));
+            out.iter().map(|f| f.evidence["change"].clone()).collect()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Pve {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.d);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_proxmox_node_that_loses_quorum_has_no_changed_keys() {
+        // (Root reads a file whatever its mode; anyone reads their own 0400.)
+        let mut t = Pve::new("pve-quorum");
+        for mode in [0o400, 0o600] {
+            t.chmod(&t.target(), mode);
+            assert!(t.pass().is_empty(), "{:o}", mode);
+            assert!(t.pass().is_empty());
+        }
+        // Any other mode is a change, and so is new content, also when the
+        // quorum went at the same time.
+        t.chmod(&t.target(), 0o640);
+        assert_eq!(t.pass(), ["permissions changed (mode 600 -> 640)"]);
+        // (/etc/cron.d/vzdump, a link to a file with that mode)
+        for mode in [0o440, 0o640] {
+            t.chmod(&t.target(), mode);
+            assert!(t.pass().is_empty(), "{:o}", mode);
+        }
+        t.chmod(&t.target(), 0o660);
+        assert_eq!(t.pass(), ["permissions changed (mode 640 -> 660)"]);
+        t.chmod(&t.target(), 0o600);
+        assert_eq!(t.pass().len(), 1);
+        t.write(&t.target(), "ssh-ed25519 BBBB mallory\n", 0o400);
+        assert_eq!(t.pass(), ["modified"]);
+        // Another owner: as if the file had been someone else's before.
+        t.chmod(&t.target(), 0o600);
+        let key = t.link().to_string_lossy().into_owned();
+        let fp = t.st.files[&key].replace("|u=", "|u=1");
+        t.st.files.insert(key, fp);
+        assert_eq!(t.pass().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_same_mode_change_elsewhere_is_reported() {
+        // Nothing is mounted at /etc/pve, or this is no Proxmox VE node.
+        for (name, mounted) in [
+            ("pve-off", (|| Some(false)) as fn() -> Option<bool>),
+            ("pve-none", || None),
+        ] {
+            let mut t = Pve::new(name);
+            t.fs.mounted = mounted;
+            t.chmod(&t.target(), 0o400);
+            assert_eq!(t.pass(), ["permissions changed (mode 600 -> 400)"]);
+        }
+        // An ordinary file on a node.
+        let mut t = Pve::new("pve-file");
+        std::fs::remove_file(t.link()).unwrap();
+        t.write(&t.link(), "ssh-ed25519 AAAA root@pve1\n", 0o400);
+        assert_eq!(
+            t.pass(),
+            ["permissions changed (mode 600 -> 400)"],
+            "the link replaced by a file with the same content"
+        );
+        t.chmod(&t.link(), 0o600);
+        assert_eq!(t.pass(), ["permissions changed (mode 400 -> 600)"]);
+        t.write(&t.link(), "ssh-ed25519 BBBB mallory\n", 0o600);
+        assert_eq!(t.pass(), ["modified"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keys_on_an_unmounted_cluster_file_system_are_not_deleted() {
+        let mut t = Pve::new("pve-away");
+        t.away();
+        assert!(t.pass().is_empty(), "not known now");
+        // Back without quorum at first, as after a reboot.
+        t.back();
+        t.chmod(&t.target(), 0o400);
+        assert!(t.pass().is_empty());
+        // Changed while it was away: found when it is back.
+        t.away();
+        assert!(t.pass().is_empty());
+        t.back();
+        t.write(&t.target(), "ssh-ed25519 BBBB mallory\n", 0o600);
+        assert_eq!(t.pass(), ["modified"]);
+        // Deleted for real.
+        std::fs::remove_file(t.target()).unwrap();
+        assert_eq!(t.pass(), ["deleted"]);
+        t.write(&t.target(), "ssh-ed25519 AAAA root@pve1\n", 0o600);
+        assert_eq!(t.pass(), ["created"]);
+        // While it is away: a file put where it was, and the link replaced
+        // or removed.
+        t.away();
+        std::fs::create_dir(t.d.join("pve/priv")).unwrap();
+        t.write(&t.target(), "ssh-ed25519 CCCC mallory\n", 0o600);
+        assert_eq!(t.pass(), ["modified"]);
+        std::fs::remove_file(t.link()).unwrap();
+        t.write(&t.link(), "ssh-ed25519 DDDD mallory\n", 0o600);
+        assert_eq!(t.pass(), ["modified"]);
+        std::fs::remove_file(t.link()).unwrap();
+        assert_eq!(t.pass(), ["deleted"]);
+    }
+
+    /// Not mounted, but there is a file at that place which the agent cannot
+    /// open (someone holds a lease on it, say): sshd may well read it.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_where_the_cluster_file_system_was_is_reported() {
+        let mut t = Pve::new("pve-unreadable");
+        t.away();
+        std::fs::create_dir(t.d.join("pve/priv")).unwrap();
+        // (Root can read it all the same: then its content is reported.)
+        t.write(&t.target(), "ssh-ed25519 CCCC mallory\n", 0o000);
+        assert_eq!(t.pass(), ["modified"]);
+    }
+
+    /// Before the first look, at boot: learned once it can be read.
+    #[cfg(unix)]
+    #[test]
+    fn keys_not_mounted_yet_are_learned_later() {
+        let mut t = Pve::new("pve-boot");
+        t.st = State::default();
+        t.away();
+        assert!(t.pass().is_empty());
+        t.back();
+        assert!(t.pass().is_empty());
+        t.write(&t.target(), "ssh-ed25519 BBBB mallory\n", 0o600);
+        assert_eq!(t.pass(), ["modified"]);
+        // On a host that is no node, a link that leads nowhere is a deletion.
+        t.away();
+        t.fs.mounted = || None;
+        assert_eq!(t.pass(), ["deleted"]);
     }
 
     /// Users change their own keys all the time: an alert. Root's: containment.

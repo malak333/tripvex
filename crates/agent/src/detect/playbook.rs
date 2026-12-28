@@ -35,10 +35,45 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "Look for recently changed files in the web root and upload directories (web shells).",
             "Patch or redeploy the service before reconnecting the host.",
         ],
+        "proc.service_dropped_exe" => &[
+            "Ask who runs the application whether it unpacks and runs a helper from a temp directory. If it does, add that path to allow.process_paths.",
+            "If nobody knows the file, keep a copy of it (`dropped` in the evidence) and look in the service's access log for the request made at that moment.",
+            "Look for recently changed files in the web root and upload directories (web shells).",
+        ],
+        "proc.piped_shell" => &[
+            "Read `sender_cmdline` in the evidence: does someone on your team know that address, and did they run an installer just now?",
+            "If not, fetch the same address from a machine you can throw away to see what was run here, and block it.",
+            "Look at what else the user in the evidence did, and at new cron jobs, services and SSH keys.",
+        ],
+        "proc.suid_crash" => &[
+            "Check whether the program in the evidence was just updated, and whether it also crashes for other users. A broken update explains it.",
+            "If not, ask the user in the evidence what they ran, and look at the parent process and at files they recently put in /tmp or their home.",
+            "Install pending security updates for the program and the C library, and look for new root sessions, accounts and setuid files.",
+        ],
+        "proc.kills_rivals" => &[
+            "Ask whether someone is cleaning this host up right now: such a script looks the same.",
+            "If not, treat the host as infected. Look at the process and its command line in the evidence, and at the cron jobs of that user.",
+            "Find how it got in: exposed Docker, Redis, SSH passwords and unpatched web applications are the usual ways.",
+        ],
+        "proc.hidden_exe" => &[
+            "Ask the package manager who owns the file (`dpkg -S` or `rpm -qf` with the path). No owner is a bad sign.",
+            "Keep a copy of the file, then find what starts it: units, cron jobs and the parent process in the evidence.",
+            "If it belongs to software you know, add its directory to allow.process_paths.",
+        ],
         "fim.sudoers" | "fim.authorized_keys" => &[
             "Compare the file with your backup or configuration management copy and remove entries nobody recognises.",
             "Find the session that made the change (evidence call) and confirm with that person.",
             "If it was not them, rotate that account's password and keys.",
+        ],
+        "auth.guessed_login" => &[
+            "Treat that password as known to someone else: change it now, or lock the account, and end its sessions. For root or a service account, don't lock it or kill all its processes: change the password and end that one session.",
+            "Ask the account's owner whether the login was theirs, then review what the session did: new SSH keys, accounts, scheduled tasks, sudo.",
+            "Look for the source address in the other hosts' logins, and turn off password logins over SSH where keys will do.",
+        ],
+        "auth.login_from_banned" => &[
+            "Ask the account's owner: did they mistype their password, get locked out and then log in? That is the usual explanation, and nothing more is needed.",
+            "If it was not them, change the password, end the account's sessions and review what they did.",
+            "If many people share the address (an office, a VPN), check which of them the failed attempts belong to.",
         ],
         "auth.bruteforce_success" | "auth.unknown_user" | "auth.unknown_source" | "auth.root_remote_login" => &[
             "Contact the account owner: was this login them?",
@@ -81,6 +116,11 @@ mod tests {
             "fim.sudoers",
             "proc.service_shell",
             "proc.socket_shell",
+            "proc.service_dropped_exe",
+            "proc.piped_shell",
+            "proc.suid_crash",
+            "proc.kills_rivals",
+            "proc.hidden_exe",
             "something.unknown",
         ] {
             let mut f = Finding::new(rule, Severity::High, "x");

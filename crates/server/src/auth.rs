@@ -5,7 +5,7 @@
 //! | role        | can                                                        |
 //! |-------------|------------------------------------------------------------|
 //! | `viewer`    | read incidents, groups, agents, decoys and statistics      |
-//! | `responder` | viewer + record verdicts, restore directory accounts       |
+//! | `responder` | viewer + record verdicts, restore accounts, end bans       |
 //! | `auditor`   | viewer + read, export and verify the audit log             |
 //! | `admin`     | everything, including creating and revoking API keys       |
 //!

@@ -16,9 +16,19 @@ op_ssh "$TGT" '
   ls -la /etc >/dev/null; cat /etc/hostname /etc/os-release >/dev/null
   grep -c . /etc/passwd >/dev/null; ps aux >/dev/null; df -h >/dev/null
   echo "routine note $(date)" >> "$HOME/notes.txt"
-  /bin/true
+  true
 ' 2>/dev/null || true
 echo "  on-host: ran routine commands and wrote a file in \$HOME"
+if is_pve "$TGT"; then
+  # Proxmox VE: root's authorized_keys is a link into /etc/pve, which is gone for
+  # a moment while pve-cluster restarts and read-only (0400) without quorum.
+  op_sudo "$TGT" '
+    for i in 1 2 3 4 5; do systemctl restart pve-cluster; sleep 4; done
+    systemctl restart pvedaemon pveproxy; pct exec 101 -- true
+    if [ -f /etc/pve/corosync.conf ]; then systemctl stop corosync; sleep 10; systemctl start corosync; sleep 10; fi
+  ' >/dev/null 2>&1 || true
+  echo "  on-host: restarted Proxmox's services, ran a command in the container, lost and regained quorum"
+fi
 sleep 12
 
 NEW="$(api /api/v1/incidents 2>/dev/null | python3 -c '

@@ -118,10 +118,11 @@ Good to know:
 - On a machine whose clock is wrong after a start (no battery, no time server
   yet), an upgrade from 0.4 decides whether the host was armed only once the
   clock is right. Until then the host only alerts.
-- **Going back to 0.4:** first take `arming` and `contain_server_host` out of
-  `agent.toml` (0.4 refuses to start on settings it does not know). It arms by
-  the calendar again, also a host you disarmed: set `action = "alert"` on
-  those before going back.
+- **Going back to 0.4:** first take `arming`, `contain_server_host` and
+  `contain_hypervisor` out of `agent.toml` (0.4 refuses to start on settings
+  it does not know). It arms by the calendar again, also a host you disarmed
+  or a Proxmox VE node with `contain_hypervisor = false`: set
+  `action = "alert"` on those before going back.
 - `dry_run = true` still only logs, armed or not.
 - Until it is armed, a host also refuses account locks that the server sends
   for incidents elsewhere.
@@ -174,6 +175,71 @@ Three cases to set by hand:
   contained. Set `contain_server_host = true` there if it should be; once
   isolated it reports only if that tunnel still works.
 
+## Proxmox VE
+
+An agent on a Proxmox VE node contains it like any other host, once it is
+[armed](#arming). That does more harm than on an ordinary host, so decide for
+each node before you arm it:
+
+- Isolation cuts the node off from its cluster. With active HA services, its
+  watchdog resets it after about a minute, which ends its guests.
+- The nodes that are left can lose quorum too, in a cluster of two or three.
+- What happens to the guests depends on the network. Guests that are routed or
+  behind NAT on the node are cut off. Bridged ones stay online, a compromised
+  one included, unless the Proxmox firewall has been switched on in its
+  iptables mode: then all of them are cut off.
+- `shutdown` with `shutdown_mode = "poweroff"` is a power cut for every guest.
+
+To have the agent only alert there, set this under `[response]` in the node's
+`agent.toml` and restart the agent:
+
+```toml
+contain_hypervisor = false
+```
+
+It then doesn't isolate the node, shut it down, or lock the account named in the
+finding, armed or not. Each alert says why. **Look at those alerts at once**:
+nothing else will be done about them.
+
+**One changed SSH key isolates the whole cluster.** Root's
+`authorized_keys` is one file for all nodes, and a change to it is critical: an
+`ssh-copy-id root@node`, or an attacker who adds a key, makes every armed node
+cut itself off within about 30 seconds. The fleet brake steps in only from the
+sixth host. So either run `tripvex-agent disarm` on every node before you change
+keys, and `arm` afterwards, or let that rule only alert on the nodes (as long as
+`response.min_severity` there is `critical`, the default):
+
+```toml
+[rules."fim.authorized_keys"]
+severity = "high"
+```
+
+A machine counts as a node when `/usr/bin/pmxcfs` and
+`/var/lib/pve-cluster/config.db` are there, and only root can have put them
+there. This stays so while the Proxmox services are stopped. With
+`contain_hypervisor = false` the agent says at start-up, and in `check` run as
+root, that it only alerts. An account lock that the server sends for an incident
+on another host is still carried out on an armed node, because it cuts nobody
+else off.
+
+Good to know on a node:
+
+- `/root/.ssh/authorized_keys` is a link to a file that all nodes share, in
+  `/etc/pve`, and so is `/etc/cron.d/vzdump`. The agent ignores that they become
+  read-only and writable again with the quorum, and that they are out of reach
+  while `/etc/pve` is not mounted.
+  A changed key is critical as anywhere, and is reported by every node.
+- Creating a cluster, or joining a node to one, rewrites that file. Expect a
+  `fim.authorized_keys` alert from each node, which isolates it if it is armed.
+  So run `tripvex-agent disarm` on every node first and `arm` afterwards.
+- The file is read every `detect.fim_interval_secs` (30 seconds). A key added
+  on another node is not noticed sooner.
+- Moving local disks to another node with `migration: type=insecure` looks like
+  a reverse shell (`proc.socket_shell`, critical). The default, `secure`,
+  doesn't.
+- An alert about a process can come from a container: its processes are
+  the node's as well, and are judged like the node's own.
+
 ## Account cut-off
 
 When containment fires and the finding names an account
@@ -182,6 +248,9 @@ locked on the machine and its sessions are ended. Root and Administrator are
 never locked. The server can extend this to Okta, Entra ID, Active Directory
 and the same local account on every other host, with protected accounts and
 an hourly cap: see [DIRECTORY.md](DIRECTORY.md).
+
+The server can also have the address the attacker came from banned on all your
+hosts, through CrowdSec: see [CROWDSEC.md](CROWDSEC.md).
 
 ## Second opinion
 
@@ -265,6 +334,7 @@ Safety rails that apply to `isolate` and `shutdown`:
 4. A host acts only once it is [armed](#arming).
 5. [The server's own machine](#the-machine-that-runs-the-tripvex-server) is
    never contained unless you allow it.
+6. Nor is [a Proxmox VE node](#proxmox-ve) with `contain_hypervisor = false`.
 
 Rail 4 exists so one false alarm raised on every host cannot isolate every
 host before anyone has looked. Rails 1 and 2 exist so a finding that survives a reboot cannot boot-loop a

@@ -362,7 +362,43 @@ CREATE TABLE fleet_brake (
 ALTER TABLE agents ADD COLUMN armed TEXT NOT NULL DEFAULT '';
 ";
 
-pub const LATEST: i64 = 9;
+const V10: &str = "
+-- Attacker addresses sent to CrowdSec as bans, and bans taken back.
+CREATE TABLE ip_bans (
+  id {serial},
+  incident_id TEXT NOT NULL,
+  address TEXT NOT NULL,
+  rule TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempts {int} NOT NULL DEFAULT 0,
+  next_ms {int} NOT NULL DEFAULT 0,
+  lease_ms {int} NOT NULL DEFAULT 0,
+  -- The id CrowdSec gave the alert, and when the ban runs out.
+  remote_id TEXT NOT NULL DEFAULT '',
+  until_ts {int} NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  actor TEXT NOT NULL DEFAULT 'system',
+  created_ts {int} NOT NULL,
+  updated_ts {int} NOT NULL
+);
+CREATE INDEX ip_bans_incident ON ip_bans(incident_id);
+CREATE INDEX ip_bans_due ON ip_bans(status, next_ms);
+CREATE INDEX ip_bans_address ON ip_bans(address, created_ts);
+
+-- Where operators and agents connect from: never banned.
+CREATE TABLE known_addresses (
+  address TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  who TEXT NOT NULL,
+  last_ts {int} NOT NULL,
+  PRIMARY KEY (address, kind, who)
+);
+CREATE INDEX known_addresses_who ON known_addresses(kind, who);
+CREATE INDEX known_addresses_ts ON known_addresses(last_ts);
+";
+
+pub const LATEST: i64 = 10;
 
 fn render(sql: &str, d: Dialect) -> String {
     let (int, serial, boolean, f, t) = match d {
@@ -400,6 +436,7 @@ pub(crate) fn script(version: i64, d: Dialect) -> String {
         (7, _) => render(V7, d),
         (8, _) => render(V8, d),
         (9, _) => render(V9, d),
+        (10, _) => render(V10, d),
         _ => String::new(),
     }
 }
@@ -468,6 +505,32 @@ mod tests {
         // Running again is a no-op.
         run(&s).unwrap();
         assert_eq!(version(&s).unwrap(), LATEST);
+    }
+
+    /// A server that was used with schema 9 goes on with what it had.
+    #[test]
+    fn address_bans_are_added_to_an_existing_database() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            tx.batch("DROP TABLE ip_bans; DROP TABLE known_addresses; DELETE FROM schema_migrations WHERE version = 10;")?;
+            tx.exec("INSERT INTO incidents(incident_id, agent_id, hostname, first_ts, last_ts, severity, sev_rank, summary, test, phases, source) VALUES('i', 'a', 'h', 1, 1, 'high', 3, 's', $1, 'detected', 'agent')", p![false])
+        })
+        .unwrap();
+        assert_eq!(version(&s).unwrap(), 9);
+        run(&s).unwrap();
+        assert_eq!(version(&s).unwrap(), 10);
+        let d = s.tx(|tx| crate::db::get_incident(tx, "i")).unwrap();
+        assert_eq!(d.unwrap()["address_bans"], serde_json::json!([]));
+        // An older server than the database says what to do.
+        s.tx(|tx| {
+            tx.exec(
+                "INSERT INTO schema_migrations VALUES($1, 1)",
+                p![LATEST + 1],
+            )
+        })
+        .unwrap();
+        let e = run(&s).unwrap_err();
+        assert!(e.contains("upgrade the server binary"), "{}", e);
     }
 
     /// A lockout under way while the server is upgraded may have taken effect:

@@ -15,6 +15,7 @@ mod clip;
 mod commands;
 mod config;
 mod correlate;
+mod crowdsec;
 mod db;
 mod directory;
 mod intake;
@@ -48,6 +49,7 @@ COMMANDS:
     check-config            Validate the configuration file and exit
     migrate                 Apply database schema migrations and exit
     test-notify             Send a clearly labelled test alert through every notifier
+    test-crowdsec           Sign in to CrowdSec and read an allowlist; bans nothing
     gen-token               Print a new random token (agent_tokens, audit_key, ...)
     api-key create --name <name> --role <viewer|responder|auditor|admin> [--expires-days <n>]
     api-key list
@@ -124,7 +126,7 @@ fn main() -> ExitCode {
         ["gen-token"] => util::random_token().map(|t| println!("{}", t)),
         ["check-config"] => Config::load(&args.config).map(|c| {
             println!(
-                "{}: ok ({} agent token(s), database {}, {} notifier(s): {}, {} director(ies){})",
+                "{}: ok ({} agent token(s), database {}, {} notifier(s): {}, {} director(ies){}{})",
                 args.config.display(),
                 c.server.agent_tokens.len(),
                 c.location().redacted(),
@@ -139,6 +141,11 @@ fn main() -> ExitCode {
                     String::new()
                 } else {
                     format!(", canary domain {}", c.canary.domain)
+                },
+                if c.crowdsec.enabled {
+                    format!(", bans in CrowdSec at {}", c.crowdsec.url)
+                } else {
+                    String::new()
                 }
             )
         }),
@@ -151,6 +158,16 @@ fn main() -> ExitCode {
         ["test-notify"] => {
             Config::load(&args.config).and_then(|c| runtime()?.block_on(test_notify(c)))
         }
+        ["test-crowdsec"] => Config::load(&args.config).and_then(|c| {
+            if !c.crowdsec.enabled {
+                return Err("crowdsec.enabled is false in the configuration: nothing to test".into());
+            }
+            println!("ok: {}", crowdsec::check(&c)?);
+            if c.crowdsec.dry_run {
+                println!("crowdsec.dry_run is on: bans are only recorded, not sent");
+            }
+            Ok(())
+        }),
         ["api-key", rest @ ..] => Config::load(&args.config).and_then(|c| api_key(&c, rest, &args)),
         ["agent-key", "reset", id] => Config::load(&args.config).and_then(|c| {
             let s = open_store(&c)?;
@@ -556,6 +573,18 @@ async fn run(cfg: Config) -> Result<(), String> {
         warn!(
             "directory {} is in dry-run mode: accounts will not really be disabled",
             d.name
+        );
+    }
+    if state.cfg.crowdsec.enabled {
+        info!(
+            "attackers' addresses are banned in CrowdSec at {} for {}{}",
+            state.cfg.crowdsec.url,
+            state.cfg.crowdsec.duration,
+            if state.cfg.crowdsec.dry_run {
+                " (dry run: only recorded)"
+            } else {
+                ""
+            }
         );
     }
     state

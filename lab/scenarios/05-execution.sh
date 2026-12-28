@@ -13,27 +13,30 @@ echo "[05] suspicious execution  ->  proc.suspicious_path / proc.deleted_exe / p
 EX="$(snapshot_incidents)"
 
 op_sudo "$TGT" '
+  # (found by name, and still called sleep: NixOS has no /bin/sleep, and there it
+  # is one program with all of coreutils that goes by the name it is started as)
+  S="$(command -v sleep)"
   # from /tmp
-  cp /bin/sleep /tmp/.payload; setsid /tmp/.payload 40 >/dev/null 2>&1 &
+  cp -L "$S" /tmp/.payload; setsid bash -c "exec -a sleep /tmp/.payload 40" >/dev/null 2>&1 &
   # deleted exe outside system dirs: delete it once it is running (removing it
   # straight away can win the race against exec; the agent re-checks every pass)
-  cp /bin/sleep /root/.gone; setsid /root/.gone 40 >/dev/null 2>&1 &
+  cp -L "$S" /root/.gone; setsid bash -c "exec -a sleep /root/.gone 40" >/dev/null 2>&1 &
   for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -x .gone >/dev/null && break; sleep 0.2; done
   rm -f /root/.gone
   # fileless: run a copy of sleep from an anonymous in-memory file (memfd)
-  setsid /opt/tvx/tvxhelp memfd /bin/sleep sleep 40 >/dev/null 2>&1 &
+  setsid /opt/tvx/tvxhelp memfd "$S" sleep 40 >/dev/null 2>&1 &
 ' 2>/dev/null || true
 echo "  on-host: ran payloads from /tmp, a deleted path, and a memfd"
 
 R=0
 assert_fired "exec/suspicious_path" proc.suspicious_path "$EX" || R=1
 assert_fired "exec/deleted_exe"     proc.deleted_exe     "$EX" || R=1
-if op_ssh "$TGT" '/opt/tvx/tvxhelp memfd /bin/true true' >/dev/null 2>&1; then
+# (type -P: `command -v true` names the shell's own true, not the file)
+if op_sudo "$TGT" '/opt/tvx/tvxhelp memfd "$(type -P true)" true' >/dev/null 2>&1; then
   assert_fired "exec/fileless"        proc.fileless        "$EX" || R=1
 else
   skip "exec/fileless" "no memfd_create on this kernel (needs Linux 3.17)"
 fi
 lab_release "$TGT"
-pkill_f "$TGT" /tmp/.payload /root/.gone 2>/dev/null || true
-op_sudo "$TGT" 'pkill -x sleep; rm -f /tmp/.payload' 2>/dev/null || true
+op_sudo "$TGT" 'pkill -x .payload; pkill -x .gone; pkill -x sleep; rm -f /tmp/.payload' 2>/dev/null || true
 exit $R

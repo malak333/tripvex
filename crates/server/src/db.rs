@@ -41,6 +41,7 @@ pub struct MetricsSnapshot {
     pub agents: Vec<(String, String, i64)>,
     pub outbox_pending: i64,
     pub directory_pending: i64,
+    pub crowdsec_pending: i64,
     pub enrollments_pending: i64,
 }
 
@@ -221,7 +222,8 @@ pub fn mark_offline(tx: &mut dyn Tx, cutoff: u64, limit: u32) -> Result<Vec<Offl
 }
 
 /// Incident ids only the server itself uses.
-pub const SERVER_ID_PREFIXES: &[&str] = &["decoy-", "offline-", "lockout-", "flood-", "held-"];
+pub const SERVER_ID_PREFIXES: &[&str] =
+    &["decoy-", "offline-", "lockout-", "flood-", "held-", "ban-"];
 /// Error for a call about an incident that is not the agent's own.
 pub const FOREIGN_INCIDENT: &str = "this incident belongs to another agent";
 /// Findings of one call that are counted and indexed.
@@ -843,6 +845,7 @@ pub fn get_incident(tx: &mut dyn Tx, id: &str) -> Result<Option<Value>, String> 
         })
         .collect();
     let directory = crate::directory::actions_for(tx, id)?;
+    let bans = crate::crowdsec::actions_for(tx, id, tripvex_common::now())?;
     let ai = crate::ai::reviews_for(tx, id)?;
     let fleet = crate::commands::summary_for(tx, id)?;
     let releases = crate::commands::releases_for(tx, id)?;
@@ -855,6 +858,7 @@ pub fn get_incident(tx: &mut dyn Tx, id: &str) -> Result<Option<Value>, String> 
         "events": events,
         "deliveries": deliveries,
         "directory_actions": directory,
+        "address_bans": bans,
         "ai_reviews": ai,
         "fleet_commands": fleet,
         "host_releases": releases,
@@ -1012,6 +1016,12 @@ pub fn metrics(tx: &mut dyn Tx, per_agent_limit: u32) -> Result<MetricsSnapshot,
             p![],
         )?
         .map_or(0, |r| r.int(0));
+    let crowdsec_pending = tx
+        .one(
+            "SELECT COUNT(*) FROM ip_bans WHERE status = 'pending'",
+            p![],
+        )?
+        .map_or(0, |r| r.int(0));
     let enrollments_pending = crate::agentkeys::pending_count(tx)?;
     Ok(MetricsSnapshot {
         counters,
@@ -1019,6 +1029,7 @@ pub fn metrics(tx: &mut dyn Tx, per_agent_limit: u32) -> Result<MetricsSnapshot,
         agents,
         outbox_pending,
         directory_pending,
+        crowdsec_pending,
         enrollments_pending,
     })
 }
@@ -1031,6 +1042,7 @@ pub fn prune(tx: &mut dyn Tx, cutoff: u64) -> Result<usize, String> {
         "deliveries",
         "incident_rules",
         "directory_actions",
+        "ip_bans",
         "outbox",
         "ai_reviews",
         "agent_commands",
