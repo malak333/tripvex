@@ -311,8 +311,10 @@ What happened after the backup is forgotten. So after a restore:
 - Incidents since then are gone from the server; agents do not send again what
   was delivered.
 - What was waiting when the backup was made happens now, a second time:
-  notifications, account lockouts, host releases. Check that no account is
-  locked that you had restored since.
+  notifications, account lockouts, host releases, address bans. Check that no
+  account is locked that you had restored since. Bans that were taken back
+  since the backup show as in force; if CrowdSec bans an address again, end it
+  with **Unban** in the incident.
 
 In a container, run `restore` with the same mounts while the server's
 container is stopped:
@@ -359,8 +361,13 @@ some space, or set `copy_before_migration = false` if you have a backup elsewher
 A server refuses to start on a database that is newer than it knows, so an old
 version never misreads data. If the release did not change the layout (no new
 `before-v` file; no "database schema migrated" in the log), install the old
-version and start it. Settings the old version does not know have to come out
-of `server.toml`.
+version and start it.
+
+In either case, first take the settings the old version does not know out of
+`server.toml` (`[crowdsec]`, for example): it refuses to start with them. Going
+back to a version without `[crowdsec]` also takes the **Unban** button away.
+Bans in force end by themselves; to end one sooner, run
+`cscli decisions delete --ip <address>` on the CrowdSec machine.
 
 If it did change the layout:
 
@@ -369,6 +376,7 @@ sudo systemctl stop tripvex-server
 ls /var/lib/tripvex-server/tripvex.db.before-v*
 sudo tripvex-server restore --from <that file>     # with the NEW version still installed
 sudo apt install --allow-downgrades -o Dpkg::Options::=--force-confold ./tripvex-server_<old version>_amd64.deb
+# take [crowdsec] and other settings the old version does not know out of server.toml
 sudo systemctl start tripvex-server
 ```
 
@@ -402,6 +410,8 @@ Scrape `/metrics` (set `metrics_token`). Alert on:
 | `tripvex_notifications_total{status="failed"}` | a notifier is misconfigured or down |
 | `tripvex_directory_actions_total{status="failed"}` rising | lockouts that did not happen (each also raises a `directory.lockout_failed` alarm) |
 | `tripvex_directory_actions_pending` | account lockouts waiting on an identity provider |
+| `tripvex_crowdsec_actions_total{status="failed"}` rising | addresses that were not banned, or not freed (each also raises a `crowdsec.ban_failed` alarm) |
+| `tripvex_crowdsec_actions_pending` above 0 for minutes | CrowdSec cannot be reached, or refuses the sign-in (always 0 while `[crowdsec]` is off) |
 | `tripvex_enrollments_pending` above 0 for minutes | a host waits for your approval: `tripvex-server agent pending` |
 | `tripvex_enrollments_refused_total{reason="taken"}` rising | a host asks for an id that has a key: it was rebuilt, or something else uses its name. The log names the host and the commands |
 | `tripvex_enrollments_refused_total{reason="full"}` rising | one address, or the whole list, has too many enrollments waiting |
@@ -449,7 +459,9 @@ verify` proves nothing before them was changed.
   the host's web apps: an attacker who reaches the host through it cannot
   keep using the hole they came in by.
 - The server needs outbound HTTPS to the notifiers, identity providers, and
-  the Claude API if `[ai]` is on (or an HTTP proxy: `ai.proxy`).
+  the Claude API if `[ai]` is on (or an HTTP proxy: `ai.proxy`). With
+  `[crowdsec]` on, it also needs CrowdSec's local API (`crowdsec.url`, usually
+  port 8080).
 - The canary DNS responder needs UDP/53 inbound and the
   `CAP_NET_BIND_SERVICE` lines in the unit; see [HONEYTOKENS.md](HONEYTOKENS.md).
 - Terminate TLS on the server (`tls_cert`, reloaded hourly) or on a reverse
@@ -563,3 +575,8 @@ Hosts that were armed before an upgrade stay armed. See
 **An agent on the machine the server runs on** only alerts, armed or not, unless
 its config says otherwise (`contain_server_host`). Leave it that way: isolating
 that machine cuts the whole fleet off from its server.
+
+**A Proxmox VE node** is contained like any other host once it is armed, which
+can take its guests and cluster with it. Read
+[what that means](RESPONSE.md#proxmox-ve) before you arm one;
+`contain_hypervisor = false` makes it only alert.

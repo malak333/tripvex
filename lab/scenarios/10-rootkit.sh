@@ -24,7 +24,11 @@ echo "  on-host: wrote ld.so.preload, loaded a kernel module, modified /usr/bin/
 R=0
 assert_fired "rootkit/ld_preload"    fim.ld_preload       "$EX" || R=1
 assert_fired "rootkit/kmod"          kernel.module_loaded "$EX" || R=1
-assert_fired "rootkit/system_binary" fim.system_binary    "$EX" || R=1
+if is_nixos "$TGT"; then
+  skip "rootkit/system_binary" "NixOS keeps its programs in the read-only store, which the agent does not watch"
+else
+  assert_fired "rootkit/system_binary" fim.system_binary    "$EX" || R=1
+fi
 
 # A module loaded and unloaded at once, gone before the list is read: only
 # kernel audit (Linux) sees it.

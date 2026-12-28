@@ -5,6 +5,7 @@
 #   ./labctl build               keys, base image, aarch64 binaries, per-VM overlays+seeds
 #   ./labctl up [provision|test] boot all VMs (default: test / air-gapped)
 #   ./labctl provision           install+configure every VM (needs `up provision`), then powers off
+#   ./labctl nixos-src <dir>     Hyper-V: write what the NixOS base disk is built from (see README)
 #   ./labctl deploy              start monitor server + target agents (needs `up`), verify enrollment
 #   ./labctl run <name|all>      run scenario(s) and assert incidents/responses
 #   ./labctl run-hosts [hosts|all] [scenario]
@@ -20,6 +21,8 @@
 # Convenience: `setup` = build + up provision + provision + down ; `start` = up + deploy.
 # Backend: TVX_LAB_BACKEND=hyperv drives real Hyper-V VMs on a Windows host
 # (TVX_HV_HOST=user@host, optional TVX_HV_CTL=<ssh ControlPath>); see README.
+# Some hosts only: TVX_LAB_HOSTS=nixos,pve9 limits every command to those, the
+# monitor and the attacker. `up` then leaves the lab's NAT as it is.
 # Outside server (Hyper-V): TVX_API_URL=https://host:8443 TVX_API_CA=<ca.pem>
 # TVX_ADMIN_TOKEN_FILE=<file> TVX_AGENT_TOKEN_FILE=<file> [TVX_AGENT_BIN=<agent>]
 # makes `deploy` point every agent there (and gives the lab internet access
@@ -33,6 +36,9 @@ SCN="$LAB_DIR/scenarios"
 
 die(){ echo "labctl: $*" >&2; exit 1; }
 log(){ echo ">> $*"; }
+
+in_lab(){ grep -qx "$1" <<<"$(lab_names)" || die "there is no host $1 in this lab${TVX_LAB_HOSTS:+ (TVX_LAB_HOSTS=$TVX_LAB_HOSTS)}"; }
+for h in ${TVX_LAB_HOSTS//,/ }; do in_lab "$h"; done
 
 hub_first(){ echo "$SEG_HUB"; for n in $(lab_names); do [ "$n" = "$SEG_HUB" ] || echo "$n"; done; }
 
@@ -56,9 +62,19 @@ fetch_base(){
     mv "$WORK/base.img.part" "$WORK/base.img"
   fi
 }
+show_bins(){ # what is about to be tested: binaries that are there are never rebuilt
+  local f b src old=""
+  for f in tripvex-server tripvex-agent tvxhelp; do
+    b="$WORK/bin/$f"; src=("$REPO_DIR/crates" "$REPO_DIR/packaging" "$REPO_DIR/Cargo.lock")
+    [ "$f" = tvxhelp ] && src=("$LAB_DIR/tools/tvxhelp.c")
+    printf '   %-15s %s  sha256 %s\n' "$f" "$(date -r "$b" '+%Y-%m-%d %H:%M')" "$(openssl dgst -sha256 -r "$b" | cut -c1-16)"
+    [ -n "$(find "${src[@]}" -type f -newer "$b" 2>/dev/null | head -1)" ] && old="$old $f"
+  done
+  [ -z "$old" ] || echo "   WARNING: older than the source, so changes since are NOT tested:$old. Replace them in $WORK/bin (see README)."
+}
 build_bins(){
   if [ -x "$WORK/bin/tripvex-server" ] && [ -x "$WORK/bin/tripvex-agent" ] && [ -x "$WORK/bin/tvxhelp" ]; then
-    log "binaries present"; return
+    log "binaries present, used as they are:"; show_bins; return
   fi
   mkdir -p "$WORK/bin"
   if [ "$LAB_HOST" = Linux ] || [ "$LAB_BACKEND" = hyperv ]; then
@@ -118,6 +134,7 @@ hv_fetch_bases(){
     hv_ssh "if exist $HVB\\base\\$img.vhdx echo yes" | grep -q yes && continue
     [ "$img" = centos5 ] && die "no base disk for centos5: build it with lab/hyperv/centos5-image.sh (see README) and copy it to $HVB\\base\\centos5.vhdx"
     [ "$img" = centos6 ] && die "no base disk for centos6: build it with lab/hyperv/centos6-image.sh (see README) and copy it to $HVB\\base\\centos6.vhdx"
+    [ "$img" = nixos2611 ] && die "no base disk for nixos2611: build it from lab/nixos (./labctl nixos-src <dir>, see README) and copy it to $HVB\\base\\nixos2611.vhdx"
     [ "$img" = win11 ] && die "no base disk for win11: build it on the Windows host with lab/hyperv/win-image.ps1 (see README)"
     url="$(eval echo "\${IMG_URL_$img:-}")"; [ -n "$url" ] || die "no IMG_URL_$img in the topology"
     mkdir -p "$WORK/img"; log "downloading and converting $img ..."
@@ -154,6 +171,8 @@ hv_make_vms(){
     legacy=0; seed=none   # (a bare "-" is mangled by powershell -File)
     if [ "$img" = centos5 ]; then
       legacy=1   # CentOS 5's kernel predates Hyper-V's synthetic adapter; its disk is preconfigured
+    elif [ "$img" = nixos2611 ]; then
+      :          # address, user and key are in the image (lab/nixos); no cloud-init
     else
       sd="$WORK/seed/$n"; rm -rf "$sd"; mkdir -p "$sd"
       for f in user-data meta-data network-config; do
@@ -169,9 +188,27 @@ hv_make_vms(){
       hv_put "$WORK/$n-seed.iso" "C:/tvx/hvlab/seeds/$n.iso" || die "seed upload failed for $n"
       seed="$HVB\\seeds\\$n.iso"
     fi
-    hv create "$n" "$HVB\\base\\$img.vhdx" "$seed" "$(ram_mb "$n")" "$mac" "$legacy" || die "could not create $n"
+    hv create "$n" "$HVB\\base\\$img.vhdx" "$seed" "$(ram_mb "$n")" "$mac" "$legacy" "$(is_pve "$n" && echo 1 || echo 0)" || die "could not create $n"
   done
   log "Hyper-V VMs: $(lab_names | tr '\n' ' ')"
+}
+
+# The NixOS base disk is built on an x86_64 Linux machine with Nix and KVM. This
+# writes what that takes: lab/nixos, this lab's public key and its addresses
+# (outside the repository, where a flake sees only committed files).
+cmd_nixos_src(){
+  local d="${1:-}" n row=""
+  [ -n "$d" ] || die "usage: labctl nixos-src <new directory outside the repository>"
+  [ "$LAB_BACKEND" = hyperv ] || die "the NixOS host is on the Hyper-V backend (TVX_LAB_BACKEND=hyperv)"
+  for n in $(lab_names); do [ "$(lab_image "$n")" = nixos2611 ] && { row="$n"; break; }; done
+  [ -n "$row" ] || die "no host with the image nixos2611 in the topology"
+  gen_keys
+  mkdir -p "$d" || die "could not create $d"
+  case "$(cd "$d" && pwd)/" in "$REPO_DIR"/*) die "$d is inside the repository; the key does not belong there" ;; esac
+  cp "$LAB_DIR/nixos/flake.nix" "$LAB_DIR/nixos/configuration.nix" "$WORK/vmkey.pub" "$d/" || die "could not write to $d"
+  printf '{ "name": "%s", "address": "%s", "gateway": "%s", "dns": "%s" }\n' \
+    "$row" "$(seg_ip "$row")" "$SEG_GW" "$SEG_DNS" > "$d/segment.json"
+  log "$d is ready: build it there with 'nix build path:.#image -L' (see README)"
 }
 
 cmd_build(){ gen_keys; fetch_base; build_bins; make_disks; log "build complete (work dir: $WORK)"; }
@@ -181,7 +218,10 @@ cmd_up(){
   local mode="${1:-test}"
   if [ "$LAB_BACKEND" = hyperv ]; then
     # Internet only while provisioning; tests run air-gapped.
-    if [ "$mode" = provision ]; then hv nat on; else hv nat off; fi
+    if [ "$mode" = provision ]; then hv nat on
+    elif [ -n "$TVX_LAB_HOSTS" ]; then
+      log "the lab's NAT stays as it is, since hosts outside TVX_LAB_HOSTS may need it: if it is on, these tests are not air-gapped"
+    else hv nat off; fi
   else
     [ -f "$WORK/monitor.qcow2" ] || die "no disks — run ./labctl build first"
   fi
@@ -199,7 +239,7 @@ cmd_up(){
 }
 shutdown_all(){
   if [ "$LAB_BACKEND" = hyperv ]; then
-    for n in $(lab_names); do is_linux "$n" && op_ssh "$n" "sudo /sbin/poweroff" >/dev/null 2>&1 & done; wait
+    for n in $(lab_names); do is_linux "$n" && op_ssh "$n" "sudo sh -c '/sbin/poweroff || poweroff'" >/dev/null 2>&1 & done; wait
     for n in $(lab_names); do is_mac "$n" && macvm stop "$n" >/dev/null; done
     # shellcheck disable=SC2046
     hv stop $(hv_names) >/dev/null; return
@@ -218,9 +258,9 @@ cmd_provision(){
   log "provisioning (segment IPs) ..."
   for n in $(lab_names); do is_linux "$n" || continue; op_ssh "$n" "bash -s $(seg_ip "$n")" < "$PROV/common.sh" || die "common.sh failed on $n"; done
 
-  log "provisioning monitor ..."
+  log "provisioning monitor, with these binaries:"; show_bins
   op_scp "$WORK/bin/tripvex-server" monitor /tmp/tripvex-server
-  op_ssh monitor "bash -s $MON_API" < "$PROV/monitor.sh" || die "monitor.sh failed"
+  op_ssh monitor "bash -s $MON_API $(seg_ip monitor) $ATK_NEVERBAN" < "$PROV/monitor.sh" || die "monitor.sh failed"
   op_ssh monitor "cat /opt/tvx/admin.token" > "$WORK/admin.token"
   op_ssh monitor "cat /opt/tvx/agent.token" > "$WORK/agent.token"
   local tok; tok="$(cat "$WORK/agent.token")"
@@ -228,6 +268,7 @@ cmd_provision(){
   for n in $(lab_names); do
     case "$(lab_role "$n")" in
       target)
+        if is_pve "$n"; then pve_install "$n"; fi
         log "provisioning target $n ..."
         op_scp "$WORK/bin/tripvex-agent" "$n" /tmp/tripvex-agent
         op_scp "$WORK/bin/tvxhelp" "$n" /tmp/tvxhelp
@@ -251,6 +292,23 @@ cmd_provision(){
   done
   log "provision done; powering off so the test boot starts air-gapped"
   shutdown_all
+}
+
+# pve_install <vm>: turn a Debian 13 VM into a Proxmox VE node, before the agent
+# goes on: Proxmox replaces root's authorized_keys, and that is not the signal.
+# It has to run Proxmox's kernel before the rest installs, and changes the
+# network, so there is a restart after each of the first two stages.
+pve_install(){
+  local n="$1" s
+  op_ssh "$n" 'test -e /etc/tvx/pve-ready' && { log "$n is a Proxmox VE node already"; return; }
+  op_scp "$PROV/pve.sh" "$n" /tmp/pve.sh || die "could not copy pve.sh to $n"
+  for s in 1 2 3; do
+    log "Proxmox VE on $n, stage $s of 3 ..."
+    op_sudo "$n" "bash /tmp/pve.sh $s $n $(seg_ip "$n") $SEG_GW $SEG_DNS $PVE_CT_IP" </dev/null || die "pve.sh stage $s failed on $n"
+    [ "$s" = 3 ] && break
+    vm_reboot "$n" || die "$n did not come back after stage $s (hv.ps1 log $n 90 shows its console)"
+    op_scp "$PROV/pve.sh" "$n" /tmp/pve.sh || die "could not copy pve.sh to $n"   # /tmp is emptied at boot
+  done
 }
 
 # win_provision <vm> <server url> <token file> [ca.pem]: (re)install the agent there
@@ -280,7 +338,7 @@ cmd_deploy(){
   if [ -n "${TVX_AGENT_TOKEN_FILE:-}" ]; then deploy_outside; return; fi
   log "starting monitor server ..."
   op_ssh monitor "sudo bash -c 'setsid /opt/tvx/tripvex-server run --config /opt/tvx/server.toml >/opt/tvx/server.log 2>&1 </dev/null &'"
-  local i
+  local i late=""
   [ "$LAB_BACKEND" = hyperv ] && { sleep 2; hv_forward; }
   for i in $(seq 1 60); do curl -fsS "http://127.0.0.1:$MON_API/readyz" >/dev/null 2>&1 && break; sleep 0.5; done
   curl -fsS "http://127.0.0.1:$MON_API/readyz" >/dev/null 2>&1 || die "monitor API not ready"
@@ -293,14 +351,15 @@ cmd_deploy(){
   done
   for n in $(lab_names); do
     [ "$(lab_role "$n")" = target ] || continue
-    printf '   waiting for %-9s to enroll + plant decoys' "$n"
-    for i in $(seq 1 40); do op_ssh "$n" "sudo test -s /var/lib/tripvex/agent.key" 2>/dev/null && break; sleep 0.5; done
-    echo " ok"
+    printf '   waiting for %-9s to report' "$n"
+    for i in $(seq 1 60); do [ "$(agent_status "$n")" = online ] && break; sleep 1; done
+    if [ "$(agent_status "$n")" = online ]; then echo " ok"; else echo " NOT ONLINE"; late="$late $n"; fi
   done
   sleep 3
   log "enrolled agents:"
   api /api/v1/agents | python3 -c 'import json,sys
 for a in json.load(sys.stdin).get("agents",[]): print("   -",a.get("id"),a.get("status"))' 2>/dev/null || true
+  [ -z "$late" ] || { log "these agents do not report, their scenarios will fail:$late (see /opt/tvx/agent.log there)"; return 1; }
 }
 
 # Agents report to a server outside the lab (TVX_API_URL), e.g. one in the cloud.
@@ -314,7 +373,7 @@ deploy_outside(){
     [ "$(lab_role "$n")" = target ] || continue
     (
       # Old images have no default route on the segment (CentOS 5).
-      op_sudo "$n" "/sbin/ip route | grep -q '^default' || /sbin/ip route add default via $SEG_GW"
+      op_sudo "$n" "PATH=\$PATH:/sbin:/usr/sbin; ip route | grep -q '^default' || ip route add default via $SEG_GW"
       [ -n "${TVX_AGENT_BIN:-}" ] && { op_scp "$TVX_AGENT_BIN" "$n" /tmp/tripvex-agent; op_sudo "$n" 'install -m 0755 /tmp/tripvex-agent /opt/tvx/tripvex-agent; rm -f /tmp/tripvex-agent'; }
       [ -n "${TVX_API_CA:-}" ] && { op_scp "$TVX_API_CA" "$n" /tmp/tvx-ca.pem; op_sudo "$n" 'install -m 0644 /tmp/tvx-ca.pem /opt/tvx/ca.pem; rm -f /tmp/tvx-ca.pem'; }
       # A new server: fresh enrollment, baseline and decoys.
@@ -339,13 +398,18 @@ deploy_outside(){
 
 # --------------------------------------------------------------------------- run
 cmd_run(){
-  local which="${1:-all}" rc=0 pass=0 fail=0
+  local which="${1:-all}" rc=0 pass=0 fail=0 h
   local files=()
   if [ "$which" = all ]; then
     while IFS= read -r f; do files+=("$f"); done < <(ls "$SCN"/[0-9]*.sh | sort)
   else
     local m; m="$(ls "$SCN"/*"$which"*.sh 2>/dev/null | head -1)"; [ -n "$m" ] || die "no scenario matching '$which'"
     files=("$m")
+  fi
+  if [ -n "$TVX_LAB_HOSTS" ]; then   # not on a host that was left out
+    local text; text="$(grep -hv '^ *#' "${files[@]}")"
+    [ -z "${TVX_TARGET:-}" ] || { in_lab "$TVX_TARGET"; text="$(grep -v 'TVX_TARGET:-' <<<"$text")"; }
+    for h in web1 app1; do ! grep -qw "$h" <<<"$text" || in_lab "$h"; done
   fi
   echo "============================================================"
   for f in "${files[@]}"; do
@@ -357,10 +421,11 @@ cmd_run(){
 }
 
 # The scenarios that act on one host only: these run on every target.
-ONHOST="05 06 07 08 09 10 11 12 13 14 15 16 19 90"
+ONHOST="05 06 07 08 09 10 11 12 13 14 15 16 19 20 22 90"
 cmd_run_hosts(){
   local hosts="${1:-all}" only="${2:-}" h s f
   [ "$hosts" = all ] && hosts="$(for n in $(lab_names); do [ "$(lab_role "$n")" = target ] && echo "$n"; done)"
+  for h in ${hosts//,/ }; do in_lab "$h"; done
   [ "$LAB_BACKEND" = hyperv ] && hv_forward
   log "on-host scenarios on: $(echo $hosts | tr ',' ' ') (logs: $WORK/run-<host>.log)"
   for h in ${hosts//,/ }; do
@@ -404,13 +469,15 @@ for a in json.load(sys.stdin).get("agents",[]): print("   agent",a.get("id"),a.g
 cmd_clean(){ cmd_down
   if [ "$LAB_BACKEND" = hyperv ]; then
     # shellcheck disable=SC2046
-    hv remove $(hv_names); for n in $(lab_names); do is_mac "$n" && macvm remove "$n"; done; hv nat off >/dev/null
+    hv remove $(hv_names); for n in $(lab_names); do is_mac "$n" && macvm remove "$n"; done
+    [ -n "$TVX_LAB_HOSTS" ] || hv nat off >/dev/null
     rm -rf "$WORK/seed" "$WORK"/*-seed.iso "$WORK/admin.token" "$WORK/agent.token"; log "clean (base disks kept)"; return
   fi
   log "removing overlays/seeds/vars ..."
   for n in $(lab_names); do rm -f "$WORK/$n.qcow2" "$WORK/$n-vars.fd" "$WORK/$n-seed.iso" "$WORK/$n-console.log" "$WORK/$n.pid"; done
   rm -rf "$WORK/seed" "$WORK/admin.token" "$WORK/agent.token"; log "clean"; }
-cmd_distclean(){ cmd_clean; rm -f "$WORK/base.img" "$WORK/vmkey"* "$WORK/atk"* "$WORK/deploy"*; rm -rf "$WORK/bin"; log "distclean"; }
+cmd_distclean(){ [ -z "$TVX_LAB_HOSTS" ] || die "distclean deletes the keys and binaries of every host: unset TVX_LAB_HOSTS"
+  cmd_clean; rm -f "$WORK/base.img" "$WORK/vmkey"* "$WORK/atk"* "$WORK/deploy"*; rm -rf "$WORK/bin"; log "distclean"; }
 
 # --------------------------------------------------------------------------- dispatch
 cmd="${1:-}"; shift || true
@@ -418,6 +485,7 @@ case "$cmd" in
   build)     cmd_build ;;
   up)        cmd_up "${1:-test}" ;;
   provision) cmd_provision ;;
+  nixos-src) cmd_nixos_src "${1:-}" ;;
   deploy)    cmd_deploy ;;
   run)       cmd_run "${1:-all}" ;;
   run-hosts) cmd_run_hosts "${1:-all}" "${2:-}" ;;

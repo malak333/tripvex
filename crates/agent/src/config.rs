@@ -89,6 +89,10 @@ pub struct ResponseCfg {
     /// Isolate or shut down even the machine that runs the Tripvex server,
     /// which leaves every other host without it.
     pub contain_server_host: bool,
+    /// Isolate or shut down a Proxmox VE node like any other host (default).
+    /// That can cut off or stop its guests, and take other nodes of its cluster
+    /// down with it: false makes the agent there only alert.
+    pub contain_hypervisor: bool,
     /// Also lock the account named in the triggering finding and end its
     /// sessions (never root / Administrator).
     pub lock_account: bool,
@@ -147,6 +151,7 @@ pub struct AllowCfg {
     pub users: Vec<String>,
     /// If non-empty, remote logins from any other source are flagged.
     /// Entries are IPs, IPv4 CIDRs, or string prefixes such as `10.1.`.
+    /// `auth.guessed_login` and `auth.login_from_banned` skip these.
     pub login_sources: Vec<String>,
     /// Process names never flagged by process rules.
     pub process_names: Vec<String>,
@@ -311,6 +316,7 @@ impl Default for ResponseCfg {
             arming: ArmingMode::Manual,
             alert_only_days: 14,
             contain_server_host: false,
+            contain_hypervisor: true,
             lock_account: true,
             min_severity: Severity::Critical,
             dry_run: false,
@@ -541,6 +547,7 @@ mod tests {
         assert_eq!(c.response.arming, ArmingMode::Manual);
         assert_eq!(c.response.alert_only_days, 14);
         assert!(!c.response.contain_server_host);
+        assert!(c.response.contain_hypervisor);
         assert_eq!(c.detect.profile, Profile::HighCertainty);
         assert!(c.honeytokens.enabled);
         assert_eq!(c.alert.min_severity, Severity::Medium);

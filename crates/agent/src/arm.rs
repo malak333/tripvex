@@ -7,7 +7,7 @@
 use crate::config::Config;
 use crate::respond::{self, Hold};
 use crate::state::{plain, State};
-use crate::{serverhost, util};
+use crate::util;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -302,6 +302,7 @@ pub fn command(cfg_path: &Path, arm: bool, yes: bool) -> Result<(), String> {
     };
     crate::prepare_state_dir(&cfg)?;
     let now = tripvex_common::now();
+    let mut hold = Hold::None;
     if arm {
         if let Some(why) = respond::nothing_to_arm(&cfg) {
             return Err(why);
@@ -310,10 +311,9 @@ pub fn command(cfg_path: &Path, arm: bool, yes: bool) -> Result<(), String> {
         for line in review(&cfg, &state, &respond::isolation_method(), now) {
             println!("{}", line);
         }
-        if !cfg.response.contain_server_host {
-            if let Some(sign) = serverhost::sign(&cfg, &Default::default(), &mut state, now) {
-                println!("But {}.", sign.reason());
-            }
+        hold = respond::machine_hold(&cfg, &Default::default(), &mut state, now);
+        if hold != Hold::None {
+            println!("But {}.", hold.reason());
         }
         if !state.would_have.is_empty()
             && !yes
@@ -340,8 +340,18 @@ pub fn command(cfg_path: &Path, arm: bool, yes: bool) -> Result<(), String> {
     } else {
         ask_running_agent(&cfg, name, Duration::from_secs(60))?
     };
-    println!("{}", said);
+    println!("{}", with_hold(said, hold));
     Ok(())
+}
+
+/// The answer to `arm` says that a finding now contains this host: not so
+/// on a machine that is held for what it is. (Why was said before.)
+fn with_hold(said: String, hold: Hold) -> String {
+    if hold.is_about_this_machine() {
+        said + "\nBut this machine still only alerts, for the reason above."
+    } else {
+        said
+    }
 }
 
 /// Have the running agent do it, and wait for its answer.
@@ -411,6 +421,17 @@ mod tests {
         let mut st = State::load(&d);
         st.first_seen_ts = NOW;
         (cfg, st)
+    }
+
+    /// The last line must not say that a finding isolates a machine that is
+    /// held for what it is.
+    #[test]
+    fn arming_a_hypervisor_says_that_it_still_only_alerts() {
+        let said = "armed: a critical finding now isolates this host.";
+        let s = with_hold(said.into(), Hold::Hypervisor);
+        assert!(s.starts_with(said), "{}", s);
+        assert!(s.contains("still only alerts"), "{}", s);
+        assert_eq!(with_hold(said.into(), Hold::None), said);
     }
 
     #[test]

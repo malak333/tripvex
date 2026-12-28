@@ -5,7 +5,7 @@ use crate::app::AppState;
 use crate::audit::{self, Entry};
 use crate::pipeline::now_ms;
 use crate::util::rfc3339;
-use crate::{db, directory, notify, outbox};
+use crate::{crowdsec, db, directory, notify, outbox};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -461,6 +461,134 @@ async fn fleet_job(
     ))
 }
 
+/// Carry out queued CrowdSec bans and unbans.
+pub async fn crowdsec_jobs(state: Arc<AppState>) {
+    let client = match crowdsec::Client::new(&state.cfg.crowdsec) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            crate::error!("no address will be banned: {}", e);
+            return;
+        }
+    };
+    loop {
+        let (now, claimed) = (now_ms(), Instant::now());
+        let jobs = match state
+            .tx(move |tx| crowdsec::claim(tx, now, now + LEASE_MS, 1))
+            .await
+        {
+            Ok(j) => j,
+            Err(e) => {
+                crate::error!("CrowdSec queue: {}", e);
+                Vec::new()
+            }
+        };
+        let busy = !jobs.is_empty();
+        for job in jobs {
+            let (st, client, job2) = (state.clone(), client.clone(), job.clone());
+            let settled = tokio::task::spawn_blocking(move || {
+                let left = Duration::from_millis(LEASE_MS).saturating_sub(claimed.elapsed());
+                crowdsec::execute(&client, &st.cfg, &st.store, &job2, left)
+            })
+            .await;
+            match settled {
+                Ok(s) => record_crowdsec_job(&state, job, s).await,
+                // (Its lease ends, and it is tried again.)
+                Err(e) => crate::error!("CrowdSec task failed: {}", e),
+            }
+        }
+        if !busy {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(state.poll_ms.max(250)),
+                state.notify_crowdsec.notified(),
+            )
+            .await;
+        }
+    }
+}
+
+/// Record the outcome of an attempt; page someone if it failed for good.
+async fn record_crowdsec_job(state: &Arc<AppState>, job: crowdsec::Job, s: crowdsec::Settled) {
+    let line = format!(
+        "crowdsec: {} {}: {} ({}, attempt {}, {})",
+        job.action, job.address, s.status, s.note, job.attempts, job.incident_id
+    );
+    match s.status {
+        "failed" => crate::error!("{}", line),
+        _ => crate::warn!("{}", line),
+    }
+    let next = match s.status {
+        "pending" => now_ms() + backoff(state, job.attempts).max(5_000),
+        _ => 0,
+    };
+    let (st, now) = (state.clone(), tripvex_common::now());
+    let r = state
+        .tx(move |tx| {
+            if !crowdsec::finish(tx, &job, &s, next, now)? || s.status == "pending" {
+                return Ok(());
+            }
+            db::bump(tx, &["crowdsec", &job.action, s.status])?;
+            if s.status == "failed" {
+                ban_alarm(tx, &st, &job, &s.note, now)?;
+            }
+            audit::append(
+                tx,
+                st.audit_key.as_deref(),
+                &Entry::system(&format!("crowdsec.{}", job.action), &job.address)
+                    .outcome(if s.status == "done" { "ok" } else { s.status })
+                    .details(json!({ "incident_id": job.incident_id, "result": s.note, "attempts": job.attempts })),
+                now,
+            )?;
+            Ok(())
+        })
+        .await;
+    if let Err(e) = r {
+        crate::error!("cannot record a CrowdSec action: {}", e);
+    }
+    state.wake();
+}
+
+/// Page someone: an address that was to be banned, or freed, is not.
+fn ban_alarm(
+    tx: &mut dyn crate::store::Tx,
+    state: &AppState,
+    job: &crowdsec::Job,
+    note: &str,
+    now: u64,
+) -> Result<(), String> {
+    let Some(r) = tx.one(
+        "SELECT a.id, a.hostname FROM incidents i JOIN agents a ON a.id = i.agent_id WHERE i.incident_id = $1",
+        crate::p![&job.incident_id],
+    )?
+    else {
+        return Ok(());
+    };
+    let agent = tripvex_common::AgentInfo {
+        id: r.text(0),
+        hostname: r.text(1),
+        ..Default::default()
+    };
+    let env = crowdsec::alarm(
+        agent,
+        &format!("failed|{}", job.id),
+        &job.incident_id,
+        format!(
+            "{} failed: {}: {}",
+            if job.action == "ban" {
+                "Address ban"
+            } else {
+                "Taking back an address ban"
+            },
+            job.address,
+            crate::util::trunc(note, 200)
+        ),
+        &job.action,
+        now,
+    );
+    let raw = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    crate::pipeline::ingest(tx, &state.cfg, &env, &raw, now, false)?;
+    Ok(())
+}
+
 /// Agents per heartbeat transaction. Their rows stay locked until it commits,
 /// and an incident from any of them waits that long.
 const FLUSH_CHUNK: usize = 100;
@@ -637,6 +765,9 @@ async fn works_for<F: std::future::Future<Output = bool>>(
 pub fn spawn_all(state: Arc<AppState>) {
     tokio::spawn(deliveries(state.clone()));
     tokio::spawn(directory_jobs(state.clone()));
+    if state.cfg.crowdsec.enabled {
+        tokio::spawn(crowdsec_jobs(state.clone()));
+    }
     if state.cfg.server.heartbeat_flush_ms > 0 {
         tokio::spawn(heartbeat_flusher(state.clone()));
     }
@@ -675,6 +806,9 @@ pub fn spawn_all(state: Arc<AppState>) {
             }
             if let Err(e) = s.tx(move |tx| crate::intake::prune(tx, now)).await {
                 crate::error!("cannot clean up the hourly limits: {}", e);
+            }
+            if let Err(e) = s.tx(move |tx| crowdsec::forget_old(tx, now)).await {
+                crate::error!("cannot clean up the known addresses: {}", e);
             }
             if s.cfg.server.audit_retention_days > 0 {
                 let cutoff = now.saturating_sub(s.cfg.server.audit_retention_days * 86_400);

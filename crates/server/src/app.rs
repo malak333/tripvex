@@ -32,6 +32,9 @@ use tripvex_common::{
 pub const BODY_LIMIT: usize = 2 * 1024 * 1024;
 const DASHBOARD: &str = include_str!("dashboard.html");
 
+/// Addresses in use kept in memory; then it starts over (and stores them again).
+const ADDRESSES_SEEN_MAX: usize = 20_000;
+
 const AI_REVIEWS_PER_AGENT_HOUR: u32 = 10;
 const AI_MANUAL_PER_HOUR: u32 = 30;
 
@@ -68,6 +71,7 @@ pub struct AppState {
     pub poll_ms: u64,
     pub notify: Notify,
     pub notify_directory: Notify,
+    pub notify_crowdsec: Notify,
     /// Latest heartbeat per agent, waiting to be written.
     pub heartbeats: Mutex<HashMap<String, (Heartbeat, u64)>>,
     pub admin_throttle: Throttle,
@@ -76,6 +80,9 @@ pub struct AppState {
     pub audit_key: Option<Vec<u8>>,
     /// Last time break-glass use was audited, per address.
     break_glass_seen: Mutex<HashMap<IpAddr, u64>>,
+    /// (address, who) -> when it was last stored as in use, so that it is
+    /// never banned in CrowdSec.
+    addresses_seen: Mutex<HashMap<(IpAddr, String), u64>>,
     /// Agents with commands waiting, and when that was last read.
     pending_commands: Mutex<PendingCommands>,
     /// AI reviewer (Claude or ChatGPT), when one is set up in `[ai]` or
@@ -166,12 +173,14 @@ impl AppState {
             poll_ms,
             notify: Notify::new(),
             notify_directory: Notify::new(),
+            notify_crowdsec: Notify::new(),
             heartbeats: Mutex::new(HashMap::new()),
             admin_throttle: Throttle::new(20),
             agent_failures: Throttle::new(u32::MAX),
             canary_throttle: Throttle::new(600),
             audit_key,
             break_glass_seen: Mutex::new(HashMap::new()),
+            addresses_seen: Mutex::new(HashMap::new()),
             reviewer: std::sync::RwLock::new(reviewer),
             ai_saved: Mutex::new(saved),
             ai_slots: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -618,6 +627,46 @@ impl AppState {
     pub fn wake(&self) {
         self.notify.notify_one();
         self.notify_directory.notify_one();
+        self.notify_crowdsec.notify_one();
+    }
+
+    /// Remember where an operator or agent connects from, at most every ten
+    /// minutes and without keeping the caller waiting. An `agent` counts once
+    /// it is vouched for; the caller has checked that it used its own key.
+    fn saw_address(self: &Arc<Self>, ip: IpAddr, kind: &'static str, who: &str) {
+        if !self.cfg.crowdsec.enabled {
+            return;
+        }
+        let now = tripvex_common::now();
+        {
+            let mut g = self
+                .addresses_seen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if g.len() >= ADDRESSES_SEEN_MAX {
+                g.clear();
+            }
+            let key = (ip, format!("{}:{}", kind, who));
+            if g.get(&key).is_some_and(|at| now.saturating_sub(*at) < 600) {
+                return;
+            }
+            g.insert(key, now);
+        }
+        let (state, who) = (self.clone(), who.to_string());
+        tokio::spawn(async move {
+            let (st, id) = (state.clone(), who.clone());
+            let r = state
+                .tx(move |tx| {
+                    if kind == "agent" && !intake::vouched(tx, &st.cfg, &id, now)? {
+                        return Ok(());
+                    }
+                    crate::crowdsec::saw(tx, ip, kind, &id, now)
+                })
+                .await;
+            if let Err(e) = r {
+                crate::error!("cannot store the address of {} {}: {}", kind, who, e);
+            }
+        });
     }
 
     /// Append to the audit log; failures are logged, never fatal to the caller.
@@ -775,6 +824,7 @@ pub async fn authorize(
             .await;
         return Err(fail(StatusCode::FORBIDDEN, "your role does not allow this"));
     }
+    state.saw_address(ip, "operator", &p.actor);
     Ok(p)
 }
 
@@ -1057,7 +1107,10 @@ async fn ingest_heartbeat(
     // the shared token could otherwise fetch (and the commands could be
     // forged for) any host.
     let commands = match &who {
-        AgentIdentity::Key(id) => state.commands_for(id).await,
+        AgentIdentity::Key(id) => {
+            state.saw_address(ip, "agent", id);
+            state.commands_for(id).await
+        }
         AgentIdentity::Shared => Vec::new(),
     };
     if commands.is_empty() {
@@ -1698,6 +1751,7 @@ pub fn render_metrics(snap: &db::MetricsSnapshot, fa: Option<&Value>) -> String 
     let mut findings = String::new();
     let mut notifications = String::new();
     let mut directory = String::new();
+    let mut crowdsec = String::new();
     let mut events = 0;
     for (key, value) in &snap.counters {
         let k: Vec<&str> = key.iter().map(String::as_str).collect();
@@ -1723,6 +1777,12 @@ pub fn render_metrics(snap: &db::MetricsSnapshot, fa: Option<&Value>) -> String 
             ["directory", name, action, status] => directory.push_str(&format!(
                 "tripvex_directory_actions_total{{directory=\"{}\",action=\"{}\",status=\"{}\"}} {}\n",
                 label(name),
+                label(action),
+                label(status),
+                value
+            )),
+            ["crowdsec", action, status] => crowdsec.push_str(&format!(
+                "tripvex_crowdsec_actions_total{{action=\"{}\",status=\"{}\"}} {}\n",
                 label(action),
                 label(status),
                 value
@@ -1756,6 +1816,13 @@ pub fn render_metrics(snap: &db::MetricsSnapshot, fa: Option<&Value>) -> String 
     out.push_str(&format!(
         "tripvex_directory_actions_pending {}\n",
         snap.directory_pending
+    ));
+    out.push_str("# HELP tripvex_crowdsec_actions_total Address bans and unbans in CrowdSec, by action and result.\n# TYPE tripvex_crowdsec_actions_total counter\n");
+    out.push_str(&crowdsec);
+    out.push_str("# HELP tripvex_crowdsec_actions_pending Address bans or unbans waiting to run.\n# TYPE tripvex_crowdsec_actions_pending gauge\n");
+    out.push_str(&format!(
+        "tripvex_crowdsec_actions_pending {}\n",
+        snap.crowdsec_pending
     ));
     out.push_str(
         "# HELP tripvex_agents Number of known agents, by status.\n# TYPE tripvex_agents gauge\n",
@@ -1841,10 +1908,15 @@ async fn metrics(
     let text = match cached {
         Some(t) => t,
         None => {
-            let (snap, fa) = state
+            let (mut snap, fa) = state
                 .tx(move |tx| Ok((db::metrics(tx, limit)?, crate::stats::report(tx, now, 30)?)))
                 .await
                 .map_err(internal)?;
+            if !state.cfg.crowdsec.enabled {
+                // Left from before it was turned off: this server waits for
+                // nothing.
+                snap.crowdsec_pending = 0;
+            }
             let t = render_metrics(&snap, Some(&fa)) + &state.own_metrics();
             *state.metrics_page.lock().unwrap_or_else(|p| p.into_inner()) = Some((now, t.clone()));
             t
@@ -2030,6 +2102,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/incidents/{id}/restore-accounts",
             post(admin::restore_accounts),
+        )
+        .route(
+            "/api/v1/incidents/{id}/unban-addresses",
+            post(admin::unban_addresses),
         )
         .route(
             "/api/v1/incidents/{id}/release-host",

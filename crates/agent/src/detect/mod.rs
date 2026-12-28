@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod audit;
+pub mod bans;
 pub mod cm;
 pub mod failures;
 pub mod fim;
@@ -9,6 +10,7 @@ pub mod honeytokens;
 pub mod kevents;
 pub mod logins;
 pub mod net;
+pub mod origin;
 pub mod playbook;
 pub mod procs;
 pub mod shells;
@@ -158,9 +160,11 @@ impl Engine {
         }
         let parents: std::collections::HashMap<u32, u32> =
             self.parents.iter().map(|(p, (pp, _))| (*p, *pp)).collect();
+        let links = origin::links(&started);
         let mut plist = procs::list();
         out.extend(self.procs.scan(&self.cfg, &mut plist, started));
         out.extend(procs::scan_ptrace(&self.cfg, &heard, &parents));
+        out.extend(self.procs.scan_crashes(&self.cfg, &heard));
 
         let listeners = net::list(&plist);
         // Those audit reported first: they name the process, even if the
@@ -174,6 +178,7 @@ impl Engine {
 
         let sessions = logins::sessions(&plist);
         self.logins.syslog_running = logins::syslog_daemon(&plist);
+        self.logins.fail2ban_seen |= bans::fail2ban_running(&plist);
         out.extend(self.logins.scan(&self.cfg, &sessions));
 
         out.extend(self.fim.scan_canaries(&mut self.state));
@@ -247,7 +252,8 @@ impl Engine {
             self.state.baseline_ts = tripvex_common::now();
             self.state.touch();
         }
-        let out = apply_rule_overrides(&self.cfg, out);
+        let mut out = apply_rule_overrides(&self.cfg, out);
+        origin::attach(&mut out, &links);
         // Saved together with the baseline that makes them "seen": if the
         // agent is killed before handling them, the next start does.
         self.state.pending = out
@@ -697,6 +703,9 @@ pub const HIGH_CERTAINTY: &[&str] = &[
     "proc.service_shell",
     "proc.service_shell_allowed",
     "proc.socket_shell",
+    "auth.guessed_login",
+    "proc.suid_crash",
+    "proc.kills_rivals",
     "fim.sudoers",
     "fim.authorized_keys",
     "agent.stopped",
@@ -706,25 +715,22 @@ pub const HIGH_CERTAINTY: &[&str] = &[
     "test.alert",
 ];
 
+/// Is this rule reported at all, by the profile and its override?
+pub(super) fn rule_active(cfg: &Config, rule: &str) -> bool {
+    let set = cfg.rules.get(rule).and_then(|r| r.enabled);
+    set.unwrap_or(cfg.detect.profile != Profile::HighCertainty || HIGH_CERTAINTY.contains(&rule))
+}
+
 /// Apply the detection profile and per-rule overrides, and attach the
 /// "what to check" steps.
 pub fn apply_rule_overrides(cfg: &Config, findings: Vec<Finding>) -> Vec<Finding> {
     findings
         .into_iter()
         .filter_map(|mut f| {
-            let over = cfg.rules.get(&f.rule);
-            match over.and_then(|r| r.enabled) {
-                Some(false) => return None,
-                Some(true) => {}
-                None => {
-                    if cfg.detect.profile == Profile::HighCertainty
-                        && !HIGH_CERTAINTY.contains(&f.rule.as_str())
-                    {
-                        return None;
-                    }
-                }
+            if !rule_active(cfg, &f.rule) {
+                return None;
             }
-            if let Some(s) = over.and_then(|r| r.severity) {
+            if let Some(s) = cfg.rules.get(&f.rule).and_then(|r| r.severity) {
                 f.severity = s;
             }
             playbook::annotate(&mut f);

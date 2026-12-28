@@ -2,6 +2,9 @@
 Description=Tripvex host intrusion detection agent
 Documentation=https://github.com/malak333/tripvex
 After=network-online.target
+# On a Proxmox VE node root's authorized_keys is on the cluster file system.
+# (Ignored where these do not exist.)
+After=pve-cluster.service corosync.service
 Wants=network-online.target
 # Never stop trying to restart: a monitor that gives up is a gap.
 StartLimitIntervalSec=0

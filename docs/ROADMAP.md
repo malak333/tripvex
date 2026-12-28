@@ -12,6 +12,7 @@ Where the product plan stands against what is in this repository.
 | Honeytokens that alert when used elsewhere | Built: canary hostnames (DNS and HTTPS callbacks) and real permissionless AWS keys reported through CloudTrail. [HONEYTOKENS.md](HONEYTOKENS.md) |
 | Steps in every alert: what happened, what was blocked, what to check | Built into every notifier |
 | Account cut-off | Built: on the host; in Okta, Entra ID and Active Directory; and the same local account on every other host (`fleet`), with protected accounts, an hourly cap and one-call restore. [DIRECTORY.md](DIRECTORY.md) |
+| Attacker cut-off | Built: the attacker's address banned for all hosts through CrowdSec, with refused addresses, an hourly cap and one-click undo. [CROWDSEC.md](CROWDSEC.md) |
 | One command per machine | Built: `tripvex-agent install --server <url> --token <token>`, plus `.deb` / `.rpm` packages |
 | Recovery | Built: `tripvex-agent release` on the host, or "Release host" in the dashboard; `restore-accounts` for directories and the fleet |
 | Audit-ready server | Built: hash-chained (HMAC) audit log of every change, sign-in failure, recovery and automatic action; verification and export; retention; named API keys with four roles. [API.md](API.md) |

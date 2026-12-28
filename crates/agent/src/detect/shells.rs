@@ -129,7 +129,7 @@ pub fn validate(e: &ServiceShell) -> Result<(), String> {
 }
 
 /// "python3.11" is python; "phpunit" is not php.
-fn versioned(name: &str, program: &str) -> bool {
+pub(super) fn versioned(name: &str, program: &str) -> bool {
     name.strip_prefix(program).is_some_and(|v| {
         v.chars()
             .all(|c| c.is_ascii_digit() || c == '.' || c == '-')

@@ -44,14 +44,25 @@ enabled = true   # add one extended rule to the high-certainty profile
 | `proc.service_shell_allowed` **HC** | low | A service ran a command named in `allow.service_shells`, or PHP's `mail()` with its default command. Only logged: when the command is first used, then at most once an hour with how often it was used since | Linux |
 | `proc.attack_tool` | critical (miners, mimikatz, implants), high (other offensive tools) | Process name matches a known tool, or the command line contains a `stratum+tcp://` mining URL. Extend with `detect.bad_process_names` | all |
 | `proc.ransomware_prep` | critical / high | Shadow copies or the backup catalog are being deleted, or Windows recovery is being disabled. Critical when the Windows tool itself runs from its system folder (`vssadmin`, `wmic`, `wbadmin`, `bcdedit`); high when `cmd` or PowerShell has the command on its command line, or a program of that name runs from elsewhere | Windows |
-| `proc.lolbin` | high | Built-in tools abused to fetch or run code: encoded PowerShell, `certutil -urlcache`, `mshta http`, `regsvr32 /i:http`, `bitsadmin /transfer`, `curl ... \| sh` | all |
-| `proc.fileless` | high | A process runs from an anonymous in-memory file (`memfd`) | Linux |
+| `proc.lolbin` | high | Built-in tools abused to fetch or run code: encoded PowerShell, `certutil -urlcache`, `mshta http`, `regsvr32 /i:http`, `bitsadmin /transfer`, and in a shell's command line a download or decoded data that is run at once: `curl ... \| sh`, `\| sudo bash`, `\| python3`, `base64 -d \| sh` (also `openssl` and `xxd`), `sh <(curl ...)`. The last is seen only while the shell that was given the line is still running: `bash -c "bash <(curl ...)"` replaces itself at once and is mostly missed, and typed at a prompt it is not seen. Data piped into anything else (`\| sha256sum`, `\| python3 -m json.tool`) is not reported | all |
+| `proc.fileless` | high | A process runs from an anonymous in-memory file (`memfd`). Not `runc`, nor `lxc-attach` (Proxmox's `pct exec`) as long as it is a copy of `/usr/bin/lxc-attach`: both do this on purpose | Linux |
 | `proc.deleted_exe` | high | A process runs from a binary that was deleted, outside system directories; checked on every pass, so a program that deletes itself after starting is caught too | Linux |
 | `proc.suspicious_path` | high (medium for per-user temp on Windows) | A program runs from `/tmp`, `/dev/shm`, `/var/tmp`, `C:\Users\Public`, `C:\Windows\Temp`, the recycle bin, ... | all |
+| `proc.piped_shell` | high | The output of `curl`, `wget`, `base64`, `openssl` or `xxd` and the input of a shell or interpreter that runs whatever it reads are the same pipe. Finds `curl ... \| sh` typed at a prompt or inside a script, which no command line shows. Installers do the same (nvm, rustup, Tripvex's own `install.sh`), so read the sender's command line in the evidence. Not seen: a filter in between (`curl ... \| gunzip \| sh`), and a sender that ended before its descriptors were read | Linux |
+| `proc.service_dropped_exe` | high | A network service (the ones `proc.service_shell` knows, and `detect.service_names`), or a program it started, runs a program or a script from `/tmp`, `/var/tmp` or `/dev/shm`. Catches a web shell that runs what it dropped without a shell. Applications that unpack a helper and run it look the same (jave2 with ffmpeg, AppImages): add the path of the program or script to `allow.process_paths`. Not seen: a script named without its full path (`python3 x.py` run in `/tmp`) | Linux |
+| `proc.hidden_exe` | high | A program with a hidden name, or in a hidden directory, runs from `/usr`, `/bin`, `/sbin`, `/lib*`, `/etc`, `/boot` or `/dev`, such as `/usr/bin/.sshd`. Home directories, `/opt`, `/srv`, `/var`, `/usr/local`, `/usr/src` and the Nix store are left out: harmless programs have such paths there. `/dev/shm` is `proc.suspicious_path`'s | Linux |
+| `proc.kills_rivals` **HC** | high | Within 30 seconds one process tells `pkill` or `killall` to end 3 or more different known miners and bots (`xmrig`, `xmr-stak`, `minerd`, `cpuminer`, `ccminer`, `ethminer`, `nbminer`, `kinsing`, `kdevtmpfsi`). Mining malware does this first, to have the machine to itself. A clean-up script written after an infection looks the same. Searching for the names (`grep`, `pgrep`, `pkill -0`) does not count. Not seen: `kill` with process ids found some other way, and, where the agent has to poll for processes (`check` says so; many containers), a `pkill` that ended before the next pass. With fanotify alone some are missed too (see Process starts below) | Linux |
+| `proc.suid_crash` **HC** | low (one crash), high (3 or more of the same program by the same user within 60 seconds) | A program that runs as root for whoever starts it (`su`, `sudo`, `pkexec`, ...) crashed with SIGILL, SIGTRAP, SIGABRT, SIGBUS or SIGSEGV, started by a user who is not root. Failed attempts to become root through a flaw in it look like this (CVE-2023-4911, for example). So does an update that broke the program, and any user can cause it on purpose, which is why it is never critical. An exploit that crashes nothing is not seen. Needs kernel audit (see below). Kernels before 3.14 (CentOS 5 to 7) don't name the program's file: there a crash counts only if the agent sees the process before it is gone, which it mostly won't. The same goes for programs outside `/usr`, `/bin`, `/sbin` and `/lib*`, and for `/usr/local`: their files may lie on a file server that does not answer, so they are not looked at | Linux |
 | `proc.ptrace_attach` | high (the target holds credentials or is pid 1: `sshd`, `sudo`, `su`, `login`, `ssh-agent`, `gpg-agent`, ...; the call writes the target's memory; or the tracer runs from a temp location, memory or a deleted file), medium otherwise | One process attaches to another with ptrace, or reads or writes its memory directly (`process_vm_readv` / `process_vm_writev`): how credentials are lifted from `sshd` or `sudo` and how code is injected. A debugger or profiler (`gdb`, `strace`, `perf`, `py-spy`, ...) on its own user's processes, and any process on its own child, are not reported. Needs kernel audit (see below) | Linux |
 
 `allow.process_names` and `allow.process_paths` exempt known-good software
 from every process rule.
+
+The ideas behind `proc.piped_shell`, `proc.kills_rivals`, `proc.hidden_exe`
+and `proc.suid_crash` come from the auditd scenarios of the
+[CrowdSec hub](https://github.com/crowdsecurity/hub) (MIT license, Copyright
+(c) 2025 CrowdSecurity). The rules here are written anew and judge other
+things.
 
 ### Applications that run commands
 
@@ -172,7 +183,9 @@ goes in between is missed.
 
 | Rule | Default | Fires when | Platforms |
 |---|---|---|---|
-| `auth.bruteforce_success` | high | A successful login from a source with `detect.bruteforce_threshold` or more failures in the previous 10 minutes | Linux (sshd), Windows (RDP / network logon) |
+| `auth.guessed_login` **HC** | high | Someone got in over SSH with a password, from an address that had been guessing. Either it failed with 3 or more accounts within a day, the one that got in among them, and was banned or reached `detect.bruteforce_threshold` failures in 10 minutes; or it was banned and had failed 20 times or more, all for that account or for 3 or more accounts together. A script that keeps failing as someone else behind the same address does not count against a colleague. See [below](#guessed-passwords-and-banned-addresses) | Linux (sshd) |
+| `auth.login_from_banned` | medium | Someone got in over SSH with a password from an address that fail2ban or CrowdSec banned within the last day, and it does not look like guessing. Mostly the same person after a lockout | Linux (sshd) |
+| `auth.bruteforce_success` | high | A successful login from a source with `detect.bruteforce_threshold` or more failures in the previous 10 minutes. On Linux only logins with a password, and not those reported as `auth.guessed_login` | Linux (sshd), Windows (RDP / network logon) |
 | `auth.unknown_user` | high | `allow.users` is set and someone else logs in | all |
 | `auth.unknown_source` | high | `allow.login_sources` is set and a remote login comes from elsewhere | all |
 | `auth.root_remote_login` | medium | A remote login directly as root / Administrator | all |
@@ -185,6 +198,69 @@ goes in between is missed.
 | `account.created` | high | A local account is created | all |
 | `account.removed` | low | A local account is removed | Linux, macOS |
 
+### Guessed passwords and banned addresses
+
+`auth.guessed_login` and `auth.login_from_banned` compare a login with what the
+address did before. They need no settings:
+
+- **Failures.** The agent remembers for a day which accounts each address failed
+  to log in as. When an account gets in, its own failures are forgotten, so
+  colleagues behind one address who mistype and then get in don't add up. A
+  restart of the agent forgets all of them.
+- **fail2ban.** Bans by its SSH jails (the name contains `ssh`) are read from
+  `/var/log/fail2ban.log`, or from the journal of `fail2ban.service` where
+  there is no such file. At start the agent reads back up to a day, and reports
+  nothing for it. Bans that go to `/var/log/messages` (EPEL 6) are not read: any
+  local user can write there.
+- **CrowdSec.** After such a login the agent asks `cscli` about that address, in
+  the background. Bans for an SSH scenario and bans made by hand count;
+  community and other block lists don't. A ban that Tripvex itself asked for
+  counts only for `auth.login_from_banned`. If `cscli` is missing, fails or
+  takes more than 10 seconds, there is no answer and no finding.
+
+Logins with a key and logins from `allow.login_sources` are never reported by
+these two rules. Neither rule contains the host by default: where logins are
+read from a syslog file, a local user can write such lines, and so cause a ban.
+With `response.min_severity = "high"`, `auth.guessed_login` does contain it.
+
+**When `auth.guessed_login` fires**, assume that the password is known to
+someone else:
+
+1. Cut the login off:
+   - **A person's account:** lock it (`usermod -L -e 1 NAME`) and end its
+     sessions (`pkill -KILL -u NAME`), or change its password first if you
+     can't.
+   - **root or a service account: don't run those two commands.** For root they
+     end every system process, `sshd` and the agent included, and lock you out
+     at the console. Change the password, and turn password logins off in
+     `sshd_config` (`PermitRootLogin prohibit-password` for root,
+     `PasswordAuthentication no` for all). Then end only that session:
+     `ss -tnp` shows the `sshd` processes connected to `source`. If you can't
+     tell what else it started, take the host off the network.
+2. Ask the owner whether the login was theirs. `failed_accounts` in the evidence
+   says how many accounts the address tried: a person rarely fails as three.
+3. If it wasn't them, review what the account did since the login: SSH keys,
+   accounts, scheduled tasks, `sudo`. Look for `source` on your other hosts.
+
+**When `auth.login_from_banned` fires**, ask the owner whether they were locked
+out and tried again. If so, nothing more is needed.
+
+If a shared address (an office, a VPN) keeps raising either rule, you can add it
+to `allow.login_sources`. Add every other address people log in from as well:
+once that list is not empty, `auth.unknown_source` reports logins from anywhere
+else in the extended profile.
+
+### Where a process came from
+
+High and critical findings that name a process (`pid`) carry `session_source`
+when the process belongs to an SSH session: the address of the client, taken
+from the connection that root's `sshd` accepted, not from anything the session
+can write (Linux). It is left out when it can't be told for certain: the process
+detached from its session, it runs in a container, it is a network service that
+Tripvex knows by name or was started by one, or the session came from the host
+itself (`ssh` to its own address). If people reach the host through a jump host,
+it is the jump host's address.
+
 ## Integrity and persistence
 
 | Rule | Default | Watches |
@@ -192,7 +268,7 @@ goes in between is missed.
 | `honeytoken.tripped` **HC** | critical | A decoy credential file planted by the agent was read, changed or deleted |
 | `canary.tripped` **HC** | critical | Paths listed in `watch.canaries`: created, modified or deleted |
 | `fim.ld_preload` | critical (`/etc/ld.so.preload`), high (`ld.so.conf*`); medium for files the linker skips | Dynamic linker hooks (Linux). The linker reads only the files in `/etc/ld.so.conf.d` that an `include` in `ld.so.conf` matches, normally `*.conf`. Others, such as the `.dpkg-new` files of a libc upgrade, are reported at medium |
-| `fim.authorized_keys` **HC** | critical (root), high (other users) | SSH authorized keys (`authorized_keys`, `authorized_keys2`) of root and of every user who can log in, wherever the home is. Users change their own keys, so theirs page but do not contain the host; set `[rules."fim.authorized_keys"] severity = "critical"` to contain for everyone. A home that appears with keys in it is reported too |
+| `fim.authorized_keys` **HC** | critical (root), high (other users) | SSH authorized keys (`authorized_keys`, `authorized_keys2`) of root and of every user who can log in, wherever the home is. Users change their own keys, so theirs page but do not contain the host; set `[rules."fim.authorized_keys"] severity = "critical"` to contain for everyone. A home that appears with keys in it is reported too. On a Proxmox VE node, where root's file is on the cluster file system, the mode change that comes with losing or regaining quorum is not reported |
 | `fim.sudoers` **HC** | critical; medium for files sudo skips | `/etc/sudoers`, `/etc/sudoers.d`. sudo does not read files in `sudoers.d` whose names contain a dot or end in `~`, which package upgrades and editors use for temporary files (`README.dpkg-new`): those are reported but do not contain the host, unless an `@include` could make sudo read them or there is no `/etc/sudoers` to tell |
 | `fim.sshd_config` | high | SSH daemon configuration |
 | `fim.pam` | high; medium for package tools' temporary files | `/etc/pam.d`. Files a package tool is installing or has set aside (`sudo.dpkg-new`, `common-auth.pam-new`, `.rpmnew`, `.pacnew` and the like) are reported but rated medium, unless another file in the directory mentions them. A package that changes a PAM file itself still reports high |
@@ -297,6 +373,7 @@ rename is then seen once, finished. Canaries are never excused.
 | `agent.disarmed` **HC** | medium | An administrator ran `tripvex-agent disarm`, so the host only alerts until someone runs `tripvex-agent arm` on it. Also sent when the agent's saved state cannot be read: whether the host was armed is then not known, and it only alerts (with `alert_only_days = 0` it is armed again: the alert says so, disarm it if it should not be). If nobody on your team did this, someone else is root on the host: treat it as compromised |
 | `agent.flooding` | high | Raised by the **server** when one agent, or all new hosts at one address together, went over an hourly limit in the server's `[limits]`. Further calls are refused until the next full hour; agents keep them and send them again. At most one alarm per host (or address) and hour. Either something harmless sets off a rule again and again, or someone is burying real alerts: look at the host's newest incidents |
 | `fleet.containment_held` | critical | Raised by the **server** when a routine kind of administrative change (`fleet_brake.rules`: new administrators, sudoers, authorized keys) has cut off `fleet_brake.max_hosts` hosts within `fleet_brake.window_minutes`, and another host reports one. The hosts it lists as held are **not contained**. If nobody made this change on purpose, it is an attack spreading over the fleet: cut them off yourself. Sent again as the number of held hosts grows |
+| `crowdsec.ban_failed` | high | Raised by the **server** when an attacker's address could not be banned in CrowdSec, a limit kept it from being banned, or a ban could not be taken back. Do it by hand. See [CROWDSEC.md](CROWDSEC.md) |
 | `agent.offline` | high | Raised by the **server** when an agent stops sending heartbeats without a clean stop or an announced containment |
 | `honeytoken.used_elsewhere` | critical | Raised by the **server** when a canary decoy planted on a host is used from anywhere (DNS lookup, HTTPS request, or a CloudTrail call with a decoy AWS key). See [HONEYTOKENS.md](HONEYTOKENS.md) |
 | `correlation.multi_host` | as the group | Raised by the **server** as a summary when the same rule and indicator have fired on 2, 5, 10, ... hosts within `correlation.window_secs`. It is sent in addition to each host's own alert, never instead of it |
@@ -348,7 +425,11 @@ current kernels and need no drivers, eBPF or kernel headers:
   it. The connector names processes as the initial PID namespace sees them: an
   agent in another one (a WSL distribution, a container) checks this at start
   and, if so, captures starts from fanotify alone. So does one that gets no connector at all (a
-  container with its own network, a kernel built without it).
+  container with its own network, a kernel built without it). There, only the
+  command lines of shells, `pkill` and `killall` are read at once; that of any
+  other program, BusyBox's `pkill` included, only by the next pass, if it still
+  runs. A program that lasts a millisecond or two can also be missed there right
+  after a shell that replaced itself with another (`ssh host 'bash script.sh'`).
 - **Changes to watched files** (inotify) bring the integrity and account
   checks forward instead of waiting `detect.fim_interval_secs`. With
   `allow.config_management`, kernel audit watch rules also name the process
@@ -357,11 +438,12 @@ current kernels and need no drivers, eBPF or kernel headers:
 - **Logins** are read from `/var/log/auth.log` or `/var/log/secure` while a
   syslog daemon writes them, and otherwise from the systemd journal (Debian
   12 and later, Fedora and Arch log only there). From the journal only
-  entries that journald attributes to `sshd` or `sudo` themselves count, so
-  a local user cannot forge them with `logger`. Repeated lines folded by
+  entries that journald attributes to `sudo`, or to an `sshd` run by root,
+  count, so a local user cannot forge logins. Repeated lines folded by
   syslog ("message repeated N times", "last message repeated N times") are
   counted N times, and failed `keyboard-interactive` logins count like
-  failed passwords.
+  failed passwords. With `UseDNS yes`, sshd can name a host instead of the
+  address there: then only its later failures on one connection count.
 
 - **Listeners, kernel module loads and unloads, and ptrace** (and, with
   `detect.audit_connect = true`, outbound connections) come from the
@@ -370,7 +452,8 @@ current kernels and need no drivers, eBPF or kernel headers:
   dozen rules for rare calls (`bind`, `listen`, `init_module`,
   `finit_module`, `delete_module`, `ptrace` attach and seize,
   `process_vm_readv` / `process_vm_writev`), for 64-bit and, on x86, 32-bit
-  programs, all keyed `tripvex`. It never changes or removes anyone else's
+  programs, all keyed `tripvex`. Crashes (`proc.suid_crash`) need no rule: the
+  kernel reports them whenever audit is on. It never changes or removes anyone else's
   rules, and removes its own when it stops. It reads the records:
   - by **multicast** on 3.16 and later, read-only, beside auditd and journald;
   - from **auditd's log** where auditd runs on an older kernel (CentOS 6 and

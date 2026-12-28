@@ -17,7 +17,7 @@ use tripvex_common::http::HttpClient;
 /// Access tokens per directory name: (token, expiry unix time).
 static TOKENS: Mutex<Option<HashMap<String, (String, u64)>>> = Mutex::new(None);
 
-fn login_base(d: &DirectoryCfg) -> String {
+pub fn login_base(d: &DirectoryCfg) -> String {
     d.login_url
         .clone()
         .filter(|u| !u.is_empty())
@@ -26,7 +26,7 @@ fn login_base(d: &DirectoryCfg) -> String {
         .to_string()
 }
 
-fn graph_base(d: &DirectoryCfg) -> String {
+pub fn graph_base(d: &DirectoryCfg) -> String {
     d.graph_url
         .clone()
         .filter(|u| !u.is_empty())

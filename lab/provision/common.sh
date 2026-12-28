@@ -8,6 +8,9 @@ SEGIP="$1"
 
 sudo mkdir -p /etc/tvx /opt/tvx
 echo "$SEGIP" | sudo tee /etc/tvx/segip >/dev/null
+# NixOS: the address, sshd and sudo come from lab/nixos/configuration.nix. The
+# secure_path below would leave sudo without a single program there.
+if [ -e /etc/NIXOS ]; then echo "common: NixOS, nothing to set"; exit 0; fi
 # CentOS 5's sudo resets PATH to /usr/bin:/bin (no secure_path), so `sudo useradd`
 # and friends would not be found.
 sudo grep -q '^Defaults[[:space:]]*secure_path' /etc/sudoers || \

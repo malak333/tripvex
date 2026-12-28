@@ -1,6 +1,7 @@
 //! Kernel audit events on Linux: new listeners, kernel module loads and
 //! unloads, and one process attaching to or reading another's memory, as
 //! they happen and with the process that did it.
+//! Crashes of setuid programs come from there too, without a rule.
 //! With `allow.config_management`, also every write to a watched file, so
 //! that changes made by configuration management can be told apart.
 //!
@@ -43,6 +44,9 @@ const T_OBJ_PID: u16 = 1318;
 const T_EOE: u16 = 1320;
 const T_PROCTITLE: u16 = 1327;
 const T_KERN_MODULE: u16 = 1330;
+/// A process ended by a signal that dumps core. The kernel sends it without
+/// any rule, whenever audit is on.
+const T_ANOM_ABEND: u16 = 1701;
 
 fn type_number(name: &str) -> Option<u16> {
     Some(match name {
@@ -56,6 +60,7 @@ fn type_number(name: &str) -> Option<u16> {
         "EOE" => T_EOE,
         "PROCTITLE" => T_PROCTITLE,
         "KERN_MODULE" => T_KERN_MODULE,
+        "ANOM_ABEND" => T_ANOM_ABEND,
         // auditd names types it does not know `UNKNOWN[1330]`.
         _ => {
             return name
@@ -797,6 +802,68 @@ pub fn interpret(group: &[Record]) -> Option<(Who, Call)> {
     Some((who, call))
 }
 
+/// A crash as the kernel reports it. The record names the user who started
+/// the program (the real uid), not whether it ran with more rights.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Crash {
+    pub pid: u32,
+    pub uid: u32,
+    pub auid: Option<u32>,
+    pub comm: String,
+    /// Not on kernels before 3.14 (CentOS 5 to 7).
+    pub exe: String,
+    pub sig: u32,
+    pub ms: u64,
+}
+
+/// A crash that a failed exploit can cause, of a program root did not start:
+/// illegal instruction, trap, abort, bus error, segmentation fault.
+fn crash(r: &Record) -> Option<Crash> {
+    let sig = r.num("sig")? as u32;
+    let uid = r.num("uid")? as u32;
+    if r.rtype != T_ANOM_ABEND || !matches!(sig, 4 | 5 | 6 | 7 | 11) || uid == 0 {
+        return None;
+    }
+    Some(Crash {
+        pid: r.num("pid")? as u32,
+        uid,
+        auid: r
+            .num("auid")
+            .filter(|a| *a != u32::MAX as u64)
+            .map(|a| a as u32),
+        comm: r.text("comm").unwrap_or_default(),
+        exe: r.text("exe").unwrap_or_default(),
+        sig,
+        ms: r.ms,
+    })
+}
+
+/// Real and effective uid, from /proc/<pid>/status.
+fn uids(status: &str) -> Option<(u32, u32)> {
+    let l = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+    let mut n = l.split_whitespace().map(|n| n.parse().ok());
+    Some((n.next()??, n.next()??))
+}
+
+/// May this file be looked at? Not one that can lie on a file server or in a
+/// user's own FUSE mount: when that hangs, so would the reader, and with it
+/// every other audit event.
+fn on_system_disk(exe: &str) -> bool {
+    ["/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/"]
+        .iter()
+        .any(|d| exe.starts_with(d))
+        && !exe.starts_with("/usr/local/")
+}
+
+/// Did it run as root for a user who is not? `file`: owner and mode of the
+/// program. `ids`: real and effective uid of the process. On NixOS a small
+/// wrapper has the setuid bit and the program itself has none, so either
+/// will do.
+fn as_root_for_a_user(file: Option<(u32, u32)>, ids: Option<(u32, u32)>) -> bool {
+    file.is_some_and(|(owner, mode)| owner == 0 && mode & 0o4000 != 0)
+        || ids.is_some_and(|(real, effective)| real != 0 && effective == 0)
+}
+
 /// Binds waiting for the listen on the same socket that makes them a
 /// listener. A port bound and listened on, then closed within a pass, is
 /// still a listener that existed.
@@ -853,6 +920,13 @@ pub enum Kind {
         op: &'static str,
         write: bool,
         target: ProcInfo,
+    },
+    /// A program that runs as root for whoever starts it crashed. `uid`: who
+    /// started it. `ms`: when, in milliseconds since 1970.
+    Crash {
+        sig: u32,
+        uid: u32,
+        ms: u64,
     },
 }
 
@@ -1599,6 +1673,8 @@ mod linux {
         users_at: Instant,
         /// As the audit daemon: pass everyone else's records on to syslog.
         forward: Option<Forward>,
+        /// Crashes passed on in the current second.
+        crashes: (Instant, u32),
         me: u32,
     }
 
@@ -1612,6 +1688,7 @@ mod linux {
                 users: crate::detect::accounts::uid_names(),
                 users_at: Instant::now(),
                 forward: forward.then(Forward::new),
+                crashes: (Instant::now(), 0),
                 me: std::process::id(),
             }
         }
@@ -1620,11 +1697,28 @@ mod linux {
             GENERATION.load(Ordering::SeqCst) == self.gen
         }
 
+        fn refresh_users(&mut self) {
+            if self.users_at.elapsed() > Duration::from_secs(60) {
+                self.users = crate::detect::accounts::uid_names();
+                self.users_at = Instant::now();
+            }
+        }
+
         /// One record's text, of a known type.
         fn record(&mut self, typ: u16, text: &str, now: Instant) {
             let Some((serial, _)) = header(text) else {
                 return;
             };
+            // Of no rule, so it has no key. It is still everyone else's too.
+            if typ == T_ANOM_ABEND {
+                if let Some(c) = parse_body(typ, text).as_ref().and_then(crash) {
+                    self.crashed(c, now);
+                }
+                if let Some(f) = self.forward.as_mut() {
+                    f.send(typ, text);
+                }
+                return;
+            }
             let keep = if typ == T_SYSCALL {
                 // Cheap test first: auditd hosts can log thousands a second.
                 let ours = text.contains("key=\"tripvex\"") || text.contains("74726970766578");
@@ -1655,6 +1749,78 @@ mod linux {
             for g in self.asm.flush(now, Duration::from_millis(50)) {
                 self.event(&g, now);
             }
+        }
+
+        /// Look at once: the process is dying.
+        fn crashed(&mut self, c: Crash, now: Instant) {
+            use std::os::unix::fs::MetadataExt;
+            // Another PID namespace's ids and paths say nothing here.
+            if !TRUSTED.load(Ordering::Relaxed) {
+                return;
+            }
+            let status = crate::util::read_lossy(format!("/proc/{}/status", c.pid));
+            let ids = status.as_deref().and_then(uids).filter(|i| i.0 == c.uid);
+            let stat = |path: &str| {
+                let m = std::fs::metadata(path).ok()?;
+                Some((m.uid(), m.mode()))
+            };
+            // The file itself, also from inside a container; by its path only
+            // once the process is gone.
+            let running = procs::read_proc(c.pid, &self.users).filter(|p| p.name == c.comm);
+            let file = running
+                .as_ref()
+                .filter(|p| on_system_disk(&p.exe))
+                .and_then(|_| stat(&format!("/proc/{}/exe", c.pid)));
+            let in_container = running
+                .as_ref()
+                .is_some_and(|p| p.user.starts_with("container-uid:"));
+            let file = file.or_else(|| {
+                (on_system_disk(&c.exe) && !in_container)
+                    .then(|| stat(&c.exe))
+                    .flatten()
+            });
+            if !as_root_for_a_user(file, ids) {
+                return;
+            }
+            // Anyone can crash such a program all day: that must not push
+            // other events out before the next pass.
+            if now.duration_since(self.crashes.0) >= Duration::from_secs(1) {
+                self.crashes = (now, 0);
+            }
+            self.crashes.1 += 1;
+            if self.crashes.1 > 50 {
+                return;
+            }
+            self.refresh_users();
+            let mut proc = running.unwrap_or(ProcInfo {
+                pid: c.pid,
+                name: c.comm,
+                ..Default::default()
+            });
+            if proc.exe.is_empty() {
+                proc.exe = c.exe;
+            }
+            // Who started it, not whom it ran as.
+            proc.user = match self.users.get(&c.uid) {
+                _ if in_container => format!("container-uid:{}", c.uid),
+                Some(name) => name.clone(),
+                None => c.uid.to_string(),
+            };
+            let parent = (proc.ppid > 1)
+                .then(|| procs::read_proc(proc.ppid, &self.users))
+                .flatten();
+            // Several of these make a finding, which names the last.
+            crate::detect::origin::note(&proc, parent.as_slice());
+            push(Event {
+                kind: Kind::Crash {
+                    sig: c.sig,
+                    uid: c.uid,
+                    ms: c.ms,
+                },
+                proc,
+                parent,
+                auid: c.auid,
+            });
         }
 
         fn proc_info(
@@ -1732,10 +1898,7 @@ mod linux {
                 }
                 return;
             }
-            if self.users_at.elapsed() > Duration::from_secs(60) {
-                self.users = crate::detect::accounts::uid_names();
-                self.users_at = Instant::now();
-            }
+            self.refresh_users();
             let kind = match call {
                 Call::Bind { fd, addr, port } => {
                     self.pairer.bind(who.pid, fd, addr, port, now);
@@ -1823,8 +1986,12 @@ mod linux {
             _ => 0,
         };
         let size = proc_size(&e.proc) + e.parent.as_ref().map_or(0, proc_size) + target;
+        // A crash can wait for the next pass.
+        let urgent = !matches!(e.kind, Kind::Crash { .. });
         note_dropped(lock(&EVENTS).push(e, size, MAX_EVENTS, MAX_BYTES));
-        crate::detect::kevents::wake();
+        if urgent {
+            crate::detect::kevents::wake();
+        }
     }
 
     fn push_write(w: Write) {
@@ -2579,6 +2746,23 @@ mod linux {
             assert_eq!(u32::from_ne_bytes(s[0..4].try_into().unwrap()), 4);
             assert_eq!(u32::from_ne_bytes(s[12..16].try_into().unwrap()), 4242);
         }
+
+        /// As the audit daemon the agent is the only one who gets a crash
+        /// record: it must still reach syslog.
+        #[test]
+        fn crashes_are_still_passed_on() {
+            let mut feed = Feed::new(0, true);
+            let sent = |f: &Feed| f.forward.as_ref().unwrap().sent;
+            let crash = "audit(5.0:78): auid=1000 uid=1000 gid=1000 ses=1 pid=4294967 comm=\"tripvex-test\" sig=11 res=1";
+            feed.record(T_ANOM_ABEND, crash, Instant::now());
+            assert_eq!(sent(&feed), 1);
+            // Also one that comes with a call of the agent's own rules.
+            let call = "audit(5.0:79): arch=c000003e syscall=50 success=yes key=\"tripvex\"";
+            feed.record(T_SYSCALL, call, Instant::now());
+            assert_eq!(sent(&feed), 1);
+            feed.record(T_ANOM_ABEND, &crash.replace(":78", ":79"), Instant::now());
+            assert_eq!(sent(&feed), 2);
+        }
     }
 }
 
@@ -2586,8 +2770,9 @@ mod linux {
 mod tests {
     use super::*;
 
+    #[track_caller]
     fn rec(rtype: u16, text: &str) -> Record {
-        parse_body(rtype, text).expect(text)
+        parse_body(rtype, text).expect("a record")
     }
 
     #[test]
@@ -2619,6 +2804,77 @@ mod tests {
         assert_eq!(r.rtype, T_KERN_MODULE);
         assert_eq!(r.text("name").as_deref(), Some("dummy"));
         assert!(parse_log_line("type=DAEMON_START msg=audit(1.0:1): op=start").is_none());
+    }
+
+    /// The layouts of CentOS 7 (no `exe`), Linux 6 and auditd's log.
+    #[test]
+    fn crashes() {
+        let r = rec(
+            T_ANOM_ABEND,
+            "audit(1732800000.123:77): auid=1000 uid=1000 gid=1000 ses=4 pid=812 comm=\"su\" reason=\"memory violation\" sig=11",
+        );
+        let c = crash(&r).unwrap();
+        assert_eq!((c.pid, c.uid, c.auid, c.sig), (812, 1000, Some(1000), 11));
+        assert_eq!((c.comm.as_str(), c.exe.as_str()), ("su", ""));
+        assert_eq!(c.ms, 1_732_800_000_123);
+        let line = |uid: u32, sig: u32| {
+            format!("audit(5.0:78): auid=4294967295 uid={} gid=33 ses=4294967295 subj=unconfined pid=9 comm=\"su\" exe=\"/usr/bin/su\" sig={} res=1", uid, sig)
+        };
+        let c = crash(&rec(T_ANOM_ABEND, &line(33, 6))).unwrap();
+        assert_eq!((c.exe.as_str(), c.auid), ("/usr/bin/su", None));
+        for sig in [4, 5, 6, 7, 11] {
+            assert!(crash(&rec(T_ANOM_ABEND, &line(33, sig))).is_some());
+        }
+        // SIGQUIT is a key press; SIGFPE and a seccomp kill are no exploit's.
+        for sig in [3, 8, 31] {
+            assert!(crash(&rec(T_ANOM_ABEND, &line(33, sig))).is_none());
+        }
+        assert!(crash(&rec(T_ANOM_ABEND, &line(0, 11))).is_none(), "root's");
+        assert!(crash(&rec(T_SYSCALL, &line(33, 11))).is_none());
+        let l = format!("type=ANOM_ABEND msg={}\u{1d}AUID=\"unset\"", line(1000, 11));
+        let r = parse_log_line(&l).unwrap();
+        assert_eq!(r.rtype, T_ANOM_ABEND);
+        assert_eq!(crash(&r).unwrap().uid, 1000);
+        // No rule of the agent's asked for it.
+        assert!(interpret(&[r]).is_none());
+    }
+
+    /// A program on a dead file server, or in a user's own FUSE mount, must
+    /// not be asked for: the answer may never come.
+    #[test]
+    fn only_files_of_the_system_are_looked_at() {
+        for exe in ["/usr/bin/su", "/bin/su", "/usr/lib/polkit-1/x", "/sbin/x"] {
+            assert!(on_system_disk(exe), "{}", exe);
+        }
+        for exe in [
+            "/home/a/mnt/su",
+            "/mnt/nfs/su",
+            "/net/h/su",
+            "/usr/local/bin/su",
+            "",
+        ] {
+            assert!(!on_system_disk(exe), "{}", exe);
+        }
+    }
+
+    #[test]
+    fn what_ran_as_root_for_a_user() {
+        let su = Some((0, 0o104755));
+        assert!(as_root_for_a_user(su, None));
+        assert!(as_root_for_a_user(su, Some((1000, 1000))));
+        // NixOS: the wrapper has the bit, the program does not.
+        assert!(as_root_for_a_user(Some((0, 0o100555)), Some((1000, 0))));
+        assert!(!as_root_for_a_user(Some((0, 0o100755)), Some((1000, 1000))));
+        assert!(!as_root_for_a_user(Some((0, 0o100755)), None));
+        // Setuid to someone else, setgid only, and a daemon of root's.
+        assert!(!as_root_for_a_user(Some((1000, 0o104755)), None));
+        assert!(!as_root_for_a_user(Some((0, 0o102755)), None));
+        assert!(!as_root_for_a_user(None, Some((0, 0))));
+        assert!(!as_root_for_a_user(None, None));
+        let status = "Name:\tsu\nState:\tR\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(uids(status), Some((1000, 0)));
+        assert_eq!(uids("Name:\tsu\n"), None);
+        assert_eq!(uids("Uid:\t1000\n"), None);
     }
 
     #[test]

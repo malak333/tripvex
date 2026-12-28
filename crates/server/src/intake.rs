@@ -17,6 +17,7 @@
 //! at the same moment may both take the last place; that is close enough.
 
 use crate::config::Config;
+use crate::crowdsec;
 use crate::outbox::Lane;
 use crate::p;
 use crate::pipeline::{self, Outcome};
@@ -189,7 +190,10 @@ pub fn accept(
         name: if vouched { own } else { shared },
         server: false,
     };
-    let out = pipeline::ingest_in_lane(tx, cfg, env, raw, now, Some(&lane))?;
+    if vouched && cfg.crowdsec.enabled {
+        crowdsec::saw(tx, from.ip, "agent", &env.agent.id, now)?;
+    }
+    let out = pipeline::ingest_in_lane(tx, cfg, env, raw, now, Some(&lane), vouched)?;
     if out.fresh {
         // Last, so that agents that share a budget do not wait for each other
         // any longer than they must.
@@ -278,7 +282,7 @@ fn flooding(
         test: false,
     };
     let raw = serde_json::to_string(&alarm).map_err(|e| e.to_string())?;
-    let out = pipeline::ingest_in_lane(tx, cfg, &alarm, &raw, now, None)?;
+    let out = pipeline::ingest_in_lane(tx, cfg, &alarm, &raw, now, None, false)?;
     Ok(out.fresh.then(|| Box::new(alarm)))
 }
 

@@ -551,6 +551,19 @@ async function detail(id) {
       }));
     }
 
+    if ((d.address_bans || []).length) {
+      box.append(el("strong", "Address bans (CrowdSec)"));
+      for (const b of d.address_bans) box.append(el("div", b.action + " " + b.address + " (" + b.rule + ") — " + b.status + (b.action === "ban" && b.status === "done" ? (b.until_ts * 1000 > Date.now() ? ", in force until " : ", ended ") + when(b.until_ts) : "") + (b.note ? " (" + b.note + ")" : ""), b.status === "failed" ? "sev sev-critical" : ""));
+      const r = el("div", undefined, "row");
+      if (can("respond") && d.address_bans.some((b) => b.can_unban)) r.append(btn("Unban", async () => {
+        if (!confirm("Take back the address bans of this incident? An address that is also banned for another incident stays banned.")) return;
+        try { const u = await api("/api/v1/incidents/" + encodeURIComponent(id) + "/unban-addresses", { method: "POST" });
+          await detail(id);
+          $("status").textContent = [["Unban sent: ", u.queued], ["Never sent, now cancelled: ", u.cancelled], ["Still banned for another incident: ", u.kept]].filter((x) => x[1].length).map((x) => x[0] + x[1].join(", ")).join(". ") || "Nothing to unban"; } catch (e) { problem(e); }
+      }));
+      box.append(r);
+    }
+
     box.append(el("strong", "Notifications"));
     if (!d.deliveries.length) box.append(el("div", "None delivered so far. An alert still queued or being retried is not listed here.", "muted"));
     for (const n of d.deliveries) box.append(el("div", n.notifier + " / " + n.phase + ": " + n.status + " after " + n.attempts + " attempt(s)" + (n.last_error ? " - " + n.last_error : ""), n.status === "ok" ? "" : "sev sev-critical"));

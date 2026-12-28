@@ -22,6 +22,13 @@ one-line topology edit or a new self-contained script.
  (single incident view)   (vulnerable endpoint)      (pivot target)              (drives the scenarios)
 ```
 
+The monitor also runs CrowdSec (the distribution's package), whose local API the
+server sends its bans to. app1 has fail2ban and CrowdSec of its own, so that its
+agent can tell who was banned there; d13 on Hyper-V has fail2ban. Neither
+blocks anyone, and neither is registered with CrowdSec's Central API: nothing
+leaves the lab. The attacker takes a few more addresses for the scenarios that
+need them (`ATK_POOL` and `ATK_NEVERBAN` in `config/`).
+
 - **One shared L2 segment** (a QEMU `socket` hub) is the "mgmt network" the
   agents report over *and* the path the attacker uses. QEMU user-net is per-VM
   NAT and carries no VM-to-VM traffic, so the segment — not the NAT NIC — is how
@@ -76,6 +83,20 @@ Or step by step:
 ./labctl down            # or ./labctl clean / distclean
 ```
 
+**`build` keeps binaries that are already in `$TVX_LAB_WORK/bin`**, however old.
+It lists their date and checksum and warns when the source is newer. After a
+code change, put new builds there. (With QEMU on macOS it is enough to delete
+them: `build` then makes new ones.)
+
+`TVX_LAB_HOSTS=web1,app1` limits every command to those hosts, the monitor and
+the attacker, for example to leave hosts alone that report to a server outside
+the lab. `down` and `clean` then also act on those only. `run` needs the hosts
+its scenarios act on, web1 and app1 for `run all`.
+
+`provision` can be run again. The monitor keeps its tokens and starts with an
+empty database (the last one stays in `/opt/tvx/old-db`). `deploy` waits until
+the server hears from each agent, and names those it doesn't.
+
 Operational artifacts (disk overlays, seeds, keys, tokens, console logs) live in
 `$TVX_LAB_WORK` (default `$TMPDIR/tvx-lab`), **never in the repo**. Set
 `TVX_LAB_WORK` to a stable path to keep a lab across reboots.
@@ -87,10 +108,10 @@ driven over ssh by `labctl` on another machine (macOS or Linux). The roster in
 `config/topology-hyperv.env` adds a target per distribution next to the
 Ubuntu 24.04 lab: `c5` (CentOS 5.11), `c6` (CentOS 6.10), `c7` (CentOS 7), `a84`/`a88`
 (AlmaLinux 8.4/8.8), `u1404` (Ubuntu 14.04), `d12`/`d13` (Debian 12 and 13),
-`f45` (Fedora 45) and `arch` (Arch Linux, rolling: whatever was current when
-its base was built). Debian 12 and later, Fedora and Arch have no syslog
-daemon, so their logins and the anti-forensics scenario go through the
-systemd journal.
+`f45` (Fedora 45), `arch` (Arch Linux, rolling: whatever was current when
+its base was built), `nixos` (NixOS 26.11) and `pve9` (Proxmox VE 9). Debian 12
+and later, Fedora, Arch and NixOS have no syslog daemon, so their logins and the
+anti-forensics scenario go through the systemd journal.
 
 - Windows needs Hyper-V and OpenSSH Server, and the ssh user must be an
   administrator. `lab/hyperv/hv.ps1` (copied over by `labctl build`) does the
@@ -120,6 +141,37 @@ systemd journal.
 
   Convert each with `qemu-img convert -O vhdx -o subformat=dynamic` and
   place it in `C:\tvx\hvlab\base\<image>.vhdx`.
+- **NixOS** (`nixos`): the base is built from `lab/nixos`, with the address, the
+  key and everything other hosts get in `/etc` already in it: NixOS keeps those
+  files in its read-only store. There is no cloud image of it for
+  Generation 1. Building takes an x86_64 Linux machine with Nix 2.18 or later
+  and `/dev/kvm`; a WSL2 distribution on the Windows host works. Nix comes from
+  the distribution (`nix-bin`) or from the installer at <https://nixos.org>,
+  which changes that machine, so ask its owner first.
+
+  ```bash
+  ./labctl nixos-src ~/tvx-nixos      # flake, this lab's public key and addresses
+  # copy that directory to the Linux machine, and there, in it:
+  nix --extra-experimental-features 'nix-command flakes' build path:.#image -L
+  cp --sparse=never result/nixos2611.vhdx /mnt/c/tvx/hvlab/base/nixos2611.vhdx
+  ```
+
+  Then run `labctl build` again. Keep the directory outside the repository: it
+  holds the lab's key, and a flake inside a git tree sees only committed files.
+  The image is pinned to one nixpkgs commit; change it in `flake.nix`, and
+  `nixos2611` where the lab names it, to move to another release.
+- **Proxmox VE** (`pve9`): starts from the Debian 13 base, and `labctl
+  provision` turns it into a node with `provision/pve.sh`, which takes three
+  stages and two restarts. It ends as a cluster of one with an Alpine container
+  (101, 10.77.0.91) running nginx on the bridge `vmbr0`. Packages come from Proxmox's
+  no-subscription repository. The VM is created with MAC address spoofing on,
+  which the container needs to reach the network, and with nested
+  virtualisation, which only a KVM guest would need. Both are set when the VM is
+  created, so an older `pve9` has to be removed first. The scenarios isolate
+  it like any other host. To see it only alert, add `contain_hypervisor = false`
+  under `[response]` in `/opt/tvx/agent.toml`, restart the agent and run
+  `labctl run-hosts pve9 shadow`: the incident must open with the response
+  `alert`.
 - **Windows 11** (`win11`, role `wintarget`): download Microsoft's evaluation ISO
   (<https://www.microsoft.com/evalcenter>) on the Windows host and run, as an
   administrator, `win-image.ps1 <iso> C:\tvx\hvlab\base\win11.vhdx`. It applies
@@ -164,12 +216,26 @@ export TVX_HV_CTL=/tmp/tvxwin.sock   # optional: an ssh ControlMaster socket for
 ./labctl run-hosts c5,a84 rootkit   # some targets / one scenario (logs: $TVX_LAB_WORK/run-<host>.log)
 ```
 
+`run-hosts` with a list only picks where scenarios run. To keep `build`, `up`,
+`provision` and `deploy` away from the other VMs as well, set `TVX_LAB_HOSTS`:
+
+```bash
+export TVX_LAB_HOSTS=web1,app1,nixos,pve9
+```
+
+`up` then leaves the NAT as it is, because it is one for the whole segment and
+the other VMs may need it. If it is on, these tests are not air-gapped. `up`
+without `TVX_LAB_HOSTS` turns it off, and so does `hv.ps1 nat off` on the
+Windows host.
+
 The work directory defaults to `~/tvx-hvlab` for this backend. A scenario that
 needs something an old system lacks, such as `memfd_create` on CentOS 5/7 or
-systemd on CentOS 5 and Ubuntu 14.04, reports `[SKIP]` with the reason
-instead of failing. The on-host scenarios run through `lab/tools/tvxhelp`, a
-static helper built with `zig cc -target x86_64-linux-musl -static`. They need
-no Python on the target, because CentOS 5 has only Python 2.4.
+systemd on CentOS 5 and Ubuntu 14.04, reports `[SKIP]` with the reason instead
+of failing. On NixOS that is the systemd unit of 09 and the changed system
+program of 10, both in its read-only store. The on-host scenarios run through
+`lab/tools/tvxhelp`, a static helper built with `zig cc -target
+x86_64-linux-musl -static`. They need no Python on the target, because CentOS
+5 has only Python 2.4.
 
 ## Scenarios
 
@@ -190,7 +256,7 @@ signal is what must be validated.
 | 03 | Keys compromised & used (SSH decoy + root `authorized_keys`) | `honeytoken.tripped` + `fim.authorized_keys` | app1 |
 | 04 | Traversal to another server (pivot web1→app1, backdoor admin) | `account.admin_added` + `correlation.multi_host` | app1 |
 
-**Tier 1 — on-host post-exploitation (05–14, 19):**
+**Tier 1 — on-host post-exploitation (05–14, 19, 22):**
 
 | # | Scenario | Rule(s) |
 |---|----------|---------|
@@ -205,8 +271,9 @@ signal is what must be validated.
 | 13 | Tripwires | `canary.tripped`, `fim.watched` |
 | 14 | Blind the agent | `agent.offline` (dead-man), `agent.stopped` |
 | 19 | ptrace attach to sshd | `proc.ptrace_attach` |
+| 22 | Dropper: code from a pipe, rival miners killed, a hidden program, a program dropped by the web server (web1); first their look-alikes, which must stay quiet | `proc.piped_shell`, `proc.lolbin`, `proc.kills_rivals`, `proc.hidden_exe`, `proc.service_dropped_exe` |
 
-**Tier 2 — networked / policy / response (15–18):**
+**Tier 2 — networked / policy / response (15–18, 20, 21):**
 
 | # | Scenario | Rule(s) |
 |---|----------|---------|
@@ -214,12 +281,14 @@ signal is what must be validated.
 | 16 | Policy-violating logins | `auth.root_remote_login`, `auth.unknown_user`, `auth.unknown_source` |
 | 17 | Same indicator on two hosts | `correlation.multi_host` (via `/api/v1/groups`) |
 | 18 | Response modes | `dry_run` (no enforce) + `action=shutdown` decision |
+| 20 | Password guessed over several accounts, or from an address fail2ban or CrowdSec had banned; and one person locked out, colleagues behind one address, and a key login, which must not count as guessing (default host app1) | `auth.guessed_login`, `auth.login_from_banned` |
+| 21 | Attacker's address banned in CrowdSec after an incident, unbanned on request, never banned when on `never_ban` (default host web1, only with the lab's own server) | `honeytoken.tripped` with `session_source` + the decision in CrowdSec |
 
 **Cross-cutting (90–91):**
 
 | # | Scenario | Checks |
 |---|----------|--------|
-| 90 | Benign activity | **no** new incident (false-positive gate) |
+| 90 | Benign activity; on Proxmox VE also restarts of its services and a lost quorum | **no** new incident (false-positive gate) |
 | 91 | Threat present at agent start | alerts but does **not** isolate (startup suppression) |
 | 92 | Windows and macOS: isolated twice, released on the console and from the server | the firewall is exactly as before, the network is back (`win11`, `mac27`) |
 
@@ -234,7 +303,9 @@ signal is what must be validated.
   incident), `assert_summary`/`group_hosts` (server-raised findings/groups). Use
   a **unique id each run** (name, port, file) so a repeat is a genuinely new
   signal, and `agent_rebaseline <host>` after config/OS setup that would
-  otherwise be the signal itself. It is picked up by `labctl run all` and is
+  otherwise be the signal itself. `assert_quiet` checks that a look-alike raises
+  nothing, and `assert_evidence` reads a value from the incident the last
+  assertion found. It is picked up by `labctl run all` and is
   runnable on its own.
 - **`honeytoken.used_elsewhere` (not yet wired):** this needs the canary DNS/HTTP
   sink — set `[canary] domain` + `dns_listen` in the monitor's `server.toml` (the
@@ -248,5 +319,17 @@ signal is what must be validated.
   process *argv*. A pure `bash -i >& /dev/tcp/...` redirection hides it from
   argv; `proc.socket_shell` (a shell whose stdio is an outgoing TCP
   connection) catches that form regardless.
+- Scenario 21 stops at CrowdSec's decision: the lab has no bouncer, so it does not
+  show that the address is then blocked. It runs the server with
+  `enrollment = "approval"` for its duration, because the server bans nothing for
+  hosts whose own key is less than a day old.
+- On hosts without fail2ban, scenario 20 writes fail2ban's log line itself, and
+  deletes that log at the end.
+- Scenarios 15 and 20 leave their accounts behind, locked (`bruteuser`, `labann`,
+  `labbob`, `labcat`), and an `sshd` that accepts passwords.
+- `proc.suid_crash` has no scenario: it would take a setuid program that crashes.
+- On NixOS, `nixos-rebuild switch` with a changed sudo rule or administrator
+  raises `fim.sudoers` or `account.admin_added` like any other change to them,
+  and isolates an armed host. No scenario runs one: it needs the internet.
 - Honeytoken *read* detection also works on `noatime` mounts on Linux: the
   kernel reports the open (fanotify or inotify).

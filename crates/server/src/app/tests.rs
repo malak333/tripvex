@@ -95,6 +95,7 @@ fn metrics_rendering_escapes_labels() {
         agents: vec![("a\"1".into(), "online".into(), 42)],
         outbox_pending: 7,
         directory_pending: 0,
+        crowdsec_pending: 0,
         enrollments_pending: 0,
     };
     let fa = json!({"overall": {"false_alarm_rate": 0.25, "coverage": 0.5}, "rules": [{"rule": "r\"x", "false_alarm_rate": 0.5}]});
@@ -181,6 +182,9 @@ async fn spawn_server(extra: &str) -> (String, Arc<AppState>) {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     tokio::spawn(worker::deliveries(state.clone()));
     tokio::spawn(worker::directory_jobs(state.clone()));
+    if state.cfg.crowdsec.enabled {
+        tokio::spawn(worker::crowdsec_jobs(state.clone()));
+    }
     (format!("http://{}", addr), state)
 }
 
@@ -3617,4 +3621,247 @@ async fn a_database_that_takes_no_writes_is_not_ready() {
     };
     assert!(!read_only(true).await);
     assert!(read_only(false).await);
+}
+
+/// One host is attacked and contained; the address is banned for all of
+/// them, and freed again when a responder says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attackers_address_is_banned_and_freed_again() {
+    use crate::crowdsec::tests::{seen, stub};
+    let (lapi_url, lapi) = stub().await;
+    let (base, state) = spawn_server(&format!(
+        "public_url = \"https://192.0.2.1:8443\"\n[crowdsec]\nenabled = true\nurl = \"{}\"\nmachine_id = \"tripvex\"\npassword = \"example-password\"\n",
+        lapi_url
+    ))
+    .await;
+    let mut keys = HashMap::new();
+    for id in ["web-01", "new-01"] {
+        let r = enroll_agent(&base, id).await;
+        let k: tripvex_common::AgentKey = serde_json::from_str(&r.body).unwrap();
+        keys.insert(id, k.key);
+    }
+    state
+        .tx(|tx| {
+            tx.exec(
+                "UPDATE agent_keys SET enrolled_ts = 1 WHERE agent_id = 'web-01'",
+                crate::p![],
+            )
+        })
+        .await
+        .unwrap();
+    // The server knows where its agents and operators are.
+    for id in ["web-01", "new-01"] {
+        let r = post_as_agent(
+            &base,
+            API_HEARTBEAT,
+            id,
+            &keys[id],
+            heartbeat_for(id, false),
+        )
+        .await;
+        assert_eq!(r.status, 200);
+    }
+    let viewer = create_key(&base, "v", "viewer").await;
+    let responder = create_key(&base, "r", "responder").await;
+    let mut known = Vec::new();
+    for _ in 0..200 {
+        known = state
+            .tx(|tx| {
+                Ok(tx
+                    .query(
+                        "SELECT kind, who, address FROM known_addresses ORDER BY kind",
+                        crate::p![],
+                    )?
+                    .iter()
+                    .map(|r| (r.text(0), r.text(1), r.text(2)))
+                    .collect::<Vec<_>>())
+            })
+            .await
+            .unwrap();
+        if known.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let is = |k: &str, w: &str| (k.to_string(), w.to_string(), "127.0.0.1".to_string());
+    assert_eq!(
+        known,
+        [
+            is("agent", "web-01"),
+            is("operator", "admin_token (break-glass)")
+        ],
+        "not the agent that joined today"
+    );
+
+    for (id, agent) in [("inc-real", "web-01"), ("inc-new", "new-01")] {
+        let mut e = sample(Phase::Action);
+        e.incident_id = id.into();
+        e.agent.id = agent.into();
+        e.ts = tripvex_common::now();
+        e.findings[0].rule = "proc.socket_shell".into();
+        e.findings[0]
+            .evidence
+            .insert("remote".into(), "203.0.113.9:4444".into());
+        let body = serde_json::to_vec(&e).unwrap();
+        let r = post_as_agent(&base, API_EVENTS, agent, &keys[agent], body).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let settled = |n: usize| {
+        let base = base.clone();
+        async move {
+            for _ in 0..300 {
+                let d = json_of(&admin_get(&base, "/api/v1/incidents/inc-real", ADMIN_TOKEN).await);
+                let b = d["address_bans"].as_array().unwrap().clone();
+                if b.len() == n && b.iter().all(|b| b["status"] != "pending") {
+                    return b;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("the ban was not settled");
+        }
+    };
+    let b = settled(1).await;
+    assert_eq!(
+        (&b[0]["address"], &b[0]["status"], &b[0]["can_unban"]),
+        (&json!("203.0.113.9"), &json!("done"), &json!(true))
+    );
+    assert_eq!(seen(&lapi).active, ["203.0.113.9"]);
+    let d = json_of(&admin_get(&base, "/api/v1/incidents/inc-new", ADMIN_TOKEN).await);
+    assert_eq!(d["address_bans"][0]["status"], "skipped", "{}", d);
+
+    let unban = |id: &str, token: &str| {
+        let (path, base, token) = (
+            format!("/api/v1/incidents/{}/unban-addresses", id),
+            base.clone(),
+            token.to_string(),
+        );
+        async move { admin_send("POST", &base, &path, &token, Value::Null).await }
+    };
+    assert_eq!(unban("inc-real", &viewer).await.status, 403);
+    assert_eq!(unban("no-such", &responder).await.status, 404);
+    let r = unban("inc-real", &responder).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(json_of(&r)["queued"], json!(["203.0.113.9"]));
+    let b = settled(2).await;
+    assert_eq!(
+        (&b[1]["action"], &b[1]["status"]),
+        (&json!("unban"), &json!("done"))
+    );
+    assert!(
+        b[1]["actor"].as_str().unwrap().starts_with("r ("),
+        "{}",
+        b[1]
+    );
+    assert_eq!(b[0]["can_unban"], false);
+    let s = seen(&lapi);
+    assert_eq!((s.posts, s.active.len()), (1, 0));
+
+    let log = admin_get(&base, "/api/v1/audit?limit=100", ADMIN_TOKEN)
+        .await
+        .body;
+    for action in [
+        "crowdsec.ban.requested",
+        "crowdsec.ban",
+        "crowdsec.unban.requested",
+        "crowdsec.unban",
+    ] {
+        assert!(
+            log.contains(&format!("\"{}\"", action)),
+            "{}: {}",
+            action,
+            log
+        );
+    }
+    assert!(!log.contains("example-password"));
+    let m = admin_get(&base, "/metrics", ADMIN_TOKEN).await.body;
+    for line in [
+        "tripvex_crowdsec_actions_total{action=\"ban\",status=\"done\"} 1",
+        "tripvex_crowdsec_actions_total{action=\"unban\",status=\"done\"} 1",
+        "tripvex_crowdsec_actions_pending 0",
+    ] {
+        assert!(m.contains(line), "{}: {}", line, m);
+    }
+
+    // Without CrowdSec there is no one to ask, and nothing to wait for: a row
+    // left from before it was turned off would set off an alert for ever.
+    let (plain, off) = spawn_server("").await;
+    for (st, base, want) in [(&state, &base, 1), (&off, &plain, 0)] {
+        st.tx(|tx| {
+            tx.exec(
+                "INSERT INTO ip_bans(incident_id, address, action, status, next_ms, created_ts, updated_ts)
+                 VALUES('x', '203.0.113.77', 'ban', 'pending', $1, 1, 1)",
+                crate::p![crate::pipeline::now_ms() + 3_600_000],
+            )
+        })
+        .await
+        .unwrap();
+        *st.metrics_page.lock().unwrap() = None;
+        let m = admin_get(base, "/metrics", ADMIN_TOKEN).await.body;
+        let line = format!("tripvex_crowdsec_actions_pending {}\n", want);
+        assert!(m.contains(&line), "{}: {}", line, m);
+    }
+    let r = admin_send(
+        "POST",
+        &plain,
+        "/api/v1/incidents/x/unban-addresses",
+        ADMIN_TOKEN,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status, 409);
+    assert!(r.body.contains("cscli"), "{}", r.body);
+}
+
+/// A ban that fails for good raises an incident of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ban_that_fails_is_reported() {
+    let (lapi_url, _) =
+        crate::directory::tests_support::mock(|_, _, _| (403, "forbidden".into())).await;
+    let (base, state) = spawn_server(&format!(
+        "public_url = \"https://192.0.2.1:8443\"\n[crowdsec]\nenabled = true\nurl = \"{}\"\nmachine_id = \"tripvex\"\npassword = \"example-password\"\n",
+        lapi_url
+    ))
+    .await;
+    let mut e = sample(Phase::Action);
+    e.ts = tripvex_common::now();
+    e.findings[0]
+        .evidence
+        .insert("session_source".into(), "203.0.113.9".into());
+    let st = state.clone();
+    state
+        .tx(move |tx| {
+            let now = tripvex_common::now();
+            let raw = serde_json::to_string(&e).unwrap();
+            let lane = crate::outbox::Lane {
+                name: "a:web-01".into(),
+                server: false,
+            };
+            crate::pipeline::ingest_in_lane(tx, &st.cfg, &e, &raw, now, Some(&lane), true)
+                .map(|_| ())
+        })
+        .await
+        .unwrap();
+    state.wake();
+    let mut found = Value::Null;
+    for _ in 0..300 {
+        let v = json_of(&admin_get(&base, "/api/v1/incidents", ADMIN_TOKEN).await);
+        found = v["incidents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["incident_id"].as_str().unwrap().starts_with("ban-"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if !found.is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(found["severity"], "high", "{}", found);
+    let summary = found["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("Address ban failed: 203.0.113.9") && summary.contains("403"),
+        "{}",
+        summary
+    );
 }

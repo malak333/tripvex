@@ -40,7 +40,17 @@ VDE_CTL=/tmp/tvxvde
 # The macOS host (role mactarget) runs on this machine, so only where that is a
 # Mac with its VM set up; elsewhere it is left out of the lab.
 MACVM_OK=0; [ "$LAB_HOST" = Darwin ] && [ -x "$WORK/mac/tart.app/Contents/MacOS/tart" ] && MACVM_OK=1
-lab_names() { awk -v mac="$MACVM_OK" 'NF>=7 && ($2!="mactarget" || mac==1){print $1}' <<<"$TOPOLOGY"; }
+all_names() { awk -v mac="$MACVM_OK" 'NF>=7 && ($2!="mactarget" || mac==1){print $1}' <<<"$TOPOLOGY"; }
+# TVX_LAB_HOSTS="nixos,pve9" limits everything labctl does to those hosts, the
+# monitor and the attacker.
+export TVX_LAB_HOSTS="${TVX_LAB_HOSTS:-}"
+lab_names() {
+  [ -n "$TVX_LAB_HOSTS" ] || { all_names; return; }
+  local n; for n in $(all_names); do
+    case ",${TVX_LAB_HOSTS// /,}," in *",$n,"*) echo "$n"; continue ;; esac
+    case "$(lab_role "$n")" in monitor|attacker) echo "$n" ;; esac
+  done
+}
 _row()      { awk -v n="$1" 'NF>=7 && $1==n{print; exit}' <<<"$TOPOLOGY"; }
 _f()        { _row "$1" | awk -v c="$2" '{print $c}'; }
 lab_role()  { _f "$1" 2; }
@@ -55,7 +65,8 @@ is_linux()  { ! is_win "$1" && ! is_mac "$1"; }
 hv_names()  { local n; for n in $(lab_names); do is_mac "$n" || echo "$n"; done; }   # the VMs on the Windows host
 macvm()     { TVX_LAB_WORK="$WORK" "$LAB_DIR/tools/macvm.sh" "$@"; }
 lab_image() { _f "$1" 8; }   # Hyper-V: base disk name
-seg_udp()   { echo $((SEG_PORT + $(lab_names | grep -nx "$1" | cut -d: -f1))); }  # Linux segment port
+is_pve()    { case "$1" in pve*) true ;; *) false ;; esac; }   # becomes a Proxmox VE node (provision/pve.sh)
+seg_udp()   { echo $((SEG_PORT + $(all_names | grep -nx "$1" | cut -d: -f1))); }  # Linux segment port
 MONIP="$(seg_ip "$SEG_HUB")"
 
 # ---- operator SSH (host -> VM over the per-VM NAT NIC) --------------------
@@ -116,6 +127,18 @@ pkill_f() { local n="$1" p c=""; shift
 ATK_LEGACY='-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa -o KexAlgorithms=+diffie-hellman-group14-sha1 -o GSSAPIAuthentication=no'
 ATK_SSH="-i /home/lab/.ssh/atk -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=6 -o BatchMode=yes $ATK_LEGACY"
 
+# The same for password logins (sshpass): one guess per connection.
+ATK_PWSSH="-o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=6 $ATK_LEGACY"
+
+# The attacker's extra addresses (ATK_POOL in lab/config), so that each case of a
+# scenario comes from a source of its own: `ssh -b $(atk_src 3) ...` on the attacker.
+atk_src() { awk -v n="$1" '{print $n}' <<<"$ATK_POOL"; }
+atk_addrs() { # put them on its segment NIC (they are gone after a reboot)
+  op_sudo attacker "d=\$(ip -o -4 addr show | awk -v a='$(seg_ip attacker)/24' '\$4 == a {print \$2; exit}')
+    [ -n \"\$d\" ] || exit 1
+    for a in $ATK_POOL $ATK_NEVERBAN; do ip addr replace \$a/24 dev \$d || exit 1; done"
+}
+
 # ---- per-host scenario helpers ----------------------------------------------
 # On-host scenarios run against TVX_TARGET (default: their usual host) and only
 # count incidents from that host, so several hosts can be tested at once.
@@ -126,12 +149,70 @@ skip() { printf '  [SKIP] %-26s %s\n' "$1" "$2"; }
 audit_blocked() { op_sudo "$1" "auditctl -l 2>/dev/null | grep -q 'never,task'" 2>/dev/null; }
 AUDIT_BLOCKED_WHY="the host's audit rules include -a task,never (Fedora's default)"
 tgt_has() { op_ssh "$1" "command -v $2 >/dev/null 2>&1 || test -e $2"; }    # tgt_has <vm> <cmd|path>
+is_nixos() { op_ssh "$1" 'test -e /etc/NIXOS'; }
+# For commands on a target: `own FILE` before writing to a file of /etc. NixOS
+# keeps most of them as links into its read-only store; this puts a copy in the
+# link's place. The next `nixos-rebuild switch` puts the link back.
+OWN='own() { case "$(readlink -f "$1")" in /nix/store/*) cp -L "$1" "$1.tvx" && chmod u+w "$1.tvx" && mv -f "$1.tvx" "$1" ;; esac; }'
 tgt_first() { local n="$1"; shift; op_ssh "$n" "for f in $*; do [ -e \$f ] && { echo \$f; break; }; done"; }
 
 wait_ssh() { # wait_ssh <name> [tries]
   local n="$1" i
   for i in $(seq 1 "${2:-150}"); do op_ssh "$n" true 2>/dev/null && return 0; sleep 2; done
   return 1
+}
+
+vm_reboot() { # vm_reboot <vm> [tries]: restart it and wait until it is back up
+  # (ssh alone also answers from the system that is still going down)
+  local n="$1" i before now id='cat /proc/sys/kernel/random/boot_id'
+  before="$(op_ssh "$n" "$id")"; [ -n "$before" ] || return 1
+  op_ssh "$n" "sudo sh -c '/sbin/reboot || reboot'" >/dev/null 2>&1 || true
+  for i in $(seq 1 "${2:-150}"); do
+    sleep 2; now="$(op_ssh "$n" "$id" 2>/dev/null)"
+    [ -n "$now" ] && [ "$now" != "$before" ] && return 0
+  done
+  return 1
+}
+
+# pw_login_setup <vm> <password> <user>...: accounts with that password, and an
+# sshd that lets them in with it. Rebaseline afterwards: none of this is the signal.
+pw_login_setup() {
+  local n="$1" pw="$2"; shift 2
+  op_sudo "$n" "
+  for u in $*; do
+    useradd -m -s /bin/bash \$u 2>/dev/null || true
+    echo \"\$u:$pw\" | chpasswd
+  done
+  # Password logins on: Ubuntu forces 'no' in a 60-* drop-in (sshd is
+  # first-wins, so ours sorts first); Red Hat cloud images set it in sshd_config.
+  # (NixOS: set in lab/nixos/configuration.nix; the file is a link to the store.)
+  [ -L /etc/ssh/sshd_config ] || sed -i 's/^PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+  [ -d /etc/ssh/sshd_config.d ] && printf 'PasswordAuthentication yes\\nKbdInteractiveAuthentication no\\n' > /etc/ssh/sshd_config.d/00-lab.conf
+  # OpenSSH 9.8+ (Debian 13, Fedora, Arch) refuses a source for a while after a
+  # few failed logins (PerSourcePenalties), so the guessed password would never
+  # arrive. Older sshd rejects the keyword, so only where it is known.
+  if [ -d /etc/ssh/sshd_config.d ] && sshd -T 2>/dev/null | grep -qi '^persourcepenalties'; then
+    echo 'PerSourcePenalties no' >> /etc/ssh/sshd_config.d/00-lab.conf
+  fi
+  # Arch locks an account after 3 failed logins (pam_faillock, deny = 3), so
+  # the right password would be refused too.
+  [ -f /etc/security/faillock.conf ] && { grep -q '^deny = 50' /etc/security/faillock.conf || echo 'deny = 50' >> /etc/security/faillock.conf; }
+  command -v faillock >/dev/null && for u in $*; do faillock --user \$u --reset; done
+  # repeated-message folding would hide failures (the agent reads them, but slower)
+  [ -f /etc/rsyslog.conf ] && { grep -q 'RepeatedMsgReduction off' /etc/rsyslog.conf || echo '\$RepeatedMsgReduction off' >> /etc/rsyslog.conf; }
+  if [ -d /run/systemd/system ]; then
+    systemctl restart sshd 2>/dev/null || systemctl restart ssh; systemctl restart rsyslog 2>/dev/null
+  else
+    service sshd restart 2>/dev/null || service ssh restart; service rsyslog restart 2>/dev/null || service syslog restart 2>/dev/null
+  fi
+" 2>/dev/null || true
+}
+
+# pw_login_off <vm> <user>...: those accounts cannot log in any more. (sshd still
+# takes passwords; the next pw_login_setup gives them a new one.)
+pw_login_off() {
+  local n="$1"; shift
+  op_sudo "$n" "for u in $*; do usermod -L \$u; done" >/dev/null 2>&1 || true
 }
 
 # ---- QEMU ------------------------------------------------------------------
@@ -181,7 +262,7 @@ start_switch() { # bring up the shared-segment hub (idempotent)
   if [ "$LAB_BACKEND" = hyperv ]; then hv setup >/dev/null; return; fi
   if [ "$LAB_HOST" = Linux ]; then
     pgrep -f "seghub.py $SEG_PORT " >/dev/null 2>&1 && return 0
-    local ports="" n; for n in $(lab_names); do ports="$ports $(seg_udp "$n")"; done
+    local ports="" n; for n in $(all_names); do ports="$ports $(seg_udp "$n")"; done
     # shellcheck disable=SC2086
     setsid python3 "$LAB_DIR/vm/seghub.py" "$SEG_PORT" $ports >"$WORK/seghub.log" 2>&1 < /dev/null &
     echo $! > "$WORK/seghub.pid"; sleep 1
@@ -223,6 +304,12 @@ export TVX_ADMIN_TOKEN_FILE="${TVX_ADMIN_TOKEN_FILE:-$WORK/admin.token}"
 api() { # api <path>   e.g. api /api/v1/incidents
   curl -fsS ${TVX_API_CA:+--cacert "$TVX_API_CA"} \
        -H "Authorization: Bearer $(cat "$TVX_ADMIN_TOKEN_FILE" 2>/dev/null)" "$TVX_API_URL$1"
+}
+
+api_post() { # api_post <path> [json]
+  local body="${2:-}"; [ -n "$body" ] || body='{}'
+  curl -fsS ${TVX_API_CA:+--cacert "$TVX_API_CA"} -X POST -H 'Content-Type: application/json' -d "$body" \
+       -H @<(echo "Authorization: Bearer $(cat "$TVX_ADMIN_TOKEN_FILE" 2>/dev/null)") "$TVX_API_URL$1"
 }
 
 snapshot_incidents() { # space-separated incident ids currently known
@@ -282,14 +369,17 @@ wait_inc() {
 
 # assert_rule <label> <rule> <want_response> <exclude_ids> [tries]
 # Returns 0 on pass (incident for rule exists with matching response).
+# It and assert_fired leave the incident's id in LAST_INC, for assert_evidence.
+LAST_INC=""
 assert_rule() {
   local label="$1" rule="$2" want="$3" ex="$4" hit
+  LAST_INC=""
   hit="$(wait_inc "$rule" "$ex" "${5:-90}")"
   if [ -z "$hit" ]; then
     printf '  [FAIL] %-22s no incident for rule %s\n' "$label" "$rule"; return 1
   fi
   local iid resp dry hosts
-  read -r iid resp dry hosts <<<"$hit"
+  read -r iid resp dry hosts <<<"$hit"; LAST_INC="$iid"
   if [ "$resp" = "$want" ]; then
     printf '  [PASS] %-22s rule=%s response=%s dry_run=%s inc=%s hosts=%s\n' \
            "$label" "$rule" "$resp" "$dry" "$iid" "$hosts"
@@ -304,15 +394,72 @@ assert_rule() {
 # rules whose severity is below the response threshold.
 assert_fired() {
   local label="$1" rule="$2" ex="$3" tries="${4:-60}" hit i
+  LAST_INC=""
   for i in $(seq 1 "$tries"); do
     hit="$(find_inc "$rule" "$ex")"; [ -n "$hit" ] && break; sleep 1
   done
   if [ -n "$hit" ]; then
-    local iid resp dry host; read -r iid resp dry host <<<"$hit"
+    local iid resp dry host; read -r iid resp dry host <<<"$hit"; LAST_INC="$iid"
     printf '  [PASS] %-26s rule=%s inc=%s response=%s host=%s\n' "$label" "$rule" "$iid" "$resp" "$host"
     return 0
   fi
   printf '  [FAIL] %-26s no incident for rule %s\n' "$label" "$rule"; return 1
+}
+
+# assert_quiet <label> <rule> <exclude_ids> [secs]
+# Passes if no incident opens for <rule> in that time. An unreachable server or
+# an agent that is not reporting would look just as quiet, so those fail: the
+# agent must report again (an isolated host stays "contained" even without one).
+assert_quiet() {
+  local label="$1" rule="$2" ex="$3" hit seen="" i
+  [ -n "${ASSERT_HOST:-}" ] && seen="$(agent_seen "$ASSERT_HOST")"
+  sleep "${4:-12}"
+  if ! api /api/v1/incidents >/dev/null 2>&1; then
+    printf '  [FAIL] %-26s the server does not answer\n' "$label"; return 1
+  fi
+  if [ -n "${ASSERT_HOST:-}" ]; then
+    for i in $(seq 1 20); do
+      [ "$(agent_seen "$ASSERT_HOST")" -gt "${seen:-0}" ] 2>/dev/null && { seen=again; break; }
+      sleep 1
+    done
+    case "$seen $(agent_status "$ASSERT_HOST")" in
+      "again online"|"again contained") ;;
+      *) printf '  [FAIL] %-26s the agent on %s does not report\n' "$label" "$ASSERT_HOST"; return 1 ;;
+    esac
+  fi
+  hit="$(find_inc "$rule" "$ex")"
+  if [ -n "$hit" ]; then
+    printf '  [FAIL] %-26s rule %s fired: %s\n' "$label" "$rule" "$hit"; return 1
+  fi
+  printf '  [PASS] %-26s no incident for rule %s\n' "$label" "$rule"
+}
+
+# evidence <incident_id> <rule> <key> -> that value from each finding of the rule
+evidence() {
+  api "/api/v1/incidents/$1" 2>/dev/null | python3 -c '
+import json, sys
+rule, key = sys.argv[1:3]
+for e in json.load(sys.stdin).get("events") or []:
+    for f in e.get("envelope", {}).get("findings", []):
+        v = (f.get("evidence") or {}).get(key)
+        if f.get("rule") == rule and v is not None:
+            print(v)' "$2" "$3" 2>/dev/null
+}
+
+# assert_evidence <label> <rule> <key> <want>: about the incident in LAST_INC.
+# <want> is the exact value, or ">=N" for a number.
+assert_evidence() {
+  local label="$1" rule="$2" key="$3" want="$4" got v ok=1
+  got="$(evidence "$LAST_INC" "$rule" "$key")"
+  while IFS= read -r v; do
+    case "$want" in
+      ">="*) [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge "${want#>=}" ] && ok=0 ;;
+      *) [ "$v" = "$want" ] && ok=0 ;;
+    esac
+  done <<<"$got"
+  if [ "$ok" = 0 ]; then printf '  [PASS] %-26s %s %s: %s\n' "$label" "$rule" "$key" "$(echo $got)"
+  else printf '  [FAIL] %-26s %s %s: "%s" (wanted %s)\n' "$label" "$rule" "$key" "$(echo $got)" "$want"; fi
+  return "$ok"
 }
 
 # find_summary <substr> <exclude_ids> -> "<id> <response> <dry_run> <host>" for
@@ -377,6 +524,14 @@ except Exception:
     pass
 print(mx)
 PY
+}
+
+agent_seen() { # <agent_id> -> when the server last heard from it (Unix time)
+  api /api/v1/agents 2>/dev/null | python3 -c '
+import json, sys
+for a in json.load(sys.stdin).get("agents", []):
+    if a.get("id") == sys.argv[1]:
+        print(a.get("last_seen")); break' "$1" 2>/dev/null
 }
 
 agent_status() { # <agent_id> -> server-side status ("online"/"offline"/...)

@@ -5,13 +5,15 @@
 //! * after it fires it will not fire again for `cooldown_secs`,
 //! * a host acts only once it is armed (`tripvex-agent arm`),
 //! * the machine that runs the Tripvex server is never contained,
+//! * nor is a Proxmox VE node with `contain_hypervisor = false`,
 //! * `dry_run` logs the decision instead of acting.
 //!
 //! Together these stop a persistent finding from boot-looping a host, and one
 //! false alarm that every host raises from cutting off every host.
 
 use crate::config::{ArmingMode, Config};
-use crate::serverhost::Sign;
+use crate::hypervisor;
+use crate::serverhost::{self, Sign};
 use crate::state::{Arming, ArmingReport, State};
 use crate::util::cmd_ok;
 use std::net::IpAddr;
@@ -45,6 +47,8 @@ pub enum Hold {
     Disarmed,
     /// It runs the Tripvex server.
     ServerHost(Sign),
+    /// It is a Proxmox VE node, and `contain_hypervisor` is false.
+    Hypervisor,
 }
 
 impl Hold {
@@ -64,7 +68,33 @@ impl Hold {
                     .into()
             }
             Hold::ServerHost(sign) => sign.reason(),
+            Hold::Hypervisor => hypervisor::reason(),
         }
+    }
+
+    /// Held for what the machine is, armed or not. Isolation that an earlier
+    /// version left there is not applied again either.
+    pub fn is_about_this_machine(self) -> bool {
+        matches!(self, Hold::ServerHost(_) | Hold::Hypervisor)
+    }
+}
+
+/// Is this a machine that is not contained, whether it is armed or not?
+/// `heard`: see `serverhost::sign`.
+pub fn machine_hold(cfg: &Config, heard: &serverhost::Heard, state: &mut State, now: u64) -> Hold {
+    if !cfg.response.contain_server_host {
+        if let Some(sign) = serverhost::sign(cfg, heard, state, now) {
+            return Hold::ServerHost(sign);
+        }
+    }
+    hypervisor_hold(cfg, hypervisor::is_node)
+}
+
+fn hypervisor_hold(cfg: &Config, is_node: impl Fn() -> bool) -> Hold {
+    if !cfg.response.contain_hypervisor && is_node() {
+        Hold::Hypervisor
+    } else {
+        Hold::None
     }
 }
 
@@ -2368,6 +2398,38 @@ mod tests {
     }
 
     #[test]
+    fn a_hypervisor_is_contained_unless_the_config_says_otherwise() {
+        let mut c = cfg(ResponseKind::Isolate);
+        let hold = hypervisor_hold(&c, || true);
+        assert_eq!(hold, Hold::None);
+        let a = decide(&c, Situation { hold, ..sit(NOW) }, Severity::Critical);
+        assert_eq!(a.response, ResponseKind::Isolate);
+        c.response.contain_hypervisor = false;
+        assert_eq!(hypervisor_hold(&c, || false), Hold::None);
+        let hold = hypervisor_hold(&c, || true);
+        assert_eq!(hold, Hold::Hypervisor);
+        for action in [ResponseKind::Isolate, ResponseKind::Shutdown] {
+            let s = Situation { hold, ..sit(NOW) };
+            let a = decide(&cfg(action), s, Severity::Critical);
+            assert_eq!(a.response, ResponseKind::Alert);
+            assert!(a.reason.contains("contain_hypervisor"), "{}", a.reason);
+            // What it would have done is still kept for review.
+            let f = [finding("a", Severity::Critical)];
+            assert_eq!(unheeded(&cfg(action), s, &f).len(), 1);
+        }
+    }
+
+    /// Of these, `maintain` must not cut the host off again.
+    #[test]
+    fn some_holds_are_about_the_machine_itself() {
+        assert!(Hold::ServerHost(Sign::Recent).is_about_this_machine());
+        assert!(Hold::Hypervisor.is_about_this_machine());
+        for h in [Hold::None, Hold::NotArmed, Hold::Disarmed, Hold::Until(NOW)] {
+            assert!(!h.is_about_this_machine(), "{:?}", h);
+        }
+    }
+
+    #[test]
     fn heartbeats_say_whether_the_host_would_act() {
         let c = cfg(ResponseKind::Isolate);
         let st = host(Some(Arming::Waiting), NOW - 100 * DAY);
@@ -2377,6 +2439,7 @@ mod tests {
             Hold::Disarmed,
             Hold::Until(NOW + 5),
             Hold::ServerHost(Sign::Url),
+            Hold::Hypervisor,
         ] {
             assert!(!would_act(&c, h), "{:?}", h);
             // An older server must not read "armed" from it.

@@ -107,7 +107,7 @@ mod linux {
     use super::{wake, DecoyOpen, FIM_DIRTY};
     use crate::config::Config;
     use crate::detect::procs::{self, Captured};
-    use crate::detect::{proc_size, shells, Backlog};
+    use crate::detect::{origin, proc_size, shells, Backlog};
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::CString;
     use std::path::PathBuf;
@@ -496,8 +496,16 @@ mod linux {
     fn queue(c: Captured, cfg: &Config) {
         // An allowed command is only recorded: that can wait.
         let urgent = |f: &tripvex_common::Finding| f.rule != crate::detect::shells::ALLOWED_RULE;
-        if c.socket.is_some() || procs::evaluate_captured(&c, cfg).iter().any(urgent) {
+        let found = procs::evaluate_captured(&c, cfg);
+        if c.socket.is_some() || found.iter().any(urgent) {
             wake();
+        }
+        let high = |f: &tripvex_common::Finding| f.severity >= tripvex_common::Severity::High;
+        if c.socket.is_some() || found.iter().any(high) {
+            origin::note(&c.p, &c.ancestors);
+        }
+        if let Some((p, ancestors)) = procs::named_later(&c) {
+            origin::note(p, ancestors);
         }
         let size = proc_size(&c.p) + c.ancestors.iter().map(proc_size).sum::<usize>();
         let mut q = EXECS.lock().unwrap_or_else(|e| e.into_inner());
@@ -887,6 +895,9 @@ mod linux {
     /// One report per decoy per pass: a loop opening a decoy must not
     /// grow memory or keep the agent busy.
     fn push_open(o: DecoyOpen) {
+        if let Some(p) = &o.proc {
+            origin::note(p, &[]);
+        }
         let mut q = OPENS.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() < 64 && !q.iter().any(|x| x.path == o.path) {
             q.push(o);

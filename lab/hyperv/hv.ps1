@@ -2,7 +2,11 @@
 #
 #   hv.ps1 setup                              internal switch tvx-lab + host address 10.77.0.1/24
 #   hv.ps1 nat on|off                         internet for the lab (provisioning) or none (tests)
-#   hv.ps1 create <name> <base.vhdx> <seed.iso|none> <memMB> <mac> <legacy:0|1>
+#   hv.ps1 create <name> <base.vhdx> <seed.iso|none> <memMB> <mac> <legacy:0|1> [nested:0|1]
+#                                             nested: for a VM that is itself a hypervisor
+#                                             (Proxmox VE). Its guests may use their own MAC
+#                                             addresses and hardware virtualisation; only a
+#                                             new VM gets this
 #   hv.ps1 createwin <name> <base.vhdx> <seed dir> <memMB> <mac>
 #                                             a Windows VM (Generation 2); the seed dir holds
 #                                             unattend.xml and setup.ps1, see win-image.ps1
@@ -47,7 +51,7 @@ switch ($Cmd) {
     else { if ($n) { Remove-NetNat -Name $Nat -Confirm:$false }; "nat off (lab is air-gapped)" }
   }
   'create' {
-    $name, $base, $seed, $mem, $mac, $legacy = $Rest
+    $name, $base, $seed, $mem, $mac, $legacy, $nested = $Rest
     $vm = VmName $name
     if (Get-VM -Name $vm -ErrorAction SilentlyContinue) { "$vm exists"; break }
     $disk = "$Root\vms\$name.vhdx"
@@ -59,6 +63,14 @@ switch ($Cmd) {
     Get-VMNetworkAdapter -VMName $vm | Remove-VMNetworkAdapter
     if ($legacy -eq '1') { Add-VMNetworkAdapter -VMName $vm -IsLegacy $true -SwitchName $SwName -StaticMacAddress $mac }
     else { Add-VMNetworkAdapter -VMName $vm -SwitchName $SwName -StaticMacAddress $mac }
+    if ($nested -eq '1') {
+      Get-VMNetworkAdapter -VMName $vm | Set-VMNetworkAdapter -MacAddressSpoofing On
+      # Containers need only the line above; KVM guests need this one too. An AMD host
+      # must be Windows 11 or Server 2022 at least, and the VM version 9.3 or higher.
+      try { Set-VMProcessor -VMName $vm -ExposeVirtualizationExtensions $true }
+      catch { "${vm}: no nested virtualisation ($($_.Exception.Message)); containers work, KVM guests do not" }
+      "$vm is VM version $((Get-VM -Name $vm).Version)"
+    }
     Set-VMComPort -VMName $vm -Number 1 -Path "\\.\pipe\$vm-com1"   # serial console, see 'log'
     if ($seed -and $seed -ne 'none') { Set-VMDvdDrive -VMName $vm -ControllerNumber 1 -ControllerLocation 0 -Path $seed }
     "$vm created"

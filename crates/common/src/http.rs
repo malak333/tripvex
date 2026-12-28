@@ -475,6 +475,8 @@ fn tunnel(
         match tcp.read(&mut b) {
             Ok(0) => return Err("proxy closed the connection".into()),
             Ok(_) => head.push(b[0]),
+            // A signal came in. The deadline above still holds.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(format!("proxy read: {}", e)),
         }
     }
@@ -508,6 +510,9 @@ fn exchange<S: Read + Write>(s: &mut S, req: &[u8], deadline: Instant) -> Result
         match s.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            // A signal arrived during the read: nothing is wrong with the
+            // connection. The deadline above still ends the wait.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             // A peer closing without TLS close_notify is fine once we have data.
             Err(e) => {
                 if buf.is_empty() {
@@ -640,6 +645,36 @@ mod tests {
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
+    }
+
+    #[test]
+    fn an_interrupted_read_is_tried_again() {
+        // Fails once with EINTR, then answers.
+        struct Interrupted(bool, &'static [u8]);
+        impl Read for Interrupted {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                self.1.read(buf)
+            }
+        }
+        impl Write for Interrupted {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut s = Interrupted(false, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            exchange(&mut s, b"GET / HTTP/1.1\r\n\r\n", deadline)
+                .unwrap()
+                .status,
+            200
+        );
     }
 
     #[test]

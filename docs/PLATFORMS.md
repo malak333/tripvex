@@ -250,6 +250,17 @@ mode (CentOS 6 and 7), and multicast mode. Old kernels are also untested:
 directory watch rules need 2.6.25 or later, so on CentOS 5 the kernel refuses
 them, the agent logs it, and changes under directories are not excused.
 
+## Not released yet: CrowdSec, Proxmox VE and NixOS
+
+| What | What was run | What was not |
+|---|---|---|
+| Bans in [CrowdSec](CROWDSEC.md) | The server against CrowdSec 1.4.6 from Debian 13 and Ubuntu 24.04, in containers: signing in, bans, unbans, retries while it was stopped. In the lab, a decoy read over SSH on a NixOS host: isolated, the address banned and unbanned, and one on `never_ban` left alone | Newer versions and their allowlists (only a stand-in built from CrowdSec's source code); a firewall that blocks the address |
+| [Proxmox VE](RESPONSE.md#proxmox-ve) nodes | Proxmox VE 9.3.1 (Debian 13, kernel 7.0) in a Hyper-V VM, as a cluster of one with an LXC container: the on-host lab scenarios with real isolation, one of them also with `contain_hypervisor = false` (alerts only), restarts of its services, a lost quorum, 160 commands run in the container. While the node was isolated, the bridged container stayed reachable | A cluster of two or more nodes, high availability, KVM guests, the Proxmox firewall, Proxmox VE 8 |
+| NixOS | NixOS 26.11 (kernel 6.18) in a Hyper-V VM: the on-host lab scenarios, isolation through nftables | A long-running host, `nixos-rebuild` under the agent. There is no installer or module for it |
+
+Both hosts are in the lab: `pve9` and `nixos` in
+[lab/README.md](../lab/README.md).
+
 ## Platform notes
 
 - **CentOS 5 / 6**: no systemd; `install` writes `/etc/init.d/tripvex-agent`

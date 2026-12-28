@@ -49,6 +49,8 @@ pub struct Config {
     pub limits: LimitsCfg,
     #[serde(default)]
     pub fleet_brake: FleetBrakeCfg,
+    #[serde(default)]
+    pub crowdsec: CrowdsecCfg,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -566,6 +568,154 @@ impl DirectoryCfg {
     }
 }
 
+/// Ban the attacker's address in CrowdSec (its local API, "LAPI").
+#[derive(Deserialize, Debug, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct CrowdsecCfg {
+    pub enabled: bool,
+    /// The one LAPI that all bouncers read.
+    pub url: String,
+    /// A machine account there (`cscli machines add`).
+    pub machine_id: String,
+    pub password: String,
+    /// Extra CA certificate (PEM) trusted for the LAPI.
+    pub ca_file: Option<PathBuf>,
+    /// Findings at or above this severity count. In an incident that
+    /// contained its host, all that name an attacker's address do.
+    pub min_severity: String,
+    /// How long a ban lasts: "30m", "4h", "2d".
+    pub duration: String,
+    /// Addresses and networks that are never banned.
+    pub never_ban: Vec<String>,
+    /// Also ban private addresses (RFC 1918, 100.64.0.0/10, fc00::/7).
+    pub ban_private: bool,
+    /// Different addresses banned per hour, half of it for any one host.
+    pub max_per_hour: u32,
+    /// Also ban for hosts that only alerted, or were kept from acting.
+    pub ban_without_containment: bool,
+    /// Record what would be banned without telling CrowdSec.
+    pub dry_run: bool,
+
+    #[serde(skip)]
+    pub severity: Option<Severity>,
+    #[serde(skip)]
+    pub duration_secs: u64,
+    #[serde(skip)]
+    pub never_nets: Vec<(IpAddr, u8)>,
+}
+
+impl Default for CrowdsecCfg {
+    fn default() -> Self {
+        CrowdsecCfg {
+            enabled: false,
+            url: "http://127.0.0.1:8080".into(),
+            machine_id: String::new(),
+            password: String::new(),
+            ca_file: None,
+            min_severity: "critical".into(),
+            duration: "4h".into(),
+            never_ban: Vec::new(),
+            ban_private: false,
+            max_per_hour: 10,
+            ban_without_containment: false,
+            dry_run: false,
+            severity: None,
+            duration_secs: 4 * 3600,
+            never_nets: Vec::new(),
+        }
+    }
+}
+
+impl CrowdsecCfg {
+    pub fn min(&self) -> Severity {
+        self.severity.unwrap_or(Severity::Critical)
+    }
+
+    fn validate(&mut self, server: &ServerCfg) -> Result<(), String> {
+        self.severity = Some(
+            self.min_severity
+                .parse::<Severity>()
+                .map_err(|e| format!("crowdsec.min_severity: {}", e))?,
+        );
+        // (LAPI versions before 1.8 forget alerts, with their bans, after
+        // seven days.)
+        self.duration_secs = parse_duration(&self.duration)
+            .filter(|s| (60..=7 * 86_400 - 3600).contains(s))
+            .ok_or_else(|| {
+                format!(
+                    "crowdsec.duration '{}' must be between \"1m\" and \"167h\" (a number and s, m, h or d)",
+                    self.duration
+                )
+            })?;
+        self.never_nets = self
+            .never_ban
+            .iter()
+            .map(|c| {
+                let (ip, bits) = parse_cidr(c).map_err(|e| format!("crowdsec.never_ban: {}", e))?;
+                // ("::ffff:198.51.100.0/120": addresses are compared as IPv4.)
+                Ok::<_, String>(match ip.to_canonical() {
+                    v4 if v4 != ip && bits >= 96 => (v4, bits - 96),
+                    _ => (ip, bits),
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        if self.max_per_hour == 0 {
+            return Err(
+                "crowdsec.max_per_hour must be at least 1 (enabled = false turns bans off)".into(),
+            );
+        }
+        let u = parse_url(&self.url).map_err(|e| format!("crowdsec.url: {}", e))?;
+        if !self.enabled {
+            return Ok(());
+        }
+        let here = u.host.eq_ignore_ascii_case("localhost")
+            || u.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if !u.https && !here {
+            return Err("crowdsec.url must be https:// unless CrowdSec runs on this machine (127.0.0.1): the password would cross the network readable. See docs/CROWDSEC.md".into());
+        }
+        for (name, v) in [
+            ("machine_id", &self.machine_id),
+            ("password", &self.password),
+        ] {
+            if v.trim().is_empty() {
+                return Err(format!(
+                    "crowdsec.{} is required (create a machine account with `cscli machines add`, see docs/CROWDSEC.md)",
+                    name
+                ));
+            }
+            if v.starts_with("REPLACE-WITH") {
+                return Err(format!("crowdsec.{} still holds the example value", name));
+            }
+        }
+        if server.public_url.is_none() {
+            return Err("crowdsec needs server.public_url: the address your agents reach this server at must never be banned, and the server cannot find it out by itself".into());
+        }
+        if server.agent_auth == "shared" {
+            return Err("crowdsec needs per-agent keys: with server.agent_auth = \"shared\" anyone who has the agent token could have any address banned. Set it to \"mixed\" or \"per_agent\"".into());
+        }
+        // (An unusable ca_file: found here, or no address is ever banned and
+        // no alarm says so.)
+        crate::crowdsec::Client::new(self).map(|_| ())
+    }
+}
+
+/// "90s", "30m", "4h", "2d" in seconds.
+fn parse_duration(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let unit = match s.chars().last()? {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
+        _ => return None,
+    };
+    s[..s.len() - 1]
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(unit)
+}
+
 /// See `Config::storage`.
 pub struct Storage {
     pub location: Location,
@@ -743,7 +893,7 @@ impl Config {
                 resolve_opt("directory", v)?;
             }
         }
-        Ok(())
+        resolve_secret("crowdsec.password", &mut self.crowdsec.password)
     }
 
     fn validate(&mut self) -> Result<(), String> {
@@ -1174,7 +1324,7 @@ impl Config {
                 _ => {}
             }
         }
-        Ok(())
+        self.crowdsec.validate(&self.server)
     }
 }
 
@@ -1368,6 +1518,83 @@ pub mod tests {
             .contains("unknown phase"));
     }
 
+    #[test]
+    fn crowdsec_settings_are_checked() {
+        let base = || format!("{}public_url = \"https://tripvex.example.com\"\n", base());
+        let with = |extra: &str| {
+            Config::parse(&format!(
+                "{}[crowdsec]\nenabled = true\nmachine_id = \"tripvex\"\npassword = \"example\"\n{}",
+                base(),
+                extra
+            ))
+        };
+        let c = with("never_ban = [\"198.51.100.0/24\", \"203.0.113.9\"]\nduration = \"90m\"")
+            .unwrap()
+            .crowdsec;
+        assert_eq!((c.duration_secs, c.never_nets.len()), (5400, 2));
+        let c6 = with("never_ban = [\"::ffff:198.51.100.0/120\"]").unwrap();
+        assert_eq!(
+            c6.crowdsec.never_nets,
+            [parse_cidr("198.51.100.0/24").unwrap()]
+        );
+        assert_eq!(c.min(), Severity::Critical);
+        assert!(!c.ban_private && !c.ban_without_containment && !c.dry_run);
+        assert_eq!(with("").unwrap().crowdsec.duration_secs, 14_400);
+        with("url = \"https://lapi.example.com:8080\"").unwrap();
+        with("url = \"http://[::1]:8080\"").unwrap();
+        with("duration = \"167h\"").unwrap();
+        for (bad, why) in [
+            ("url = \"http://lapi.example.com:8080\"", "https"),
+            ("url = \"lapi.example.com\"", "url"),
+            ("duration = \"30s\"", "duration"),
+            ("duration = \"7d\"", "duration"),
+            ("duration = \"4\"", "duration"),
+            ("duration = \"\"", "duration"),
+            ("duration = \"99999999999999999999h\"", "duration"),
+            ("duration = \"9999999999999999d\"", "duration"),
+            ("never_ban = [\"gateway\"]", "never_ban"),
+            ("max_per_hour = 0", "max_per_hour"),
+            ("min_severity = \"worst\"", "min_severity"),
+            ("approval = true", "approval"),
+            ("ca_file = \"/nope/ca.pem\"", "ca_file /nope/ca.pem"),
+        ] {
+            let e = with(bad).unwrap_err();
+            assert!(e.contains(why), "{}: {}", bad, e);
+        }
+        // Off: nothing needs to be filled in.
+        assert!(!Config::parse(&base()).unwrap().crowdsec.enabled);
+        let off = format!("{}[crowdsec]\nca_file = \"/nope/ca.pem\"\n", base());
+        assert!(!Config::parse(&off).unwrap().crowdsec.enabled);
+        for (id, pw, why) in [
+            ("", "example", "machine_id"),
+            ("tripvex", "", "password"),
+            ("tripvex", "REPLACE-WITH-PASSWORD", "example value"),
+        ] {
+            let e = Config::parse(&format!(
+                "{}[crowdsec]\nenabled = true\nmachine_id = \"{}\"\npassword = \"{}\"\n",
+                base(),
+                id,
+                pw
+            ))
+            .unwrap_err();
+            assert!(e.contains(why), "{}", e);
+        }
+        // Anyone with the shared token could name any address.
+        let e = Config::parse(&format!(
+            "{}agent_auth = \"shared\"\n[crowdsec]\nenabled = true\nmachine_id = \"tripvex\"\npassword = \"example\"\n",
+            base()
+        ))
+        .unwrap_err();
+        assert!(e.contains("per-agent keys"), "{}", e);
+        // The address its own agents need could be banned.
+        let e = Config::parse(&format!(
+            "{}[crowdsec]\nenabled = true\nmachine_id = \"tripvex\"\npassword = \"example\"\n",
+            super::tests::base()
+        ))
+        .unwrap_err();
+        assert!(e.contains("server.public_url"), "{}", e);
+    }
+
     /// What a stopped server's config still tells: the systemd credentials it
     /// names are gone by then.
     #[test]
@@ -1438,7 +1665,12 @@ pub mod tests {
                 full.replace_range(start..=end, "\"example-secret-value-0123456789abcdef\"");
             }
         }
-        let c = Config::parse(&full).unwrap();
+        // This file is read when it is set.
+        let ca = "ca_file = \"/etc/tripvex/tls/crowdsec-ca.pem\"";
+        assert!(full.contains(ca));
+        let e = Config::parse(&full).unwrap_err();
+        assert!(e.contains("crowdsec: ca_file"), "{}", e);
+        let c = Config::parse(&full.replace(ca, "")).unwrap();
         let mut kinds: Vec<&str> = c.notifiers.iter().map(|n| n.kind.as_str()).collect();
         kinds.sort();
         let mut all = NOTIFIER_TYPES.to_vec();

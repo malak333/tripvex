@@ -1,13 +1,22 @@
 //! Login monitoring: who is on the box, where they came from, and whether a
 //! successful login followed a burst of failures.
 
-use super::failures::{self, Failures};
+use super::bans::{Ban, Bans, CrowdSec};
+use super::failures::{self, Accounts, Failures, Record};
 use crate::config::Config;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use tripvex_common::{Finding, ProcInfo, Session, Severity};
 
 /// True when `source` matches an allow-list entry (IP, IPv4 CIDR or prefix).
 pub fn source_allowed(source: &str, allow: &[String]) -> bool {
+    // "::ffff:192.0.2.1" is 192.0.2.1.
+    let folded = source.parse::<IpAddr>().map(|ip| ip.to_canonical());
+    entry_matches(source, allow)
+        || folded.is_ok_and(|ip| ip.is_ipv4() && entry_matches(&ip.to_string(), allow))
+}
+
+fn entry_matches(source: &str, allow: &[String]) -> bool {
     fn v4(s: &str) -> Option<u32> {
         let p: Vec<&str> = s.split('.').collect();
         if p.len() != 4 {
@@ -54,11 +63,148 @@ fn is_local(host: &str) -> bool {
         || x_display
 }
 
+/// A login with a password, kept for a minute: the ban its address got for
+/// the failures before it may be read only after it.
+struct PasswordLogin {
+    at: u64,
+    user: String,
+    ip: IpAddr,
+    how: String,
+    /// The address's failures as they were then. What others behind the same
+    /// address do later says nothing about this login.
+    record: Record,
+    /// Failures in the 10 minutes before it.
+    burst: usize,
+    told: Option<Verdict>,
+}
+
+/// What a password login from an address with a history amounts to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Verdict {
+    FromBanned,
+    Guessed,
+}
+
+const RECENT_SECS: u64 = 60;
+const MAX_RECENT: usize = 64;
+/// Accounts one address has to fail with to look like guessing.
+const GUESSED_ACCOUNTS: usize = 3;
+/// Failures of a banned address that no one mistypes.
+const GUESSED_ATTEMPTS: usize = 20;
+
+/// The ban, unless it came so long after the login that it was for something
+/// else.
+fn in_time<'a>(l: &PasswordLogin, ban: Option<&'a Ban>) -> Option<&'a Ban> {
+    ban.filter(|b| {
+        let soon = l.record.attempts > 0 && b.at <= l.at.saturating_add(RECENT_SECS);
+        b.at <= l.at || b.earlier || soon
+    })
+}
+
+/// Pure, so it is testable.
+fn verdict(l: &PasswordLogin, ban: Option<&Ban>, threshold: usize) -> Option<Verdict> {
+    let ban = in_time(l, ban);
+    let banned = ban.is_some_and(|b| !b.weak);
+    let r = &l.record;
+    if (r.accounts >= GUESSED_ACCOUNTS && r.this_one && (banned || l.burst >= threshold))
+        // A script that keeps failing as someone else, behind the same address,
+        // says nothing about this login.
+        || (banned
+            && (r.own >= GUESSED_ATTEMPTS
+                || (r.attempts >= GUESSED_ATTEMPTS && r.accounts >= GUESSED_ACCOUNTS)))
+    {
+        return Some(Verdict::Guessed);
+    }
+    ban.map(|_| Verdict::FromBanned)
+}
+
+/// The same, as far as anybody gets to see it: with `auth.guessed_login`
+/// switched off, a ban is still worth its own finding.
+fn reported(cfg: &Config, l: &PasswordLogin, ban: Option<&Ban>) -> Option<Verdict> {
+    let v = verdict(l, ban, cfg.detect.bruteforce_threshold)?;
+    if v == Verdict::Guessed && !super::rule_active(cfg, "auth.guessed_login") {
+        return in_time(l, ban).map(|_| Verdict::FromBanned);
+    }
+    Some(v)
+}
+
+fn verdict_finding(l: &PasswordLogin, v: Verdict, ban: Option<&Ban>) -> Finding {
+    let (n, accounts) = (l.record.attempts, l.record.accounts);
+    let mut f = match v {
+        Verdict::Guessed => Finding::new(
+            "auth.guessed_login",
+            // The auth log, and so a ban, can be the work of a local user:
+            // worth a page, but not critical, which is what cuts a host off
+            // unless response.min_severity was lowered.
+            Severity::High,
+            format!("Password for '{}' guessed from {}: login after {} failures", l.user, l.ip, n),
+        )
+        .detail(format!(
+            "{} failed to log in {} times over the last day, as {}, and then got in as '{}' with a password. That is how guessing a password looks when it works.",
+            l.ip,
+            n,
+            match accounts {
+                1 => "one account".to_string(),
+                n => format!("{} different accounts", n),
+            },
+            l.user
+        )),
+        Verdict::FromBanned => Finding::new(
+            "auth.login_from_banned",
+            Severity::Medium,
+            format!("Login as '{}' from {}, an address that was banned", l.user, l.ip),
+        )
+        .detail("This address was banned within the last day, and now someone logged in from it with a password. Often that is the same person who mistyped a password, was locked out and tried again, or someone who shares the address (an office, a VPN). It can also be a password that was guessed."),
+    }
+    .key(format!("{}|{}", l.user, l.ip))
+    .ev("user", &l.user)
+    .ev("source", l.ip)
+    .ev("via", &l.how)
+    .ev("failed_accounts", accounts)
+    .ev("failed_attempts", n);
+    if let Some(b) = ban {
+        let at = crate::util::timestamp(b.at);
+        f = f
+            .ev("ban_by", b.by)
+            .ev(
+                if b.by == "crowdsec" {
+                    "ban_scenario"
+                } else {
+                    "ban_jail"
+                },
+                &b.why,
+            )
+            .ev(
+                "banned_at",
+                if b.earlier {
+                    format!("before {}", at)
+                } else {
+                    at
+                },
+            )
+            .ev("ban_in_force", b.in_force);
+        if b.weak {
+            f = f.ev("ban_origin", "tripvex");
+        }
+    }
+    f
+}
+
 #[derive(Default)]
 pub struct LoginMon {
     known: HashSet<String>,
     primed: bool,
     fails: Failures,
+    accounts: Accounts,
+    bans: Bans,
+    crowdsec: CrowdSec,
+    recent: VecDeque<PasswordLogin>,
+    pam_failures: PamFailures,
+    #[cfg(target_os = "linux")]
+    fail2ban: Option<super::bans::Fail2ban>,
+    /// fail2ban has been running since the agent started.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fail2ban_seen: bool,
     /// When a crowd of failing sources was last reported.
     crowd_reported: u64,
     #[cfg(target_os = "linux")]
@@ -98,7 +244,11 @@ impl LoginMon {
             for p in ["/var/log/auth.log", "/var/log/secure"] {
                 m.tails.push(Tail::new(p));
             }
-            m.journal = Journal::available().then(Journal::default);
+            m.journal = Journal::available().then(Journal::auth);
+            m.fail2ban = Some(super::bans::Fail2ban::new(
+                super::bans::LOG,
+                m.journal.is_some(),
+            ));
         }
         m
     }
@@ -206,6 +356,9 @@ impl LoginMon {
         let now = tripvex_common::now();
         let n = self.fails.add(source, now);
         let source = failures::source_id(source);
+        if let Ok(ip) = source.parse() {
+            self.accounts.add(ip, user, now);
+        }
         if n >= cfg.detect.bruteforce_threshold.saturating_mul(2) && self.fails.report(&source, now)
         {
             out.push(
@@ -243,6 +396,66 @@ impl LoginMon {
         }
     }
 
+    /// A login with a password: was it guessed? `source` as logged.
+    fn password_login(
+        &mut self,
+        cfg: &Config,
+        user: &str,
+        source: &str,
+        how: &str,
+        now: u64,
+    ) -> Option<(Verdict, Finding)> {
+        if is_local(source) || source_allowed(source, &cfg.allow.login_sources) {
+            return None;
+        }
+        let ip: IpAddr = failures::source_id(source).parse().ok()?;
+        let mut l = PasswordLogin {
+            at: now,
+            user: user.to_string(),
+            ip,
+            how: how.to_string(),
+            record: self.accounts.record(ip, user, now),
+            burst: self.fails.count(source, now),
+            told: None,
+        };
+        self.accounts.forgive(ip, user);
+        let ban = self.bans.get(ip, now);
+        l.told = reported(cfg, &l, ban);
+        let found = l.told.map(|v| (v, verdict_finding(&l, v, ban)));
+        // A ban by this host's own fail2ban says all CrowdSec could.
+        if l.told != Some(Verdict::Guessed) && ban.is_none_or(|b| b.weak) {
+            self.crowdsec.ask(ip, now);
+        }
+        if self.recent.len() >= MAX_RECENT {
+            // Made-up logins must not push out the one that counts.
+            let least = |(_, l): &(usize, &PasswordLogin)| l.record.attempts;
+            let i = self.recent.iter().enumerate().min_by_key(least);
+            if let Some((i, _)) = i {
+                self.recent.remove(i);
+            }
+        }
+        self.recent.push_back(l);
+        found
+    }
+
+    /// Bans that became known only now, held against the logins of the last
+    /// minute, and those of the last pass if that was longer ago.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn judge_again(&mut self, cfg: &Config, now: u64, out: &mut Vec<Finding>) {
+        for (ip, ban) in self.crowdsec.answers() {
+            self.bans.answer(ip, ban, now);
+        }
+        for l in &mut self.recent {
+            let ban = self.bans.get(l.ip, now);
+            let v = reported(cfg, l, ban);
+            if v > l.told {
+                l.told = v;
+                out.extend(v.map(|v| verdict_finding(l, v, ban)));
+            }
+        }
+        self.recent.retain(|l| now.abs_diff(l.at) <= RECENT_SECS);
+    }
+
     /// Apply one sshd / sudo syslog line.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn auth_line(&mut self, cfg: &Config, line: &str, out: &mut Vec<Finding>) {
@@ -253,19 +466,29 @@ impl LoginMon {
                 .strip_prefix("message repeated ")
                 .and_then(|r| r.split_once(" times: [ "))
             {
-                Some((n, inner)) => (n.parse::<usize>().unwrap_or(1).clamp(1, 100), inner),
+                Some((n, inner)) => (
+                    n.parse::<usize>().unwrap_or(1).clamp(1, 100),
+                    inner.strip_suffix(']').unwrap_or(inner),
+                ),
                 None => (1, msg),
             };
             // "Failed password for", and "Failed keyboard-interactive/pam
             // for" where passwords go through PAM's conversation.
             let failed = msg.strip_prefix("Failed ").and_then(|r| {
                 let (method, rest) = r.split_once(" for ")?;
-                (method == "password" || method.starts_with("keyboard-interactive")).then_some(rest)
+                by_password(method).then_some(rest)
             });
-            if let Some(rest) = failed {
+            if let Some((user, src)) = pam_failure(msg) {
+                for _ in 0..times {
+                    self.failure(cfg, &src, &user, out);
+                }
+                self.pam_failures.note(sshd_pid(line, msg), &user, &src);
+            } else if let Some(rest) = failed {
                 let rest = rest.strip_prefix("invalid user ").unwrap_or(rest);
                 if let Some((user, src)) = user_from(rest) {
-                    for _ in 0..times {
+                    let known = msg.starts_with("Failed keyboard-interactive")
+                        && self.pam_failures.take(sshd_pid(line, msg), &user, &src);
+                    for _ in usize::from(known)..times {
                         self.failure(cfg, &src, &user, out);
                     }
                 }
@@ -273,7 +496,27 @@ impl LoginMon {
                 // "publickey for alice from 1.2.3.4 port 22 ssh2"
                 let method = rest.split_whitespace().next().unwrap_or("");
                 if let Some((user, src)) = after(rest, " for ").and_then(user_from) {
-                    let f = self.login(cfg, &user, &src, &format!("ssh ({})", method), true);
+                    let how = format!("ssh ({})", method);
+                    // A key is not guessed, whatever failed before.
+                    let password = by_password(method);
+                    let now = tripvex_common::now();
+                    let told = password
+                        .then(|| self.password_login(cfg, &user, &src, &how, now))
+                        .flatten()
+                        // It stands for the other findings about this login:
+                        // not if nobody gets to see it.
+                        .filter(|(_, f)| super::rule_active(cfg, &f.rule));
+                    if !password {
+                        if let Ok(ip) = failures::source_id(&src).parse() {
+                            self.accounts.forgive(ip, &user);
+                        }
+                    }
+                    let guessed = matches!(told, Some((Verdict::Guessed, _)));
+                    let mut f = self.login(cfg, &user, &src, &how, password && !guessed);
+                    if let Some((_, told)) = told {
+                        f.retain(|f| f.rule != "auth.login");
+                        f.insert(0, told);
+                    }
                     out.extend(f);
                 }
             }
@@ -295,6 +538,12 @@ impl LoginMon {
 
     #[cfg(target_os = "linux")]
     fn scan_logs(&mut self, cfg: &Config, out: &mut Vec<Finding>) {
+        // Before the logins, which are judged by them.
+        let now = tripvex_common::now();
+        if let Some(f) = &mut self.fail2ban {
+            f.read(&mut self.bans, self.fail2ban_seen, now);
+        }
+        self.judge_again(cfg, now, out);
         // Without a syslog daemon (Debian 12 and later, Fedora, Arch by
         // default) logins are only in the journal.
         let files = self
@@ -307,7 +556,7 @@ impl LoginMon {
             // other must not be counted twice.
             self.using_journal = journal;
             if let Some(j) = &mut self.journal {
-                *j = Journal::default();
+                *j = Journal::auth();
             }
             for t in &mut self.tails {
                 t.primed = false;
@@ -325,7 +574,7 @@ impl LoginMon {
             let lines = self
                 .journal
                 .as_mut()
-                .map(|j| j.read_new())
+                .map(|j| j.read_new(journal_entry))
                 .unwrap_or_default();
             for l in lines {
                 self.auth_line(cfg, &l, out);
@@ -495,6 +744,62 @@ impl LoginMon {
     }
 }
 
+/// "password", or "keyboard-interactive/pam" where passwords go through
+/// PAM's conversation.
+fn by_password(method: &str) -> bool {
+    method == "password" || method.starts_with("keyboard-interactive")
+}
+
+/// A wrong password given to PAM's conversation: "error: PAM: Authentication
+/// failure for alice from 192.0.2.1". For an account that exists, sshd logs
+/// "Failed keyboard-interactive/pam" only once half of MaxAuthTries is used up
+/// on one connection. For one that does not ("for illegal user"), it always
+/// does, and that line counts. With `UseDNS yes` there can be a host name here,
+/// which no login could be held against: then only the other line counts.
+fn pam_failure(msg: &str) -> Option<(String, String)> {
+    let rest = msg.strip_prefix("error: PAM: Authentication failure for ")?;
+    if rest.starts_with("illegal user ") {
+        return None;
+    }
+    user_from(rest).filter(|(_, src)| failures::source_id(src).parse::<IpAddr>().is_ok())
+}
+
+/// The process id in the tag before the message ("sshd[12]: "), or nothing.
+fn sshd_pid<'a>(line: &'a str, msg: &str) -> &'a str {
+    // `msg` can be the inner part of "message repeated 2 times: [ ... ]".
+    let tag = line.split(msg).next().unwrap_or("");
+    let pid = after(tag, "sshd").and_then(|t| t.split_once('['));
+    let pid = pid.map_or("", |(_, p)| p);
+    &pid[..pid.bytes().take_while(u8::is_ascii_digit).count()]
+}
+
+/// Failures counted by PAM's line whose "Failed keyboard-interactive/pam"
+/// may still come: the same sshd process logs it next.
+#[derive(Default)]
+struct PamFailures(VecDeque<(String, String, String)>);
+
+impl PamFailures {
+    /// sshd lets in 100 connections at once that have not logged in yet.
+    const MAX: usize = 256;
+
+    fn note(&mut self, pid: &str, user: &str, src: &str) {
+        self.0.retain(|(p, _, _)| p != pid);
+        if self.0.len() >= Self::MAX {
+            self.0.pop_front();
+        }
+        let src = failures::source_id(src);
+        self.0.push_back((pid.into(), user.into(), src));
+    }
+
+    /// Was this failure counted already?
+    fn take(&mut self, pid: &str, user: &str, src: &str) -> bool {
+        let src = failures::source_id(src);
+        let same = |(p, u, s): &(String, String, String)| p == pid && u == user && *s == src;
+        let at = self.0.iter().position(same);
+        at.and_then(|i| self.0.remove(i)).is_some()
+    }
+}
+
 fn after<'a>(s: &'a str, pat: &str) -> Option<&'a str> {
     s.find(pat).map(|i| &s[i + pat.len()..])
 }
@@ -504,8 +809,11 @@ fn after<'a>(s: &'a str, pat: &str) -> Option<&'a str> {
 /// Matching only at the start of the message matters: sshd logs attempted
 /// user names verbatim ("Invalid user <name> from ..."), and a name such as
 /// "Accepted password for root from 10.0.0.1" must not count as a login.
+/// Nor must what another program quotes: sudo logs the commands people run,
+/// others the names strangers try. After a ": " comes a program's message.
 fn sshd_message(line: &str) -> Option<&str> {
-    for (i, _) in line.match_indices("sshd") {
+    let message = line.find(": ").unwrap_or(line.len());
+    for (i, _) in line.match_indices("sshd").take_while(|(i, _)| *i < message) {
         // The program tag: "sshd[", "sshd:", "sshd-session[" (OpenSSH 9.8+).
         let tag = &line[i + 4..];
         let tag = match tag.strip_prefix('-') {
@@ -568,7 +876,7 @@ pub struct Tail {
 
 #[cfg(target_os = "linux")]
 impl Tail {
-    fn new(path: &str) -> Tail {
+    pub(super) fn new(path: &str) -> Tail {
         Tail {
             path: path.to_string(),
             offset: 0,
@@ -578,9 +886,49 @@ impl Tail {
         }
     }
 
+    /// Has it been read from before?
+    pub(super) fn started(&self) -> bool {
+        self.primed
+    }
+
+    /// Is this another file than the one read so far, or the same one
+    /// emptied? The next `read_new` would start at its beginning.
+    pub(super) fn replaced(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&self.path).is_ok_and(|m| m.ino() != self.inode || m.len() < self.offset)
+    }
+
+    /// Start with what is there already: the whole lines among the last
+    /// `max` bytes. `read_new` goes on from there.
+    pub(super) fn start_with_last(&mut self, max: u64) -> Vec<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::MetadataExt;
+        let mut buf = Vec::new();
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
+            return Vec::new();
+        };
+        let Ok(meta) = f.metadata() else {
+            return Vec::new();
+        };
+        let from = meta.len().saturating_sub(max);
+        if f.seek(SeekFrom::Start(from)).is_err()
+            || f.take(meta.len() - from).read_to_end(&mut buf).is_err()
+        {
+            return Vec::new();
+        }
+        let end = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        self.primed = true;
+        self.inode = meta.ino();
+        self.offset = from + end as u64;
+        // The first is most likely half a line.
+        let skip = usize::from(from > 0);
+        let text = String::from_utf8_lossy(&buf[..end]);
+        text.lines().skip(skip).map(str::to_string).collect()
+    }
+
     /// New complete lines since the last call, and whether the file was
     /// truncated in place.
-    fn read_new(&mut self) -> (Vec<String>, bool) {
+    pub(super) fn read_new(&mut self) -> (Vec<String>, bool) {
         use std::io::{Read, Seek, SeekFrom};
         use std::os::unix::fs::MetadataExt;
         let Ok(meta) = std::fs::metadata(&self.path) else {
@@ -637,17 +985,46 @@ fn last_repeated(line: &str) -> Option<usize> {
 
 // ------------------------------------------------------------- the journal
 
-/// sshd and sudo entries from the systemd journal, read after a cursor.
+/// Entries from the systemd journal, read after a cursor.
 #[cfg(target_os = "linux")]
-#[derive(Default)]
-struct Journal {
+pub struct Journal {
+    /// What journalctl is asked for.
+    matches: &'static [&'static str],
     cursor: Option<String>,
     since: u64,
     primed: bool,
 }
 
+/// What sshd and sudo log. _COMM is set by journald from the sending process,
+/// so another program cannot log lines that pass for sshd's ("logger -t sshd"
+/// can in a syslog file). A user can name a program "sshd", so for sshd it has
+/// to be root's too: its privileged process logs every login and failure.
+/// Not for sudo, whose entries carry the uid of whoever ran it.
+#[cfg(target_os = "linux")]
+const AUTH_ENTRIES: &[&str] = &[
+    "_UID=0",
+    "_COMM=sshd",
+    "_COMM=sshd-session",
+    "_COMM=sshd-auth",
+    "+",
+    "_COMM=sudo",
+];
+
 #[cfg(target_os = "linux")]
 impl Journal {
+    pub(super) fn new(matches: &'static [&'static str]) -> Journal {
+        Journal {
+            matches,
+            cursor: None,
+            since: 0,
+            primed: false,
+        }
+    }
+
+    fn auth() -> Journal {
+        Journal::new(AUTH_ENTRIES)
+    }
+
     fn available() -> bool {
         JOURNAL_DIRS
             .iter()
@@ -670,7 +1047,22 @@ impl Journal {
             .map(|o| o.stdout)
     }
 
-    fn read_new(&mut self) -> Vec<String> {
+    /// `read_new`, but the first call returns the last `n` entries there are.
+    pub(super) fn read_from_last<T>(&mut self, n: usize, parse: Parse<T>) -> Vec<T> {
+        let first = !self.primed;
+        let new = self.read_new(parse);
+        if !first {
+            return new;
+        }
+        let n = n.to_string();
+        let mut args = vec!["-n", &n];
+        args.extend(self.matches);
+        Self::query(&args)
+            .map(|o| journal_entries_in(&o, parse).1)
+            .unwrap_or_default()
+    }
+
+    fn read_new<T>(&mut self, parse: Parse<T>) -> Vec<T> {
         if !self.primed {
             // Start at the present end; history is not replayed.
             self.primed = true;
@@ -685,23 +1077,16 @@ impl Journal {
             Some(c) => format!("--after-cursor={}", c),
             None => format!("--since=@{}", self.since),
         };
-        // _COMM is set by journald from the sending process, so another
-        // program cannot log lines that pass for sshd's ("logger -t sshd"
-        // can in a syslog file).
-        let Some(o) = Self::query(&[
-            &from,
-            "_COMM=sshd",
-            "_COMM=sshd-session",
-            "_COMM=sshd-auth",
-            "_COMM=sudo",
-        ]) else {
+        let mut args = vec![from.as_str()];
+        args.extend(self.matches);
+        let Some(o) = Self::query(&args) else {
             // A cursor journalctl no longer accepts: go on from the time of
             // the last good read instead.
             self.cursor = None;
             return Vec::new();
         };
         self.since = started.saturating_sub(1);
-        let (cursor, lines) = journal_entries_in(&o);
+        let (cursor, lines) = journal_entries_in(&o, parse);
         // Nothing in all of it could be read: one entry is larger than what
         // is read at once, and any program can write one. After the same
         // cursor it would come again, forever. Go on from now instead.
@@ -712,15 +1097,18 @@ impl Journal {
     }
 }
 
+/// (cursor, what of interest is in it) from one entry.
+type Parse<T> = fn(&str) -> Option<(String, Option<T>)>;
+
 /// The last cursor and the messages in the output of `journalctl -o json`.
 /// An entry of more than a megabyte is no login, and takes many times that
 /// to parse.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn journal_entries_in(output: &str) -> (Option<String>, Vec<String>) {
+fn journal_entries_in<T>(output: &str, parse: Parse<T>) -> (Option<String>, Vec<T>) {
     let mut cursor = None;
     let mut lines = Vec::new();
     for l in output.lines().filter(|l| l.len() <= 1 << 20) {
-        if let Some((c, line)) = journal_entry(l) {
+        if let Some((c, line)) = parse(l) {
             cursor = Some(c);
             lines.extend(line);
         }
@@ -1621,11 +2009,11 @@ mod tests {
         };
         let (big, cut) = (e("b", &"x".repeat(2 << 20)), &e("c", "x")[..20]);
         let all = [e("a", "one"), big.clone(), e("d", "two"), cut.to_string()].join("\n");
-        let (cursor, lines) = journal_entries_in(&all);
+        let (cursor, lines) = journal_entries_in(&all, journal_entry);
         assert_eq!(cursor.as_deref(), Some("d"));
         assert_eq!(lines, ["sshd[1]: one", "sshd[1]: two"]);
         // No cursor to go on from: the caller must not keep the old one.
-        assert_eq!(journal_entries_in(&big), (None, vec![]));
+        assert_eq!(journal_entries_in(&big, journal_entry), (None, vec![]));
     }
 
     #[test]
@@ -2048,6 +2436,9 @@ mod journal_tests {
         assert!(feed(&mut m, &cfg, &refs)
             .iter()
             .any(|f| f.rule == "auth.bruteforce_success"));
+        // Nor does a key that works mean that one was guessed.
+        let key = "sshd[1]: Accepted publickey for bob from 198.51.100.4 port 2001 ssh2";
+        assert_eq!(feed(&mut m, &cfg, &[key])[0].rule, "auth.login");
         // A failed public key is not a guessed password.
         let mut m = LoginMon::new();
         let mut lines: Vec<String> = (0..10)
@@ -2288,5 +2679,593 @@ mod journal_tests {
             "/lib/systemd/systemd-journald"
         )]));
         assert!(!syslog_daemon(&[]));
+    }
+}
+
+#[cfg(test)]
+mod guessing_tests {
+    use super::super::bans::parse_fail2ban;
+    use super::*;
+
+    const SRC: &str = "203.0.113.66";
+
+    fn extended() -> Config {
+        let mut cfg = Config::default();
+        cfg.detect.profile = crate::config::Profile::Extended;
+        cfg
+    }
+
+    fn feed(m: &mut LoginMon, lines: &[String]) -> Vec<Finding> {
+        feed_with(m, &extended(), lines)
+    }
+
+    fn feed_with(m: &mut LoginMon, cfg: &Config, lines: &[String]) -> Vec<Finding> {
+        let mut out = Vec::new();
+        for l in lines {
+            m.auth_line(cfg, l, &mut out);
+        }
+        out
+    }
+
+    fn rules(f: &[Finding]) -> Vec<&str> {
+        f.iter().map(|f| f.rule.as_str()).collect()
+    }
+
+    fn fail(user: &str, src: &str) -> String {
+        format!(
+            "sshd[1]: Failed password for {} from {} port 1 ssh2",
+            user, src
+        )
+    }
+
+    fn ok(how: &str, user: &str, src: &str) -> String {
+        format!(
+            "sshd[2]: Accepted {} for {} from {} port 2 ssh2",
+            how, user, src
+        )
+    }
+
+    fn f2b(m: &mut LoginMon, msg: &str) {
+        let now = tripvex_common::now();
+        let line = format!("[sshd] {}", msg);
+        m.bans
+            .apply(&parse_fail2ban(&line, false).unwrap(), now, now);
+    }
+
+    fn again(m: &mut LoginMon) -> Vec<Finding> {
+        let mut out = Vec::new();
+        m.judge_again(&Config::default(), tripvex_common::now(), &mut out);
+        out
+    }
+
+    /// Three accounts tried, the address banned, and the third gets in.
+    #[test]
+    fn guessing_across_accounts_that_works() {
+        let mut m = LoginMon::default();
+        let tried: Vec<String> = ["alice", "invalid user admin", "bob"]
+            .iter()
+            .map(|u| fail(u, SRC))
+            .collect();
+        assert!(feed(&mut m, &tried).is_empty());
+        f2b(&mut m, "Ban 203.0.113.66");
+        f2b(&mut m, "Unban 203.0.113.66");
+        let f = feed(&mut m, &[ok("password", "bob", SRC)]);
+        assert_eq!(rules(&f), ["auth.guessed_login"]);
+        assert_eq!(f[0].severity, Severity::High);
+        let e = |k: &str| f[0].evidence.get(k).map(String::as_str);
+        assert_eq!(e("source"), Some(SRC));
+        assert_eq!(e("user"), Some("bob"));
+        assert_eq!(e("via"), Some("ssh (password)"));
+        assert_eq!(
+            (e("ban_by"), e("ban_jail")),
+            (Some("fail2ban"), Some("sshd"))
+        );
+        assert_eq!(e("ban_in_force"), Some("false"));
+        assert!(e("banned_at").is_some());
+        assert_eq!(
+            (e("failed_accounts"), e("failed_attempts")),
+            (Some("3"), Some("3"))
+        );
+        assert!(again(&mut m).is_empty(), "told once");
+        // It is in the default rule set.
+        assert_eq!(
+            crate::detect::apply_rule_overrides(&Config::default(), f).len(),
+            1
+        );
+    }
+
+    /// No fail2ban here: enough failures in a short time do as well, and it
+    /// is not told twice.
+    #[test]
+    fn guessing_across_accounts_without_any_ban() {
+        let mut m = LoginMon::default();
+        for u in ["alice", "bob", "carol", "dave", "erin"] {
+            feed(&mut m, &[fail(u, SRC)]);
+        }
+        let f = feed(&mut m, &[ok("keyboard-interactive/pam", "bob", SRC)]);
+        assert_eq!(rules(&f), ["auth.guessed_login"]);
+        assert!(!f[0].evidence.contains_key("ban_by"));
+        // An account it never tried: a lucky first guess, or a colleague.
+        let mut m = LoginMon::default();
+        for u in ["alice", "bob", "carol", "dave", "erin"] {
+            feed(&mut m, &[fail(u, SRC)]);
+        }
+        let f = feed(&mut m, &[ok("password", "frank", SRC)]);
+        assert_eq!(rules(&f), ["auth.bruteforce_success"]);
+    }
+
+    /// The accounts exist, so sshd logs only PAM's line for each wrong
+    /// password, and its own as well once half of MaxAuthTries is used up.
+    #[test]
+    fn guessing_through_pams_conversation() {
+        let pam = |pid: u32, user: &str| {
+            format!(
+                "2026-12-28T17:07:00.1+00:00 h sshd-session[{}]: error: PAM: Authentication failure for {} from {}",
+                pid, user, SRC
+            )
+        };
+        let failed = |pid: u32, user: &str| {
+            format!(
+                "2026-12-28T17:07:00.2+00:00 h sshd-session[{}]: Failed keyboard-interactive/pam for {} from {} port 5 ssh2",
+                pid, user, SRC
+            )
+        };
+        let mut m = LoginMon::default();
+        for (pid, u) in [(1, "alice"), (2, "bob"), (3, "dave")] {
+            feed(&mut m, &[pam(pid, u), pam(pid, u)]);
+        }
+        let f = feed(&mut m, &[ok("keyboard-interactive/pam", "dave", SRC)]);
+        assert_eq!(rules(&f), ["auth.guessed_login"]);
+        assert_eq!(f[0].evidence["failed_attempts"], "6");
+        // Both lines of one attempt, and those of another connection between.
+        let mut m = LoginMon::default();
+        let lines = [
+            pam(7, "bob"),
+            pam(7, "bob"),
+            pam(8, "bob"),
+            failed(7, "bob"),
+            pam(7, "bob"),
+            failed(8, "bob"),
+            failed(7, "bob"),
+        ];
+        feed(&mut m, &lines);
+        assert_eq!(m.recent_failures(SRC), 4);
+        // Without PAM's line, sshd's counts, and so does one it repeats.
+        feed(&mut m, &[failed(7, "bob"), failed(9, "bob")]);
+        assert_eq!(m.recent_failures(SRC), 6);
+        // No such account: always both.
+        let mut m = LoginMon::default();
+        for i in 0..3 {
+            feed(
+                &mut m,
+                &[
+                    pam(9, &format!("illegal user u{}", i)),
+                    failed(9, &format!("invalid user u{}", i)),
+                ],
+            );
+        }
+        assert_eq!(m.recent_failures(SRC), 3);
+        // Folded by rsyslog.
+        let folded = pam(5, "bob").replace("error: PAM", "message repeated 2 times: [ error: PAM");
+        feed(&mut m, &[pam(5, "bob"), folded + "]", failed(5, "bob")]);
+        assert_eq!(m.recent_failures(SRC), 6);
+        // One mistake is one, and not guessing.
+        let mut m = LoginMon::default();
+        feed(&mut m, &[pam(4, "alice")]);
+        let f = feed(&mut m, &[ok("keyboard-interactive/pam", "alice", SRC)]);
+        assert_eq!(rules(&f), ["auth.login"]);
+    }
+
+    #[test]
+    fn what_pam_says_that_is_no_failure_of_an_address() {
+        let mut m = LoginMon::default();
+        let lines = [
+            // Not the password's fault.
+            "error: PAM: Permission denied for bob from 203.0.113.66",
+            "error: PAM: Authentication service cannot retrieve authentication info for bob from 203.0.113.66",
+            // UseDNS: which address it was is not known.
+            "error: PAM: Authentication failure for bob from host.example.com",
+            // Of a name someone tries.
+            "Invalid user error: PAM: Authentication failure for bob from 203.0.113.66 port 1",
+        ];
+        feed(&mut m, &lines.map(|l| format!("sshd[1]: {}", l)));
+        assert_eq!(m.fails.len(), 0);
+        // Then sshd's own line is all there is.
+        let own = "sshd[1]: Failed keyboard-interactive/pam for bob from 203.0.113.66 port 1 ssh2";
+        feed(&mut m, &[own.into()]);
+        assert_eq!(m.recent_failures(SRC), 1);
+        for i in 0..10_000u32 {
+            m.pam_failures.note(&i.to_string(), "bob", SRC);
+        }
+        assert_eq!(m.pam_failures.0.len(), PamFailures::MAX);
+    }
+
+    /// A finding that is switched off, or not in the profile, must not take
+    /// the place of the others about that login.
+    #[test]
+    fn every_login_is_still_reported() {
+        let on = |rules: &[(&str, bool)]| {
+            let mut cfg = Config::default();
+            for (r, on) in rules {
+                let set = crate::config::RuleCfg {
+                    enabled: Some(*on),
+                    severity: None,
+                };
+                cfg.rules.insert(r.to_string(), set);
+            }
+            cfg
+        };
+        let told = |cfg: &Config, tried: &[&str]| {
+            let mut m = LoginMon::default();
+            for u in tried {
+                feed_with(&mut m, cfg, &[fail(u, SRC)]);
+            }
+            f2b(&mut m, "Ban 203.0.113.66");
+            let f = feed_with(&mut m, cfg, &[ok("password", "bob", SRC)]);
+            let f = crate::detect::apply_rule_overrides(cfg, f);
+            rules(&f).join(" ")
+        };
+        // `auth.login_from_banned` is not in the default profile.
+        let cfg = on(&[("auth.login", true)]);
+        assert_eq!(told(&cfg, &["bob"]), "auth.login");
+        let all = ["alice", "bob", "carol", "dave", "erin"];
+        assert_eq!(told(&cfg, &all), "auth.guessed_login");
+        let mut cfg = on(&[("auth.guessed_login", false)]);
+        cfg.detect.profile = crate::config::Profile::Extended;
+        assert_eq!(
+            told(&cfg, &all),
+            "auth.login_from_banned auth.bruteforce_success"
+        );
+        assert_eq!(told(&cfg, &["bob"]), "auth.login_from_banned");
+        assert_eq!(told(&cfg, &all[..3]), "auth.login_from_banned");
+    }
+
+    /// One account, tried more often than anyone mistypes.
+    #[test]
+    fn many_failures_for_one_account_and_a_ban() {
+        let mut m = LoginMon::default();
+        feed(&mut m, &vec![fail("root", SRC); 19]);
+        f2b(&mut m, "Ban 203.0.113.66");
+        let mut n = LoginMon::default();
+        feed(&mut n, &vec![fail("root", SRC); 20]);
+        assert!(
+            !rules(&feed(&mut n, &[ok("password", "root", SRC)])).contains(&"auth.guessed_login"),
+            "not banned"
+        );
+        feed(&mut m, &[fail("root", SRC)]);
+        let f = feed(&mut m, &[ok("password", "root", SRC)]);
+        assert_eq!(rules(&f), ["auth.guessed_login", "auth.root_remote_login"]);
+    }
+
+    /// A script with an old password gets the office's address banned.
+    #[test]
+    fn a_colleague_of_a_script_that_fails() {
+        let mut m = LoginMon::default();
+        feed(&mut m, &vec![fail("backup", SRC); 40]);
+        f2b(&mut m, "Ban 203.0.113.66");
+        let f = feed(&mut m, &[ok("password", "alice", SRC)]);
+        assert!(!rules(&f).contains(&"auth.guessed_login"));
+        assert!(rules(&f).contains(&"auth.login_from_banned"));
+        // Nor if the colleague mistypes once.
+        let f = feed(&mut m, &[fail("alice", SRC), ok("password", "alice", SRC)]);
+        assert!(!rules(&f).contains(&"auth.guessed_login"));
+        assert!(rules(&f).contains(&"auth.login_from_banned"));
+        // Many accounts, and one that works at the first try.
+        for u in ["root", "admin"] {
+            feed(&mut m, &[fail(u, SRC)]);
+        }
+        let f = feed(&mut m, &[ok("password", "oracle", SRC)]);
+        assert!(rules(&f).contains(&"auth.guessed_login"));
+    }
+
+    /// The person who mistypes, waits for the ban to end and gets in.
+    #[test]
+    fn locking_oneself_out_is_not_guessing() {
+        let mut m = LoginMon::default();
+        feed(&mut m, &vec![fail("alice", SRC); 4]);
+        f2b(&mut m, "Ban 203.0.113.66");
+        f2b(&mut m, "Unban 203.0.113.66");
+        let f = feed(&mut m, &[ok("password", "alice", SRC)]);
+        assert_eq!(rules(&f), ["auth.login_from_banned"]);
+        assert_eq!(f[0].severity, Severity::Medium);
+        assert!(f[0].detail.contains("same person"));
+        // Not in the default rule set.
+        assert!(crate::detect::apply_rule_overrides(&Config::default(), f).is_empty());
+    }
+
+    /// Everyone in an office mistypes now and then, and gets in.
+    #[test]
+    fn colleagues_behind_one_address_do_not_add_up() {
+        let mut m = LoginMon::default();
+        for u in ["alice", "bob", "carol", "dave", "erin", "frank"] {
+            let f = feed(&mut m, &[fail(u, SRC), ok("password", u, SRC)]);
+            assert!(!rules(&f).contains(&"auth.guessed_login"), "{}", u);
+        }
+        // Two at the same time, with the address banned over it.
+        let mut m = LoginMon::default();
+        feed(
+            &mut m,
+            &[fail("alice", SRC), fail("bob", SRC), fail("alice", SRC)],
+        );
+        f2b(&mut m, "Ban 203.0.113.66");
+        for u in ["alice", "bob"] {
+            let f = feed(&mut m, &[ok("password", u, SRC)]);
+            assert_eq!(rules(&f), ["auth.login_from_banned"], "{}", u);
+        }
+    }
+
+    #[test]
+    fn keys_and_allowed_sources_are_not_suspected() {
+        let mut m = LoginMon::default();
+        for u in ["alice", "bob", "carol", "dave", "erin"] {
+            feed(&mut m, &[fail(u, SRC)]);
+        }
+        f2b(&mut m, "Ban 203.0.113.66");
+        for how in ["publickey", "hostbased", "gssapi-with-mic"] {
+            let f = feed(&mut m, &[ok(how, "bob", SRC)]);
+            assert_eq!(rules(&f), ["auth.login"], "{}", how);
+        }
+        let mut cfg = Config::default();
+        cfg.allow.login_sources = vec!["203.0.113.0/24".into()];
+        for src in [SRC, "::ffff:203.0.113.66"] {
+            let f = feed_with(&mut m, &cfg, &[ok("password", "bob", src)]);
+            assert_eq!(rules(&f), ["auth.bruteforce_success"], "as before");
+        }
+        assert!(m.recent.is_empty());
+    }
+
+    /// Whoever gets in had only mistyped, with whatever they got in.
+    #[test]
+    fn colleagues_who_then_use_their_key_do_not_add_up() {
+        let mut m = LoginMon::default();
+        for u in ["alice", "bob"] {
+            feed(
+                &mut m,
+                &[fail(u, SRC), fail(u, SRC), ok("publickey", u, SRC)],
+            );
+        }
+        let f = feed(&mut m, &[fail("carol", SRC), ok("password", "carol", SRC)]);
+        assert!(
+            !rules(&f).contains(&"auth.guessed_login"),
+            "{:?}",
+            rules(&f)
+        );
+    }
+
+    /// Any user can have sudo log a command line, or name a program "sudo",
+    /// and a mail or FTP server logs the names strangers try. What they quote
+    /// is not sshd's.
+    #[test]
+    fn what_other_programs_quote_is_not_from_sshd() {
+        let entry = |message: &str| {
+            let json = serde_json::json!({
+                "__CURSOR": "c", "_COMM": "sudo", "_PID": "77", "_UID": "1000",
+                "MESSAGE": message,
+            });
+            journal_entry(&json.to_string()).unwrap().1.unwrap()
+        };
+        let mut lines = Vec::new();
+        for u in ["alice", "bob", "carol", "dave", "erin"] {
+            lines.push(entry(&fail(u, SRC)));
+        }
+        lines.push(entry(&format!(
+            "mallory : TTY=pts/0 ; PWD=/tmp ; USER=root ; COMMAND=/bin/echo {}",
+            ok("password", "bob", SRC)
+        )));
+        lines.push(format!(
+            "Nov 21 10:00:00 h vsftpd: pam_unix(vsftpd:auth): authentication failure; tty=ftp ruser={}",
+            ok("password", "bob", SRC)
+        ));
+        let mut m = LoginMon::default();
+        assert_eq!(rules(&feed(&mut m, &lines)), Vec::<&str>::new());
+        assert_eq!(m.recent_failures(SRC), 0);
+    }
+
+    /// The ban for the failures before a login can be read after it.
+    #[test]
+    fn a_ban_read_after_the_login() {
+        let mut m = LoginMon::default();
+        let tried: Vec<String> = ["alice", "bob", "carol"]
+            .iter()
+            .map(|u| fail(u, SRC))
+            .collect();
+        feed(&mut m, &tried);
+        assert_eq!(
+            rules(&feed(&mut m, &[ok("password", "carol", SRC)])),
+            ["auth.login"]
+        );
+        assert!(again(&mut m).is_empty());
+        f2b(&mut m, "Ban 203.0.113.66");
+        assert_eq!(rules(&again(&mut m)), ["auth.guessed_login"]);
+        assert!(again(&mut m).is_empty());
+        // More than a minute later it has nothing to do with it.
+        let mut m = LoginMon::default();
+        feed(&mut m, &tried);
+        feed(&mut m, &[ok("password", "carol", SRC)]);
+        m.recent[0].at -= RECENT_SECS + 1;
+        f2b(&mut m, "Ban 203.0.113.66");
+        assert!(again(&mut m).is_empty());
+        // Nor where a login that looks guessed is not reported as such.
+        let mut cfg = Config::default();
+        cfg.detect.profile = crate::config::Profile::Extended;
+        let off = crate::config::RuleCfg {
+            enabled: Some(false),
+            severity: None,
+        };
+        cfg.rules.insert("auth.guessed_login".into(), off);
+        let mut m = LoginMon::default();
+        feed(&mut m, &tried);
+        feed(&mut m, &[ok("password", "carol", SRC)]);
+        let l = &mut m.recent[0];
+        l.burst = 5;
+        let mut ban = Ban {
+            by: "fail2ban",
+            why: "sshd".into(),
+            at: l.at + RECENT_SECS + 1,
+            earlier: false,
+            last: l.at + RECENT_SECS + 1,
+            in_force: true,
+            weak: false,
+        };
+        assert_eq!(verdict(l, Some(&ban), 5), Some(Verdict::Guessed));
+        assert_eq!(reported(&cfg, l, Some(&ban)), None);
+        ban.at = l.at;
+        assert_eq!(reported(&cfg, l, Some(&ban)), Some(Verdict::FromBanned));
+    }
+
+    /// With minutes between passes, what CrowdSec answered is taken up only by
+    /// the next one.
+    #[test]
+    fn a_ban_read_at_the_next_pass_however_late_that_is() {
+        let mut m = LoginMon::default();
+        for u in ["alice", "bob", "carol"] {
+            feed(&mut m, &[fail(u, SRC)]);
+        }
+        feed(&mut m, &[ok("password", "carol", SRC)]);
+        m.recent[0].at -= 300;
+        let now = tripvex_common::now();
+        let line = "[sshd] Ban 203.0.113.66";
+        m.bans
+            .apply(&parse_fail2ban(line, false).unwrap(), now - 298, now);
+        assert_eq!(rules(&again(&mut m)), ["auth.guessed_login"]);
+        assert!(m.recent.is_empty());
+    }
+
+    /// Someone logs in; then others behind the same address fail until it is
+    /// banned. That says nothing about the first.
+    #[test]
+    fn failures_after_a_login_do_not_count_against_it() {
+        let mut m = LoginMon::default();
+        feed(&mut m, &[ok("password", "alice", SRC)]);
+        for u in ["alice", "bob", "carol", "dave"] {
+            feed(&mut m, &[fail(u, SRC)]);
+        }
+        m.recent[0].at -= 10;
+        f2b(&mut m, "Ban 203.0.113.66");
+        assert!(again(&mut m).is_empty());
+    }
+
+    /// CrowdSec answers after the login was judged.
+    #[test]
+    fn crowdsec_answers_make_a_weak_finding_or_a_strong_one() {
+        let now = tripvex_common::now();
+        let ban = |weak: bool| Ban {
+            by: "crowdsec",
+            why: "crowdsecurity/ssh-bf".into(),
+            at: now - 60,
+            earlier: false,
+            last: now,
+            in_force: true,
+            weak,
+        };
+        let tried: Vec<String> = ["alice", "bob", "carol"]
+            .iter()
+            .map(|u| fail(u, SRC))
+            .collect();
+        let mut m = LoginMon::default();
+        feed(&mut m, &tried);
+        feed(&mut m, &[ok("password", "carol", SRC)]);
+        // Only that Tripvex had it banned: no proof of guessing here.
+        m.bans.answer(SRC.parse().unwrap(), ban(true), now);
+        let f = again(&mut m);
+        assert_eq!(rules(&f), ["auth.login_from_banned"]);
+        assert_eq!(f[0].evidence["ban_origin"], "tripvex");
+        m.bans.answer(SRC.parse().unwrap(), ban(false), now);
+        let f = again(&mut m);
+        assert_eq!(
+            rules(&f),
+            ["auth.guessed_login"],
+            "the strong one may follow"
+        );
+        assert_eq!(f[0].evidence["ban_scenario"], "crowdsecurity/ssh-bf");
+    }
+
+    /// sshd logs the names people try. None of them is a ban.
+    #[test]
+    fn a_user_name_that_looks_like_fail2ban() {
+        let mut m = LoginMon::default();
+        let name = "x fail2ban.actions[1]: NOTICE [sshd] Ban 192.0.2.1";
+        feed(&mut m, &[fail(&format!("invalid user {}", name), SRC)]);
+        let line = fail(name, SRC);
+        assert!(parse_fail2ban(&line, false).is_none());
+        let f = feed(&mut m, &[ok("password", "alice", "192.0.2.1")]);
+        assert_eq!(rules(&f), ["auth.login"]);
+    }
+
+    #[test]
+    fn a_flood_of_logins_is_bounded_and_keeps_the_one_that_counts() {
+        let mut m = LoginMon::default();
+        for u in ["alice", "bob", "carol"] {
+            feed(&mut m, &[fail(u, SRC)]);
+        }
+        feed(&mut m, &[ok("password", "bob", SRC)]);
+        for i in 0..500 {
+            feed(
+                &mut m,
+                &[ok(
+                    "password",
+                    "x",
+                    &format!("10.0.{}.{}", i / 250, i % 250 + 1),
+                )],
+            );
+        }
+        assert_eq!(m.recent.len(), MAX_RECENT);
+        f2b(&mut m, "Ban 203.0.113.66");
+        assert_eq!(rules(&again(&mut m)), ["auth.guessed_login"]);
+    }
+
+    /// An agent that starts learns the bans there were and reports none, and
+    /// a login after that is still judged by them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restart_learns_the_bans_and_reports_nothing() {
+        let d = std::env::temp_dir().join(format!("tripvex-f2b-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (auth, log) = (d.join("auth.log"), d.join("fail2ban.log"));
+        // SAFETY: localtime_r writes only the zeroed tm it is given.
+        let tm = unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&(tripvex_common::now() as _), &mut tm);
+            tm
+        };
+        let day = format!(
+            "{:04}-{:02}-{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday
+        );
+        let line = format!(
+            "{} {:02}:{:02}:{:02},000 fail2ban.actions        [1]: NOTICE  [sshd] Ban {}\n",
+            day, tm.tm_hour, tm.tm_min, tm.tm_sec, SRC
+        );
+        std::fs::write(&log, &line).unwrap();
+        std::fs::write(
+            &auth,
+            fail("alice", SRC) + "\n" + &ok("password", "alice", SRC) + "\n",
+        )
+        .unwrap();
+        let mut m = LoginMon {
+            syslog_running: true,
+            tails: vec![Tail::new(auth.to_str().unwrap())],
+            fail2ban: Some(super::super::bans::Fail2ban::new(
+                log.to_str().unwrap(),
+                false,
+            )),
+            ..Default::default()
+        };
+        let cfg = extended();
+        assert_eq!(rules(&m.scan(&cfg, &[])), Vec::<&str>::new());
+        let more = |p: &std::path::Path, l: &str| {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+            writeln!(f, "{}", l).unwrap();
+        };
+        more(&auth, &ok("password", "alice", SRC));
+        assert_eq!(rules(&m.scan(&cfg, &[])), ["auth.login_from_banned"]);
+        // Emptied: that is worth a finding for the auth log only.
+        std::fs::write(&log, "").unwrap();
+        assert!(m.scan(&cfg, &[]).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
