@@ -173,10 +173,39 @@ pub fn heartbeats(tx: &mut dyn Tx, batch: &[(Heartbeat, u64)]) -> Result<(), Str
         .map(|r| r.text(0))
         .collect()
     };
+    // A heartbeat is written up to `heartbeat_flush_ms` after it came in. The
+    // host may have been released by it, and have said so, in the meantime.
+    let isolated: Vec<Val> = batch
+        .iter()
+        .filter(|(hb, _)| hb.isolated == Some(true))
+        .map(|(hb, _)| hb.agent.id.as_str().into())
+        .collect();
+    let released: std::collections::HashMap<String, u64> = if isolated.is_empty() {
+        Default::default()
+    } else {
+        let marks: Vec<String> = (1..=isolated.len()).map(|i| format!("${}", i)).collect();
+        tx.query(
+            &format!(
+                "SELECT agent_id, MAX(done_ts) FROM agent_commands
+                 WHERE status = 'done' AND kind = 'release_host' AND agent_id IN ({}) GROUP BY agent_id",
+                marks.join(", ")
+            ),
+            &isolated,
+        )?
+        .iter()
+        .map(|r| (r.text(0), r.uint(1)))
+        .collect()
+    };
+    let since = |id: &str, came: u64| {
+        released
+            .get(id)
+            .is_some_and(|t| (came..came + 60).contains(t))
+    };
     let rows = batch
         .iter()
         .map(|(hb, now)| {
-            let contained = hb.isolated.unwrap_or_else(|| held.contains(&hb.agent.id));
+            let contained = hb.isolated.unwrap_or_else(|| held.contains(&hb.agent.id))
+                && !since(&hb.agent.id, *now);
             let status = if hb.stopping {
                 "stopped"
             } else if contained {
@@ -906,7 +935,10 @@ pub fn list_agents(
                 (SELECT c.sent_ts FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
                 (SELECT c.created_ts FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
                 (SELECT MAX(x.first_ts) FROM incidents x WHERE x.agent_id = a.id AND x.test = FALSE
-                    AND x.dry_run = FALSE AND x.response IN ('isolate', 'shutdown'))
+                    AND x.dry_run = FALSE AND x.response IN ('isolate', 'shutdown')),
+                (SELECT c.result FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
+                (SELECT x.incident_id FROM incidents x WHERE x.agent_id = a.id AND x.test = FALSE
+                    AND x.dry_run = FALSE AND x.response IN ('isolate', 'shutdown') ORDER BY x.first_ts DESC, x.incident_id LIMIT 1)
          FROM agents a
          LEFT JOIN incidents i ON i.incident_id = (SELECT x.incident_id FROM incidents x
                                                    WHERE x.agent_id = a.id AND x.test = FALSE ORDER BY x.last_ts DESC LIMIT 1)
@@ -957,8 +989,12 @@ pub fn list_agents(
             });
             let mut release = crate::commands::release_status(r.text(18), r.int(21) as u64, now);
             // What came of a release from before the newest isolation says
-            // nothing about this one.
-            if r.int(22) < r.int(23) && !matches!(release.as_str(), "pending" | "sent") {
+            // nothing about this one, except that it was not carried out
+            // because of it. (The host may say so before its call about that
+            // incident comes in.)
+            let refused = release == "skipped"
+                && (r.int(19) >= r.int(23) || r.text(24).contains(&format!("(incident {}", r.text(25))));
+            if r.int(22) < r.int(23) && !refused && release != "pending" {
                 release.clear();
             }
             json!({
@@ -978,7 +1014,7 @@ pub fn list_agents(
                 },
                 "status": r.text(9),
                 "last_incident": breach,
-                "release": (!release.is_empty()).then(|| json!({"status": release, "done_ts": r.int(19)})),
+                "release": (!release.is_empty()).then(|| json!({"status": release, "done_ts": r.int(19), "result": r.text(24)})),
             })
         })
         .collect();
@@ -1700,6 +1736,32 @@ mod tests {
             crate::commands::finish(tx, &id, cid, "done", "ok", 150)?;
             heartbeats(tx, &[(hb.clone(), 160)])?;
             assert_eq!(status(tx, &id)?, "online");
+
+            // The heartbeat that fetched the release is written after the
+            // host has reported that it is done.
+            hb.isolated = Some(true);
+            heartbeats(tx, &[(hb.clone(), 170)])?;
+            assert_eq!(status(tx, &id)?, "contained");
+            tx.exec("UPDATE agent_commands SET status = 'recalled'", p![])?;
+            crate::commands::finish(tx, &id, cid, "done", "ok", 181)?;
+            assert_eq!(status(tx, &id)?, "online");
+            heartbeats(tx, &[(hb.clone(), 181)])?;
+            assert_eq!(status(tx, &id)?, "online");
+            // One from after it counts: isolated again.
+            heartbeats(tx, &[(hb.clone(), 182)])?;
+            assert_eq!(status(tx, &id)?, "contained");
+            // A release that did not work, or another command, says nothing.
+            for (kind, what, at) in [
+                (crate::commands::RELEASE, "skipped", 190),
+                (crate::commands::LOCK, "done", 191),
+            ] {
+                tx.exec(
+                    "UPDATE agent_commands SET kind = $1, status = $2, done_ts = $3",
+                    p![kind, what, at],
+                )?;
+                heartbeats(tx, &[(hb.clone(), at)])?;
+                assert_eq!(status(tx, &id)?, "contained", "{kind} {what}");
+            }
             Ok(())
         })
         .unwrap();

@@ -315,7 +315,7 @@ impl AppState {
     /// Signed commands waiting for this agent. Cheap on the heartbeat path:
     /// one small row (`commands_version`) is read at most every five
     /// seconds, and the full waiting set only when it changed, or every ten
-    /// minutes so unacknowledged commands are sent again (not releases).
+    /// minutes so unacknowledged commands are sent again.
     async fn commands_for(&self, agent: &str) -> Vec<tripvex_common::Command> {
         let now = tripvex_common::now();
         let (check, reload_due, known) = {
@@ -324,8 +324,11 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             (
-                now.saturating_sub(g.checked) >= 5,
-                g.loaded == 0 || now.saturating_sub(g.loaded) >= 600,
+                // (`abs_diff`: a clock that was set back must not hold
+                // commands until it is the old time again.)
+                now.abs_diff(g.checked) >= 5,
+                // (Also at once after it was set back: see `mend_times`.)
+                g.loaded == 0 || now < g.loaded || now.saturating_sub(g.loaded) >= 600,
                 g.version.clone(),
             )
         };
@@ -360,15 +363,27 @@ impl AppState {
         };
         let key = crate::agentkeys::derive(&secret, agent, generation);
         let id = agent.to_string();
-        match self.tx(move |tx| crate::commands::take(tx, &id, now)).await {
-            Ok(list) => {
+        let audit_key = self.audit_key.clone();
+        let taken = self.tx(move |tx| {
+            crate::commands::drop_overtaken(tx, audit_key.as_deref(), &id, now)?;
+            let list = crate::commands::take(tx, &id, now)?;
+            // (As many as fit in one answer: there may be more.)
+            let more = list.len() >= crate::commands::AT_ONCE
+                || crate::commands::release_on_its_way(tx, &id, now)?;
+            Ok((list, more))
+        });
+        match taken.await {
+            Ok((list, more)) => {
                 // Delivered (or nothing left): not asked again until the
-                // next change or the periodic reload.
-                self.pending_commands
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .agents
-                    .remove(agent);
+                // next change or the periodic reload. A release is, until it
+                // is answered or given up.
+                if !more {
+                    self.pending_commands
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .agents
+                        .remove(agent);
+                }
                 list.iter()
                     .map(|(id, kind, arg, inc)| crate::commands::sign(&key, *id, kind, arg, inc))
                     .collect()
@@ -1086,10 +1101,11 @@ async fn ingest_heartbeat(
     bind_agent(&state, ip, &who, &hb.agent.id).await?;
     clip::agent(&mut hb.agent);
     let now = tripvex_common::now();
-    if hb.stopping {
+    let stopping = hb.stopping;
+    if stopping {
         crate::info!("agent {} announced a clean stop", hb.agent.id);
     }
-    if state.cfg.server.heartbeat_flush_ms == 0 || hb.stopping {
+    if state.cfg.server.heartbeat_flush_ms == 0 || stopping {
         // A clean stop is written at once so the dead-man switch sees it.
         {
             let mut g = state.heartbeats.lock().unwrap_or_else(|p| p.into_inner());
@@ -1105,8 +1121,10 @@ async fn ingest_heartbeat(
     }
     // Commands only for agents that prove who they are with their own key:
     // the shared token could otherwise fetch (and the commands could be
-    // forged for) any host.
+    // forged for) any host. Not for one that is stopping: it no longer acts
+    // on them. They wait until it is back.
     let commands = match &who {
+        AgentIdentity::Key(_) if stopping => Vec::new(),
         AgentIdentity::Key(id) => {
             state.saw_address(ip, "agent", id);
             state.commands_for(id).await
@@ -1176,10 +1194,11 @@ async fn command_result(
             let now = tripvex_common::now();
             let kind =
                 crate::commands::finish(tx, &rr.agent.id, rr.id, &rr.status, &rr.result, now)?;
-            let found = kind.is_some();
+            // (Answered already: sent again before its first answer was in.)
+            let found = kind.is_some() || crate::commands::answered(tx, &rr.agent.id, rr.id)?;
             // A release is recorded whatever came of it, skipped included.
             let release = kind.as_deref() == Some(crate::commands::RELEASE);
-            if found && (rr.status != "skipped" || release) {
+            if kind.is_some() && (rr.status != "skipped" || release) {
                 audit::append(
                     tx,
                     key.as_deref(),

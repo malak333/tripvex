@@ -2807,7 +2807,7 @@ async fn admin_networks_keep_the_admin_api_private() {
 /// with the incident.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_isolated_host_is_released_from_the_dashboard() {
-    let (base, _state) = spawn_server("").await;
+    let (base, state) = spawn_server("").await;
     let k: tripvex_common::AgentKey =
         serde_json::from_str(&enroll_agent(&base, "web-01").await.body).unwrap();
     let mut act = sample(Phase::Action);
@@ -2879,6 +2879,27 @@ async fn an_isolated_host_is_released_from_the_dashboard() {
     };
     assert_eq!(detail().await["host_releases"][0]["status"], "pending");
 
+    // The agent is being restarted: its last heartbeat's answer is not read,
+    // so the release waits for it to come back.
+    state.refresh_pending_commands().await;
+    let r = post_as_agent(
+        &base,
+        API_HEARTBEAT,
+        "web-01",
+        &k.key,
+        heartbeat_for("web-01", true),
+    )
+    .await;
+    assert!(json_of(&r)["commands"].is_null(), "{}", r.body);
+    assert_eq!(detail().await["host_releases"][0]["status"], "pending");
+    // The server's clock is set back: the release does not wait until it is
+    // the old time again.
+    *state.pending_commands.lock().unwrap() = PendingCommands {
+        checked: tripvex_common::now() + 500,
+        loaded: tripvex_common::now() + 500,
+        ..Default::default()
+    };
+
     let mut got = None;
     for _ in 0..300 {
         let v = json_of(
@@ -2902,6 +2923,30 @@ async fn an_isolated_host_is_released_from_the_dashboard() {
         (c.kind.as_str(), c.arg.as_str()),
         ("release_host", "keep_accounts")
     );
+
+    // That answer got lost: the release comes again, but not at once.
+    let beat = || async {
+        let r = post_as_agent(
+            &base,
+            API_HEARTBEAT,
+            "web-01",
+            &k.key,
+            heartbeat_for("web-01", false),
+        )
+        .await;
+        json_of(&r)["commands"][0]["id"].as_i64()
+    };
+    assert_eq!(beat().await, None);
+    state
+        .tx(|tx| {
+            tx.exec(
+                "UPDATE agent_commands SET sent_ts = sent_ts - 11, created_ts = created_ts - 11",
+                crate::p![],
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(beat().await, Some(c.id));
     assert_eq!(
         c.sig,
         sign::hmac_hex(k.key.as_bytes(), c.payload().as_bytes()),
@@ -2917,6 +2962,16 @@ async fn an_isolated_host_is_released_from_the_dashboard() {
         result: "removed iptables isolation chain\naccount 'deploy' stays locked".into(),
     })
     .unwrap();
+    let r = post_as_agent(
+        &base,
+        tripvex_common::API_COMMAND_RESULT,
+        "web-01",
+        &k.key,
+        report.clone(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // The same answer again (the release came twice) is no error.
     let r = post_as_agent(
         &base,
         tripvex_common::API_COMMAND_RESULT,
@@ -2939,12 +2994,140 @@ async fn an_isolated_host_is_released_from_the_dashboard() {
         "not counted as an account lockout: {}",
         d
     );
+    assert_eq!(beat().await, None, "answered");
     // Answered: it can be asked again (a release that went wrong).
     let r = admin_send("POST", &base, path, &responder, json!({})).await;
     assert_eq!(r.status, 200, "{}", r.body);
 
+    // Before the host fetches it, it isolates itself for something else.
+    state
+        .tx(|tx| {
+            tx.exec(
+                "UPDATE agent_commands SET created_ts = created_ts - 11",
+                crate::p![],
+            )
+        })
+        .await
+        .unwrap();
+    act.incident_id = "inc-newer".into();
+    let r = post_as_agent(
+        &base,
+        API_EVENTS,
+        "web-01",
+        &k.key,
+        serde_json::to_vec(&act).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    state.refresh_pending_commands().await;
+    assert_eq!(beat().await, None);
+    let d = detail().await;
+    let rel = &d["host_releases"][0];
+    assert_eq!(rel["status"], "skipped", "{}", d);
+    assert!(
+        rel["result"].as_str().unwrap().contains("inc-newer"),
+        "{}",
+        d
+    );
+
     let audit = json_of(&admin_get(&base, "/api/v1/audit", ADMIN_TOKEN).await).to_string();
     assert!(audit.contains("host.release.requested") && audit.contains("\"host.release\""));
+}
+
+/// A host that was away has more account locks waiting than one answer takes,
+/// and behind them its release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_behind_many_locks_comes_with_the_next_answer() {
+    let (base, state) = spawn_server("").await;
+    let k: tripvex_common::AgentKey =
+        serde_json::from_str(&enroll_agent(&base, "web-01").await.body).unwrap();
+    let now = tripvex_common::now();
+    state
+        .tx(move |tx| {
+            let a = tripvex_common::AgentInfo {
+                id: "web-01".into(),
+                ..Default::default()
+            };
+            crate::db::upsert_agent(tx, &a, now, "contained", None)?;
+            for i in 0..22 {
+                let user = format!("u{i}");
+                assert_eq!(
+                    crate::commands::fan_out(tx, "inc-9", "", crate::commands::LOCK, &user, now)?,
+                    1
+                );
+            }
+            assert!(crate::commands::queue_release_agent(tx, None, "web-01", false, now)?.is_ok());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    state.refresh_pending_commands().await;
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        let r = post_as_agent(
+            &base,
+            API_HEARTBEAT,
+            "web-01",
+            &k.key,
+            heartbeat_for("web-01", false),
+        )
+        .await;
+        let kinds: Vec<String> = json_of(&r)["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| c["kind"].as_str().unwrap().to_string())
+            .collect();
+        got.push(kinds);
+    }
+    assert_eq!(got[0].len(), 20);
+    assert_eq!(got[1], ["lock_account", "lock_account", "release_host"]);
+    assert!(got[2].is_empty());
+}
+
+/// The server's clock is set back by five minutes just after an account lock
+/// was sent, and its answer got lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_set_back_a_little_holds_no_command_back() {
+    let (base, state) = spawn_server("").await;
+    let k: tripvex_common::AgentKey =
+        serde_json::from_str(&enroll_agent(&base, "web-01").await.body).unwrap();
+    let before = tripvex_common::now() + 300;
+    state
+        .tx(move |tx| {
+            let a = tripvex_common::AgentInfo {
+                id: "web-01".into(),
+                ..Default::default()
+            };
+            crate::db::upsert_agent(tx, &a, before, "online", None)?;
+            crate::commands::fan_out(tx, "inc-9", "", crate::commands::LOCK, "deploy", before)?;
+            assert_eq!(crate::commands::take(tx, "web-01", before)?.len(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    state.refresh_pending_commands().await;
+    {
+        let mut g = state.pending_commands.lock().unwrap();
+        g.agents.clear();
+        (g.loaded, g.checked) = (before, before);
+    }
+    for expected in [1, 0] {
+        let r = post_as_agent(
+            &base,
+            API_HEARTBEAT,
+            "web-01",
+            &k.key,
+            heartbeat_for("web-01", false),
+        )
+        .await;
+        let v = json_of(&r);
+        assert_eq!(
+            v["commands"].as_array().map_or(0, |c| c.len()),
+            expected,
+            "{v}"
+        );
+    }
 }
 
 /// The Agents tab shows which hosts are breached and cut off, and releases
@@ -3076,6 +3259,48 @@ async fn an_isolated_host_is_shown_and_released_from_the_agents_tab() {
         .await
         .unwrap();
     assert!(agent().await["release"].is_null());
+    // Nor one that was sent just before: it does not go out again.
+    state
+        .tx(|tx| {
+            tx.exec(
+                "UPDATE agent_commands SET sent_ts = $1",
+                crate::p![tripvex_common::now()],
+            )
+        })
+        .await
+        .unwrap();
+    assert!(agent().await["release"].is_null());
+    // One that still waits is shown until the host's next heartbeat drops it.
+    let set = |status: &'static str| {
+        state.tx(move |tx| tx.exec("UPDATE agent_commands SET status = $1", crate::p![status]))
+    };
+    set("pending").await.unwrap();
+    assert_eq!(agent().await["release"]["status"], "pending");
+    // Unless the host did not carry it out because of that. (It says so before
+    // or after its call about the incident comes in.)
+    state
+        .tx(|tx| {
+            tx.exec(
+                "UPDATE agent_commands SET status = 'skipped', done_ts = 1,
+                        result = 'isolated again (incident inc-0123456789abcdef and 1 more)'",
+                crate::p![],
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(agent().await["release"]["status"], "skipped");
+    state
+        .tx(|tx| {
+            tx.exec(
+                "UPDATE agent_commands SET status = 'skipped', result = 'isolated again', done_ts = $1",
+                crate::p![tripvex_common::now()],
+            )
+        })
+        .await
+        .unwrap();
+    let a = agent().await;
+    assert_eq!(a["release"]["status"], "skipped", "{}", a);
+    assert_eq!(a["release"]["result"], "isolated again");
     let r = admin_send("POST", &base, path, &responder, json!({})).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(agent().await["release"]["status"], "pending");

@@ -98,6 +98,9 @@ pub struct State {
     pub lock_prior: BTreeMap<String, LockPrior>,
     /// Commands already carried out, and the answer given (no replays).
     pub done_commands: Vec<(String, String)>,
+    /// Releases that were carried out and did not (all) work, likewise: done
+    /// once more, one would find nothing left to undo and call that a success.
+    pub failed_releases: Vec<(String, String)>,
     /// Findings seen but not yet handled (the agent may be killed meanwhile).
     pub pending: Vec<tripvex_common::Finding>,
     /// `pending` came from a start-up scan (which never contains the host).

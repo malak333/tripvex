@@ -6,7 +6,7 @@ use crate::config::Config;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -65,6 +65,31 @@ pub struct Dispatcher {
     answers: Arc<Mutex<HashMap<String, Answers>>>,
     waits: Arc<Mutex<Waits>>,
     dropped: Arc<Mutex<Dropping>>,
+    /// The incidents this host contained itself for whose call about that no
+    /// server has taken yet, the newest last. Also those whose call could
+    /// not be kept in the spool.
+    untold: Arc<Mutex<Vec<String>>>,
+}
+
+/// Whether this call says that the host contained itself.
+fn tells_of_containment(env: &Envelope) -> bool {
+    env.seq == 3 && !env.test && env.action.as_ref().is_some_and(crate::commands::contains)
+}
+
+/// The containments that an earlier run could not tell a server about.
+fn untold_in(spool: &Path) -> Vec<String> {
+    let mut all: Vec<(u64, String)> = std::fs::read_dir(spool)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| SpooledCall::read(e.path()))
+        .filter(|c| c.seq == 3)
+        .filter_map(|c| serde_json::from_slice::<Envelope>(&std::fs::read(c.path).ok()?).ok())
+        .filter(tells_of_containment)
+        .map(|e| (e.ts, e.incident_id))
+        .collect();
+    all.sort();
+    all.into_iter().map(|(_, id)| id).collect()
 }
 
 /// Where one server has answered from.
@@ -416,6 +441,7 @@ impl Dispatcher {
             asked_at: Arc::new(AtomicU64::new(0)),
             answers: Arc::default(),
             waits: Arc::default(),
+            untold: Arc::new(Mutex::new(untold_in(&spool))),
             dropped: Arc::new(Mutex::new(Dropping {
                 total: std::fs::read(dropped_file(&spool))
                     .ok()
@@ -764,6 +790,12 @@ impl Dispatcher {
                 return Sent::Failed;
             }
         };
+        if tells_of_containment(env) {
+            let mut untold = self.untold();
+            if !untold.contains(&env.incident_id) {
+                untold.push(env.incident_id.clone());
+            }
+        }
         let file = self
             .spool
             .join(spool_name(env.ts, &env.incident_id, env.seq, env.severity));
@@ -793,6 +825,7 @@ impl Dispatcher {
         for attempt in 1..=2 {
             match self.post(API_EVENTS, &body) {
                 Ok(()) => {
+                    self.told(&env.incident_id, env.seq);
                     let _ = std::fs::remove_file(&file);
                     crate::info!(
                         "alert call {}/3 ({}) delivered for incident {}",
@@ -851,6 +884,59 @@ impl Dispatcher {
         Sent::Failed
     }
 
+    fn untold(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.untold.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The incidents this host contained itself for that no server has heard
+    /// of yet, the newest last.
+    pub fn untold_containments(&self) -> Vec<String> {
+        self.untold().clone()
+    }
+
+    /// A server has taken this call.
+    fn told(&self, incident: &str, seq: u8) {
+        if seq == 3 {
+            self.untold().retain(|i| i != incident);
+        }
+    }
+
+    fn spooled(&self) -> Vec<SpooledCall> {
+        std::fs::read_dir(&self.spool)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(SpooledCall::read)
+            .collect()
+    }
+
+    /// Deliver what the spool has of these incidents before anything else, as
+    /// far as no server has heard of them: somebody is about to look for them.
+    pub fn deliver_first(&self, incidents: &[String]) {
+        let untold = self.untold_containments();
+        let wanted: Vec<_> = incidents.iter().filter(|i| untold.contains(i)).collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let since = Instant::now();
+        while self.flushing.swap(true, Ordering::SeqCst) {
+            if since.elapsed() > Duration::from_secs(20) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _until_done = Flushing(self.flushing.clone());
+        let mut calls = self.spooled();
+        calls.retain(|c| wanted.contains(&&c.incident));
+        for i in by_incident(calls) {
+            if self.flush_incident(&i).is_err() {
+                return;
+            }
+        }
+    }
+
     /// `send_envelope`, but wait at most `limit` for it. The call is spooled
     /// first, so one that does not make it in time is delivered later.
     pub fn send_within(&self, env: &Envelope, limit: Duration) -> Sent {
@@ -886,16 +972,7 @@ impl Dispatcher {
     /// refuses for now is passed over; a server that cannot be reached ends
     /// it.
     pub fn flush_spool(&self) {
-        let Ok(rd) = std::fs::read_dir(&self.spool) else {
-            return;
-        };
-        let calls = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "json"))
-            .filter_map(SpooledCall::read)
-            .collect();
-        let mut all = by_incident(calls);
+        let mut all = by_incident(self.spooled());
         let gone = over_limit(&mut all, SPOOL_MAX_FILES);
         self.drop_calls(gone);
         {
@@ -952,6 +1029,7 @@ impl Dispatcher {
             };
             match self.post(API_EVENTS, &body) {
                 Ok(()) => {
+                    self.told(&c.incident, c.seq);
                     crate::info!(
                         "delivered spooled alert call {}/3 of incident {}",
                         c.seq,
@@ -1588,6 +1666,80 @@ mod key_tests {
             action: None,
             test: false,
         }
+    }
+
+    #[test]
+    fn a_containment_is_untold_until_its_call_is_delivered() {
+        use tripvex_common::ResponseKind;
+        let (down, d) = agent("untold", "http://127.0.0.1:1", true);
+        let mut e = call(&down, "contained", 1, 3, Severity::Critical);
+        e.phase = tripvex_common::Phase::Action;
+        let mut a = tripvex_common::Action {
+            response: tripvex_common::ResponseKind::Isolate,
+            ..Default::default()
+        };
+        e.action = Some(a.clone());
+        down.send_envelope(&e);
+        // Its other calls, an alert and a dry run do not count.
+        down.send_envelope(&call(&down, "contained", 1, 2, Severity::Critical));
+        a.dry_run = true;
+        e.incident_id = "dry".into();
+        e.action = Some(a.clone());
+        down.send_envelope(&e);
+        a.dry_run = false;
+        a.response = tripvex_common::ResponseKind::Alert;
+        e.incident_id = "alerted".into();
+        e.action = Some(a);
+        down.send_envelope(&e);
+        a = e.action.clone().unwrap();
+        a.response = ResponseKind::Isolate;
+        e.incident_id = "exercise".into();
+        e.test = true;
+        e.action = Some(a);
+        down.send_envelope(&e);
+        e.test = false;
+        assert_eq!(down.untold_containments(), ["contained"]);
+
+        // One that the spool cannot keep is remembered all the same.
+        let mut full = down.clone();
+        full.spool = d.join("missing");
+        e.incident_id = "unkept".into();
+        e.action.as_mut().unwrap().response = ResponseKind::Shutdown;
+        full.send_envelope(&e);
+        assert_eq!(down.untold_containments(), ["contained", "unkept"]);
+
+        // After a restart: what the spool has, in its order.
+        e.incident_id = "before".into();
+        e.ts = 0;
+        down.send_envelope(&e);
+        let mut cfg = Config::default();
+        cfg.agent.id = "host-1".into();
+        cfg.agent.state_dir = d.clone();
+        cfg.server.token = "t".repeat(32);
+        cfg.server.urls = vec!["http://127.0.0.1:1".into()];
+        let again = Dispatcher::new(&cfg).unwrap();
+        assert_eq!(again.untold_containments(), ["before", "contained"]);
+
+        // The ones somebody is about to look for go first, and only those.
+        let (url, seen) = judging_server(|_, _| (200, None));
+        let up = on(&again, url);
+        up.deliver_first(&["contained".into(), "never heard of".into()]);
+        assert_eq!(up.untold_containments(), ["before"]);
+        let calls = |seen: &Calls| seen.lock().unwrap().clone();
+        assert_eq!(
+            calls(&seen),
+            [("contained".into(), 2), ("contained".into(), 3)]
+        );
+        up.deliver_first(&["contained".into()]);
+        assert_eq!(calls(&seen).len(), 2, "already told");
+        up.send_envelope(&call(&up, "before", 1, 2, Severity::Critical));
+        assert_eq!(up.untold_containments(), ["before"], "only its evidence");
+        up.flush_spool();
+        assert!(up.untold_containments().is_empty());
+        e.incident_id = "at once".into();
+        assert!(matches!(up.send_envelope(&e), Sent::Delivered));
+        assert!(up.untold_containments().is_empty());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     type Calls = Arc<Mutex<Vec<(String, u64)>>>;

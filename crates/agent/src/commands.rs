@@ -12,9 +12,13 @@
 use crate::config::Config;
 use crate::state::State;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 use tripvex_common::Command;
 
 pub const RELEASE: &str = "release_host";
+/// The server gives a release up after this long without an answer. Whoever
+/// asked for it has seen that, and may have decided otherwise since.
+const RELEASE_FRESH: Duration = Duration::from_secs(90);
 
 /// What the agent does with a command: (status, plain-language result).
 pub fn decide(
@@ -115,17 +119,129 @@ pub fn decide(
     }
 }
 
-/// Carry out one command and return (status, result) for the server.
-pub fn run(cfg: &Config, state: &mut State, c: &Command) -> (&'static str, String) {
+/// Whether this response cuts the host off.
+pub fn contains(a: &tripvex_common::Action) -> bool {
+    a.response != tripvex_common::ResponseKind::Alert && !a.dry_run
+}
+
+/// What was known when a command was fetched.
+#[derive(Clone)]
+pub struct Fetched {
+    /// Before the heartbeat was sent that brought it.
+    pub asked: Instant,
+    /// The containments the server had not heard of at that time.
+    pub untold: Vec<String>,
+}
+
+/// A release that was not carried out, and what the server was told.
+struct Refusal {
+    release: String,
+    why: String,
+    /// The incidents whoever asked did not know of.
+    incidents: Vec<String>,
+}
+
+/// Holds back a release that is not meant for how the host is isolated now:
+/// whoever asked for it did not know of the newest incident.
+#[derive(Default)]
+pub struct Guard {
+    refused: Vec<Refusal>,
+    /// Incidents that a refusal told the server of. Whoever asks for another
+    /// release knows them, also while their own calls cannot be delivered.
+    told: Vec<String>,
+}
+
+impl Guard {
+    /// Why this command is not to be carried out, if it is not. `contained`:
+    /// when the host last contained itself, and for which incident.
+    fn refuses(
+        &mut self,
+        c: &Command,
+        f: &Fetched,
+        contained: Option<&(Instant, String)>,
+    ) -> Option<String> {
+        if c.kind != RELEASE {
+            return None;
+        }
+        // The same answer again: the server keeps whichever arrives first.
+        let release = c.payload();
+        if let Some(r) = self.refused.iter().find(|r| r.release == release) {
+            return Some(r.why.clone());
+        }
+        let mut incidents: Vec<String> = Vec::new();
+        let last = contained.filter(|(t, _)| f.asked < *t).map(|(_, id)| id);
+        for id in last.into_iter().chain(f.untold.iter().rev()) {
+            if *id != c.incident_id && !self.told.contains(id) && !incidents.contains(id) {
+                incidents.push(id.clone());
+            }
+        }
+        let why = match incidents.as_slice() {
+            [] if f.asked.elapsed() < RELEASE_FRESH => return None,
+            [] => "not carried out: the agent was busy and got to this release too late. Release the host again".to_string(),
+            [id, more @ ..] => {
+                let more = match more.len() {
+                    0 => String::new(),
+                    n => format!(" and {n} more"),
+                };
+                format!("not carried out: the host isolated itself again (incident {id}{more}), which was not known yet when this release was asked for. Look at that incident, then release the host again")
+            }
+        };
+        self.refused.push(Refusal {
+            release,
+            why: why.clone(),
+            incidents,
+        });
+        Some(why)
+    }
+
+    /// The incidents that the refusal of this command names.
+    pub fn named(&self, c: &Command) -> Vec<String> {
+        let release = c.payload();
+        self.refused
+            .iter()
+            .find(|r| r.release == release)
+            .map(|r| r.incidents.clone())
+            .unwrap_or_default()
+    }
+
+    /// The server has the answer to this command.
+    pub fn answered(&mut self, c: &Command) {
+        for id in self.named(c) {
+            if !self.told.contains(&id) {
+                self.told.push(id);
+            }
+        }
+    }
+}
+
+/// Carry out one command and return (status, result) for the server. A
+/// release only if the guard lets it pass.
+pub fn run(
+    cfg: &Config,
+    state: &mut State,
+    guard: &std::sync::Mutex<Guard>,
+    c: &Command,
+    fetched: &Fetched,
+    contained: Option<&(Instant, String)>,
+) -> (&'static str, String) {
     // A command acts once, however often it arrives (resent, or replayed).
     let key = c.payload();
     if let Some((_, r)) = state.done_commands.iter().find(|(k, _)| *k == key) {
         return ("done", r.clone());
     }
+    if let Some((_, r)) = state.failed_releases.iter().find(|(k, _)| *k == key) {
+        return ("failed", r.clone());
+    }
+    let refused = guard
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .refuses(c, fetched, contained);
+    if let Some(why) = refused {
+        return ("skipped", why);
+    }
     let accounts = crate::detect::accounts::current();
     let (status, result) = run_once(cfg, state, accounts.as_ref(), c);
-    if status == "done" {
-        remember_done(state, key, &result);
+    if remember(state, c, status, &result) {
         state.touch();
         state.save();
     }
@@ -170,6 +286,22 @@ fn still_wanted(state: &mut State, user: &str, incident: &str) -> Option<String>
     state.touch();
     state.save();
     Some(other)
+}
+
+/// Note what came of a command, if it is to act only once.
+fn remember(state: &mut State, c: &Command, status: &str, result: &str) -> bool {
+    match status {
+        "done" => remember_done(state, c.payload(), result),
+        "failed" if c.kind == RELEASE => {
+            while state.failed_releases.len() >= 20 {
+                state.failed_releases.remove(0);
+            }
+            state.failed_releases.push((c.payload(), result.into()));
+        }
+        // (Locking an account that failed is worth another try.)
+        _ => return false,
+    }
+    true
 }
 
 /// Remember the last 500 commands carried out.
@@ -415,17 +547,153 @@ mod tests {
     fn a_command_acts_once_and_the_newest_are_remembered() {
         let cfg = Config::default();
         let mut st = State::default();
+        let (guard, now) = (Default::default(), fetched(0, &[]));
         let c = cmd("unlock_account", "ghost-user");
         st.done_commands.push((c.payload(), "unlocked".into()));
-        assert_eq!(run(&cfg, &mut st, &c), ("done", "unlocked".to_string()));
+        assert_eq!(
+            run(&cfg, &mut st, &guard, &c, &now, None),
+            ("done", "unlocked".to_string())
+        );
         let other = cmd("unlock_account", "someone-else");
-        assert_eq!(run(&cfg, &mut st, &other).0, "skipped", "not a replay");
+        assert_eq!(
+            run(&cfg, &mut st, &guard, &other, &now, None).0,
+            "skipped",
+            "not a replay"
+        );
         for i in 0..600 {
             remember_done(&mut st, format!("k{}", i), "r");
         }
         assert_eq!(st.done_commands.len(), 500);
         assert_eq!(st.done_commands[0].0, "k100");
         assert_eq!(st.done_commands[499].0, "k599");
+    }
+
+    /// Fetched so many seconds ago.
+    fn fetched(ago: u64, untold: &[&str]) -> Fetched {
+        Fetched {
+            asked: Instant::now() - Duration::from_secs(ago),
+            untold: untold.iter().map(|i| i.to_string()).collect(),
+        }
+    }
+
+    fn release(id: i64, incident: &str) -> Command {
+        Command {
+            id,
+            incident_id: incident.into(),
+            ..cmd(RELEASE, "unlock_accounts")
+        }
+    }
+
+    #[test]
+    fn a_release_for_an_older_isolation_is_refused() {
+        let contained = |ago, id: &str| Some((fetched(ago, &[]).asked, id.to_string()));
+        let mut g = Guard::default();
+
+        // Fetched after the host was isolated, or while it was being isolated
+        // for the very incident that the release is for.
+        assert_eq!(g.refuses(&release(1, "i1"), &fetched(5, &[]), None), None);
+        let c = contained(10, "i2");
+        assert_eq!(
+            g.refuses(&release(2, "i1"), &fetched(5, &[]), c.as_ref()),
+            None
+        );
+        assert_eq!(
+            g.refuses(&release(3, "i2"), &fetched(15, &["i2"]), c.as_ref()),
+            None
+        );
+
+        // Fetched before the host isolated itself for something else.
+        let why = g
+            .refuses(&release(4, "i1"), &fetched(15, &[]), c.as_ref())
+            .unwrap();
+        assert!(why.contains("(incident i2)"), "{why}");
+        assert_eq!(g.named(&release(4, "i1")), ["i2"]);
+
+        // Given up by the server long ago.
+        let late = g
+            .refuses(&release(5, "i1"), &fetched(90, &[]), None)
+            .unwrap();
+        assert!(late.contains("too late"), "{late}");
+        assert!(g.named(&release(5, "i1")).is_empty());
+        // Locks and unlocks are for one account, not for whatever isolates
+        // the host.
+        let c = contained(10, "i9");
+        assert_eq!(
+            g.refuses(
+                &cmd("lock_account", "x"),
+                &fetched(100, &["i8"]),
+                c.as_ref()
+            ),
+            None
+        );
+    }
+
+    /// The host could not reach the server and isolated itself again. The
+    /// server has a release that was asked for before that.
+    #[test]
+    fn a_release_passes_once_the_server_was_told_of_the_newest_isolation() {
+        let mut g = Guard::default();
+        let untold = fetched(5, &["i2", "i3", "i4"]);
+        // All of them at once, the newest first.
+        let why = g.refuses(&release(1, "i1"), &untold, None).unwrap();
+        assert!(why.contains("(incident i4 and 2 more)"), "{why}");
+        // That answer did not get through: neither the same release, which
+        // gets the same answer, nor another one passes.
+        assert_eq!(
+            g.refuses(&release(1, "i1"), &fetched(1, &[]), None),
+            Some(why.clone())
+        );
+        assert_eq!(g.refuses(&release(2, "i1"), &untold, None), Some(why));
+        // It did: whoever asks again knows, though the incidents themselves
+        // are still in the spool.
+        g.answered(&release(2, "i1"));
+        assert!(g.refuses(&release(2, "i1"), &untold, None).is_some());
+        assert_eq!(g.refuses(&release(3, "i1"), &untold, None), None);
+        // But not of the next one.
+        let why = g
+            .refuses(&release(4, "i1"), &fetched(5, &["i2", "i5"]), None)
+            .unwrap();
+        assert!(why.contains("(incident i5)"), "{why}");
+    }
+
+    #[test]
+    fn a_release_acts_and_answers_only_once() {
+        let mut cfg = Config::default();
+        // (A release that passes ends there: no test touches the network.)
+        cfg.response.remote_release = false;
+        let mut st = State::default();
+        let guard = std::sync::Mutex::new(Guard::default());
+        let untold = fetched(1, &["i2"]);
+        let c = release(1, "i1");
+        let (status, why) = run(&cfg, &mut st, &guard, &c, &untold, None);
+        assert!(
+            status == "skipped" && why.contains("(incident i2)"),
+            "{status} {why}"
+        );
+        // Nothing was done, so nothing is remembered as done.
+        assert!(st.done_commands.is_empty() && st.failed_releases.is_empty());
+
+        // One that was carried out, but whose answer was lost, comes again:
+        // the same answer, also a bad one. It tells nobody of i2.
+        let (ok, bad) = (release(2, "i1"), release(3, "i1"));
+        assert!(remember(&mut st, &ok, "done", "reconnected"));
+        assert!(remember(&mut st, &bad, "failed", "eth1 is down"));
+        assert!(!remember(&mut st, &release(4, "i1"), "skipped", "x"));
+        assert!(!remember(&mut st, &cmd("lock_account", "x"), "failed", "x"));
+        for (c, answer) in [
+            (ok, ("done", "reconnected")),
+            (bad, ("failed", "eth1 is down")),
+        ] {
+            let (status, result) = run(&cfg, &mut st, &guard, &c, &untold, None);
+            assert_eq!((status, result.as_str()), answer);
+            guard.lock().unwrap().answered(&c);
+        }
+        let again = run(&cfg, &mut st, &guard, &release(5, "i1"), &untold, None).1;
+        assert!(again.contains("(incident i2)"), "{again}");
+
+        guard.lock().unwrap().answered(&c);
+        let passed = run(&cfg, &mut st, &guard, &release(6, "i1"), &untold, None).1;
+        assert!(passed.contains("remote_release"), "{passed}");
     }
 
     #[test]

@@ -37,6 +37,10 @@ fn note_isolation(state: &State) {
     );
 }
 
+/// When this host last contained itself, and for which incident. A release
+/// that was fetched before that was not meant for it.
+static CONTAINED: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex::new(None);
+
 /// Whether a critical finding would be acted on, for heartbeats: 0 not known
 /// yet, 1 no, 2 yes.
 static ARMED: AtomicU8 = AtomicU8::new(0);
@@ -504,6 +508,10 @@ fn handle_incident(
     engine.handled_these(&plain_findings);
     let failed = respond::execute(cfg, &mut engine.state, &action, &keep, &lock);
     note_isolation(&engine.state);
+    if commands::contains(&action) {
+        *CONTAINED.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((Instant::now(), incident_id.clone()));
+    }
     if failed.is_empty() {
         return;
     }
@@ -694,7 +702,8 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         };
     // Commands from heartbeat answers are carried out by the main loop,
     // which owns the agent's state.
-    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<tripvex_common::Command>();
+    let (cmd_tx, cmd_rx) =
+        std::sync::mpsc::channel::<(tripvex_common::Command, commands::Fetched)>();
     util::alive();
     {
         let (d, total, cfg) = (disp.clone(), findings_total.clone(), cfg.clone());
@@ -716,10 +725,14 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
                     }
                     continue;
                 }
+                let fetched = commands::Fetched {
+                    untold: d.untold_containments(),
+                    asked: Instant::now(),
+                };
                 match d.heartbeat(&heartbeat(false, &d, &total, &cfg)) {
                     Ok(cmds) => {
                         for c in cmds {
-                            let _ = cmd_tx.send(c);
+                            let _ = cmd_tx.send((c, fetched.clone()));
                         }
                         if !healthy {
                             crate::info!("server reachable again");
@@ -807,17 +820,26 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         engine.state.save();
     }
     let mut last_reminder: Option<Instant> = None;
+    let guard = Arc::new(std::sync::Mutex::new(commands::Guard::default()));
     let serve_commands = |state: &mut State| {
-        while let Ok(c) = cmd_rx.try_recv() {
-            let (status, result) = commands::run(&cfg, state, &c);
+        while let Ok((c, fetched)) = cmd_rx.try_recv() {
+            let contained = CONTAINED.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let (status, result) =
+                commands::run(&cfg, state, &guard, &c, &fetched, contained.as_ref());
             note_isolation(state);
-            let d = disp.clone();
+            let (d, guard) = (disp.clone(), guard.clone());
             std::thread::spawn(move || {
-                // The server does not send a release again to ask what came
-                // of it: tell it, also when it is just being restarted.
+                let named = guard.lock().unwrap_or_else(|p| p.into_inner()).named(&c);
+                // The server asks only for 90 seconds what came of a release:
+                // tell it, also when it is just being restarted.
                 for left in (0..5).rev() {
+                    // Whoever reads the answer looks for the incident it names.
+                    d.deliver_first(&named);
                     match d.command_result(c.id, status, &result) {
-                        Ok(()) => return,
+                        Ok(()) => {
+                            guard.lock().unwrap_or_else(|p| p.into_inner()).answered(&c);
+                            return;
+                        }
                         Err(e) if left == 0 => {
                             crate::warn!("could not report command {} result: {}", c.id, e)
                         }
@@ -922,8 +944,8 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             if wait.elapsed() >= Duration::from_secs(1) && detect::kevents::take_wake() {
                 break;
             }
-            // At once, not after the next pass: a release must not undo what
-            // that pass isolates the host for.
+            // At once, not after the next pass, which may isolate the host
+            // for something new: the release would then be refused.
             serve_commands(&mut engine.state);
             std::thread::sleep(Duration::from_millis(200));
         }

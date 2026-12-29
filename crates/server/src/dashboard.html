@@ -516,7 +516,7 @@ async function detail(id) {
     if (((i.response === "isolate" || i.response === "shutdown") && !i.dry_run) || rel.length) {
       box.append(el("strong", "Host release"));
       const states = { pending: "waiting for the host's next heartbeat", sent: "sent, waiting for the host's answer",
-                       done: "done", failed: "failed", skipped: "refused by the host",
+                       done: "done", failed: "failed", skipped: "not carried out",
                        unanswered: "no answer from the host. It is not sent again: check whether the host is still isolated, then release it again or run `tripvex-agent release` on it" };
       if (rel.some((x) => x.status === "pending" || x.status === "sent")) followRelease(id);
       if (!rel.length) box.append(el("div", "Not released from here. Investigate before reconnecting the host.", "muted"));
@@ -617,7 +617,7 @@ async function loadAgents() {
   tile(agents.filter((g) => g.status === "stopped").length, "agent stopped");
   const at = $("agents"); at.replaceChildren();
   const releaseStates = { pending: "release waiting for the host's next heartbeat", sent: "release sent, waiting for the host",
-                          done: "released", failed: "release failed", skipped: "release refused by the host",
+                          done: "released", failed: "release failed", skipped: "release not carried out",
                           unanswered: "no answer to the release: try again, or run `tripvex-agent release` on the host" };
   for (const g of agents) {
     const tr = el("tr");
@@ -641,7 +641,7 @@ async function loadAgents() {
       net.append(el("div", "normal"));
     }
     if (rel && (isolated(g) || rel.status === "pending" || rel.status === "sent"))
-      net.append(el("div", releaseStates[rel.status] || rel.status, ["failed", "skipped", "unanswered"].includes(rel.status) ? "sev sev-critical" : "muted"));
+      net.append(el("div", (releaseStates[rel.status] || rel.status) + (rel.status === "skipped" && rel.result ? ": " + rel.result : ""), ["failed", "skipped", "unanswered"].includes(rel.status) ? "sev sev-critical" : "muted"));
 
     // Last breach: the newest real incident on this host and the rules that fired.
     const br = el("td", undefined, "wrap");

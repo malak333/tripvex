@@ -319,11 +319,14 @@ for each host, whether its agent is still connected to the server, whether
 the host is network isolated, and its latest breach with the rules that fired. The server stays reachable while a host is
 isolated, so the agent picks up the release in its next heartbeat answer,
 signed with its own key, and its report (what was reconnected and unlocked,
-or what could not be) is shown with the incident. A release is sent once. If
-the host doesn't answer within 90 seconds, for example because it was
-restarting, the dashboard says so: check whether the host is still isolated,
-then release it again. (An agent up to 0.5.0 acts only after its next pass, so
-with a long `agent.interval_secs` it can answer later than that.) Hosts on the
+or what could not be) is shown with the incident. Until the host answers, the
+release is sent again for 90 seconds. If there is still no answer, the
+dashboard says so: check whether the host is still isolated, then release it
+again. (An agent up to 0.5.0 acts only after its next pass, so with a long
+`agent.interval_secs` it can answer later than that.) If the host isolates
+itself for another incident before it gets the release, the release isn't
+carried out, and the dashboard names that incident: look at it first, then
+release the host again. Hosts on the
 shared token without a key of their own, and hosts whose isolation took their
 network interfaces down, have to be released on the console. `response.remote_release
 = false` on a host turns the button off for it.
