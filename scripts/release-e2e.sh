@@ -122,7 +122,7 @@ goes-on)
 locked-by-hand)
   ! locked || fail "the account was not unlocked: $(cat /release.log)"
   # Whoever released the host locks the account after all.
-  usermod -L bob
+  usermod -L -e 1 bob
   kill -CONT "$P"
   sleep 5
   locked || fail "the agent unlocked an account that was locked by hand" ;;

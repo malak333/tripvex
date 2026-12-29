@@ -170,6 +170,9 @@ pub struct State {
     pub behind_since: Option<std::time::Instant>,
     #[serde(skip)]
     path: PathBuf,
+    /// When this process locked an account.
+    #[serde(skip)]
+    pub locked_at: BTreeMap<String, u64>,
     #[serde(skip)]
     dirty: bool,
 }
@@ -270,9 +273,9 @@ impl State {
         }
     }
 
-    /// Is this the state of an agent, rather than a throwaway one?
-    pub fn is_kept(&self) -> bool {
-        !self.path.as_os_str().is_empty()
+    /// Is it the one kept in this state directory? (Not a throwaway one.)
+    pub fn is_kept_in(&self, state_dir: &Path) -> bool {
+        self.path.parent() == Some(state_dir)
     }
 
     /// Did the last `save` fail? Then a restart forgets what changed.

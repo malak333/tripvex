@@ -376,7 +376,7 @@ fn catch_up(state: &mut State, state_dir: &Path, done: &Released) -> Vec<String>
         if !keep_accounts && known.contains(&item) && new(&item) {
             // The command has unlocked it, and it is wanted for something
             // else since: that may have found it locked, and done nothing.
-            let ok = respond::lock_again(&user);
+            let ok = respond::lock_again(state, &user);
             if !ok {
                 // Not "locked already" for whoever wants it next.
                 state.locked_accounts.retain(|a| *a != user);
@@ -389,8 +389,11 @@ fn catch_up(state: &mut State, state_dir: &Path, done: &Released) -> Vec<String>
             ));
         } else if keep_accounts || new(&item) {
             notes.push(format!("account '{}' stays locked", user));
-        } else if done.unlocked.contains(&user) && !respond::looks_locked_by_us(&user) {
-            // Left as it is now, which may be locked by hand.
+        } else if done.unlocked.contains(&user)
+            && state.locked_at.get(&user).is_none_or(|t| *t < done.at)
+        {
+            // Left as it is now, which may be locked by hand. (Unless this
+            // agent was still locking it when the command unlocked it.)
             state.locked_accounts.retain(|a| *a != user);
             state.lock_prior.remove(&user);
             notes.push(format!("account '{}' was unlocked already", user));
@@ -606,7 +609,10 @@ fn attempt(
     let done = carry_out(&mut state, &cfg.agent.state_dir, keep_accounts, shown);
     if let Some((file, mut note)) = left {
         let still = respond::accounts_to_unlock(&state);
-        note.unlocked = locked.into_iter().filter(|u| !still.contains(u)).collect();
+        note.unlocked = locked
+            .into_iter()
+            .filter(|u| !still.contains(u) && !respond::is_expired(u))
+            .collect();
         // (Gone if the agent has followed it already.)
         if !note.unlocked.is_empty() && file.exists() {
             let _ = util::write_private(&file, &serde_json::to_vec(&note).unwrap_or_default());
@@ -1058,18 +1064,24 @@ mod tests {
             assert_eq!(st.isolation.len(), 1, "{case}: they said no");
         }
         // The command did unlock it: it is not touched again, since somebody
-        // may have locked it by hand after that.
-        let mut st = hung();
-        let note = Released {
-            items: held(&st, false, NOW).items,
-            unlocked: vec!["tvx-none".into()],
-            at: tripvex_common::now(),
-            ..Default::default()
-        };
-        leave_note(&cfg, &note).unwrap();
-        let did = take_notes(&cfg, &mut st);
-        assert!(did[0].contains("unlocked already"), "{did:?}");
-        assert!(held(&st, false, NOW).items.is_empty(), "off the record");
+        // may have locked it by hand after that. Unless the agent was still
+        // locking it then.
+        for (locked_at, again) in [(None, false), (Some(NOW - 1), false), (Some(NOW), true)] {
+            let mut st = hung();
+            st.locked_at
+                .extend(locked_at.map(|t| ("tvx-none".to_string(), t)));
+            let note = Released {
+                items: held(&st, false, NOW).items,
+                unlocked: vec!["tvx-none".into()],
+                at: NOW,
+                ..Default::default()
+            };
+            leave_note(&cfg, &note).unwrap();
+            let did = take_notes(&cfg, &mut st);
+            assert_eq!(unlocked(&did, "tvx-none"), again, "{did:?}");
+            let left = held(&st, false, NOW).items.is_empty();
+            assert_eq!(left, !again, "off the record");
+        }
         // The agent has been hanging for days: it follows the note. One that
         // starts does not: who knows what happened since.
         for (starts, days, isolated) in [(false, 3, false), (true, 3, true), (true, -3, false)] {

@@ -545,6 +545,9 @@ pub fn lock_account(state: &mut State, user: &str, incident: &str) -> bool {
     let prior = crate::state::LockPrior::default();
     remember_prior(state, user, incident, prior_for(state, user, prior));
     let ok = lock_now(user);
+    state
+        .locked_at
+        .insert(user.to_string(), tripvex_common::now());
     if ok && !state.locked_accounts.iter().any(|a| a == user) {
         state.locked_accounts.push(user.to_string());
     } else if !ok && !state.locked_accounts.iter().any(|a| a == user) {
@@ -555,17 +558,22 @@ pub fn lock_account(state: &mut State, user: &str, incident: &str) -> bool {
     ok
 }
 
-/// Does the account look the way `lock_account` leaves it?
-pub fn looks_locked_by_us(user: &str) -> bool {
+/// Is the account expired, as `lock_account` leaves it? (`passwd -u` only
+/// gives it its password back.)
+pub fn is_expired(user: &str) -> bool {
     cfg!(target_os = "linux")
         && crate::util::read_lossy("/etc/shadow")
             .and_then(|t| shadow_entry(&t, user))
-            .is_some_and(|(pw, expire)| pw.starts_with('!') && expire == "1")
+            .is_some_and(|(_, expire)| expire == "1")
 }
 
 /// Lock an account that Tripvex has on record already. The record stays.
-pub fn lock_again(user: &str) -> bool {
-    !is_local_user(user) || lock_now(user)
+pub fn lock_again(state: &mut State, user: &str) -> bool {
+    let ok = !is_local_user(user) || lock_now(user);
+    state
+        .locked_at
+        .insert(user.to_string(), tripvex_common::now());
+    ok
 }
 
 /// What to record about an account. One that an older version locked, without
