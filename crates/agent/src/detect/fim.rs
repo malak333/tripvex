@@ -393,12 +393,8 @@ pub fn gone(e: &std::io::Error) -> bool {
 pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-        // (Kernels before 2.6.39 ignore O_PATH: hence the other flags.)
-        let at = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(path)?;
+        use std::os::fd::AsRawFd;
+        let at = hold(path)?;
         // (Before 3.6 it could not be looked at: opened as elsewhere.)
         if let Ok(m) = at.metadata() {
             if !m.is_file() {
@@ -411,6 +407,29 @@ pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
         }
     }
     open_checked(path)
+}
+
+/// Take hold of what is at a path without opening it. (Not with the standard
+/// library: built for musl, it leaves O_PATH out without a word.)
+#[cfg(target_os = "linux")]
+fn hold(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+    let p = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // (Kernels before 2.6.39 ignore O_PATH: hence the other flags.)
+    let flags = libc::O_PATH | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    loop {
+        // SAFETY: `p` ends in a NUL byte; the new descriptor is owned by the
+        // File alone.
+        match unsafe { libc::open(p.as_ptr(), flags) } {
+            fd if fd >= 0 => return Ok(unsafe { std::fs::File::from_raw_fd(fd) }),
+            _ => {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
 }
 
 fn open_checked(path: &Path) -> std::io::Result<Option<std::fs::File>> {

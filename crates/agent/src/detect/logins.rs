@@ -1248,13 +1248,8 @@ fn journal_head(f: &JFile) -> u64 {
             u64::from_str_radix(hex, 16).ok()
         })
         .unwrap_or(f.mtime.saturating_mul(1_000_000));
-    // Where the file system does not tell when a file was created, the first
-    // entry is close to it.
-    let born = match f.born {
-        0 if name.ends_with('~') => f.first,
-        t => t,
-    };
-    [born, f.changed]
+    let first = if name.ends_with('~') { f.first } else { 0 };
+    [first, f.born, f.changed]
         .into_iter()
         .filter(|t| *t != 0)
         .fold(named, u64::min)
@@ -1279,7 +1274,8 @@ fn journal_system(f: &JFile) -> bool {
 /// Does journald delete archive `a` before `b`? Within one series it goes by
 /// the sequence number in the name ("system@<series>-<seqnum>-<realtime>"), not
 /// by the time: when the clock is set back, as it often is at boot, it starts a
-/// new file at once, and that one's name has the earlier time.
+/// new file at once, and that one's name has the earlier time. Files of two
+/// series can be from the same rotation: within a second, neither is first.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn journal_before(a: &JFile, b: &JFile) -> bool {
     let seq = |f: &JFile| {
@@ -1293,7 +1289,7 @@ fn journal_before(a: &JFile, b: &JFile) -> bool {
     match (seq(a), seq(b)) {
         // (The time decides if two files claim the same number.)
         (Some((s, x)), Some((t, y))) if s == t => (x, ha) < (y, hb),
-        _ => ha < hb,
+        _ => ha.saturating_add(1_000_000) < hb,
     }
 }
 
@@ -1368,11 +1364,16 @@ fn journal_wipes<K: Eq + std::hash::Hash>(
                     // when journald makes room. It then keeps more than it
                     // deletes; whoever wipes the journal does not. Files
                     // take 8 MiB however little is in them, so what counts is
-                    // the entries, too: roughly, as their size varies. And
-                    // what users' programs logged makes up for nothing that
-                    // is gone from the system's own journal.
-                    let counts =
-                        |f: &JFile| archive(f) && (journal_system(f) || !journal_system(old));
+                    // the entries, too: roughly, as their size varies. For
+                    // a file of the system's own journal, one of a user from
+                    // the same time makes up for nothing: only one that began
+                    // later shows that journald has gone on since.
+                    let counts = |f: &JFile| {
+                        archive(f)
+                            && (journal_system(f)
+                                || !journal_system(old)
+                                || journal_head(f) / 1_000_000 >= old.mtime)
+                    };
                     let made_room = || {
                         let (mut kept, mut kept_entries) = (0u64, 0u64);
                         for (i, f) in now {
@@ -3016,6 +3017,33 @@ mod journal_tests {
         assert_eq!(reported(&p, &[1]), 0);
     }
 
+    /// A program run as a user fills the journal within the hour. The system's
+    /// own part has one busy file, from the boot, and little after it.
+    #[test]
+    fn a_program_that_fills_the_journal_makes_room_quietly() {
+        let start = NOW - 3000;
+        let mut p = volatile(&[
+            (1, 1, start, start + 300),
+            (2, 5000, start + 310, start + 600),
+            (3, 9000, start + 610, start + 900),
+        ]);
+        p.get_mut(&1).unwrap().entries = 3000;
+        for k in 0..6u64 {
+            let (seq, head) = (2000 + k * 4000, start + 2 + k * 300);
+            let name = format!(
+                "/run/log/journal/0123abcd/user-1001@4a98447dbec249a9948b7b3659205f2d-{seq:016x}-{:016x}.journal",
+                head * 1_000_000
+            );
+            let f = jf(&name, 8 << 20, head + 299);
+            p.insert(10 + k, JFile { entries: 4000, ..f });
+        }
+        assert_eq!(reported(&p, &[1]), 0);
+        assert_eq!(reported(&p, &[1, 10]), 0);
+        // But not the later ones, nor all of the system's.
+        assert_eq!(reported(&p, &[2]), 1);
+        assert_eq!(reported(&p, &[1, 2, 3]), 2);
+    }
+
     /// `rm -rf /var/log/journal/*` and a restart of journald: ext4 gives the new
     /// file the inode that has just become free.
     #[test]
@@ -3086,9 +3114,34 @@ mod journal_tests {
         // the one that logged first is not the one that goes first.
         let ann = user(1001, 'b', boot + 9000, us(boot) + 1000);
         let bob = user(1002, 'c', boot + 600, us(boot) + 5000);
-        let p = HashMap::from([(1u64, ann), (2, bob)]);
+        let p = HashMap::from([(1u64, ann), (2, bob.clone())]);
         assert_eq!(reported(&p, &[1]), 0);
-        assert_eq!(reported(&p, &[2]), 1);
+        // (Bob's went first: too close to tell.)
+        assert_eq!(reported(&p, &[2]), 0);
+        let later = user(1001, 'b', boot + 9000, us(boot + 3000));
+        let p = HashMap::from([(1u64, later), (2, bob)]);
+        assert_eq!(reported(&p, &[1]), 1);
+        assert_eq!(reported(&p, &[2]), 0);
+        // Restored from a backup after a crash: created just now, but the
+        // first entry tells.
+        let mut p = volatile(&[
+            (1, 1, boot, boot + 5000),
+            (2, 900, boot + 5000, boot + 9000),
+        ]);
+        let mut aside = jf(
+            &format!(
+                "/run/log/journal/0123abcd/user-1000@{:016x}-0123456789abcdee.journal~",
+                us(boot + 3600)
+            ),
+            8 << 20,
+            boot - 10,
+        );
+        aside.first = us(boot - 90_000);
+        p.insert(3, aside);
+        for f in p.values_mut() {
+            (f.born, f.changed) = (us(NOW - 60), us(NOW - 60));
+        }
+        assert_eq!(reported(&p, &[3]), 0);
     }
 
     #[cfg(target_os = "linux")]

@@ -16,7 +16,7 @@ if is_pve "$TGT"; then
     op_sudo "$TGT" "f=/root/.ssh/authorized_keys; k=\$(grep -v ' $MARK\$' \$f) && grep -q ' $MARK\$' \$f && echo \"\$k\" > \$f" >/dev/null 2>&1 || true
   }
   EX="$(snapshot_incidents)"
-  op_sudo "$TGT" "f=/root/.ssh/authorized_keys; k=\$(awk '/^ssh-rsa /{print \$1, \$2; exit}' \$f) && [ -n \"\$k\" ] && echo \"\$k $MARK\" >> \$f" >/dev/null 2>&1 \
+  op_sudo "$TGT" "f=/root/.ssh/authorized_keys; k=\$(awk '/^ssh-rsa /{print \$1, \$2; exit}' \$f) && [ -n \"\$k\" ] && { [ -z \"\$(tail -c1 \$f)\" ] || echo >> \$f; } && echo \"\$k $MARK\" >> \$f" >/dev/null 2>&1 \
     || echo "  [info] root has no ssh-rsa key to repeat"
   if [ -n "$(wait_inc fim.authorized_keys "$EX" 50)" ]; then
     echo "  [info] a repeated key was added, and reported"
