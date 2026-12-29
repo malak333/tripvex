@@ -194,6 +194,9 @@ jobs:
       - name: Web server shells, benign and hostile
         if: hashFiles('scripts/webshell-e2e.sh') != ''
         run: scripts/webshell-e2e.sh target/debug
+      # In a container that refuses what the kernel of CentOS 5 doesn't have.
+      - name: The agent rests on an old kernel
+        run: scripts/idle-e2e.sh target/debug
 
   audit:
     name: Dependency audit

@@ -92,6 +92,9 @@ Defects that surfaced and are fixed:
   On kernels before 2.6.39, ip6tables has no IPv6 `addrtype`; IPv6 allow
   entries then fall back to the old rule, with a warning in the log.
 - **Decoys were never planted on 2.6.18** (see the table).
+- **0.5.2 kept one processor busy on 2.6.18.** A thread that waits for a
+  message needs `FUTEX_WAIT_BITSET` (2.6.25+) to sleep. `scripts/idle-e2e.sh`
+  now runs the agent without that call on every change.
 - **Under a PID namespace the process-events connector's ids are not the
   agent's** (WSL, containers without the host's PID namespace): process
   starts were looked up under the wrong ids. The agent now checks this at

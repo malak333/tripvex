@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tripvex_common::{Finding, Severity};
 
@@ -148,22 +149,48 @@ pub fn hold<'a>(
 }
 
 pub struct Updates {
-    ask: Sender<Question>,
+    packages: Arc<Packages>,
+    desk: Arc<Mutex<Desk>>,
+    answer: Sender<(String, Known)>,
     answers: Receiver<(String, Known)>,
     /// Key of every finding asked about -> since when.
     asked: BTreeMap<String, Instant>,
 }
 
+/// Where questions wait for the thread that asks package managers. It only
+/// runs while there are any: on kernels before 2.6.25 (CentOS 5) a thread that
+/// waits for a message keeps a processor busy, because std waits with
+/// FUTEX_WAIT_BITSET, which they don't have.
+#[derive(Default)]
+struct Desk {
+    questions: Vec<Question>,
+    staffed: bool,
+}
+
 impl Updates {
     pub fn new(packages: Packages) -> Updates {
-        let (ask, questions) = channel();
         let (answer, answers) = channel();
-        std::thread::spawn(move || work(&packages, &questions, &answer));
         Updates {
-            ask,
+            packages: Arc::new(packages),
+            desk: Arc::default(),
+            answer,
             answers,
             asked: BTreeMap::new(),
         }
+    }
+
+    fn ask(&self, q: Question) {
+        let mut desk = lock(&self.desk);
+        desk.questions.push(q);
+        if desk.staffed {
+            return;
+        }
+        let (packages, answer) = (self.packages.clone(), self.answer.clone());
+        let at = self.desk.clone();
+        // (Without a thread there is no answer, and the finding goes out as it
+        // is after a while.)
+        let started = std::thread::Builder::new().spawn(move || work(&packages, &at, &answer));
+        desk.staffed = started.is_ok();
     }
 
     /// Has a finding waited long enough?
@@ -186,7 +213,7 @@ impl Updates {
                 None => {
                     let asked = Instant::now();
                     self.asked.insert(key.clone(), asked);
-                    let _ = self.ask.send(Question {
+                    self.ask(Question {
                         key: key.clone(),
                         place: h.place.clone(),
                         sha256: h
@@ -243,25 +270,32 @@ fn rate(mut f: Finding, known: Known) -> Finding {
     f
 }
 
-/// The thread that asks package managers, one question at a time.
-fn work(packages: &Packages, questions: &Receiver<Question>, answer: &Sender<(String, Known)>) {
+fn lock(desk: &Mutex<Desk>) -> MutexGuard<'_, Desk> {
+    desk.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The thread that asks package managers, one question at a time, until there
+/// is none left.
+fn work(packages: &Packages, desk: &Mutex<Desk>, answer: &Sender<(String, Known)>) {
     let mut open = Vec::new();
     loop {
-        if open.is_empty() {
-            match questions.recv() {
-                Ok(q) => open.push(q),
-                Err(_) => return,
+        {
+            let mut desk = lock(desk);
+            open.append(&mut desk.questions);
+            if open.is_empty() {
+                desk.staffed = false;
+                return;
             }
-        } else {
-            std::thread::sleep(Duration::from_secs(1));
         }
-        open.extend(questions.try_iter());
         // Each answer is sent at once: the next question can take a while.
         look_up(packages, &mut open, &mut |key, known| {
             if answer.send((key, known)).is_ok() {
                 kevents::wake();
             }
         });
+        if !open.is_empty() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 }
 
@@ -300,7 +334,6 @@ mod tests {
     use md5::{Digest, Md5};
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
 
     struct Host {
         root: PathBuf,
@@ -701,6 +734,39 @@ mod tests {
         assert_eq!(f.severity, Severity::High);
         assert!(f.detail.contains("could not be read"), "{}", f.detail);
         assert!(h.state.held.is_empty() && !h.updates.waited_enough());
+    }
+
+    /// A thread that waits for the next question would keep a processor busy
+    /// on CentOS 5.
+    #[test]
+    fn the_thread_ends_when_nothing_is_left_to_ask() {
+        fn ended(h: &Host) {
+            let since = Instant::now();
+            while Arc::strong_count(&h.updates.packages) > 1 {
+                assert!(since.elapsed() < Duration::from_secs(10), "still there");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!lock(&h.updates.desk).staffed);
+        }
+        let mut h = Host::new("thread");
+        ended(&h);
+        for content in ["sudo 2", "sudo 3"] {
+            h.update("sudo", content, 0o4755);
+            assert_eq!(h.one().severity, Severity::Medium);
+            ended(&h);
+        }
+        // A question that comes just when it leaves is not lost.
+        for i in 0..500 {
+            h.updates.ask(Question {
+                key: i.to_string(),
+                place: h.root.join("usr/bin/sudo"),
+                sha256: String::new(),
+                asked: Instant::now(),
+            });
+            let got = h.updates.answers.recv_timeout(Duration::from_secs(10));
+            assert_eq!(got.unwrap().0, i.to_string());
+        }
+        ended(&h);
     }
 
     #[test]
