@@ -22,6 +22,14 @@ and versions follow [Semantic Versioning](https://semver.org/).
   for its next pass, so a release could undo what that pass had just isolated
   the host for. If the server doesn't answer when the agent reports the result,
   the agent tries again for a minute.
+- A Proxmox VE node no longer isolates itself when its web service starts and
+  removes a repeated key from root's `authorized_keys`. On every host,
+  `fim.authorized_keys` ignores a rewrite that only removes repeated keys. A key
+  that is added, removed or changed is reported as before.
+- `log.truncated` no longer reports systemd's journal making room as tampering
+  when the clock was set back at boot (common on virtual machines), after a
+  crash, or when a busy host fills its whole journal within an hour. If you
+  lowered `response.min_severity` to `high`, this could isolate a host.
 
 ## [0.5.0] - 2026-12-28
 

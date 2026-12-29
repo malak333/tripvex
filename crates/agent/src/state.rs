@@ -53,6 +53,19 @@ pub struct ArmingReport {
     pub ts: u64,
 }
 
+/// The keys in an `authorized_keys` file, to tell a rewrite that only removes
+/// repeated ones from a change (see `detect::fim`).
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct KeyList {
+    /// SHA-256 of the file this was read from.
+    pub of: String,
+    /// SHA-256 of its lines, without those that repeat a key.
+    pub keys: String,
+    /// How many lines it has, repeated ones included.
+    pub lines: u64,
+}
+
 #[derive(Serialize, Deserialize, Default, Debug)]
 #[serde(default)]
 pub struct State {
@@ -62,6 +75,8 @@ pub struct State {
     pub baseline_ts: u64,
     /// path -> fingerprint for every integrity-checked file.
     pub files: BTreeMap<String, String>,
+    /// path -> its keys, for every watched `authorized_keys`.
+    pub key_lists: BTreeMap<String, KeyList>,
     /// Directories whose listing has been learned.
     pub dirs: BTreeSet<String>,
     /// Local accounts: name -> uid.
