@@ -2272,8 +2272,12 @@ mod tests {
         assert_eq!(paths.len(), MAX_DIR_ENTRIES);
         assert_eq!(listed, Some((pat, Listed::Part)));
         let _ = std::fs::remove_dir_all(&d);
+    }
 
-        // Homes outside /home, from the list of accounts.
+    /// Homes outside /home, from the list of accounts.
+    #[cfg(unix)]
+    #[test]
+    fn very_many_accounts_are_capped() {
         let passwd = |n: usize| -> String {
             (0..n)
                 .map(|i| format!("u{i}:x:{i}:1::/srv/u{i}:/bin/sh\n"))
