@@ -118,6 +118,9 @@ pub struct State {
     pub locked_accounts: Vec<String>,
     /// How each locked account was before (restored on unlock).
     pub lock_prior: BTreeMap<String, LockPrior>,
+    /// When each of them was last locked (`respond::LOCKING`: that was not
+    /// finished). Not there if a version up to 0.6.0 did it.
+    pub locked_at: BTreeMap<String, u64>,
     /// Commands already carried out, and the answer given (no replays).
     pub done_commands: Vec<(String, String)>,
     /// Releases that were carried out and did not (all) work, likewise: done
@@ -170,9 +173,6 @@ pub struct State {
     pub behind_since: Option<std::time::Instant>,
     #[serde(skip)]
     path: PathBuf,
-    /// When this process locked an account.
-    #[serde(skip)]
-    pub locked_at: BTreeMap<String, u64>,
     #[serde(skip)]
     dirty: bool,
 }

@@ -519,6 +519,10 @@ fn shadow_entry(text: &str, user: &str) -> Option<(String, String)> {
     })
 }
 
+/// In `State::locked_at`, while the account is being locked: later than any
+/// release. (`release::follow_notes` replaces what a killed agent left.)
+pub const LOCKING: u64 = u64::MAX;
+
 /// Lock an account and remember how it was. An account Tripvex already
 /// locked keeps its first record.
 pub fn lock_account(state: &mut State, user: &str, incident: &str) -> bool {
@@ -543,19 +547,43 @@ pub fn lock_account(state: &mut State, user: &str, incident: &str) -> bool {
         .unwrap_or_default();
     #[cfg(not(target_os = "linux"))]
     let prior = crate::state::LockPrior::default();
+    lock_on_record(state, user, incident, prior, lock_now)
+}
+
+/// Lock an account with `lock`, on record before and after. If this process
+/// ends in the middle, the next one knows that the account may be locked.
+/// (Unless `tripvex-agent release` took it off the record in between.)
+fn lock_on_record(
+    state: &mut State,
+    user: &str,
+    incident: &str,
+    prior: crate::state::LockPrior,
+    lock: impl FnOnce(&str) -> bool,
+) -> bool {
+    state.locked_at.insert(user.to_string(), LOCKING);
+    state.touch();
     remember_prior(state, user, incident, prior_for(state, user, prior));
-    let ok = lock_now(user);
+    state.save();
+    let ok = lock(user);
     state
         .locked_at
         .insert(user.to_string(), tripvex_common::now());
     if ok && !state.locked_accounts.iter().any(|a| a == user) {
         state.locked_accounts.push(user.to_string());
     } else if !ok && !state.locked_accounts.iter().any(|a| a == user) {
-        state.lock_prior.remove(user);
+        forget_lock(state, user);
     }
     state.touch();
     state.save();
     ok
+}
+
+/// An account is not locked by Tripvex any more. (The caller saves that.)
+pub fn forget_lock(state: &mut State, user: &str) {
+    state.locked_accounts.retain(|a| a != user);
+    state.lock_prior.remove(user);
+    state.locked_at.remove(user);
+    state.touch();
 }
 
 /// Is the account expired, as `lock_account` leaves it? (`passwd -u` only
@@ -625,9 +653,7 @@ pub fn unlock_account(state: &mut State, user: &str) -> bool {
     let prior = state.lock_prior.get(user).cloned().unwrap_or_default();
     let ok = unlock_now(user, &prior);
     if ok {
-        state.locked_accounts.retain(|a| a != user);
-        state.lock_prior.remove(user);
-        state.touch();
+        forget_lock(state, user);
         state.save();
     }
     ok
@@ -3605,6 +3631,40 @@ mod tests {
             want.insert(1, "www-data".into());
         }
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_lock_is_on_record_before_and_after_it_is_made() {
+        let d = std::env::temp_dir().join(format!("tripvex-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut st = State::load(&d);
+        // The second time for the same incident: it has a record already.
+        for _ in 0..2 {
+            let ok = lock_on_record(&mut st, "alice", "aaa", Default::default(), |u| {
+                let saved = State::load(&d);
+                assert_eq!(saved.locked_at[u], LOCKING, "if it is killed now");
+                assert_eq!(accounts_to_unlock(&saved), ["alice"]);
+                true
+            });
+            assert!(ok);
+            let saved = State::load(&d);
+            assert!(saved.locked_at["alice"] <= tripvex_common::now());
+            assert_eq!(saved.locked_accounts, ["alice"]);
+        }
+        assert!(!lock_on_record(
+            &mut st,
+            "bob",
+            "aaa",
+            Default::default(),
+            |_| false
+        ));
+        forget_lock(&mut st, "alice");
+        st.save();
+        let saved = State::load(&d);
+        assert!(saved.locked_at.is_empty() && saved.lock_prior.is_empty());
+        assert!(saved.locked_accounts.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

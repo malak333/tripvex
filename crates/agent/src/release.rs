@@ -34,9 +34,14 @@ pub fn starting(cfg: &Config) {
     // always delete the mark, and with it `release --keep-accounts` would not
     // ask.)
     let _ = std::fs::remove_file(PACKAGE_REMOVED);
-    // A note may be left from before somebody went back to a version that does
-    // not read it. (An agent that was running when it was written follows it,
-    // however long it hangs.)
+    drop_old_notes(cfg);
+}
+
+/// A note may be left from before somebody went back to a version that does
+/// not read it. So whoever loads the state that is kept starts with this. (An
+/// agent that was running when it was written follows it, however long it
+/// hangs.)
+pub fn drop_old_notes(cfg: &Config) {
     for file in notes_left(cfg) {
         let at = read_note(&file).at;
         // (Not old if the clock has been set back since.)
@@ -392,10 +397,9 @@ fn catch_up(state: &mut State, state_dir: &Path, done: &Released) -> Vec<String>
         } else if done.unlocked.contains(&user)
             && state.locked_at.get(&user).is_none_or(|t| *t < done.at)
         {
-            // Left as it is now, which may be locked by hand. (Unless this
+            // Left as it is now, which may be locked by hand. (Unless the
             // agent was still locking it when the command unlocked it.)
-            state.locked_accounts.retain(|a| *a != user);
-            state.lock_prior.remove(&user);
+            respond::forget_lock(state, &user);
             notes.push(format!("account '{}' was unlocked already", user));
         } else if respond::unlock_account(state, &user) {
             notes.push(format!("account '{}' unlocked", user));
@@ -466,6 +470,19 @@ fn take_notes(cfg: &Config, state: &mut State) -> Vec<String> {
 pub fn follow_notes(cfg: &Config, state: &mut State) {
     for did in take_notes(cfg, state) {
         crate::warn!("the command `tripvex-agent release` has released this host by itself, because this agent did not react: {}", did);
+    }
+    // An agent that ended in the middle of a lock left these. That is over
+    // now, and a release from here on is later.
+    let now = tripvex_common::now();
+    let mut found = false;
+    for at in state.locked_at.values_mut() {
+        if *at == respond::LOCKING {
+            *at = now;
+            found = true;
+        }
+    }
+    if found {
+        state.touch();
     }
 }
 
@@ -1066,10 +1083,23 @@ mod tests {
         // The command did unlock it: it is not touched again, since somebody
         // may have locked it by hand after that. Unless the agent was still
         // locking it then.
-        for (locked_at, again) in [(None, false), (Some(NOW - 1), false), (Some(NOW), true)] {
+        for (locked_at, again, restarts) in [
+            (None, false, false),
+            (Some(NOW - 1), false, false),
+            (Some(NOW - 1), false, true),
+            (Some(NOW), true, false),
+            (Some(NOW), true, true),
+            (Some(respond::LOCKING), true, true),
+        ] {
             let mut st = hung();
             st.locked_at
                 .extend(locked_at.map(|t| ("tvx-none".to_string(), t)));
+            if restarts {
+                // The next agent follows the note.
+                st.touch();
+                st.save();
+                st = State::load(dir);
+            }
             let note = Released {
                 items: held(&st, false, NOW).items,
                 unlocked: vec!["tvx-none".into()],
@@ -1082,6 +1112,17 @@ mod tests {
             let left = held(&st, false, NOW).items.is_empty();
             assert_eq!(left, !again, "off the record");
         }
+        // Killed in the middle of a lock, and no release then: the mark must not
+        // make a release that comes later look like an earlier one.
+        let mut st = hung();
+        st.locked_at.insert("tvx-none".into(), respond::LOCKING);
+        st.touch();
+        st.save();
+        let mut st = State::load(dir);
+        follow_notes(&cfg, &mut st);
+        st.save();
+        let at = State::load(dir).locked_at["tvx-none"];
+        assert!(at <= tripvex_common::now(), "{at}");
         // The agent has been hanging for days: it follows the note. One that
         // starts does not: who knows what happened since.
         for (starts, days, isolated) in [(false, 3, false), (true, 3, true), (true, -3, false)] {
@@ -1099,6 +1140,33 @@ mod tests {
             serve(&cfg, &mut st);
             assert_eq!(!st.isolation.is_empty(), isolated, "{starts}, {days}");
             assert!(!requested(&cfg));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// It loads the state that is kept, before an agent has started.
+    #[test]
+    fn learning_a_new_baseline_does_not_follow_an_old_note() {
+        let cfg = setup("baseline");
+        let dir = &cfg.agent.state_dir;
+        let file = dir.join("agent.toml");
+        std::fs::write(&file, format!("[agent]\nstate_dir = {:?}\n", dir)).unwrap();
+        for (days, on_record) in [(3, true), (0, false)] {
+            let mut st = State::load(dir);
+            respond::forget_lock(&mut st, "tvx-none");
+            lock_for(&mut st, "tvx-none", "aaa");
+            st.save();
+            let note = Released {
+                items: held(&st, false, NOW).items,
+                unlocked: vec!["tvx-none".into()],
+                at: tripvex_common::now() - days * MAX_NOTE_AGE_SECS,
+                ..Default::default()
+            };
+            leave_note(&cfg, &note).unwrap();
+            crate::cmd_baseline(&file).unwrap();
+            assert!(!requested(&cfg));
+            let st = State::load(dir);
+            assert_eq!(!st.locked_accounts.is_empty(), on_record, "{days} days");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
