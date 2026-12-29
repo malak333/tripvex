@@ -534,9 +534,9 @@ async fn silent_agent_raises_offline_incident_once() {
     assert_eq!(worker::deadman_pass(&state, now).await.unwrap(), 0);
     // While this server is not ready, a load balancer keeps the agents away.
     *state.ready.lock().await = Some((std::time::Instant::now(), false));
-    assert!(worker::deadman_check(&state, now + 61).await.is_err());
+    assert_eq!(worker::deadman_check(&state, now + 61).await, Ok(None));
     *state.ready.lock().await = None;
-    assert_eq!(worker::deadman_check(&state, now + 61).await.unwrap(), 1);
+    assert_eq!(worker::deadman_check(&state, now + 61).await, Ok(Some(1)));
     assert_eq!(worker::deadman_pass(&state, now + 120).await.unwrap(), 0);
     wait_for(&got, 1).await;
     let first = got.lock().unwrap()[0].clone();
@@ -3910,7 +3910,7 @@ async fn a_database_that_hangs_is_not_ready() {
     let _asking = state.ready.clone().lock_owned().await;
     let check = worker::deadman_check(&state, 1000);
     let answer = tokio::time::timeout(Duration::from_secs(60), check).await;
-    assert!(answer.expect("it does not wait for good").is_err());
+    assert_eq!(answer.expect("it does not wait for good"), Ok(None));
 }
 
 /// One host is attacked and contained; the address is banned for all of

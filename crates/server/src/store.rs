@@ -954,12 +954,11 @@ impl Store {
                 };
                 // Temporary files can be on another disk than the tables
                 // (Aurora does that): only a table can tell then.
-                if !self.room_for_table() {
-                    return Err(e);
-                }
+                self.room_for_table()
+                    .map_err(|table| format!("{}; asked with a table: {}", e, table))?;
                 if !self.no_temp.swap(true, Ordering::SeqCst) {
                     crate::warn!(
-                        "PostgreSQL has no room for temporary files, which it keeps on another disk than its tables. Incidents are still stored: {}",
+                        "PostgreSQL could not write a temporary file, but a table still has room, so incidents are stored. If it keeps temporary files on another disk, look whether that one is full: {}",
                         e
                     );
                 }
@@ -974,14 +973,15 @@ impl Store {
     /// a crash.
     fn room_for_temp_file(&self) -> Result<(), String> {
         self.tx(|tx| {
-            // (In kB, -1 without a limit. A refusal would say nothing about
-            // the disk.)
+            // In kB, -1 without a limit. (PostgreSQL would refuse, and put
+            // that in its log every time.)
             let limit = tx.one(
                 "SELECT setting::bigint FROM pg_settings WHERE name = 'temp_file_limit'",
                 p![],
             )?;
-            if limit.is_some_and(|r| (0..2 * ROOM as i64 / 1024).contains(&r.int(0))) {
-                return Ok(());
+            let limit = limit.map_or(-1, |r| r.int(0));
+            if (0..2 * ROOM as i64 / 1024).contains(&limit) {
+                return Err(format!("temp_file_limit is only {} kB", limit));
             }
             tx.query(PG_SMALL_MEMORY, p![])?;
             tx.query(PG_ROOM, p![]).map(|_| ())
@@ -990,15 +990,18 @@ impl Store {
 
     /// Room for a new PostgreSQL table, which is never committed. Not for
     /// every check: each one leaves dead rows in the system catalogs.
-    fn room_for_table(&self) -> bool {
+    fn room_for_table(&self) -> Result<(), String> {
         let mut fits = false;
-        let _ = self.tx(|tx| {
+        let undone = self.tx(|tx| {
             fits = false;
             tx.batch(PG_ROOM_TABLE)?;
             fits = true;
-            Err::<(), _>("only a trial".into())
+            Err("only a trial".into())
         });
-        fits
+        if fits {
+            return Ok(());
+        }
+        undone
     }
 
     /// Online copy of a SQLite database (`tripvex-server backup`).
@@ -1328,7 +1331,7 @@ Rywzbu79NzOnWaif45cYNESlVx1PZ2D6sM85XOEtEZlVnfHvRxJFgw8GWg==
             .unwrap_or(0);
         assert!(written * 8192 >= ROOM, "{} blocks: {:?}", written, plan);
 
-        // A limit on temporary files is no full disk.
+        // A limit on temporary files is no full disk: a table is asked then.
         on_each(&s, 4, &|tx| tx.batch("SET temp_file_limit = '100kB'"));
         let refused = s.tx(|tx| {
             tx.query(PG_SMALL_MEMORY, p![])?;
@@ -1338,7 +1341,7 @@ Rywzbu79NzOnWaif45cYNESlVx1PZ2D6sM85XOEtEZlVnfHvRxJFgw8GWg==
         assert!(e.contains("(SQLSTATE 53400)"), "{e}");
         assert_eq!(s.room(), Ok(()));
         // The second opinion, which needs no temporary file, leaves nothing.
-        assert!(s.room_for_table());
+        assert_eq!(s.room_for_table(), Ok(()));
         let left = s.tx(|tx| {
             tx.one(
                 "SELECT COUNT(*) FROM pg_class WHERE relname LIKE 'tripvex_room%'",
@@ -1347,7 +1350,10 @@ Rywzbu79NzOnWaif45cYNESlVx1PZ2D6sM85XOEtEZlVnfHvRxJFgw8GWg==
         });
         assert_eq!(left.unwrap().unwrap().int(0), 0);
         on_each(&s, 4, &|tx| tx.batch("SET search_path = ''"));
-        assert!(!s.room_for_table(), "there is no schema for a table");
+        // (No schema for a table: the same as no room for one.)
+        let e = s.room().err().unwrap();
+        assert!(e.contains("temp_file_limit is only 100 kB"), "{e}");
+        assert!(e.contains("(SQLSTATE 3F000)"), "{e}");
     }
 
     /// The log must say what PostgreSQL said ("No space left on device"),

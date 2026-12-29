@@ -224,8 +224,9 @@ it knows, so a rollback never misreads data. Give the database user
 ownership of its database and nothing else.
 
 To see whether the disk has room, each server has PostgreSQL write a temporary
-file of 1.1 MB, at most every ten seconds while something asks for `/readyz`.
-Two things follow from that:
+file of 1.1 MB. It does so about every 30 seconds, every ten seconds if
+something asks for `/readyz` that often, and up to every second while there is
+no room. Two things follow from that:
 
 - **It shows in PostgreSQL's log** if `log_temp_files` is on, and in the
   temporary-file numbers of `pg_stat_database`. To keep it out of the log, run
@@ -234,6 +235,8 @@ Two things follow from that:
 - **It asks only the disk that has the temporary files.** Watch the others
   yourself, if you have any: one with the write-ahead log, another tablespace,
   or the tables if temporary files are kept elsewhere (as on Amazon Aurora).
+  Only when PostgreSQL cannot write that file, or `temp_file_limit` is below
+  2 MB, does the server ask with a table, which it takes back at once.
 
 ### High availability
 

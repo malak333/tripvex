@@ -86,8 +86,8 @@ TOML
     # To the last block: first in large pieces, then in small ones.
     docker exec "$disk" sh -c "cd $dir; dd if=/dev/zero of=spare bs=4k count=128; dd if=/dev/zero of=fill1 bs=1M; dd if=/dev/zero of=fill2 bs=4k; [ $kind != sqlite ] || rm spare" 2>/dev/null
     if [ "$kind" = elsewhere ]; then
-        wait_for 25 ready_but_says "$server" "PostgreSQL has no room for temporary files" ||
-            fail "the log does not say that there is no room for temporary files"
+        wait_for 25 ready_but_says "$server" "PostgreSQL could not write a temporary file, but a table still has room" ||
+            fail "the log does not say that temporary files have no room"
         answers "$server" 200 || fail "not ready although incidents can be stored"
         ! logged "$server" "not ready: " || fail "it was not ready for a while"
         echo "ok   $kind: ready while only the disk with temporary files is full"

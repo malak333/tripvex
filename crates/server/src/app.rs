@@ -109,7 +109,7 @@ pub struct AppState {
     /// The metrics page as last rendered, and when.
     metrics_page: Mutex<Option<(u64, String)>>,
     /// The last readiness check. Held while checking: one at a time.
-    ready: Arc<tokio::sync::Mutex<Option<(std::time::Instant, bool)>>>,
+    pub ready: Arc<tokio::sync::Mutex<Option<(std::time::Instant, bool)>>>,
     /// The fleet brake decides one at a time. Those that wait do so here, not
     /// each with a database connection: a change that reaches a thousand hosts
     /// at once would leave none for their incidents.
