@@ -25,6 +25,17 @@ and versions follow [Semantic Versioning](https://semver.org/).
   finding is now medium and names the package. Any other change is rated high as
   before. The finding is sent when that has been looked up, usually within a
   second or two. See [Package updates](docs/RULES.md#package-updates).
+- `/readyz` answered 200 although the database's disk was full and no incident
+  could be stored: with PostgreSQL for minutes, with SQLite for some seconds. It
+  now also asks for room on that disk, and answers 503 within about ten seconds.
+  Agents keep their incidents meanwhile and send them later, as before.
+- With PostgreSQL, the log said only `database: db error` or `error connecting
+  to server`. It now says what happened, such as `No space left on device`.
+- A server that isn't ready no longer reports agents as silent, also not right
+  after a start. A load balancer sends such a server no agents, so all of them
+  would have looked silent.
+- Approving or rejecting an enrollment while the database fails answers 500 and
+  logs the reason. It answered 409, as if the request were at fault.
 
 ## [0.5.1] - 2026-12-29
 

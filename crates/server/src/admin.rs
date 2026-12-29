@@ -943,6 +943,11 @@ pub async fn approve_enrollment(
         .tx(move |tx| {
             let now = tripvex_common::now();
             let r = crate::agentkeys::approve(tx, &aid, request.as_deref(), now);
+            if let Err(e) = r.as_ref() {
+                if crate::store::failed(e) {
+                    return Err(e.clone());
+                }
+            }
             if let Ok((generation, req)) = &r {
                 audit::append(
                     tx,
@@ -986,6 +991,11 @@ pub async fn reject_enrollment(
         .tx(move |tx| {
             let now = tripvex_common::now();
             let r = crate::agentkeys::reject(tx, &aid, request.as_deref());
+            if let Err(e) = r.as_ref() {
+                if crate::store::failed(e) {
+                    return Err(e.clone());
+                }
+            }
             if let Ok(n) = &r {
                 if *n > 0 {
                     audit::append(

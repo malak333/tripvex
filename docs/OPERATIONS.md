@@ -223,6 +223,21 @@ does it ahead of a deploy). A server refuses to start on a schema newer than
 it knows, so a rollback never misreads data. Give the database user
 ownership of its database and nothing else.
 
+To see whether the disk has room, each server has PostgreSQL write a temporary
+file of 1.1 MB. It does so about every 30 seconds, every ten seconds if
+something asks for `/readyz` that often, and up to every second while there is
+no room. Two things follow from that:
+
+- **It shows in PostgreSQL's log** if `log_temp_files` is on, and in the
+  temporary-file numbers of `pg_stat_database`. To keep it out of the log, run
+  this as a superuser, with the server's own database user:
+  `ALTER ROLE tripvex SET log_temp_files = '2MB'`.
+- **It asks only the disk that has the temporary files.** Watch the others
+  yourself, if you have any: one with the write-ahead log, another tablespace,
+  or the tables if temporary files are kept elsewhere (as on Amazon Aurora).
+  Only when PostgreSQL cannot write that file, or `temp_file_limit` is below
+  2 MB, does the server ask with a table, which it takes back at once.
+
 ### High availability
 
 Run two or more servers with the same config and one PostgreSQL database behind
@@ -431,10 +446,11 @@ Let something on another machine or network, which does not depend on Tripvex,
 do these and page you:
 
 - Ask for `https://<server>:8443/readyz` every minute and expect 200. It answers
-  503 when the database is away, read-only or its disk is full: incidents then
-  cannot be stored (agents keep them and send them later). A small write can
-  still succeed on a disk that is nearly full, so watch the disk as well and
-  leave room for a copy of the database.
+  503 when the database is away, read-only or its disk has less than 1 MB left:
+  incidents then cannot be stored (agents keep them and send them later). The
+  log says why. Meanwhile the server reports no agent as silent, because a load
+  balancer sends it none. By then the disk is full, so watch the disk as well
+  and leave room for a copy of the database.
 - Check **when the certificate expires**, and be told a month ahead. When it
   has, every agent refuses the server: no alerts, no heartbeats, no releases.
   The server reloads `tls_cert` and `tls_key` every hour. If you use a private

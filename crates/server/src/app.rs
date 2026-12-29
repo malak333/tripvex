@@ -109,7 +109,7 @@ pub struct AppState {
     /// The metrics page as last rendered, and when.
     metrics_page: Mutex<Option<(u64, String)>>,
     /// The last readiness check. Held while checking: one at a time.
-    ready: Arc<tokio::sync::Mutex<Option<(std::time::Instant, bool)>>>,
+    pub ready: Arc<tokio::sync::Mutex<Option<(std::time::Instant, bool)>>>,
     /// The fleet brake decides one at a time. Those that wait do so here, not
     /// each with a database connection: a change that reaches a thousand hosts
     /// at once would leave none for their incidents.
@@ -440,6 +440,14 @@ impl AppState {
             g.insert(id.to_string(), now);
         }
         due
+    }
+
+    /// What `/readyz` says, and so whether a load balancer sends agents here:
+    /// `check_ready`, where no answer within five seconds is a no.
+    pub async fn ready_in_time(&self) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), self.check_ready())
+            .await
+            .unwrap_or(false)
     }
 
     /// Does the database answer and take writes? Waits as long as that takes.
@@ -1736,10 +1744,7 @@ async fn healthz() -> Json<Value> {
 /// Ready = the database answers and takes writes. Load balancers should
 /// route on this.
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
-    let ok = tokio::time::timeout(Duration::from_secs(5), state.check_ready())
-        .await
-        .unwrap_or(false);
-    match ok {
+    match state.ready_in_time().await {
         true => Json(json!({ "ok": true })).into_response(),
         false => (
             StatusCode::SERVICE_UNAVAILABLE,

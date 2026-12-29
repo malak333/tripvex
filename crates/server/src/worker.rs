@@ -673,6 +673,16 @@ pub async fn deadman_pass(state: &Arc<AppState>, now: u64) -> Result<usize, Stri
     }
 }
 
+/// `deadman_pass`, or None if this server is not ready. A load balancer then
+/// sends it no agent, so all of them look silent; and a database on a full
+/// disk may still take these alarms.
+pub async fn deadman_check(state: &Arc<AppState>, now: u64) -> Result<Option<usize>, String> {
+    if !state.ready_in_time().await {
+        return Ok(None);
+    }
+    deadman_pass(state, now).await.map(Some)
+}
+
 const DEADMAN_PORTION: u32 = 100;
 
 async fn deadman_portion(state: &Arc<AppState>, now: u64) -> Result<usize, String> {
@@ -761,6 +771,39 @@ async fn works_for<F: std::future::Future<Output = bool>>(
     }
 }
 
+/// Look for silent agents, for good.
+async fn dead_man(s: Arc<AppState>) {
+    let every = Duration::from_secs((s.cfg.server.offline_after_secs / 4).clamp(1, 30));
+    // After a server outage every agent looks silent: give them time to
+    // report before judging, or each one would raise a false alarm. The same
+    // goes for an outage of the database, also one from before the start.
+    let settle = Duration::from_secs(s.cfg.server.offline_after_secs);
+    works_for(settle, every, || s.ready_in_time()).await;
+    loop {
+        tokio::time::sleep(every).await;
+        let why = match deadman_check(&s, tripvex_common::now()).await {
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                // As in `works_for`: over by the next question, it does not
+                // count. Only this check is left out.
+                tokio::time::sleep(every).await;
+                if s.ready_in_time().await {
+                    continue;
+                }
+                "the database takes no writes, or takes more than 5 s to answer".to_string()
+            }
+            Err(e) => e,
+        };
+        crate::error!(
+            "dead-man check failed; the next one is {} s after the database works again: {}",
+            settle.as_secs(),
+            why
+        );
+        works_for(settle, every, || s.ready_in_time()).await;
+        crate::info!("the database works again: looking for silent agents as before");
+    }
+}
+
 /// Spawn every background loop.
 pub fn spawn_all(state: Arc<AppState>) {
     tokio::spawn(deliveries(state.clone()));
@@ -771,27 +814,7 @@ pub fn spawn_all(state: Arc<AppState>) {
     if state.cfg.server.heartbeat_flush_ms > 0 {
         tokio::spawn(heartbeat_flusher(state.clone()));
     }
-    let s = state.clone();
-    tokio::spawn(async move {
-        let every = Duration::from_secs((s.cfg.server.offline_after_secs / 4).clamp(1, 30));
-        // After a server outage every agent looks silent: give them time to
-        // report before judging, or each one would raise a false alarm. The
-        // same goes for an outage of the database.
-        let settle = Duration::from_secs(s.cfg.server.offline_after_secs);
-        tokio::time::sleep(settle).await;
-        loop {
-            tokio::time::sleep(every).await;
-            if let Err(e) = deadman_pass(&s, tripvex_common::now()).await {
-                crate::error!(
-                    "dead-man check failed; the next one is {} s after the database works again: {}",
-                    settle.as_secs(),
-                    e
-                );
-                works_for(settle, every, || s.check_ready()).await;
-                crate::info!("the database works again: looking for silent agents as before");
-            }
-        }
-    });
+    tokio::spawn(dead_man(state.clone()));
     let s = state.clone();
     tokio::spawn(async move {
         loop {
@@ -925,6 +948,64 @@ mod tests {
         // ...and the time a yes took is not time that it worked.
         let hung = |t| (if t == 0 { 100 } else { 0 }, true);
         assert_eq!(waited(hung).await, 280);
+    }
+
+    /// A server with one agent, which has been silent for ages.
+    async fn with_a_silent_agent(offline_after_secs: u64) -> Arc<AppState> {
+        let cfg = crate::config::Config::parse(
+            "[server]\nagent_tokens = [\"agent-token-0123456789-0123456789\"]\nadmin_token = \"admin-token-0123456789-0123456789\"\ndatabase_url = \"sqlite::memory:\"\n",
+        );
+        let mut cfg = cfg.unwrap();
+        cfg.server.offline_after_secs = offline_after_secs;
+        let state = AppState::build(cfg, 10, 20).unwrap();
+        let silent = "INSERT INTO agents(id, hostname, status, first_seen, last_seen) VALUES('web-01', 'web-01', 'online', 1, 1)";
+        state
+            .tx(move |tx| tx.exec(silent, crate::p![]))
+            .await
+            .unwrap();
+        state
+    }
+
+    async fn noticed(state: &Arc<AppState>) -> bool {
+        let offline = "SELECT COUNT(*) FROM agents WHERE status = 'offline'";
+        let n = state.tx(move |tx| tx.one(offline, crate::p![])).await;
+        n.unwrap().is_some_and(|r| r.int(0) == 1)
+    }
+
+    /// Started while the database takes no writes: the agents get their time
+    /// from when it does, not from the start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_during_an_outage_raises_no_early_alarm() {
+        let state = with_a_silent_agent(3).await;
+        state.store.set_read_only(true);
+        tokio::spawn(dead_man(state.clone()));
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let works = Instant::now();
+        state.store.set_read_only(false);
+        while !noticed(&state).await {
+            assert!(works.elapsed() < Duration::from_secs(60), "never noticed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(works.elapsed() >= Duration::from_secs(3));
+    }
+
+    /// A database that is slow for a moment delays the search for silent
+    /// agents by a moment, not by all of `offline_after_secs`.
+    #[tokio::test(start_paused = true)]
+    async fn one_slow_answer_does_not_put_off_the_search() {
+        let state = with_a_silent_agent(180).await;
+        let began = Instant::now();
+        let at = |t| tokio::time::sleep_until(began + Duration::from_secs(t));
+        tokio::spawn(dead_man(state.clone()));
+        // It asks every 30 s, and may judge from 180 s on.
+        at(200).await;
+        let slow = state.ready.clone().lock_owned().await;
+        at(220).await;
+        drop(slow);
+        at(240).await;
+        assert!(!noticed(&state).await, "judged without an answer");
+        at(290).await;
+        assert!(noticed(&state).await, "put off for longer than needed");
     }
 
     #[test]

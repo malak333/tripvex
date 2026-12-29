@@ -625,3 +625,5 @@ jobs:
           mkdir bin
           for p in server agent; do install -m 755 "dist/tripvex-$p-x86_64-unknown-linux-musl" "bin/tripvex-$p"; done
           scripts/ha-e2e.sh bin
+      - name: Fill the database's disk
+        run: scripts/full-disk-e2e.sh bin

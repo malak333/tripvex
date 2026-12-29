@@ -291,7 +291,7 @@ spreading: cut the held hosts off yourself.
 | Path | What |
 |---|---|
 | `GET /healthz` | Process is up |
-| `GET /readyz` | Database answers (503 otherwise); use for load balancers |
+| `GET /readyz` | Database answers, takes writes and has room on its disk (503 otherwise); use for load balancers |
 | `GET /metrics` | Prometheus; bearer `metrics_token` if set, otherwise an API key (any role) or the admin token. With `admin_networks` set and no `metrics_token`, those networks need no credential |
 
 With `server.admin_networks` set, only those networks reach the dashboard,
