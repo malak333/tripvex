@@ -261,6 +261,13 @@ them out first, or it refuses to start.
 
 ## Growing
 
+For two servers in two regions, on a database that is in both, see
+[deploy/gcp-ha](../gcp-ha/README.md): scripts that create such a setup for a
+rehearsal, in a project of its own, run failure tests against it and delete it
+again. Its guide names the main things that are missing for keeping it.
+
+Within one region:
+
 The server needs no change for more: set `database_url` to a PostgreSQL
 database (Cloud SQL, or self-managed with a standby), run a second VM with
 the same config in another zone, and put a regional passthrough load balancer

@@ -1,0 +1,106 @@
+# Patroni on one of the two data nodes. render.sh replaces @...@.
+scope: tripvex
+namespace: /service/
+name: tvx-ha-@NODE@
+
+restapi:
+  listen: "@IP@:8008"
+  connect_address: "@IP@:8008"
+  certfile: /etc/patroni/tls/node.pem
+  keyfile: /etc/patroni/tls/node.key
+  cafile: /etc/patroni/tls/ca.pem
+  verify_client: required
+  authentication: {username: patroni, password: "@API_PW@"}
+  allowlist: ["@IP_A@/32", "@IP_B@/32"]
+
+ctl:                         # also for Patroni's own calls to its peer
+  cacert: /etc/patroni/tls/ca.pem
+  certfile: /etc/patroni/tls/node.pem
+  keyfile: /etc/patroni/tls/node.key
+
+etcd3:                       # not `etcd:`, which speaks the API that etcd 3.4+ has off
+  protocol: https
+  hosts: ["@IP_A@:2379", "@IP_B@:2379", "@IP_W@:2379"]
+  cacert: /etc/patroni/tls/ca.pem
+  cert: /etc/patroni/tls/node.pem
+  key: /etc/patroni/tls/node.key
+
+bootstrap:
+  dcs:                       # read once, at the very first start; later: patronictl edit-config
+    ttl: 30
+    loop_wait: 5               # 10 leaves the watchdog (ttl - 5) no room for failsafe_mode's extra call
+    retry_timeout: 10
+    maximum_lag_on_failover: 104857600
+    primary_start_timeout: 60
+    primary_stop_timeout: 30
+    # A commit is acknowledged when both regions have it. Not strict: once the
+    # standby is known to be gone, the primary goes on alone, and says so.
+    synchronous_mode: true
+    synchronous_mode_strict: false
+    synchronous_node_count: 1
+    # The primary may go on without etcd as long as its peer agrees.
+    failsafe_mode: true
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        max_connections: 100           # two servers with db_pool_size 16, and tools
+        max_wal_senders: 8
+        max_replication_slots: 8
+        wal_level: replica
+        wal_log_hints: "on"
+        wal_keep_size: 512MB
+        max_slot_wal_keep_size: 4GB    # a dead standby must not fill the disk
+        synchronous_commit: "on"
+        wal_sender_timeout: 15s        # how soon a silent standby is given up
+        wal_receiver_timeout: 15s
+        shared_buffers: 256MB
+        effective_cache_size: 768MB
+        maintenance_work_mem: 64MB
+        max_wal_size: 1GB
+        random_page_cost: 1.1
+        jit: "off"
+        tcp_keepalives_idle: 60
+        tcp_keepalives_interval: 10
+        tcp_keepalives_count: 3
+        password_encryption: scram-sha-256
+        ssl: "on"
+        ssl_cert_file: /etc/patroni/tls/node.pem
+        ssl_key_file: /etc/patroni/tls/node.key
+        ssl_min_protocol_version: TLSv1.2
+        log_checkpoints: "on"
+        log_lock_waits: "on"
+        # Never set statement_timeout for the tripvex role, and never use
+        # pg_cancel_backend on it: a commit that is cancelled while it waits
+        # for the standby is reported as done.
+      pg_hba:
+        - local   all         postgres                peer
+        - hostssl replication replicator 127.0.0.1/32 scram-sha-256
+        - hostssl replication replicator @IP_A@/32    scram-sha-256
+        - hostssl replication replicator @IP_B@/32    scram-sha-256
+        - hostssl postgres    rewind     @IP_A@/32    scram-sha-256
+        - hostssl postgres    rewind     @IP_B@/32    scram-sha-256
+        - hostssl all         tripvex    @IP_A@/32    scram-sha-256
+        - hostssl all         tripvex    @IP_B@/32    scram-sha-256
+  initdb:
+    - encoding: UTF8
+    - locale: C.UTF-8
+    - data-checksums
+
+postgresql:
+  listen: "127.0.0.1,@IP@:5432"
+  connect_address: "@IP@:5432"
+  data_dir: /var/lib/postgresql/17/tripvex
+  bin_dir: /usr/lib/postgresql/17/bin
+  pgpass: /var/lib/postgresql/.pgpass-patroni
+  use_unix_socket: true
+  parameters:
+    unix_socket_directories: /var/run/postgresql
+  authentication:
+    superuser: {username: postgres}    # over the local socket (peer), no password
+    replication: {username: replicator, password: "@REPL_PW@", sslmode: verify-full, sslrootcert: /etc/patroni/tls/ca.pem}
+    rewind: {username: rewind, password: "@REWIND_PW@", sslmode: verify-full, sslrootcert: /etc/patroni/tls/ca.pem}
+
+# Resets the machine when Patroni hangs while PostgreSQL runs on.
+watchdog: {mode: "@WATCHDOG@", device: /dev/watchdog, safety_margin: 5}
+tags: {nofailover: false, nosync: false, noloadbalance: false, clonefrom: false}

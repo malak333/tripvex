@@ -1,0 +1,7 @@
+[Unit]
+Description=Webhook receiver of the Tripvex pair test
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/sbin/tvx-receiver
+Restart=always
+[Install]
+WantedBy=multi-user.target

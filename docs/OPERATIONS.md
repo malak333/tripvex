@@ -229,6 +229,10 @@ Run two or more servers with the same config and one PostgreSQL database behind
 a TCP or HTTP load balancer health-checked on `/readyz`. Agents also accept
 several `server.urls` and fail over in order.
 
+An example without a load balancer, with the servers and the database in two
+regions, is in [deploy/gcp-ha](../deploy/gcp-ha/README.md). It is made for
+rehearsals; its guide names the main things that are missing for keeping it.
+
 - **The balancer needs fixed addresses.** An isolated host has no DNS: it can
   reach only the addresses it knew when it was isolated. If the balancer's
   addresses change after that, the host stays cut off and cannot be released
