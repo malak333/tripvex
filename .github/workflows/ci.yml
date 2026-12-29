@@ -195,6 +195,10 @@ jobs:
       # In a container that refuses what the kernel of CentOS 5 doesn't have.
       - name: The agent rests on an old kernel
         run: scripts/idle-e2e.sh target/debug
+      # The agent hangs, somebody releases the isolated host, and the agent
+      # goes on, or is stopped after days and started again.
+      - name: A host stays released when its agent hung
+        run: scripts/release-e2e.sh target/debug
 
   audit:
     name: Dependency audit

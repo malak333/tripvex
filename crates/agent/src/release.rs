@@ -337,9 +337,10 @@ fn forget_reasons(state: &mut State, user: &str, released: &[String]) {
         .iter()
         .any(|c| c.accounts.iter().any(|a| a == user));
     if let Some(p) = state.lock_prior.get_mut(user) {
-        p.also.retain(|i| !gone(i));
-        // (Empty: for incidents of this host.)
-        if gone(&p.incident) || (p.incident.is_empty() && !own) {
+        // (Empty: for incidents of this host, which are the ones above.)
+        let wanted = |i: &str| if i.is_empty() { own } else { !gone(i) };
+        p.also.retain(|i| wanted(i));
+        if !wanted(&p.incident) {
             p.incident = p.also.pop_first().unwrap_or_default();
         }
     }
@@ -962,6 +963,34 @@ mod tests {
             // For that one only, and it is still on record how it was.
             assert_eq!(st.lock_prior["tvx-none"].incident, "xxx", "{case}");
             assert_eq!(reasons(&st, "tvx-none"), ["xxx"], "{case}");
+
+            // It was wanted for three: another host's incident, one of this
+            // host, and one that came later. Only that one is left, so the
+            // account is unlocked when it ends. (What this host's own response
+            // locked, only a release unlocks.)
+            for (first, own_is_new) in [("yyy", false), ("", false), ("yyy", true)] {
+                let mut st = hung();
+                let prior = st.lock_prior.get_mut("tvx-none").unwrap();
+                prior.incident = first.into();
+                let second = if first.is_empty() { "yyy" } else { "" };
+                prior.also.insert(second.into());
+                st.touch();
+                st.save();
+                run(false, first_yes, Duration::ZERO).unwrap();
+                let prior = st.lock_prior.get_mut("tvx-none").unwrap();
+                prior.also.insert("zzz".into());
+                if own_is_new {
+                    note_locked(&mut st, &cause("ccc", ""), &["tvx-none".into()], NOW);
+                }
+                take_notes(&cfg, &mut st);
+                let prior = &st.lock_prior["tvx-none"];
+                let left: Vec<&str> = std::iter::once(&prior.incident)
+                    .chain(&prior.also)
+                    .map(String::as_str)
+                    .collect();
+                let want: &[&str] = if own_is_new { &["", "zzz"] } else { &["zzz"] };
+                assert_eq!(left, want, "{case}, {first:?}");
+            }
 
             // The second one is interrupted while it waits.
             let mut st = hung();
