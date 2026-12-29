@@ -1979,23 +1979,6 @@ pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bo
     if methods.is_empty() {
         notes.push("no isolation recorded in state; attempting cleanup anyway".to_string());
     }
-    for user in accounts_to_unlock(state) {
-        if keep_accounts {
-            notes.push(format!("account '{}' stays locked", user));
-            continue;
-        }
-        if unlock_account(state, &user) {
-            notes.push(format!(
-                "account '{}' unlocked (set a new password before handing it back)",
-                user
-            ));
-        } else {
-            notes.push(format!(
-                "account '{}' could not be unlocked automatically",
-                user
-            ));
-        }
-    }
     #[cfg(target_os = "linux")]
     {
         for bin in ["iptables", "ip6tables"] {
@@ -2069,6 +2052,25 @@ pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bo
         if still && !methods.is_empty() {
             state.isolation = methods;
             state.isolation_managed = true;
+        }
+    }
+    // After the network: this saves the state, which must not say that the host
+    // is released before it is. (Somebody may stop this halfway.)
+    for user in accounts_to_unlock(state) {
+        if keep_accounts {
+            notes.push(format!("account '{}' stays locked", user));
+            continue;
+        }
+        if unlock_account(state, &user) {
+            notes.push(format!(
+                "account '{}' unlocked (set a new password before handing it back)",
+                user
+            ));
+        } else {
+            notes.push(format!(
+                "account '{}' could not be unlocked automatically",
+                user
+            ));
         }
     }
     release::forget_released(state, !state.isolation.is_empty());

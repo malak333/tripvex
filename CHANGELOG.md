@@ -39,7 +39,7 @@ and versions follow [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - A path listed in `files` under `[watch]`, with the rule `fim.watched` turned on,
-  is now always reported. If a built-in rule that is off in the default profile
+  is now reported in every profile. If a built-in rule that is off in the default profile
   covered it too, such as `/etc/ssh/sshd_config` or a file in `/etc/cron.d`, a
   change to it went unreported.
 

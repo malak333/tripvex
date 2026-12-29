@@ -57,10 +57,12 @@ struct Released {
     keep_accounts: bool,
     /// `Held::items` that someone agreed to, or all that were on record.
     items: Vec<String>,
-    /// With `--yes`: also what this host did by itself up to then. The state
-    /// on disk may not have had all of it.
-    until: Option<u64>,
+    at: u64,
 }
+
+/// An older note is not followed. It may have been left behind when somebody
+/// went back to a version that does not read it.
+const MAX_NOTE_AGE_SECS: u64 = 86_400;
 
 /// Each run of the command leaves a file of its own here, so none can undo
 /// what an earlier one has to say.
@@ -307,17 +309,7 @@ fn carry_out(
 /// later stays.
 fn catch_up(state: &mut State, state_dir: &Path, done: &Released) -> Vec<String> {
     let keep_accounts = done.keep_accounts;
-    let mut known = done.items.clone();
-    let until = done.until.unwrap_or_default();
-    for c in state.containments.iter().filter(|c| c.ts <= until) {
-        if c.isolated {
-            known.push(format!("isolated:{}", c.incident));
-        }
-        for user in &c.accounts {
-            known.push(format!("account:{}", user));
-            known.push(format!("account:{}:{}", user, c.incident));
-        }
-    }
+    let known = &done.items;
     let items = held(state, keep_accounts, tripvex_common::now()).items;
     let new = |of: &str| {
         let below = format!("{}:", of);
@@ -333,7 +325,19 @@ fn catch_up(state: &mut State, state_dir: &Path, done: &Released) -> Vec<String>
         notes.retain(|n| !n.ends_with("stays locked"));
     }
     for user in respond::accounts_to_unlock(state) {
-        if keep_accounts || new(&format!("account:{}", user)) {
+        let item = format!("account:{}", user);
+        if !keep_accounts && known.contains(&item) && new(&item) {
+            // The command has unlocked it, and it is wanted for something
+            // else since: that may have found it locked, and done nothing.
+            let of = state.lock_prior.get(&user).map(|p| p.incident.clone());
+            state.locked_accounts.retain(|a| *a != user);
+            let ok = respond::lock_account(state, &user, &of.unwrap_or_default());
+            notes.push(format!(
+                "account '{}' {} again, for a newer incident",
+                user,
+                if ok { "locked" } else { "could not be locked" }
+            ));
+        } else if keep_accounts || new(&item) {
             notes.push(format!("account '{}' stays locked", user));
         } else if respond::unlock_account(state, &user) {
             notes.push(format!("account '{}' unlocked", user));
@@ -395,7 +399,16 @@ fn take_notes(cfg: &Config, state: &mut State) -> Vec<String> {
         // (Unreadable: as if it had listed nothing.)
         let text = util::read_lossy(&file).unwrap_or_default();
         let done: Released = serde_json::from_str(&text).unwrap_or_default();
-        did.push(catch_up(state, &cfg.agent.state_dir, &done).join("; "));
+        // (Not older if the clock has been set back since.)
+        let age = tripvex_common::now().saturating_sub(done.at);
+        did.push(if age > MAX_NOTE_AGE_SECS {
+            format!(
+                "too long ago to follow it now{}",
+                ago(done.at, done.at + age)
+            )
+        } else {
+            catch_up(state, &cfg.agent.state_dir, &done).join("; ")
+        });
         let _ = std::fs::remove_file(&file);
     }
     did
@@ -414,11 +427,13 @@ pub fn serve(cfg: &Config, state: &mut State) {
     }
     let text = util::read_lossy(&file).unwrap_or_default();
     let mut lines = text.lines();
-    let keep = lines.next().is_some_and(|l| l.contains("keep-accounts"));
-    // (Unreadable: as if nothing had been shown.)
-    let shown: Option<Vec<String>> = lines
-        .next()
-        .map(|l| serde_json::from_str(l).unwrap_or_default());
+    let first = lines.next().unwrap_or_default();
+    let keep = first.contains("keep-accounts");
+    // Unreadable, or just withdrawn: as if nothing had been shown.
+    let shown: Option<Vec<String>> = match lines.next() {
+        None if first.starts_with("release") => None,
+        list => Some(serde_json::from_str(list.unwrap_or_default()).unwrap_or_default()),
+    };
     let done = carry_out(state, &cfg.agent.state_dir, keep, shown.as_deref());
     // Before the answer: whoever gets it may ask again at once.
     let _ = std::fs::remove_file(&file);
@@ -528,7 +543,7 @@ fn attempt(
         let note = Released {
             keep_accounts,
             items: shown.map_or(h.items, <[String]>::to_vec),
-            until: shown.is_none().then_some(now),
+            at: now,
         };
         if let Err(e) = leave_note(cfg, &note) {
             println!("the agent may isolate this host again when it goes on, because it could not be told: {}. Run this again then.", e);
@@ -780,6 +795,9 @@ mod tests {
         for shown in ["[", "[]"] {
             assert!(ask(&mut st, false, shown).is_err(), "{shown}");
         }
+        std::fs::write(request_file(&cfg), "").unwrap();
+        serve(&cfg, &mut st);
+        assert_eq!(st.isolation.len(), 1, "a request that is empty");
         // An account that was locked in the meantime matters, unless the
         // accounts stay locked anyway.
         lock_for(&mut st, "tvx-none", "ccc");
@@ -865,7 +883,6 @@ mod tests {
             let tried = format!("account '{user}' could not be unlocked");
             did.iter().any(|d| d.contains(&tried))
         };
-        let later = tripvex_common::now() + 100;
         for (first_yes, second_yes) in [(false, false), (false, true), (true, false), (true, true)]
         {
             let case = format!("--yes: {first_yes}, {second_yes}");
@@ -892,13 +909,23 @@ mod tests {
             let mut st = hung();
             run(true, first_yes, Duration::ZERO).unwrap();
             run(false, second_yes, Duration::ZERO).unwrap();
-            isolate(&mut st, "ccc", "t", later);
-            note_locked(&mut st, &cause("ccc", ""), &["tvx-none2".into()], later);
+            isolate(&mut st, "ccc", "t", NOW);
+            note_locked(&mut st, &cause("ccc", ""), &["tvx-none2".into()], NOW);
             lock_for(&mut st, "tvx-none2", "");
             let did = take_notes(&cfg, &mut st);
             assert_eq!(st.isolation.len(), 1, "{case}");
             assert!(unlocked(&did, "tvx-none"), "{case}: {did:?}");
             assert!(!unlocked(&did, "tvx-none2"), "{case}: {did:?}");
+
+            // The account itself is wanted for another host meanwhile. The
+            // agent took it for locked, but it has been unlocked.
+            let mut st = hung();
+            run(false, first_yes, Duration::ZERO).unwrap();
+            let prior = st.lock_prior.get_mut("tvx-none").unwrap();
+            prior.also.insert("xxx".into());
+            let did = take_notes(&cfg, &mut st);
+            assert!(st.isolation.is_empty(), "{case}");
+            assert!(did[0].contains("locked again"), "{case}: {did:?}");
 
             // The second one is interrupted while it waits.
             let mut st = hung();
@@ -929,7 +956,7 @@ mod tests {
             // about that says no.
             let mut st = hung();
             run(false, first_yes, Duration::ZERO).unwrap();
-            isolate(&mut st, "ccc", "t", later);
+            isolate(&mut st, "ccc", "t", NOW);
             st.save();
             assert!(attempt(&cfg, &lock, false, Some(&[]), Duration::ZERO)
                 .unwrap()
@@ -937,6 +964,23 @@ mod tests {
             serve(&cfg, &mut st);
             assert_eq!(st.isolation.len(), 1, "{case}: they said no");
         }
+        // Left behind long ago.
+        let mut st = hung();
+        let mut old = Released {
+            items: held(&st, false, NOW).items,
+            at: tripvex_common::now() - MAX_NOTE_AGE_SECS - 60,
+            ..Default::default()
+        };
+        leave_note(&cfg, &old).unwrap();
+        let did = take_notes(&cfg, &mut st);
+        assert!(did[0].contains("(1 day ago)"), "{did:?}");
+        assert_eq!(st.isolation.len(), 1);
+        assert!(!requested(&cfg));
+        // (Or the clock has been set back.)
+        old.at = tripvex_common::now() + MAX_NOTE_AGE_SECS;
+        leave_note(&cfg, &old).unwrap();
+        serve(&cfg, &mut st);
+        assert!(st.isolation.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

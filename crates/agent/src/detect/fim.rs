@@ -1368,8 +1368,10 @@ fn check_file(wt: &Watch, path: &Path, pve: &ClusterFs, state: &mut State, out: 
         }
     }
     match state.files.get(&key) {
+        // (Unknown: from the directory's own watch, when it was learned.)
         Some(old)
-            if no_change(path, old, &new, pve)
+            if old == UNKNOWN
+                || no_change(path, old, &new, pve)
                 || only_repeats_removed(path, (old, &new), (was.as_ref(), is.as_ref()), pve) =>
         {
             state.files.insert(key, new);
@@ -1544,6 +1546,13 @@ mod tests {
         assert_eq!(out[2].evidence["change"], "created");
         check_watch(&wt, &mut st, &mut out);
         assert_eq!(out.len(), 3, "each change alerts once");
+        // It could not be read when the baseline was learned.
+        st.files.insert(wt.path.clone(), UNKNOWN.into());
+        check_watch(&wt, &mut st, &mut out);
+        assert_eq!(out.len(), 3, "nobody changed it");
+        std::fs::write(&f, "v4").unwrap();
+        check_watch(&wt, &mut st, &mut out);
+        assert_eq!(out.len(), 4);
         let _ = std::fs::remove_dir_all(&d);
     }
 
