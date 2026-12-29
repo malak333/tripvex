@@ -28,11 +28,26 @@ const REFUSED: &str = "refused";
 /// host. The scripts of packages up to 0.5.3 do not say `--yes`.
 const PACKAGE_REMOVED: &str = "/var/lib/tripvex/.package-removed";
 
-/// An agent starts, so its package is not being removed. (Installing it again
-/// does not always delete the mark, and with it `release --keep-accounts`
-/// would not ask.)
-pub fn installed() {
+/// An agent starts.
+pub fn starting(cfg: &Config) {
+    // So its package is not being removed. (Installing it again does not
+    // always delete the mark, and with it `release --keep-accounts` would not
+    // ask.)
     let _ = std::fs::remove_file(PACKAGE_REMOVED);
+    // A note may be left from before somebody went back to a version that does
+    // not read it. (An agent that was running when it was written follows it,
+    // however long it hangs.)
+    for file in notes_left(cfg) {
+        let at = read_note(&file).at;
+        // (Not old if the clock has been set back since.)
+        if tripvex_common::now().saturating_sub(at) > MAX_NOTE_AGE_SECS {
+            crate::warn!(
+                "not following what the command `tripvex-agent release` noted for this agent on {}: that is too long ago",
+                util::timestamp(at)
+            );
+            let _ = std::fs::remove_file(&file);
+        }
+    }
 }
 
 fn request_file(cfg: &Config) -> PathBuf {
@@ -60,8 +75,7 @@ struct Released {
     at: u64,
 }
 
-/// An older note is not followed. It may have been left behind when somebody
-/// went back to a version that does not read it.
+/// An agent that starts does not follow an older note.
 const MAX_NOTE_AGE_SECS: u64 = 86_400;
 
 /// Each run of the command leaves a file of its own here, so none can undo
@@ -76,6 +90,12 @@ fn leave_note(cfg: &Config, note: &Released) -> std::io::Result<()> {
     let at = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
     let name = format!("{:020}-{}.json", at.as_nanos(), std::process::id());
     util::write_private(&dir.join(name), &serde_json::to_vec(note)?)
+}
+
+fn read_note(file: &Path) -> Released {
+    // (Unreadable: as if it had listed nothing.)
+    let text = util::read_lossy(file).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_default()
 }
 
 /// The oldest first. (Not those that are still being written.)
@@ -304,6 +324,27 @@ fn carry_out(
     Ok(notes)
 }
 
+/// An account is no longer locked for the incidents in `released`.
+fn forget_reasons(state: &mut State, user: &str, released: &[String]) {
+    let gone = |i: &str| released.contains(&format!("account:{}:{}", user, i));
+    for c in &mut state.containments {
+        if gone(&c.incident) {
+            c.accounts.retain(|a| a != user);
+        }
+    }
+    let own = state
+        .containments
+        .iter()
+        .any(|c| c.accounts.iter().any(|a| a == user));
+    if let Some(p) = state.lock_prior.get_mut(user) {
+        p.also.retain(|i| !gone(i));
+        // (Empty: for incidents of this host.)
+        if gone(&p.incident) || (p.incident.is_empty() && !own) {
+            p.incident = p.also.pop_first().unwrap_or_default();
+        }
+    }
+}
+
 /// The command has released this host while the agent did not react, and the
 /// agent's state still says otherwise. So it does the same again. What came
 /// later stays.
@@ -329,9 +370,12 @@ fn catch_up(state: &mut State, state_dir: &Path, done: &Released) -> Vec<String>
         if !keep_accounts && known.contains(&item) && new(&item) {
             // The command has unlocked it, and it is wanted for something
             // else since: that may have found it locked, and done nothing.
-            let of = state.lock_prior.get(&user).map(|p| p.incident.clone());
-            state.locked_accounts.retain(|a| *a != user);
-            let ok = respond::lock_account(state, &user, &of.unwrap_or_default());
+            let ok = respond::lock_again(&user);
+            if !ok {
+                // Not "locked already" for whoever wants it next.
+                state.locked_accounts.retain(|a| *a != user);
+            }
+            forget_reasons(state, &user, known);
             notes.push(format!(
                 "account '{}' {} again, for a newer incident",
                 user,
@@ -396,19 +440,8 @@ fn read_answer(text: &str) -> Result<Vec<String>, Held> {
 fn take_notes(cfg: &Config, state: &mut State) -> Vec<String> {
     let mut did = Vec::new();
     for file in notes_left(cfg) {
-        // (Unreadable: as if it had listed nothing.)
-        let text = util::read_lossy(&file).unwrap_or_default();
-        let done: Released = serde_json::from_str(&text).unwrap_or_default();
-        // (Not older if the clock has been set back since.)
-        let age = tripvex_common::now().saturating_sub(done.at);
-        did.push(if age > MAX_NOTE_AGE_SECS {
-            format!(
-                "too long ago to follow it now{}",
-                ago(done.at, done.at + age)
-            )
-        } else {
-            catch_up(state, &cfg.agent.state_dir, &done).join("; ")
-        });
+        let done = read_note(&file);
+        did.push(catch_up(state, &cfg.agent.state_dir, &done).join("; "));
         let _ = std::fs::remove_file(&file);
     }
     did
@@ -926,6 +959,9 @@ mod tests {
             let did = take_notes(&cfg, &mut st);
             assert!(st.isolation.is_empty(), "{case}");
             assert!(did[0].contains("locked again"), "{case}: {did:?}");
+            // For that one only, and it is still on record how it was.
+            assert_eq!(st.lock_prior["tvx-none"].incident, "xxx", "{case}");
+            assert_eq!(reasons(&st, "tvx-none"), ["xxx"], "{case}");
 
             // The second one is interrupted while it waits.
             let mut st = hung();
@@ -964,23 +1000,24 @@ mod tests {
             serve(&cfg, &mut st);
             assert_eq!(st.isolation.len(), 1, "{case}: they said no");
         }
-        // Left behind long ago.
-        let mut st = hung();
-        let mut old = Released {
-            items: held(&st, false, NOW).items,
-            at: tripvex_common::now() - MAX_NOTE_AGE_SECS - 60,
-            ..Default::default()
-        };
-        leave_note(&cfg, &old).unwrap();
-        let did = take_notes(&cfg, &mut st);
-        assert!(did[0].contains("(1 day ago)"), "{did:?}");
-        assert_eq!(st.isolation.len(), 1);
-        assert!(!requested(&cfg));
-        // (Or the clock has been set back.)
-        old.at = tripvex_common::now() + MAX_NOTE_AGE_SECS;
-        leave_note(&cfg, &old).unwrap();
-        serve(&cfg, &mut st);
-        assert!(st.isolation.is_empty());
+        // The agent has been hanging for days: it follows the note. One that
+        // starts does not: who knows what happened since.
+        for (starts, days, isolated) in [(false, 3, false), (true, 3, true), (true, -3, false)] {
+            let mut st = hung();
+            let ago = days * MAX_NOTE_AGE_SECS as i64;
+            let note = Released {
+                items: held(&st, false, NOW).items,
+                at: tripvex_common::now().saturating_add_signed(-ago),
+                ..Default::default()
+            };
+            leave_note(&cfg, &note).unwrap();
+            if starts {
+                starting(&cfg);
+            }
+            serve(&cfg, &mut st);
+            assert_eq!(!st.isolation.is_empty(), isolated, "{starts}, {days}");
+            assert!(!requested(&cfg));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -555,6 +555,11 @@ pub fn lock_account(state: &mut State, user: &str, incident: &str) -> bool {
     ok
 }
 
+/// Lock an account that Tripvex has on record already. The record stays.
+pub fn lock_again(user: &str) -> bool {
+    !is_local_user(user) || lock_now(user)
+}
+
 /// What to record about an account. One that an older version locked, without
 /// a record, looks locked by us now: that is not how it was.
 fn prior_for(state: &State, user: &str, seen: crate::state::LockPrior) -> crate::state::LockPrior {
