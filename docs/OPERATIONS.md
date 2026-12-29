@@ -223,6 +223,18 @@ does it ahead of a deploy). A server refuses to start on a schema newer than
 it knows, so a rollback never misreads data. Give the database user
 ownership of its database and nothing else.
 
+To see whether the disk has room, each server has PostgreSQL write a temporary
+file of 1.1 MB, at most every ten seconds while something asks for `/readyz`.
+Two things follow from that:
+
+- **It shows in PostgreSQL's log** if `log_temp_files` is on, and in the
+  temporary-file numbers of `pg_stat_database`. To keep it out of the log, run
+  this as a superuser, with the server's own database user:
+  `ALTER ROLE tripvex SET log_temp_files = '2MB'`.
+- **It asks only the disk that has the temporary files.** Watch the others
+  yourself, if you have any: one with the write-ahead log, another tablespace,
+  or the tables if temporary files are kept elsewhere (as on Amazon Aurora).
+
 ### High availability
 
 Run two or more servers with the same config and one PostgreSQL database behind
@@ -433,11 +445,9 @@ do these and page you:
 - Ask for `https://<server>:8443/readyz` every minute and expect 200. It answers
   503 when the database is away, read-only or its disk has less than 1 MB left:
   incidents then cannot be stored (agents keep them and send them later). The
-  server asks every ten seconds, by writing a temporary file next to the
-  database (on PostgreSQL, one of PostgreSQL's own), and logs the reason. By
-  then the disk is full, so watch the disk as well and leave room for a copy of
-  the database. With PostgreSQL, also watch disks that only hold its
-  write-ahead log or other tablespaces: `/readyz` does not ask those for room.
+  log says why. Meanwhile the server reports no agent as silent, because a load
+  balancer sends it none. By then the disk is full, so watch the disk as well
+  and leave room for a copy of the database.
 - Check **when the certificate expires**, and be told a month ahead. When it
   has, every agent refuses the server: no alerts, no heartbeats, no releases.
   The server reloads `tls_cert` and `tls_key` every hour. If you use a private

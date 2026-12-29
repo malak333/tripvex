@@ -442,6 +442,14 @@ impl AppState {
         due
     }
 
+    /// What `/readyz` says, and so whether a load balancer sends agents here:
+    /// `check_ready`, where no answer within five seconds is a no.
+    pub async fn ready_in_time(&self) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), self.check_ready())
+            .await
+            .unwrap_or(false)
+    }
+
     /// Does the database answer and take writes? Waits as long as that takes.
     ///
     /// `/readyz` is open to anyone and not limited: the database is asked at
@@ -1736,10 +1744,7 @@ async fn healthz() -> Json<Value> {
 /// Ready = the database answers and takes writes. Load balancers should
 /// route on this.
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
-    let ok = tokio::time::timeout(Duration::from_secs(5), state.check_ready())
-        .await
-        .unwrap_or(false);
-    match ok {
+    match state.ready_in_time().await {
         true => Json(json!({ "ok": true })).into_response(),
         false => (
             StatusCode::SERVICE_UNAVAILABLE,

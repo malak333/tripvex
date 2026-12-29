@@ -2648,7 +2648,7 @@ async fn enroll_with_proof(base: &str, id: &str, proof: &str) -> tripvex_common:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enrollment_waits_for_an_administrator() {
-    let (base, _state) = spawn_server("enrollment = \"approval\"\n").await;
+    let (base, state) = spawn_server("enrollment = \"approval\"\n").await;
     let mine = "a".repeat(64);
     let theirs = "b".repeat(64);
 
@@ -2689,6 +2689,23 @@ async fn enrollment_waits_for_an_administrator() {
     .await;
     assert_eq!(r.status, 409, "{}", r.body);
     let mine_id = tripvex_common::sha256_hex(mine.as_bytes())[..12].to_string();
+    // A database that fails is no conflict, and its words are for the log.
+    if state.store.dialect() == crate::store::Dialect::Sqlite {
+        state.store.set_read_only(true);
+        for what in ["approve", "reject"] {
+            let r = admin_send(
+                "POST",
+                &base,
+                &format!("/api/v1/enrollments/web-01/{}", what),
+                ADMIN_TOKEN,
+                json!({ "request": mine_id }),
+            )
+            .await;
+            assert_eq!(r.status, 500, "{}", r.body);
+            assert!(!r.body.contains("database"), "{}", r.body);
+        }
+        state.store.set_read_only(false);
+    }
     let r = admin_send(
         "POST",
         &base,
@@ -3883,6 +3900,17 @@ async fn a_database_that_takes_no_writes_is_not_ready() {
     };
     assert!(!read_only(true).await);
     assert!(read_only(false).await);
+}
+
+/// An answer that comes too late for `/readyz`, and so for a load balancer,
+/// is too late for the search for silent agents as well.
+#[tokio::test(start_paused = true)]
+async fn a_database_that_hangs_is_not_ready() {
+    let state = AppState::build(Config::parse(&base()).unwrap(), 10, 20).unwrap();
+    let _asking = state.ready.clone().lock_owned().await;
+    let check = worker::deadman_check(&state, 1000);
+    let answer = tokio::time::timeout(Duration::from_secs(60), check).await;
+    assert!(answer.expect("it does not wait for good").is_err());
 }
 
 /// One host is attacked and contained; the address is banned for all of

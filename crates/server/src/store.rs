@@ -164,6 +164,8 @@ pub struct Store {
     /// Written and removed again to see whether a SQLite database's disk has
     /// room (see `room`). None for one in memory.
     room_file: Option<PathBuf>,
+    /// PostgreSQL has no room for temporary files, but for incidents: said once.
+    no_temp: Arc<AtomicBool>,
     /// Held (shared) while the SQLite database is open, so that a restore
     /// does not replace it underneath.
     _lock: Option<Arc<crate::restore::Held>>,
@@ -244,6 +246,12 @@ impl std::fmt::Display for PgError {
 
 fn pg_err(e: postgres::Error) -> String {
     format!("database: {}", PgError(e))
+}
+
+/// Did the database itself fail, and not refuse something for a reason that
+/// the caller may be told?
+pub fn failed(e: &str) -> bool {
+    e.starts_with("database: ")
 }
 
 impl r2d2::ManageConnection for PgManager {
@@ -656,6 +664,7 @@ impl Store {
             inner: Arc::new(Inner::Sqlite(Mutex::new(conn))),
             written: Default::default(),
             room_file: None,
+            no_temp: Default::default(),
             _lock: None,
         }
     }
@@ -725,6 +734,7 @@ impl Store {
             inner: Arc::new(inner),
             written: Default::default(),
             room_file,
+            no_temp: Default::default(),
             _lock: lock.map(Arc::new),
         };
         s.migrate(loc, copy)?;
@@ -937,24 +947,58 @@ impl Store {
                 }
                 None => Ok(()),
             },
-            // A temporary file of PostgreSQL's own, where it keeps the
-            // database: new space every time (rows would get the space of
-            // deleted ones), without a lock or a trace, and PostgreSQL
-            // removes it even after a crash.
-            Inner::Postgres(_) => self.tx(|tx| {
-                // (In kB, -1 without a limit. A refusal would say nothing
-                // about the disk.)
-                let limit = tx.one(
-                    "SELECT setting::bigint FROM pg_settings WHERE name = 'temp_file_limit'",
-                    p![],
-                )?;
-                if limit.is_some_and(|r| (0..2 * ROOM as i64 / 1024).contains(&r.int(0))) {
+            Inner::Postgres(_) => {
+                let Err(e) = self.room_for_temp_file() else {
+                    self.no_temp.store(false, Ordering::SeqCst);
                     return Ok(());
+                };
+                // Temporary files can be on another disk than the tables
+                // (Aurora does that): only a table can tell then.
+                if !self.room_for_table() {
+                    return Err(e);
                 }
-                tx.query(PG_SMALL_MEMORY, p![])?;
-                tx.query(PG_ROOM, p![]).map(|_| ())
-            }),
+                if !self.no_temp.swap(true, Ordering::SeqCst) {
+                    crate::warn!(
+                        "PostgreSQL has no room for temporary files, which it keeps on another disk than its tables. Incidents are still stored: {}",
+                        e
+                    );
+                }
+                Ok(())
+            }
         }
+    }
+
+    /// Room for a temporary file of PostgreSQL's own, where it keeps the
+    /// database: new space every time (rows would get the space of deleted
+    /// ones), without a lock or a trace, and PostgreSQL removes it even after
+    /// a crash.
+    fn room_for_temp_file(&self) -> Result<(), String> {
+        self.tx(|tx| {
+            // (In kB, -1 without a limit. A refusal would say nothing about
+            // the disk.)
+            let limit = tx.one(
+                "SELECT setting::bigint FROM pg_settings WHERE name = 'temp_file_limit'",
+                p![],
+            )?;
+            if limit.is_some_and(|r| (0..2 * ROOM as i64 / 1024).contains(&r.int(0))) {
+                return Ok(());
+            }
+            tx.query(PG_SMALL_MEMORY, p![])?;
+            tx.query(PG_ROOM, p![]).map(|_| ())
+        })
+    }
+
+    /// Room for a new PostgreSQL table, which is never committed. Not for
+    /// every check: each one leaves dead rows in the system catalogs.
+    fn room_for_table(&self) -> bool {
+        let mut fits = false;
+        let _ = self.tx(|tx| {
+            fits = false;
+            tx.batch(PG_ROOM_TABLE)?;
+            fits = true;
+            Err::<(), _>("only a trial".into())
+        });
+        fits
     }
 
     /// Online copy of a SQLite database (`tripvex-server backup`).
@@ -973,8 +1017,16 @@ impl Store {
 /// that file on the database's own disk.
 const PG_SMALL_MEMORY: &str =
     "SELECT set_config('work_mem', '64kB', true), set_config('temp_tablespaces', '', true)";
-/// Writes a little more than `ROOM` bytes: 14 a row.
-const PG_ROOM: &str = "SELECT COUNT(*) FROM generate_series(1, 80000)";
+/// Writes a little more than `ROOM` bytes: 14 a row. (The comment is for who
+/// finds it in PostgreSQL's log.)
+const PG_ROOM: &str =
+    "SELECT /* tripvex: has the disk room? */ COUNT(*) FROM generate_series(1, 80000)";
+/// As much in a table, 36 bytes a row, without a temporary file. The name is
+/// this connection's own: two servers must not wait for each other.
+const PG_ROOM_TABLE: &str = "DO $$ BEGIN
+    PERFORM set_config('work_mem', '16MB', true);
+    EXECUTE format('CREATE UNLOGGED TABLE tripvex_room_%s AS SELECT g FROM generate_series(1, 30000) g', pg_backend_pid());
+END $$";
 
 /// Write `ROOM` bytes to a new file and remove it. (Not synced: a full disk
 /// refuses the write itself, and this way it need not reach the disk.)
@@ -1285,6 +1337,17 @@ Rywzbu79NzOnWaif45cYNESlVx1PZ2D6sM85XOEtEZlVnfHvRxJFgw8GWg==
         let e = refused.err().unwrap();
         assert!(e.contains("(SQLSTATE 53400)"), "{e}");
         assert_eq!(s.room(), Ok(()));
+        // The second opinion, which needs no temporary file, leaves nothing.
+        assert!(s.room_for_table());
+        let left = s.tx(|tx| {
+            tx.one(
+                "SELECT COUNT(*) FROM pg_class WHERE relname LIKE 'tripvex_room%'",
+                p![],
+            )
+        });
+        assert_eq!(left.unwrap().unwrap().int(0), 0);
+        on_each(&s, 4, &|tx| tx.batch("SET search_path = ''"));
+        assert!(!s.room_for_table(), "there is no schema for a table");
     }
 
     /// The log must say what PostgreSQL said ("No space left on device"),

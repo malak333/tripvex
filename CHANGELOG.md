@@ -24,8 +24,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
   Agents keep their incidents meanwhile and send them later, as before.
 - With PostgreSQL, the log said only `database: db error` or `error connecting
   to server`. It now says what happened, such as `No space left on device`.
-- A server that isn't ready no longer reports agents as silent. A load balancer
-  sends such a server no agents, so all of them would have looked silent.
+- A server that isn't ready no longer reports agents as silent, also not right
+  after a start. A load balancer sends such a server no agents, so all of them
+  would have looked silent.
+- Approving or rejecting an enrollment while the database fails answers 500 and
+  logs the reason. It answered 409, as if the request were at fault.
 
 ## [0.5.1] - 2026-12-29
 
