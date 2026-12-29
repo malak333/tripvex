@@ -398,7 +398,14 @@ CREATE INDEX known_addresses_who ON known_addresses(kind, who);
 CREATE INDEX known_addresses_ts ON known_addresses(last_ts);
 ";
 
-pub const LATEST: i64 = 10;
+/// Paths that an agent watches only in part.
+const V11: &str = "
+-- As JSON (`PartlyWatched`), '' when the agent does not say, '?' when not
+-- heard yet.
+ALTER TABLE agents ADD COLUMN partly_watched TEXT NOT NULL DEFAULT '';
+";
+
+pub const LATEST: i64 = 11;
 
 fn render(sql: &str, d: Dialect) -> String {
     let (int, serial, boolean, f, t) = match d {
@@ -437,6 +444,7 @@ pub(crate) fn script(version: i64, d: Dialect) -> String {
         (8, _) => render(V8, d),
         (9, _) => render(V9, d),
         (10, _) => render(V10, d),
+        (11, _) => render(V11, d),
         _ => String::new(),
     }
 }
@@ -512,13 +520,13 @@ mod tests {
     fn address_bans_are_added_to_an_existing_database() {
         let s = Store::memory();
         s.tx(|tx| {
-            tx.batch("DROP TABLE ip_bans; DROP TABLE known_addresses; DELETE FROM schema_migrations WHERE version = 10;")?;
+            tx.batch("DROP TABLE ip_bans; DROP TABLE known_addresses; ALTER TABLE agents DROP COLUMN partly_watched; DELETE FROM schema_migrations WHERE version >= 10;")?;
             tx.exec("INSERT INTO incidents(incident_id, agent_id, hostname, first_ts, last_ts, severity, sev_rank, summary, test, phases, source) VALUES('i', 'a', 'h', 1, 1, 'high', 3, 's', $1, 'detected', 'agent')", p![false])
         })
         .unwrap();
         assert_eq!(version(&s).unwrap(), 9);
         run(&s).unwrap();
-        assert_eq!(version(&s).unwrap(), 10);
+        assert_eq!(version(&s).unwrap(), LATEST);
         let d = s.tx(|tx| crate::db::get_incident(tx, "i")).unwrap();
         assert_eq!(d.unwrap()["address_bans"], serde_json::json!([]));
         // An older server than the database says what to do.

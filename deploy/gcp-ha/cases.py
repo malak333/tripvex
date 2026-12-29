@@ -451,7 +451,7 @@ def c13(c):
     c.note("the release request was answered", rel[0][0])
     if c.within(30, "the release reaches the host", lambda: not isolated("iso"), 0.5, 90) is None:
         c.note("its command", sql("SELECT status || ', sent ' || (SELECT count(*) FROM audit_log WHERE action = 'host.release.requested') FROM agent_commands ORDER BY created_ts DESC LIMIT 1"))
-        c.note("asking again", api("a", "/agents/pair-iso/release", "POST")); c.note("on the host itself", host("iso", "tripvex-agent release --config /etc/tripvex/agent.toml 2>&1 | tail -1; true"))
+        c.note("asking again", api("a", "/agents/pair-iso/release", "POST")); c.note("on the host itself", host("iso", "tripvex-agent release --yes --config /etc/tripvex/agent.toml 2>&1 | tail -1; true"))
         c.must(not isolated("iso"), "tripvex-agent release on the host works")
     time.sleep(HOLD); back("b")
 

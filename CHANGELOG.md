@@ -8,6 +8,32 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The agent says when it watches a path only in part. It looks at up to 2,000
+  entries of a directory or a pattern such as `/home/*`, and until now it did
+  not say that there were more. The path is now named in the agent's log, in
+  `tripvex-agent check`, on the dashboard's Agents tab and as `partly_watched` in
+  the API. See
+  [Directories with very many entries](docs/RULES.md#directories-with-very-many-entries).
+- The database gets a new column for this (schema version 11). To go back to an
+  earlier version you need the copy from before the upgrade: see
+  [Rolling back](docs/OPERATIONS.md#rolling-back).
+
+### Changed
+
+- `tripvex-agent release` lists the incidents and accounts it is about to
+  release, and asks. It releases everything that holds the host, also an
+  isolation newer than the one you looked into. If the host isolates itself
+  again before you answer, nothing is released and it asks again. **Scripts need
+  `--yes`**: without it and without a terminal the command releases nothing and
+  fails.
+- A release from the dashboard waits an hour for a host that does not report,
+  then it is given up and shown as not carried out. Until now it waited without
+  limit, and reconnected the host whenever it came back. The dashboard and the
+  API (`expires_ts`) say until when it waits. An agent whose `heartbeat_secs` is
+  above 1800 may miss a release, and says so in its log when it starts.
+
 ## [0.5.3] - 2026-12-29
 
 ### Fixed

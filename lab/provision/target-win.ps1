@@ -6,7 +6,9 @@ param([string]$Name, [string]$Url, [string]$OpNet, [string]$Ca = '')
 $ErrorActionPreference = 'Stop'
 $d = 'C:\ProgramData\Tripvex'; $dest = 'C:\Program Files\Tripvex\tripvex-agent.exe'
 if (Test-Path $dest) {
-  & $dest release | Out-Null
+  # (Before its state goes, with the firewall policy to put back.)
+  & $dest release --yes | Out-Null
+  if ($LASTEXITCODE) { throw 'the old agent could not release this host' }
   Stop-ScheduledTask TripvexAgent -ErrorAction SilentlyContinue
   Get-Process tripvex-agent -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep 1

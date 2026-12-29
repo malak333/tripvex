@@ -44,6 +44,18 @@ pub struct WouldHave {
     pub last_ts: u64,
 }
 
+/// An incident for which this host contained itself.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct Containment {
+    /// Empty for an isolation by a version that did not keep this list.
+    pub incident: String,
+    pub ts: u64,
+    pub title: String,
+    pub isolated: bool,
+    pub accounts: Vec<String>,
+}
+
 /// An `arm` or `disarm` that the server has not been told about yet.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
@@ -97,6 +109,11 @@ pub struct State {
     /// This agent applied the isolation itself and keeps it in force. False
     /// in state written by versions that never did (it may be stale).
     pub isolation_managed: bool,
+    /// What isolated this host or locked accounts on it and has not been
+    /// released, the oldest first (shown before `release` undoes it).
+    pub containments: Vec<Containment>,
+    /// Older ones that no longer fit in `containments`.
+    pub containments_dropped: u64,
     /// Accounts the agent locked (for `release`).
     pub locked_accounts: Vec<String>,
     /// How each locked account was before (restored on unlock).

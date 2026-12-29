@@ -309,7 +309,8 @@ isolated (dry run)" where it would have acted. Set `dry_run = false` and
 restart to act for real.
 
 If a machine is ever isolated, investigate from its console, then press
-**Release host** in the dashboard (or run `sudo tripvex-agent release` on it).
+**Release host** in the dashboard (or run `sudo tripvex-agent release` on it,
+which lists what it will undo and asks).
 Make sure today that you can get to its console without the network.
 
 If cutting a machine off is never acceptable, set `action = "alert"` under

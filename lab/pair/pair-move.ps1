@@ -40,7 +40,7 @@ switch ($Do) {
       Rename-Item "$d.prod" Tripvex   # last: while it is there, back is not done
       Remove-Item $k -Recurse -Force -ErrorAction SilentlyContinue; Start-Agent
       'it had not left'; Select-String '^urls' "$d\agent.toml" | ForEach-Object Line; return }
-    if (Test-Path "$d\agent.toml") { & $x release; Stop-Agent; if (Isolated) { throw 'still isolated' } }
+    if (Test-Path "$d\agent.toml") { & $x release --yes; Stop-Agent; if (Isolated) { throw 'still isolated' } }
     Copy-Item "$k\canary?.txt" C:\tvx -Force
     foreach ($p in $d, $h) { if (Test-Path $p) { Remove-Item $p -Recurse -Force } }
     if (Test-Path "$h.prod") { Rename-Item "$h.prod" Backup }; Rename-Item "$d.prod" Tripvex   # last: see above

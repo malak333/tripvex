@@ -411,7 +411,9 @@ run() {
     incident b canary 3
     [ "$RESPONSE" = isolate ] || fail "armed host-b answered with '$RESPONSE'"
     wait_for 15 "host-b isolated" isolated b
-    docker exec "$N-b" tripvex-agent release >/dev/null
+    if docker exec "$N-b" tripvex-agent release >/dev/null 2>&1; then fail "release did not ask first"; fi
+    isolated b || fail "host-b was released without a yes"
+    docker exec "$N-b" tripvex-agent release --yes >/dev/null
     connected b || fail "host-b is still isolated after release"
     say "armed, isolated itself, released on its console"
 

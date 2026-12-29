@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::respond::{self, Hold};
 use crate::state::{plain, State};
 use crate::util;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tripvex_common::{Finding, ResponseKind, Severity};
@@ -255,17 +255,7 @@ fn confirmed(question: &str) -> Result<bool, String> {
     if !std::io::stdin().is_terminal() {
         return Err("not armed: there are findings to review above. Run this in a terminal, or add --yes once you have reviewed them".into());
     }
-    print!("{} [y/N] ", question);
-    let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    Ok(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    util::ask(question)
 }
 
 /// Whoever is at the console, for the report (root can claim any name).

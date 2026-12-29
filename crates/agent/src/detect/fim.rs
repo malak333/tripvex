@@ -5,14 +5,19 @@ use crate::config::Config;
 use crate::hypervisor::ClusterFs;
 use crate::state::{KeyList, State};
 use sha2::{Digest, Sha256};
-use std::cell::OnceCell;
-use std::collections::BTreeSet;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use tripvex_common::{Finding, Severity};
+use std::time::{Duration, Instant};
+use tripvex_common::{Finding, PartlyWatched, Severity};
 
 const MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
+/// Entries of one directory that are looked at. What is beyond them is not
+/// watched, which the log and the dashboard say (`Fim::partly_watched`).
 const MAX_DIR_ENTRIES: usize = 2000;
+/// Paths that a heartbeat names as watched only in part.
+const MAX_PARTLY_NAMED: usize = 10;
 const ABSENT: &str = "absent";
 /// Programs that intruders replace (see `detect::updates`).
 pub const PROGRAM_RULE: &str = "fim.system_binary";
@@ -318,9 +323,29 @@ fn command_watches() -> Vec<(&'static str, Vec<&'static str>, &'static str)> {
     }
 }
 
+/// How much of a directory a pass got to see.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Listed {
+    All,
+    /// It has more than `MAX_DIR_ENTRIES` entries: the others are not watched.
+    Part,
+    /// It could not be read this time.
+    Unknown,
+}
+
+/// The first `MAX_DIR_ENTRIES`, and whether that is all of them.
+fn capped(all: impl Iterator<Item = PathBuf>) -> (Vec<PathBuf>, Listed) {
+    let mut v: Vec<PathBuf> = all.take(MAX_DIR_ENTRIES + 1).collect();
+    if v.len() > MAX_DIR_ENTRIES {
+        v.truncate(MAX_DIR_ENTRIES);
+        return (v, Listed::Part);
+    }
+    (v, Listed::All)
+}
+
 /// Home directories in passwd-format text that no other watch covers, of
 /// accounts that can log in.
-fn other_homes(passwd: &str) -> Vec<PathBuf> {
+fn other_homes(passwd: &str) -> (Vec<PathBuf>, Listed) {
     let mut out = BTreeSet::new();
     for l in passwd.lines() {
         let f: Vec<&str> = l.split(':').collect();
@@ -336,16 +361,26 @@ fn other_homes(passwd: &str) -> Vec<PathBuf> {
             out.insert(home.to_path_buf());
         }
     }
-    out.into_iter().take(MAX_DIR_ENTRIES).collect()
+    capped(out.into_iter())
 }
 
 /// Expand a single `*` path component; `~*` is every account's home that
 /// other watches do not cover.
 pub fn expand(pattern: &str) -> Vec<PathBuf> {
+    expand_listed(pattern).0
+}
+
+/// The same, with what was listed for it, if anything, and how much of that
+/// was seen.
+fn expand_listed(pattern: &str) -> (Vec<PathBuf>, Option<(String, Listed)>) {
     if let Some(rest) = pattern.strip_prefix("~*/") {
-        return crate::util::read_lossy("/etc/passwd")
-            .map(|t| other_homes(&t).into_iter().map(|h| h.join(rest)).collect())
-            .unwrap_or_default();
+        let (homes, listed) = crate::util::read_lossy("/etc/passwd")
+            .map(|t| other_homes(&t))
+            .unwrap_or((Vec::new(), Listed::Unknown));
+        return (
+            homes.into_iter().map(|h| h.join(rest)).collect(),
+            Some(("home directories in /etc/passwd".into(), listed)),
+        );
     }
     let sep = if pattern.contains('\\') && !pattern.contains('/') {
         '\\'
@@ -354,8 +389,9 @@ pub fn expand(pattern: &str) -> Vec<PathBuf> {
     };
     let parts: Vec<&str> = pattern.split(sep).collect();
     let Some(idx) = parts.iter().position(|p| *p == "*") else {
-        return vec![PathBuf::from(pattern)];
+        return (vec![PathBuf::from(pattern)], None);
     };
+    let name = parts[..=idx].join(&sep.to_string());
     let head = parts[..idx].join(&sep.to_string());
     let head = if head.is_empty() {
         sep.to_string()
@@ -363,19 +399,16 @@ pub fn expand(pattern: &str) -> Vec<PathBuf> {
         head
     };
     let tail = parts[idx + 1..].join(&sep.to_string());
-    let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&head) {
-        for e in rd.flatten().take(MAX_DIR_ENTRIES) {
-            let p = if tail.is_empty() {
-                e.path()
-            } else {
-                e.path().join(&tail)
-            };
-            out.push(p);
-        }
+    let (mut out, listed) = match std::fs::read_dir(&head) {
+        Ok(rd) => capped(rd.flatten().map(|e| e.path())),
+        Err(e) if gone(&e) => (Vec::new(), Listed::All),
+        Err(_) => (Vec::new(), Listed::Unknown),
+    };
+    if !tail.is_empty() {
+        out.iter_mut().for_each(|p| p.push(&tail));
     }
     out.sort();
-    out
+    (out, Some((name, listed)))
 }
 
 /// Content fingerprint of one file, or `absent`.
@@ -860,6 +893,9 @@ fn entry_finding(
 pub struct Fim {
     watches: Vec<Watch>,
     canaries: Vec<Watch>,
+    /// Paths with too many entries to watch them all, and when a pass last
+    /// found them so.
+    partly: RefCell<BTreeMap<String, Instant>>,
 }
 
 impl Fim {
@@ -888,7 +924,11 @@ impl Fim {
                 what: "canary",
             })
             .collect();
-        Fim { watches, canaries }
+        Fim {
+            watches,
+            canaries,
+            partly: RefCell::default(),
+        }
     }
 
     /// The programs that `PROGRAM_RULE` watches.
@@ -906,6 +946,7 @@ impl Fim {
         Fim {
             watches: paths.into_iter().map(watch).collect(),
             canaries: vec![],
+            partly: RefCell::default(),
         }
     }
 
@@ -914,7 +955,6 @@ impl Fim {
     /// through its directory, which also sees it replaced or created; one
     /// not there yet, through the nearest directory that is.
     pub fn watch_dirs(&self) -> Vec<(PathBuf, Option<Vec<String>>)> {
-        use std::collections::BTreeMap;
         let mut m: BTreeMap<PathBuf, Option<BTreeSet<String>>> = BTreeMap::new();
         for wt in self.watches.iter().chain(&self.canaries) {
             if !wt.path.starts_with('/') && !wt.path.starts_with("~*/") {
@@ -951,15 +991,66 @@ impl Fim {
     pub fn scan_canaries(&self, state: &mut State) -> Vec<Finding> {
         let mut out = Vec::new();
         for wt in &self.canaries {
-            check_watch(wt, state, &mut out);
+            self.note_listed(check_watch(wt, state, &mut out));
         }
         out
+    }
+
+    /// Say once in the log that a path is watched only in part.
+    fn note_listed(&self, listed: Vec<(String, Listed)>) {
+        let mut partly = self.partly.borrow_mut();
+        for (path, listed) in listed {
+            // Whoever can create a directory below a pattern chose its name.
+            let path = crate::state::plain(&path, 200);
+            match listed {
+                Listed::All => {}
+                Listed::Part => {
+                    if !partly.contains_key(&path) {
+                        crate::warn!(
+                            "watched only in part: {}. There are more than {} entries, and a change to one beyond those goes unnoticed. Name the files that matter one by one in `files` under [watch]",
+                            path,
+                            MAX_DIR_ENTRIES
+                        );
+                    }
+                    partly.insert(path, Instant::now());
+                }
+                // Nothing says that it got smaller.
+                Listed::Unknown => {
+                    if let Some(at) = partly.get_mut(&path) {
+                        *at = Instant::now();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The paths that are watched only in part. One stays among them until
+    /// it was small enough for all of `settle`: the number of entries may go
+    /// up and down around the limit.
+    pub fn partly_watched(&self, settle: Duration) -> PartlyWatched {
+        let mut partly = self.partly.borrow_mut();
+        partly.retain(|path, at| {
+            let still = at.elapsed() < settle;
+            if !still {
+                crate::info!(
+                    "{} no longer has more than {} entries",
+                    path,
+                    MAX_DIR_ENTRIES
+                );
+            }
+            still
+        });
+        PartlyWatched {
+            limit: MAX_DIR_ENTRIES as u64,
+            paths: partly.keys().take(MAX_PARTLY_NAMED).cloned().collect(),
+            more: partly.len().saturating_sub(MAX_PARTLY_NAMED) as u64,
+        }
     }
 
     pub fn scan(&self, state: &mut State) -> Vec<Finding> {
         let mut out = Vec::new();
         for wt in &self.watches {
-            check_watch(wt, state, &mut out);
+            self.note_listed(check_watch(wt, state, &mut out));
         }
         for (prog, args, what) in command_watches() {
             let key = format!("cmd:{} {}", prog, args.join(" "));
@@ -1009,7 +1100,8 @@ fn root_homes(passwd: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-fn check_watch(wt: &Watch, state: &mut State, out: &mut Vec<Finding>) {
+/// Returns what was listed for this watch, and how much of it was seen.
+fn check_watch(wt: &Watch, state: &mut State, out: &mut Vec<Finding>) -> Vec<(String, Listed)> {
     // Keys in a root account's home are as serious as root's, also when the
     // path matches a watch for ordinary users.
     let root = if wt.rule == KEYS_RULE && wt.path.contains('*') && cfg!(unix) {
@@ -1019,7 +1111,7 @@ fn check_watch(wt: &Watch, state: &mut State, out: &mut Vec<Finding>) {
     } else {
         Vec::new()
     };
-    check_watch_with(wt, &root, &ClusterFs::here(), state, out);
+    check_watch_with(wt, &root, &ClusterFs::here(), state, out)
 }
 
 fn check_watch_with(
@@ -1028,21 +1120,31 @@ fn check_watch_with(
     pve: &ClusterFs,
     state: &mut State,
     out: &mut Vec<Finding>,
-) {
+) -> Vec<(String, Listed)> {
     let as_root = Watch {
         severity: Severity::Critical,
         ..wt.clone()
     };
-    let paths = expand(&wt.path);
+    let (paths, of_pattern) = expand_listed(&wt.path);
     // For a pattern, a path never seen before means that a home appeared
     // since the first pass: whatever is in it now is new. (Not when there
     // are too many to list them all.)
-    let glob = wt.path.contains('*') && paths.len() < MAX_DIR_ENTRIES;
+    let glob =
+        wt.path.contains('*') && !of_pattern.as_ref().is_some_and(|(_, l)| *l == Listed::Part);
     let appeared = glob && state.globs.contains(&wt.path);
+    let mut listed: Vec<_> = of_pattern.into_iter().collect();
     for path in paths {
-        if path.is_dir() {
-            check_dir(wt, &path, pve, state, out);
-            continue;
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_dir() => {
+                let seen = check_dir(wt, &path, pve, state, out);
+                listed.push((path.to_string_lossy().into_owned(), seen));
+                continue;
+            }
+            // Perhaps a directory whose file server does not answer.
+            Err(e) if !gone(&e) => {
+                listed.push((path.to_string_lossy().into_owned(), Listed::Unknown));
+            }
+            _ => {}
         }
         let new = appeared && !state.files.contains_key(&*path.to_string_lossy());
         let of_root = root_homes.iter().any(|h| path.starts_with(h));
@@ -1063,6 +1165,7 @@ fn check_watch_with(
     if glob && state.globs.insert(wt.path.clone()) {
         state.touch();
     }
+    listed
 }
 
 /// Stored by an older agent, and unchanged since: upgraded silently instead
@@ -1279,7 +1382,13 @@ fn check_file(wt: &Watch, path: &Path, pve: &ClusterFs, state: &mut State, out: 
     }
 }
 
-fn check_dir(wt: &Watch, dir: &Path, pve: &ClusterFs, state: &mut State, out: &mut Vec<Finding>) {
+fn check_dir(
+    wt: &Watch,
+    dir: &Path,
+    pve: &ClusterFs,
+    state: &mut State,
+    out: &mut Vec<Finding>,
+) -> Listed {
     let dir_key = dir.to_string_lossy().to_string();
     // A watched directory that did not exist when the baseline was taken
     // was recorded as an absent file. Everything in it now is new: an
@@ -1293,18 +1402,22 @@ fn check_dir(wt: &Watch, dir: &Path, pve: &ClusterFs, state: &mut State, out: &m
     let learned = state.dirs.contains(&dir_key);
     let pam = OnceCell::new();
     let mut present = BTreeSet::new();
-    // Listed in full? If not, a missing entry proves nothing.
-    let mut complete = true;
+    // If not listed in full, a missing entry proves nothing.
+    let mut listed = Listed::All;
     let list = match std::fs::read_dir(dir) {
         Ok(rd) => Some(rd),
         Err(e) if gone(&e) => None,
         // A mount that is failing over: learn nothing, conclude nothing.
-        Err(_) => return,
+        Err(_) => return Listed::Unknown,
     };
     if let Some(rd) = list {
         for (n, e) in rd.enumerate() {
-            let Some(e) = e.ok().filter(|_| n < MAX_DIR_ENTRIES) else {
-                complete = false;
+            if n >= MAX_DIR_ENTRIES {
+                listed = Listed::Part;
+                break;
+            }
+            let Ok(e) = e else {
+                listed = Listed::Unknown;
                 break;
             };
             let p = e.path();
@@ -1343,10 +1456,10 @@ fn check_dir(wt: &Watch, dir: &Path, pve: &ClusterFs, state: &mut State, out: &m
     if !learned {
         state.dirs.insert(dir_key);
         state.touch();
-        return;
+        return listed;
     }
-    if !complete {
-        return;
+    if listed != Listed::All {
+        return listed;
     }
     // Entries that vanished from a learned directory.
     let gone: Vec<String> = state
@@ -1364,6 +1477,7 @@ fn check_dir(wt: &Watch, dir: &Path, pve: &ClusterFs, state: &mut State, out: &m
         out.push(entry_finding(wt, dir, &pam, &key, &old, ABSENT));
         state.touch();
     }
+    listed
 }
 
 #[cfg(test)]
@@ -1377,13 +1491,13 @@ mod tests {
     };
     #[cfg(unix)]
     fn check_watch_with(wt: &Watch, r: &[PathBuf], st: &mut State, out: &mut Vec<Finding>) {
-        super::check_watch_with(wt, r, &NO_PVE(), st, out)
+        super::check_watch_with(wt, r, &NO_PVE(), st, out);
     }
     #[cfg(unix)]
     fn check_file(wt: &Watch, path: &Path, st: &mut State, out: &mut Vec<Finding>) {
         super::check_file(wt, path, &NO_PVE(), st, out)
     }
-    fn check_dir(wt: &Watch, dir: &Path, st: &mut State, out: &mut Vec<Finding>) {
+    fn check_dir(wt: &Watch, dir: &Path, st: &mut State, out: &mut Vec<Finding>) -> Listed {
         super::check_dir(wt, dir, &NO_PVE(), st, out)
     }
 
@@ -2137,17 +2251,142 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Put `n` empty files into a directory.
+    fn fill(d: &Path, n: usize) {
+        for i in 0..n {
+            std::fs::write(d.join(format!("f{}", i)), "").unwrap();
+        }
+    }
+
     #[test]
     fn expand_caps_huge_directories() {
         let d = tmpdir("cap");
-        for i in 0..(MAX_DIR_ENTRIES + 5) {
-            std::fs::write(d.join(format!("f{}", i)), "").unwrap();
-        }
-        assert_eq!(
-            expand(&format!("{}/*", d.to_string_lossy())).len(),
-            MAX_DIR_ENTRIES
-        );
+        let pat = d.join("*").to_string_lossy().into_owned();
+        fill(&d, MAX_DIR_ENTRIES);
+        // Exactly as many as are looked at: that is all of them.
+        let (paths, listed) = expand_listed(&pat);
+        assert_eq!(paths.len(), MAX_DIR_ENTRIES);
+        assert_eq!(listed, Some((pat.clone(), Listed::All)));
+        fill(&d, MAX_DIR_ENTRIES + 1);
+        let (paths, listed) = expand_listed(&pat);
+        assert_eq!(paths.len(), MAX_DIR_ENTRIES);
+        assert_eq!(listed, Some((pat, Listed::Part)));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Homes outside /home, from the list of accounts.
+    #[cfg(unix)]
+    #[test]
+    fn very_many_accounts_are_capped() {
+        let passwd = |n: usize| -> String {
+            (0..n)
+                .map(|i| format!("u{i}:x:{i}:1::/srv/u{i}:/bin/sh\n"))
+                .collect()
+        };
+        assert_eq!(other_homes(&passwd(MAX_DIR_ENTRIES)).1, Listed::All);
+        let (homes, listed) = other_homes(&passwd(MAX_DIR_ENTRIES + 1));
+        assert_eq!((homes.len(), listed), (MAX_DIR_ENTRIES, Listed::Part));
+    }
+
+    /// Files beyond the limit are not watched: the operator is told of the
+    /// paths concerned, and of no others.
+    #[test]
+    fn paths_watched_only_in_part_are_named() {
+        const HOUR: Duration = Duration::from_secs(3600);
+        let d = tmpdir("partly");
+        let sub = |n: &str| {
+            let p = d.join(n);
+            std::fs::create_dir_all(&p).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let (full, over, users, spool) = (sub("full"), sub("over"), sub("users"), sub("spool"));
+        fill(Path::new(&full), MAX_DIR_ENTRIES);
+        fill(Path::new(&over), MAX_DIR_ENTRIES + 1);
+        fill(Path::new(&users), MAX_DIR_ENTRIES + 1);
+        fill(Path::new(&spool), MAX_DIR_ENTRIES + 1);
+        let keys = |u: &str| format!("{}/*/{}", users, u);
+        let mut fim = fim_for(
+            vec![full, over.clone(), keys("a"), keys("b"), sub("few")],
+            vec![spool.clone()],
+        );
+        // (Only these: the host that runs the test may have such paths too.)
+        fim.watches.retain(|w| w.rule == "fim.watched");
+        let mut st = State::default();
+        assert_eq!(
+            fim.partly_watched(HOUR),
+            PartlyWatched {
+                limit: 2000,
+                ..Default::default()
+            }
+        );
+        fim.scan_canaries(&mut st);
+        assert_eq!(fim.partly_watched(HOUR).paths, std::slice::from_ref(&spool));
+        fim.scan(&mut st);
+        // Two patterns over the same directory are one path to look at.
+        let all = [over.clone(), spool.clone(), format!("{}/*", users)];
+        assert_eq!(fim.partly_watched(HOUR).paths, all);
+
+        // Small enough again: still named for a while, so that a directory
+        // around the limit is not reported anew with every pass.
+        std::fs::remove_file(Path::new(&over).join("f0")).unwrap();
+        fim.scan(&mut st);
+        assert_eq!(fim.partly_watched(HOUR).paths, all);
+        std::thread::sleep(Duration::from_millis(20));
+        fim.scan_canaries(&mut st);
+        fim.scan(&mut st);
+        let part: Vec<String> = fim.partly_watched(Duration::ZERO).paths;
+        assert!(part.is_empty(), "{:?}", part);
+        fim.scan(&mut st);
+        assert_eq!(fim.partly_watched(HOUR).paths, [format!("{}/*", users)]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A directory that cannot be read now has not become smaller.
+    #[test]
+    fn an_unreadable_path_stays_among_those_watched_in_part() {
+        let fim = fim_for(vec![], vec![]);
+        let long_ago = Instant::now() - Duration::from_secs(50);
+        let settle = Duration::from_secs(40);
+        for (listed, stays) in [
+            (Listed::All, false),
+            (Listed::Unknown, true),
+            (Listed::Part, true),
+        ] {
+            fim.partly.borrow_mut().insert("/srv/x".into(), long_ago);
+            fim.note_listed(vec![("/srv/x".into(), listed)]);
+            let got = fim.partly_watched(settle).paths;
+            assert_eq!(!got.is_empty(), stays, "{:?}", listed);
+            fim.partly.borrow_mut().clear();
+        }
+        // One that was never over the limit is not added by it.
+        fim.note_listed(vec![("/srv/x".into(), Listed::Unknown)]);
+        assert!(fim.partly_watched(settle).paths.is_empty());
+        // Nor one that is gone: that is no longer too large.
+        let d = tmpdir("unknown");
+        let wt = |name: &str| Watch {
+            path: d.join(name).to_string_lossy().into_owned(),
+            rule: "fim.watch",
+            severity: Severity::Medium,
+            what: "files",
+        };
+        let mut st = State::default();
+        let mut out = Vec::new();
+        assert!(check_watch(&wt("gone"), &mut st, &mut out).is_empty());
+        // Neither there nor gone, as on a file server that does not answer.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("loop", d.join("loop")).unwrap();
+            let got = check_watch(&wt("loop"), &mut st, &mut out);
+            assert_eq!(got, [(wt("loop").path, Listed::Unknown)]);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        // Many of them: some by name, the others as a number.
+        for i in 0..MAX_PARTLY_NAMED + 3 {
+            fim.note_listed(vec![(format!("/srv/{i:02}"), Listed::Part)]);
+        }
+        let p = fim.partly_watched(settle);
+        assert_eq!((p.paths.len(), p.more), (MAX_PARTLY_NAMED, 3));
+        assert_eq!(p.paths[0], "/srv/00");
     }
 
     #[test]
@@ -2765,7 +3004,7 @@ mod tests {
     fn homes_elsewhere_are_found() {
         let t = "root:x:0:0::/root:/bin/bash\nalice:x:1:1::/home/alice:/bin/bash\ngit:x:2:2::/srv/git:/bin/sh\nwww:x:3:3::/var/www:/usr/sbin/nologin\nx:x:4:4::/:/bin/sh\npg:x:5:5::/var/lib/pg:/bin/bash\n";
         assert_eq!(
-            other_homes(t),
+            other_homes(t).0,
             [PathBuf::from("/srv/git"), PathBuf::from("/var/lib/pg")]
         );
     }
@@ -2857,17 +3096,15 @@ mod tests {
         let wt = w("x", "fim.watched", Severity::High, "watched");
         let (mut st, mut out) = (State::default(), Vec::new());
         std::fs::write(d.join("0first"), "1").unwrap();
-        check_dir(&wt, &d, &mut st, &mut out);
-        for i in 0..MAX_DIR_ENTRIES + 50 {
-            std::fs::write(d.join(format!("f{}", i)), "").unwrap();
-        }
+        assert_eq!(check_dir(&wt, &d, &mut st, &mut out), Listed::All);
+        fill(&d, MAX_DIR_ENTRIES + 50);
         // Remembered, and possibly beyond what is listed this time.
         for i in 0..MAX_DIR_ENTRIES + 50 {
             let k = d.join(format!("f{}", i)).to_string_lossy().to_string();
             let v = fingerprint(&d.join(format!("f{}", i)));
             st.files.insert(k, v);
         }
-        check_dir(&wt, &d, &mut st, &mut out);
+        assert_eq!(check_dir(&wt, &d, &mut st, &mut out), Listed::Part);
         assert!(out.is_empty(), "{} false deletions", out.len());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -2946,6 +3183,7 @@ mod watch_dir_tests {
                 watch(&d.join("missing").join("deeper").join("key")),
             ],
             canaries: vec![],
+            partly: RefCell::default(),
         };
         let got = fim.watch_dirs();
         let dir = got.iter().find(|(p, _)| p == &d).expect("parent watched");

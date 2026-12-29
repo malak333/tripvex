@@ -123,7 +123,12 @@ docker exec "$C_SRV" curl -fsS -X POST -H "Authorization: Bearer $A" "http://127
 usable_b() { [ "$(state "$C_B" mallory)" = P ]; }
 wait_for 60 "mallory unlocked on host-b" usable_b
 docker exec "$C_B" chage -l mallory | grep -q "Account expires.*never" || fail "expiry not restored on host-b"
-docker exec "$C_A" tripvex-agent release --config /etc/agent.toml >/dev/null
+if docker exec "$C_A" tripvex-agent release --config /etc/agent.toml > "$WORK/listed" 2>&1; then fail "release did not ask first"; fi
+for want in "incident $INC" "account 'mallory'"; do
+    grep -q "$want" "$WORK/listed" || fail "release does not list $want: $(cat "$WORK/listed")"
+done
+isolated_a || fail "host-a was released without a yes"
+docker exec "$C_A" tripvex-agent release --yes --config /etc/agent.toml >/dev/null
 [ "$(state "$C_A" mallory)" = P ] || fail "mallory not unlocked on host-a"
 if isolated_a; then fail "host-a still isolated"; fi
 counts=$(URLPATH="/api/v1/incidents/$INC" api | pyq "d['fleet_commands']['counts']")

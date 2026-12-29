@@ -367,7 +367,7 @@ impl AppState {
         let id = agent.to_string();
         let audit_key = self.audit_key.clone();
         let taken = self.tx(move |tx| {
-            crate::commands::drop_overtaken(tx, audit_key.as_deref(), &id, now)?;
+            crate::commands::drop_stale(tx, audit_key.as_deref(), &id, now)?;
             let list = crate::commands::take(tx, &id, now)?;
             // (As many as fit in one answer: there may be more.)
             let more = list.len() >= crate::commands::AT_ONCE
@@ -1109,7 +1109,7 @@ async fn ingest_heartbeat(
         return Err(fail(StatusCode::BAD_REQUEST, "invalid heartbeat"));
     }
     bind_agent(&state, ip, &who, &hb.agent.id).await?;
-    clip::agent(&mut hb.agent);
+    clip::heartbeat(&mut hb);
     let now = tripvex_common::now();
     let stopping = hb.stopping;
     if stopping {

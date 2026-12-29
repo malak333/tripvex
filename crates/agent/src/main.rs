@@ -10,6 +10,7 @@ mod detect;
 mod hypervisor;
 mod install;
 mod packages;
+mod release;
 mod respond;
 mod serverhost;
 mod state;
@@ -25,7 +26,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tripvex_common::{Action, Envelope, Finding, Heartbeat, Phase, ResponseKind, Severity};
+use tripvex_common::{
+    Action, Envelope, Finding, Heartbeat, PartlyWatched, Phase, ResponseKind, Severity,
+};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 /// Whether the host is isolated, for heartbeats: 0 not known yet, 1 no, 2 yes.
@@ -46,6 +49,10 @@ static CONTAINED: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex
 /// yet, 1 no, 2 yes.
 static ARMED: AtomicU8 = AtomicU8::new(0);
 static ALERT_ONLY_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// The paths that are watched only in part, for heartbeats: not known before
+/// the first pass.
+static PARTLY_WATCHED: std::sync::Mutex<Option<PartlyWatched>> = std::sync::Mutex::new(None);
 
 /// What keeps this host from acting right now.
 fn current_hold(cfg: &Config, disp: &Dispatcher, state: &mut State, now: u64) -> respond::Hold {
@@ -99,7 +106,9 @@ COMMANDS:
     baseline        Forget the learned baseline and learn the current state
     test-alert      Send a test incident (3 API calls) to the server
     release         Undo network isolation and unlock the accounts the agent
-                    locked (--keep-accounts: leave those locked)
+                    locked (--keep-accounts: leave those locked). First lists
+                    the incidents behind them; asks before it goes on
+                    (--yes: does not ask)
     arm             Let this host isolate itself or shut down from now on.
                     First lists what would have done so already; asks before
                     it goes on (--yes: does not ask)
@@ -118,7 +127,8 @@ OPTIONS:
     -c, --config <path>   Configuration file
         --dry-run         With `run`: never isolate or shut down, only log it
         --keep-accounts   With `release`: reconnect, but unlock nobody
-        --yes             With `arm`: the listed findings were reviewed
+        --yes             With `arm`: the listed findings were reviewed.
+                          With `release`: undo everything, without asking
         --server <url>    With `install`: the Tripvex server URL
         --token <token>   With `install`: the agent token
         --ca-file <pem>   With `install`: CA certificate(s) of a server with a
@@ -201,7 +211,7 @@ fn main() -> ExitCode {
         "check" => cmd_check(&cfg_path, args.config.is_some()),
         "baseline" => cmd_baseline(&cfg_path),
         "test-alert" => cmd_test_alert(&cfg_path),
-        "release" => cmd_release(&cfg_path, args.keep_accounts),
+        "release" => release::command(&cfg_path, args.keep_accounts, args.yes),
         "arm" => arm::command(&cfg_path, true, args.yes),
         "disarm" => arm::command(&cfg_path, false, args.yes),
         "install" => install::install(&install::Options {
@@ -527,7 +537,11 @@ fn handle_incident(
     if goes_down(&action) {
         engine.stop_waiting();
     }
-    let failed = respond::execute(cfg, &mut engine.state, &action, &keep, &lock);
+    let cause = release::Cause {
+        incident: &incident_id,
+        title: &summary,
+    };
+    let failed = respond::execute(cfg, &mut engine.state, &action, &keep, &lock, &cause);
     note_isolation(&engine.state);
     if commands::contains(&action) {
         *CONTAINED.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -720,6 +734,10 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             stopping,
             isolated: yes_no(&ISOLATED),
             armed: yes_no(&ARMED),
+            partly_watched: PARTLY_WATCHED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
         };
     // Commands from heartbeat answers are carried out by the main loop,
     // which owns the agent's state.
@@ -791,7 +809,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         .collect();
     disp.remember_servers(&known);
     // Before anything on the network: a rebooted host is isolated again.
-    serve_release(&cfg, &mut engine.state);
+    release::serve(&cfg, &mut engine.state);
     if !hold.is_about_this_machine() {
         respond::maintain(&cfg, &mut engine.state);
     }
@@ -872,7 +890,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     };
     while !STOP.load(Ordering::SeqCst) {
         util::alive();
-        serve_release(&cfg, &mut engine.state);
+        release::serve(&cfg, &mut engine.state);
         let asked = arm::serve(&cfg, &mut engine.state);
         // Also right after a reboot: isolation lasts until it is released.
         if asked || last_upkeep.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
@@ -909,6 +927,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             }
         }
         let findings = engine.tick();
+        *PARTLY_WATCHED.lock().unwrap_or_else(|p| p.into_inner()) = Some(engine.partly_watched());
         let now = tripvex_common::now();
         // (`abs_diff`: a clock that was put back must not silence a finding
         // until it is the old time again.)
@@ -957,7 +976,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         let wait = Instant::now();
         while wait.elapsed() < Duration::from_secs(cfg.agent.interval_secs)
             && !STOP.load(Ordering::SeqCst)
-            && !release_request(&cfg).exists()
+            && !release::requested(&cfg)
             && !arm::requested(&cfg)
         {
             // The kernel reported something worth a pass now (a suspicious
@@ -1173,14 +1192,6 @@ fn cmd_test_alert(cfg_path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-fn release_request(cfg: &Config) -> PathBuf {
-    cfg.agent.state_dir.join("release.request")
-}
-
-fn release_done(cfg: &Config) -> PathBuf {
-    cfg.agent.state_dir.join("release.done")
-}
-
 /// Remember server addresses (for isolating when DNS is gone). Added to, not
 /// replaced: one name failing to resolve must not forget the others.
 fn remember_servers(state: &mut State, ips: &[std::net::IpAddr]) {
@@ -1200,75 +1211,6 @@ fn enroll_within(disp: &Dispatcher) -> Result<bool, String> {
     let d = disp.clone();
     util::within(Duration::from_secs(20), move || d.enroll())
         .unwrap_or_else(|| Err("the server did not answer in time".into()))
-}
-
-/// Carry out a `release` asked for on the console. The running agent owns
-/// the state, so it is the one to do it.
-fn serve_release(cfg: &Config, state: &mut State) {
-    let req = release_request(cfg);
-    if !req.exists() {
-        return;
-    }
-    let keep = util::read_lossy(&req).is_some_and(|t| t.contains("keep-accounts"));
-    let notes = respond::release(state, &cfg.agent.state_dir, keep);
-    state.touch();
-    state.save();
-    let _ = util::write_private(&release_done(cfg), notes.join("\n").as_bytes());
-    let _ = std::fs::remove_file(req);
-    crate::warn!("released on the console: {}", notes.join("; "));
-}
-
-fn cmd_release(cfg_path: &std::path::Path, keep_accounts: bool) -> Result<(), String> {
-    if !util::is_admin() {
-        return Err("release must be run as root / an elevated Administrator".into());
-    }
-    let (cfg, broken) = Config::load_for_undo(cfg_path);
-    if let Some(e) = broken {
-        println!(
-            "note: {}; using the state directory {}",
-            e,
-            cfg.agent.state_dir.display()
-        );
-    }
-    prepare_state_dir(&cfg)?;
-    let lock = open_lock(&cfg)?;
-    let mut notes: Option<Vec<String>> = None;
-    if lock.try_lock().is_err() {
-        let _ = std::fs::remove_file(release_done(&cfg));
-        let what: &[u8] = if keep_accounts {
-            b"release keep-accounts"
-        } else {
-            b"release"
-        };
-        util::write_private(&release_request(&cfg), what).map_err(|e| e.to_string())?;
-        println!("asking the running agent to release this host...");
-        let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(60) {
-            if let Some(n) = util::read_lossy(release_done(&cfg)) {
-                let _ = std::fs::remove_file(release_done(&cfg));
-                notes = Some(n.lines().map(String::from).collect());
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        if notes.is_none() {
-            // The request stays: when the agent gets to it, it forgets the
-            // isolation instead of putting it back.
-            println!("the agent did not react; releasing directly.");
-        }
-    }
-    let notes = notes.unwrap_or_else(|| {
-        let mut state = State::load(&cfg.agent.state_dir);
-        let n = respond::release(&mut state, &cfg.agent.state_dir, keep_accounts);
-        state.touch();
-        state.save();
-        n
-    });
-    for note in notes {
-        println!("{}", note);
-    }
-    println!("release finished. Investigate the incident before reconnecting this host.");
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1331,25 +1273,6 @@ mod review_tests {
         let a = pending(&containing());
         assert!(a.blocked.iter().all(|b| b.contains("not applied yet")));
         assert!(a.reason.contains("pending"));
-    }
-
-    #[test]
-    fn a_console_release_is_carried_out_once() {
-        let d = std::env::temp_dir().join(format!("tripvex-release-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let mut cfg = Config::default();
-        cfg.agent.state_dir = d.clone();
-        let mut st = State::default();
-        st.isolation = vec!["test-only".into()];
-        st.isolation_managed = true;
-        serve_release(&cfg, &mut st);
-        assert_eq!(st.isolation.len(), 1, "nothing asked for, nothing done");
-        std::fs::write(release_request(&cfg), b"release").unwrap();
-        serve_release(&cfg, &mut st);
-        assert!(st.isolation.is_empty() && !st.isolation_managed);
-        assert!(release_done(&cfg).exists() && !release_request(&cfg).exists());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

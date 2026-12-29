@@ -593,13 +593,13 @@ agent_rebaseline() { # drop learned state and restart so current state becomes
 }
 
 lab_release_shown() { # release a Windows or macOS target, with what the agent says
-  if is_win "$1"; then op_ssh "$1" '"C:\Program Files\Tripvex\tripvex-agent.exe" release' 2>&1 | tr -d '\r'
-  else op_ssh "$1" "sudo /usr/local/sbin/tripvex-agent release" 2>&1; fi
+  if is_win "$1"; then op_ssh "$1" '"C:\Program Files\Tripvex\tripvex-agent.exe" release --yes' 2>&1 | tr -d '\r'
+  else op_ssh "$1" "sudo /usr/local/sbin/tripvex-agent release --yes" 2>&1; fi
 }
 
 lab_release() { # undo isolation on a target between scenarios
   local n="$1"
   if ! is_linux "$n"; then lab_release_shown "$n" >/dev/null; sleep 2; return; fi
-  op_sudo "$n" "/opt/tvx/tripvex-agent release --config /opt/tvx/agent.toml" >/dev/null 2>&1 || true
+  op_sudo "$n" "/opt/tvx/tripvex-agent release --yes --config /opt/tvx/agent.toml" >/dev/null 2>&1 || true
   sleep 2
 }

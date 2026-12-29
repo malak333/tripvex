@@ -54,7 +54,7 @@ back)
   [ -d $K ] && [ -d $S.prod ] || die "not all of it is set aside: look at $K and $S.prod"
   # What is not in the record is deleted below, so an empty one would cost /etc/passwd and every home directory.
   tar -tf $K/files.tar >/dev/null 2>&1 && { [ -z "$D" ] || { [ -s $K/entries ] && grep -qx etc/passwd $K/list; }; } || die "the record in $K is damaged: nothing was changed"
-  if [ -f $C ]; then $B release --config $C; running && { stop || die "did not stop"; }; fi
+  if [ -f $C ]; then $B release --yes --config $C; running && { stop || die "did not stop"; }; fi
   [ -f $S/state.json ] && isolated && die "still isolated"; fenced && die "isolation rules still there"
   if [ -n "$D" ]; then                                                  # leftovers go BEFORE the old agent starts
     pkill -f '[t]vxhelp'

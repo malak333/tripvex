@@ -524,6 +524,13 @@ impl Config {
                 self.response.min_severity, self.response.action
             ));
         }
+        // (Half an hour, so that one report may get lost.)
+        if self.response.action != ResponseKind::Alert && self.server.heartbeat_secs > 1800 {
+            w.push(format!(
+                "server.heartbeat_secs = {} is long: a release from the dashboard reaches this host with a heartbeat, and is given up if none comes within an hour; use 1800 or less",
+                self.server.heartbeat_secs
+            ));
+        }
         w
     }
 

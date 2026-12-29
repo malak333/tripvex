@@ -7,7 +7,7 @@
 
 use crate::util::trunc;
 use std::cmp::Reverse;
-use tripvex_common::{AgentInfo, Envelope, Finding};
+use tripvex_common::{AgentInfo, Envelope, Finding, Heartbeat};
 
 pub const MAX_FINDINGS: usize = 200;
 const MAX_EVIDENCE: usize = 40;
@@ -17,6 +17,7 @@ const MAX_PROCESSES: usize = 1000;
 const MAX_LISTENERS: usize = 1000;
 const MAX_BLOCKED: usize = 50;
 const MAX_ACCOUNTS: usize = 100;
+const MAX_PARTLY: usize = 10;
 
 const MAX_RULE: usize = 64;
 /// Stands for a rule name that is none.
@@ -45,6 +46,16 @@ pub fn agent(a: &mut AgentInfo) {
     cut(&mut a.os_version, 128);
     cut(&mut a.arch, 32);
     cut(&mut a.version, 64);
+}
+
+pub fn heartbeat(hb: &mut Heartbeat) {
+    agent(&mut hb.agent);
+    if let Some(p) = &mut hb.partly_watched {
+        let over = p.paths.len().saturating_sub(MAX_PARTLY) as u64;
+        p.more = p.more.saturating_add(over);
+        p.paths.truncate(MAX_PARTLY);
+        p.paths.iter_mut().for_each(|s| cut(s, 205));
+    }
 }
 
 fn finding(f: &mut Finding) {
