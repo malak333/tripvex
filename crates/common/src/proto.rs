@@ -320,6 +320,25 @@ pub struct Heartbeat {
     /// or shut down this host. `None` from agents before 0.5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub armed: Option<bool>,
+    /// Watched paths that this agent watches only in part. `None` from older
+    /// agents, which do not say, and before the first pass over the files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partly_watched: Option<PartlyWatched>,
+}
+
+/// Watched paths with more entries than an agent looks at. A change to one
+/// of the others goes unnoticed.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartlyWatched {
+    /// How many entries of a path the agent looks at.
+    #[serde(default)]
+    pub limit: u64,
+    /// Some of the paths.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// How many there are besides those.
+    #[serde(default)]
+    pub more: u64,
 }
 
 /// One decoy credential planted on a host. `token` is the value that shows

@@ -313,13 +313,36 @@ reconnects the network and unlocks the accounts the agent locked, and prints
 what it did (`--keep-accounts` leaves them locked; removing the package does
 the same).
 
+It releases everything that holds the host, also an isolation that came after
+the one you looked into. So it first lists the incidents, the newest last, and
+the accounts, and asks:
+
+```
+This will be released:
+  The network isolation of this host, for 2 incidents:
+    2026-03-02T09:14:05Z (3 hours ago): incident 4be1c07f2a9d5e6b8c3f1a20
+        Decoy credentials were read
+    2026-03-02T12:02:41Z (4 minutes ago), the newest: incident 91d3a5c8e7f60b2d4a1c9e35
+        Reverse shell: bash connected to 203.0.113.9:4444
+  The lock on account 'deploy': incident 4be1c07f2a9d5e6b8c3f1a20
+Look into each incident first. Release all of this? [y/N]
+```
+
+If the host isolates itself again before you answer, nothing is released: the
+command lists what there is now and asks again. Without a terminal, in a script
+for example, it lists the same, releases nothing and fails. `--yes` releases
+everything there is without asking.
+
 The same is a **Release host** button in the dashboard's incident view and
 on the Agents tab (with a "keep accounts locked" option). The Agents tab shows,
 for each host, whether its agent is still connected to the server, whether
 the host is network isolated, and its latest breach with the rules that fired. The server stays reachable while a host is
 isolated, so the agent picks up the release in its next heartbeat answer,
 signed with its own key, and its report (what was reconnected and unlocked,
-or what could not be) is shown with the incident. Until the host answers, the
+or what could not be) is shown with the incident. A release waits an hour for a
+host that does not report, because it is switched off for example. Then it is
+given up, and the dashboard says so: if the host is still isolated when it is
+back, release it again. Until the host answers a release that it was sent, the
 release is sent again for 90 seconds. If there is still no answer, the
 dashboard says so: check whether the host is still isolated, then release it
 again. (An agent up to 0.5.0 acts only after its next pass, so with a long

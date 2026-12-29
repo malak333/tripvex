@@ -335,6 +335,22 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     done
 }
 
+/// Ask whoever is at the terminal. Only "y" or "yes" is a yes.
+pub fn ask(question: &str) -> Result<bool, String> {
+    use std::io::BufRead;
+    print!("{} [y/N] ", question);
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 /// File name component of a path, for both `/` and `\` separators.
 pub fn basename(p: &str) -> &str {
     p.rsplit(['/', '\\']).next().unwrap_or(p)

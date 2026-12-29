@@ -74,6 +74,7 @@ const ON_AGENT_CONFLICT: &str =
                         THEN excluded.last_seen ELSE agents.last_seen END,
        response = CASE WHEN excluded.response = '' THEN agents.response ELSE excluded.response END,
        armed = CASE WHEN excluded.armed = '?' THEN agents.armed ELSE excluded.armed END,
+       partly_watched = CASE WHEN excluded.partly_watched = '?' THEN agents.partly_watched ELSE excluded.partly_watched END,
        status = CASE WHEN agents.status = 'blocked' THEN 'blocked'
                      WHEN agents.last_seen > excluded.last_seen + 600 THEN excluded.status
                      WHEN excluded.last_seen < agents.last_seen THEN agents.status
@@ -82,11 +83,18 @@ const ON_AGENT_CONFLICT: &str =
                      ELSE excluded.status END";
 
 /// Columns of one agent row, as bound below.
-const AGENT_COLUMNS: usize = 10;
+const AGENT_COLUMNS: usize = 11;
 
 /// `armed`: "yes", "no", "" (the agent does not say) or "?" (this call says
-/// nothing about it).
-fn agent_row(a: &AgentInfo, now: u64, status: &str, response: &str, armed: &str) -> Vec<Val> {
+/// nothing about it). `partly`: JSON, "" or "?" likewise.
+fn agent_row(
+    a: &AgentInfo,
+    now: u64,
+    status: &str,
+    response: &str,
+    armed: &str,
+    partly: &str,
+) -> Vec<Val> {
     vec![
         a.id.as_str().into(),
         a.hostname.as_str().into(),
@@ -98,6 +106,7 @@ fn agent_row(a: &AgentInfo, now: u64, status: &str, response: &str, armed: &str)
         response.into(),
         status.into(),
         armed.into(),
+        partly.into(),
     ]
 }
 
@@ -110,7 +119,7 @@ fn upsert_agents(tx: &mut dyn Tx, rows: Vec<Vec<Val>>) -> Result<(), String> {
         .map(|i| {
             let c = |n: usize| i * AGENT_COLUMNS + n;
             format!(
-                "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
+                "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
                 c(1),
                 c(2),
                 c(3),
@@ -121,12 +130,13 @@ fn upsert_agents(tx: &mut dyn Tx, rows: Vec<Vec<Val>>) -> Result<(), String> {
                 c(7),
                 c(8),
                 c(9),
-                c(10)
+                c(10),
+                c(11)
             )
         })
         .collect();
     let sql = format!(
-        "INSERT INTO agents(id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status, armed)
+        "INSERT INTO agents(id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status, armed, partly_watched)
          VALUES {} {}",
         values.join(", "),
         ON_AGENT_CONFLICT
@@ -144,7 +154,7 @@ pub fn upsert_agent(
 ) -> Result<(), String> {
     upsert_agents(
         tx,
-        vec![agent_row(a, now, status, response.unwrap_or(""), "?")],
+        vec![agent_row(a, now, status, response.unwrap_or(""), "?", "?")],
     )
 }
 
@@ -218,7 +228,19 @@ pub fn heartbeats(tx: &mut dyn Tx, batch: &[(Heartbeat, u64)]) -> Result<(), Str
                 Some(false) => "no",
                 None => "",
             };
-            agent_row(&hb.agent, *now, status, hb.response.as_str(), armed)
+            let partly = hb
+                .partly_watched
+                .as_ref()
+                .and_then(|p| serde_json::to_string(p).ok())
+                .unwrap_or_default();
+            agent_row(
+                &hb.agent,
+                *now,
+                status,
+                hb.response.as_str(),
+                armed,
+                &partly,
+            )
         })
         .collect();
     upsert_agents(tx, rows)
@@ -938,7 +960,8 @@ pub fn list_agents(
                     AND x.dry_run = FALSE AND x.response IN ('isolate', 'shutdown')),
                 (SELECT c.result FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
                 (SELECT x.incident_id FROM incidents x WHERE x.agent_id = a.id AND x.test = FALSE
-                    AND x.dry_run = FALSE AND x.response IN ('isolate', 'shutdown') ORDER BY x.first_ts DESC, x.incident_id LIMIT 1)
+                    AND x.dry_run = FALSE AND x.response IN ('isolate', 'shutdown') ORDER BY x.first_ts DESC, x.incident_id LIMIT 1),
+                a.partly_watched
          FROM agents a
          LEFT JOIN incidents i ON i.incident_id = (SELECT x.incident_id FROM incidents x
                                                    WHERE x.agent_id = a.id AND x.test = FALSE ORDER BY x.last_ts DESC LIMIT 1)
@@ -993,7 +1016,8 @@ pub fn list_agents(
             // because of it. (The host may say so before its call about that
             // incident comes in.)
             let refused = release == "skipped"
-                && (r.int(19) >= r.int(23) || r.text(24).contains(&format!("(incident {}", r.text(25))));
+                && (r.int(19) >= r.int(23)
+                    || r.text(24).contains(&format!("(incident {}", r.text(25))));
             if r.int(22) < r.int(23) && !refused && release != "pending" {
                 release.clear();
             }
@@ -1012,9 +1036,16 @@ pub fn list_agents(
                     "no" => json!(false),
                     _ => Value::Null,
                 },
+                // Null when the agent does not say.
+                "partly_watched": serde_json::from_str(&r.text(26)).unwrap_or(Value::Null),
                 "status": r.text(9),
                 "last_incident": breach,
-                "release": (!release.is_empty()).then(|| json!({"status": release, "done_ts": r.int(19), "result": r.text(24)})),
+                "release": (!release.is_empty()).then(|| json!({
+                    "status": release,
+                    "done_ts": r.int(19),
+                    "result": r.text(24),
+                    "expires_ts": crate::commands::release_expires(&release, r.int(22)),
+                })),
             })
         })
         .collect();
@@ -1113,7 +1144,7 @@ mod tests {
     use super::*;
     use crate::notify::tests::sample;
     use crate::store::Store;
-    use tripvex_common::Action;
+    use tripvex_common::{Action, PartlyWatched};
 
     fn ingest(s: &Store, env: &Envelope, now: u64) -> bool {
         s.tx(|tx| store_event(tx, env, "{}", now, true))
@@ -1240,10 +1271,15 @@ mod tests {
                 stopping: false,
                 isolated: Some(false),
                 armed,
+                partly_watched: armed.map(|a| PartlyWatched {
+                    limit: 2000,
+                    paths: if a { vec!["/home/*".into()] } else { vec![] },
+                    more: 0,
+                }),
             };
             s.tx(|tx| heartbeats(tx, &[(hb.clone(), now)])).unwrap();
         };
-        let armed = || {
+        let row = |field: &str| {
             s.tx(|tx| {
                 Ok(list_agents(
                     tx,
@@ -1254,22 +1290,30 @@ mod tests {
                 )?
                 .0)
             })
-            .unwrap()[0]["armed"]
+            .unwrap()[0][field]
                 .clone()
         };
+        let armed = || row("armed");
+        // The paths it watches only in part are stored the same way.
+        let partly = || row("partly_watched");
         ingest(&s, &env, 100);
         assert_eq!(armed(), Value::Null, "not heard yet");
+        assert_eq!(partly(), Value::Null, "not heard yet");
         beat(Some(false), 101);
         assert_eq!(armed(), json!(false));
+        assert_eq!(partly(), json!({"limit": 2000, "paths": [], "more": 0}));
         beat(Some(true), 102);
         assert_eq!(armed(), json!(true));
+        assert_eq!(partly()["paths"], json!(["/home/*"]));
         // An incident says nothing about it; an older agent does not say.
         let mut e = env.clone();
         e.incident_id = "two".into();
         ingest(&s, &e, 103);
         assert_eq!(armed(), json!(true));
+        assert_eq!(partly()["paths"], json!(["/home/*"]));
         beat(None, 104);
         assert_eq!(armed(), Value::Null);
+        assert_eq!(partly(), Value::Null);
     }
 
     #[test]
@@ -1709,6 +1753,7 @@ mod tests {
             stopping: false,
             isolated: None,
             armed: None,
+            partly_watched: None,
         };
         let id = hb.agent.id.clone();
         s.tx(|tx| {
@@ -1780,6 +1825,7 @@ mod tests {
             stopping: false,
             isolated: None,
             armed: None,
+            partly_watched: None,
         };
         s.tx(|tx| {
             heartbeats(tx, &[(hb.clone(), 100)])?;

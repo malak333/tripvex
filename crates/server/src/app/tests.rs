@@ -521,6 +521,7 @@ async fn silent_agent_raises_offline_incident_once() {
         stopping: false,
         isolated: None,
         armed: None,
+        partly_watched: None,
     };
     let r = post_signed(
         &base,
@@ -572,6 +573,7 @@ async fn heartbeats_are_coalesced() {
         stopping: false,
         isolated: None,
         armed: None,
+        partly_watched: None,
     };
     let at = tripvex_common::now() - 10;
     for i in 0..5 {
@@ -1177,6 +1179,7 @@ fn heartbeat_for(id: &str, stopping: bool) -> Vec<u8> {
         stopping,
         isolated: None,
         armed: None,
+        partly_watched: None,
     })
     .unwrap()
 }
@@ -3792,6 +3795,11 @@ async fn oversized_calls_are_clipped_not_refused() {
     let mut hb: Heartbeat = serde_json::from_slice(&heartbeat_for("web-01", false)).unwrap();
     hb.agent.version = "v".repeat(100_000);
     hb.armed = Some(false);
+    hb.partly_watched = Some(tripvex_common::PartlyWatched {
+        limit: 2000,
+        paths: vec!["p".repeat(1000); 500],
+        more: 7,
+    });
     let r = post_signed(
         &base,
         API_HEARTBEAT,
@@ -3803,6 +3811,11 @@ async fn oversized_calls_are_clipped_not_refused() {
     let a = json_of(&admin_get(&base, "/api/v1/agents", ADMIN_TOKEN).await);
     assert!(a["agents"][0]["version"].as_str().unwrap().len() < 100);
     assert_eq!(a["agents"][0]["armed"], false);
+    let p = &a["agents"][0]["partly_watched"];
+    assert_eq!((&p["limit"], &p["more"]), (&json!(2000), &json!(497)));
+    let paths = p["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 10);
+    assert!(paths.iter().all(|p| p.as_str().unwrap().len() < 210));
 }
 
 /// The brake answers agents of any version, with no AI review set up.

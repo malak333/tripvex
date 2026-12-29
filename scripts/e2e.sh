@@ -163,7 +163,14 @@ if [ "$REAL" = 1 ]; then
     curl -fsS -m 5 "$URL/readyz" >/dev/null || fail "server unreachable while isolated"
     if curl -fsS -m 5 -o /dev/null https://1.1.1.1 2>/dev/null; then fail "outbound traffic still flows while isolated"; fi
     step "release undoes the isolation"
-    "$AGENT" release --config "$WORK/agent.toml"
+    # Without a terminal nobody can say yes: it lists what it would undo.
+    if "$AGENT" release --config "$WORK/agent.toml" </dev/null > "$WORK/listed" 2>&1; then
+        fail "release did not ask first"
+    fi
+    sed 's/^/  /' "$WORK/listed"
+    grep -q "incident $INC" "$WORK/listed" || fail "release does not list the incident"
+    isolated || fail "released without a yes"
+    "$AGENT" release --yes --config "$WORK/agent.toml"
     if isolated; then fail "isolation still in place after release"; fi
     if [ "$OUTSIDE" = 1 ]; then
         curl -fsS -m 10 -o /dev/null https://1.1.1.1 || fail "no way out after release"

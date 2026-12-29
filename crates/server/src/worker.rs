@@ -863,6 +863,32 @@ pub fn spawn_all(state: Arc<AppState>) {
         }
     });
     {
+        // Releases whose host does not come back: also given up, and shown
+        // so, if it never does.
+        let s = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let now = tripvex_common::now();
+                let key = s.audit_key.clone();
+                match s
+                    .tx(move |tx| crate::commands::drop_expired(tx, key.as_deref(), None, now))
+                    .await
+                {
+                    Ok(agents) => {
+                        for a in agents {
+                            crate::warn!(
+                                "the release of {} was given up: the host did not report within an hour",
+                                a
+                            );
+                        }
+                    }
+                    Err(e) => crate::error!("cannot look for releases to give up: {}", e),
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+    }
+    {
         // AI settings saved from the dashboard on another server.
         let s = state.clone();
         tokio::spawn(async move {
@@ -1023,6 +1049,7 @@ mod tests {
             stopping: false,
             isolated: None,
             armed: None,
+            partly_watched: None,
         };
         let waiting = std::sync::Mutex::new(std::collections::HashMap::from([(
             "a".to_string(),

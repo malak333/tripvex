@@ -284,6 +284,27 @@ it is the jump host's address.
 | `fim.scheduled_task` | medium | `System32\Tasks` (Windows) |
 | `fim.hosts` | low | hosts file |
 
+### Directories with very many entries
+
+The agent looks at up to 2,000 entries of each watched path. For a directory
+such as `/etc/cron.d` those are the files in it, for a pattern such as
+`/home/*/.ssh/authorized_keys` the directories in `/home`. If there are more,
+the others are not watched, and the file system decides which ones those are.
+
+You are told when that happens: the agent's log says `watched only in part` and
+names the path, `tripvex-agent check` prints the same, and the dashboard's Agents
+tab shows it at the host. It goes away about ten minutes after there are few
+enough entries again.
+
+Until then, name the files that matter one by one, and restart the agent. Each
+of these is watched whatever else is in its directory. (The notice stays: the
+files you did not name are still not watched.)
+
+```toml
+[watch]
+files = ["/home/alice/.ssh/authorized_keys", "/home/bob/.ssh/authorized_keys"]
+```
+
 ### Package updates
 
 Updates replace the programs that `fim.system_binary` watches, often at night

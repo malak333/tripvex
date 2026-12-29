@@ -18,7 +18,9 @@
 //! arrives late could undo a newer isolation that nobody has looked at. It is
 //! not sent once the host has reported another isolation, and sent again only
 //! for 90 seconds. Without an answer it is then shown as `unanswered`, and a
-//! person decides whether to ask again.
+//! person decides whether to ask again. For a host that does not report it
+//! waits an hour: after that nobody expects the host to be reconnected
+//! because of it.
 
 use crate::p;
 use crate::store::Tx;
@@ -41,6 +43,8 @@ const RELEASE_ANSWER_SECS: u64 = 90;
 /// over: the server's answer then takes longer than the host waits. A host
 /// carries out the same release only once.
 const RELEASE_AGAIN_SECS: u64 = 10;
+/// How long a release waits for its host to report.
+pub const RELEASE_WAIT_SECS: u64 = 3600;
 /// Commands handed out with one heartbeat answer.
 pub const AT_ONCE: usize = 20;
 
@@ -116,6 +120,9 @@ fn mend_times(tx: &mut dyn Tx, agent: Option<&str>, now: u64) -> Result<(), Stri
     )?;
     Ok(())
 }
+
+/// The result of a release that waited too long for its host.
+const EXPIRED: &str = "not sent: the host did not report to the server within an hour after this release was asked for. If it is still isolated when it reports again, release it again";
 
 /// Shown for a release that the host was sent and did not answer.
 pub const UNANSWERED: &str = "unanswered";
@@ -233,7 +240,7 @@ pub fn queue_release(
         return Ok(Err(NoRelease::NoIncident));
     };
     let agent = r.text(0);
-    drop_overtaken(tx, audit_key, &agent, now)?;
+    drop_stale(tx, audit_key, &agent, now)?;
     queue_release_on(
         tx,
         agent,
@@ -267,7 +274,7 @@ pub fn queue_release_agent(
         return Ok(Err(NoRelease::NoIncident));
     };
     let incident = r.text(2);
-    drop_overtaken(tx, audit_key, agent, now)?;
+    drop_stale(tx, audit_key, agent, now)?;
     Ok(queue_release_on(
         tx,
         agent.to_string(),
@@ -325,6 +332,16 @@ fn queue_release_on(
     Ok(Ok(agent))
 }
 
+/// When a release that still waits for its host is given up: null for any
+/// other.
+pub fn release_expires(status: &str, created_ts: i64) -> Value {
+    if status == "pending" {
+        json!(created_ts + RELEASE_WAIT_SECS as i64)
+    } else {
+        Value::Null
+    }
+}
+
 /// The releases asked for from this incident, newest first.
 pub fn releases_for(tx: &mut dyn Tx, incident: &str, now: u64) -> Result<Vec<Value>, String> {
     Ok(tx
@@ -353,6 +370,7 @@ pub fn releases_for(tx: &mut dyn Tx, incident: &str, now: u64) -> Result<Vec<Val
                 ),
             };
             json!({"agent_id": r.text(0), "hostname": r.text(1), "keep_accounts": r.text(2) == KEEP_ACCOUNTS,
+                   "expires_ts": release_expires(&status, r.int(5)),
                    "status": status, "result": result,
                    "created_ts": r.int(5), "done_ts": r.int(6)})
         })
@@ -379,8 +397,9 @@ pub fn agents_with_work(tx: &mut dyn Tx, now: u64) -> Result<Vec<String>, String
 }
 
 /// Give up a release that still waits for its host, if the host has isolated
-/// itself again since: nobody has looked at that yet. The operator sees why.
-pub fn drop_overtaken(
+/// itself again since (nobody has looked at that yet), or if it has waited
+/// for too long. The operator sees why.
+pub fn drop_stale(
     tx: &mut dyn Tx,
     audit_key: Option<&[u8]>,
     agent: &str,
@@ -400,12 +419,64 @@ pub fn drop_overtaken(
         p![agent, RELEASE, now, latest_time(now)],
     )?;
     for r in dropped {
-        let e = crate::audit::Entry::system("host.release", &r.int(0).to_string())
-            .outcome("failed")
-            .details(json!({ "agent": agent, "result": r.text(1) }));
-        crate::audit::append(tx, audit_key, &e, now)?;
+        note_dropped(tx, audit_key, r.int(0), agent, &r.text(1), now)?;
     }
+    drop_expired(tx, audit_key, Some(agent), now)?;
     Ok(())
+}
+
+fn note_dropped(
+    tx: &mut dyn Tx,
+    audit_key: Option<&[u8]>,
+    id: i64,
+    agent: &str,
+    result: &str,
+    now: u64,
+) -> Result<(), String> {
+    let e = crate::audit::Entry::system("host.release", &id.to_string())
+        .outcome("failed")
+        .details(json!({ "agent": agent, "result": result }));
+    crate::audit::append(tx, audit_key, &e, now)?;
+    Ok(())
+}
+
+/// Give up the releases that have waited too long for their host, of one
+/// agent or of all. Returns the agents.
+pub fn drop_expired(
+    tx: &mut dyn Tx,
+    audit_key: Option<&[u8]>,
+    agent: Option<&str>,
+    now: u64,
+) -> Result<Vec<String>, String> {
+    // (As in `mend_times`, which comes first: a release from before the clock
+    // was set back counts as asked for now.)
+    let (whose, only) = match agent {
+        Some(a) => ("agent_id = $5", a),
+        None => {
+            mend_times(tx, None, now)?;
+            ("$5 = ''", "")
+        }
+    };
+    let dropped = tx.query(
+        &format!(
+            "UPDATE agent_commands SET status = 'skipped', done_ts = $3, result = $4
+             WHERE {whose} AND kind = $1 AND status = 'pending' AND created_ts <= $2
+             RETURNING id, agent_id"
+        ),
+        p![
+            RELEASE,
+            now.saturating_sub(RELEASE_WAIT_SECS),
+            now,
+            EXPIRED,
+            only
+        ],
+    )?;
+    let mut agents = Vec::new();
+    for r in dropped {
+        note_dropped(tx, audit_key, r.int(0), &r.text(1), EXPIRED, now)?;
+        agents.push(r.text(1));
+    }
+    Ok(agents)
 }
 
 /// Whether a release for this agent may have to go out once more.
@@ -706,7 +777,7 @@ mod tests {
                     .collect())
             };
             // Waiting for a host that is away is not the same: it was never sent.
-            assert!(queue_release(tx, None, "inc-1", false, 1000)?.is_ok());
+            assert!(queue_release(tx, None, "inc-1", false, 6000)?.is_ok());
             assert_eq!(shown(tx, 9000)?, ["pending"]);
             assert_eq!(
                 queue_release(tx, None, "inc-1", false, 9000)?,
@@ -751,7 +822,7 @@ mod tests {
                 tx.exec(other, p![])?;
                 if other.contains("last_ts") {
                     tx.exec(
-                        "UPDATE events SET received_ts = 994 WHERE incident_id = 'inc-2'",
+                        "UPDATE events SET received_ts = 5994 WHERE incident_id = 'inc-2'",
                         p![],
                     )?;
                     tx.exec(
@@ -839,7 +910,7 @@ mod tests {
             contain(tx, "web-01", "inc-1", 100, "isolate")?;
             contain(tx, "web-01", "inc-2", 200, "alert")?;
             assert!(queue_release(tx, None, "inc-1", false, 150)?.is_ok());
-            drop_overtaken(tx, None, "web-01", 210)?;
+            drop_stale(tx, None, "web-01", 210)?;
             assert_eq!(
                 releases_for(tx, "inc-1", 210)?[0]["status"],
                 "pending",
@@ -850,7 +921,7 @@ mod tests {
                 "UPDATE incidents SET response = 'shutdown' WHERE incident_id = 'inc-2'",
                 p![],
             )?;
-            drop_overtaken(tx, None, "web-01", 210)?;
+            drop_stale(tx, None, "web-01", 210)?;
             assert!(take(tx, "web-01", 210)?.is_empty());
             let r = releases_for(tx, "inc-1", 210)?;
             assert_eq!(r[0]["status"], "skipped");
@@ -892,9 +963,111 @@ mod tests {
                 queue_release_agent(tx, None, "web-01", false, 220)?,
                 Ok(("web-01".into(), "inc-2".into()))
             );
-            drop_overtaken(tx, None, "web-01", 230)?;
+            drop_stale(tx, None, "web-01", 230)?;
             assert_eq!(take(tx, "web-01", 230)?.len(), 1, "only the new one");
             assert_eq!(releases_for(tx, "inc-2", 230)?[0]["status"], "sent");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The host stays away. Whoever asked for the release does not expect it
+    /// to be reconnected by that hours or days later.
+    #[test]
+    fn a_release_waits_an_hour_for_its_host() {
+        let asked = 10_000;
+        let over = asked + RELEASE_WAIT_SECS;
+        // Given up by the check of all hosts, or, if the host is back before
+        // that, by its heartbeat; or by whoever asks again.
+        for by in ["check", "heartbeat", "incident", "agents tab"] {
+            let s = Store::memory();
+            s.tx(|tx| {
+                isolated_host(tx, &[("inc-1", 900)])?;
+                assert!(queue_release(tx, None, "inc-1", false, asked)?.is_ok());
+                // Neither a release that was sent nor a lock is concerned.
+                tx.exec(
+                    "INSERT INTO agent_commands(agent_id, kind, arg, incident_id, status, created_ts, sent_ts)
+                     VALUES('web-02', 'release_host', 'keep_accounts', 'inc-7', 'recalled', 100, 100),
+                           ('web-01', 'lock_account', 'deploy', 'inc-7', 'pending', 100, 0)",
+                    p![],
+                )?;
+                assert!(drop_expired(tx, None, None, over - 1)?.is_empty());
+                drop_stale(tx, None, "web-01", over - 1)?;
+                let r = &releases_for(tx, "inc-1", over - 1)?[0];
+                assert_eq!((&r["status"], &r["expires_ts"]), (&json!("pending"), &json!(over)));
+                assert_eq!(
+                    queue_release(tx, None, "inc-1", false, over - 1)?,
+                    Err(NoRelease::Waiting)
+                );
+
+                match by {
+                    "check" => assert_eq!(drop_expired(tx, None, None, over)?, ["web-01"]),
+                    "heartbeat" => drop_stale(tx, None, "web-01", over)?,
+                    "incident" => {
+                        assert!(queue_release(tx, None, "inc-1", false, over)?.is_ok())
+                    }
+                    _ => assert!(queue_release_agent(tx, None, "web-01", false, over)?.is_ok()),
+                }
+                let all = releases_for(tx, "inc-1", over)?;
+                let asked_again = all.len() == 2;
+                assert_eq!(asked_again, ["incident", "agents tab"].contains(&by));
+                let r = all.last().unwrap();
+                assert_eq!(r["status"], "skipped", "{by}: {r}");
+                assert_eq!(r["done_ts"], over);
+                assert_eq!(r["expires_ts"], Value::Null);
+                assert!(r["result"].as_str().unwrap().contains("within an hour"));
+                // The host is back: only what was asked for again goes out.
+                let sent: Vec<String> = take(tx, "web-01", over + 1)?
+                    .into_iter()
+                    .map(|c| c.1)
+                    .collect();
+                let want: &[&str] = if asked_again { &[LOCK, RELEASE] } else { &[LOCK] };
+                assert_eq!(sent, want, "{by}");
+                assert_eq!(releases_for(tx, "inc-7", over)?[0]["status"], UNANSWERED);
+                // Noted once.
+                assert!(drop_expired(tx, None, None, over + 5)?.is_empty());
+                assert_eq!(
+                    tx.one(
+                        "SELECT COUNT(*) FROM audit_log WHERE action = 'host.release' AND outcome = 'failed'",
+                        p![]
+                    )?
+                    .unwrap()
+                    .int(0),
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    /// The host isolated itself again before it went away: that is the reason
+    /// people have to know. And a clock that was set back does not make a
+    /// release older or younger than it is.
+    #[test]
+    fn what_ends_a_waiting_release_is_told_apart() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            isolated_host(tx, &[("inc-1", 900)])?;
+            assert!(queue_release(tx, None, "inc-1", false, 1000)?.is_ok());
+            contain(tx, "web-01", "inc-2", 1010, "isolate")?;
+            drop_stale(tx, None, "web-01", 9000)?;
+            let r = releases_for(tx, "inc-1", 9000)?[0]["result"].clone();
+            assert!(r.as_str().unwrap().contains("(incident inc-2)"), "{r}");
+            Ok(())
+        })
+        .unwrap();
+
+        let s = Store::memory();
+        s.tx(|tx| {
+            isolated_host(tx, &[("inc-1", 900)])?;
+            assert!(queue_release(tx, None, "inc-1", false, 20_000)?.is_ok());
+            // Set back by more than an hour: it waits an hour from now.
+            assert!(drop_expired(tx, None, None, 10_000)?.is_empty());
+            let r = &releases_for(tx, "inc-1", 10_000)?[0];
+            assert_eq!(r["expires_ts"], json!(10_000 + RELEASE_WAIT_SECS));
+            assert!(drop_expired(tx, None, None, 13_599)?.is_empty());
+            assert_eq!(drop_expired(tx, None, None, 13_600)?, ["web-01"]);
             Ok(())
         })
         .unwrap();
@@ -952,7 +1125,7 @@ mod tests {
                             let work = agents_with_work(tx, now)?;
                             assert_eq!(work.is_empty(), now != 10_000, "{back} {now}");
                         } else {
-                            drop_overtaken(tx, None, "web-01", now)?;
+                            drop_stale(tx, None, "web-01", now)?;
                         }
                         if now != 10_000 {
                             assert!(!release_on_its_way(tx, "web-01", now)?, "{back} {now}");
@@ -977,7 +1150,7 @@ mod tests {
         s.tx(|tx| {
             isolated_host(tx, &[("inc-1", 9000), ("inc-2", 9010)])?;
             assert!(queue_release(tx, None, "inc-1", false, 6400)?.is_ok());
-            drop_overtaken(tx, None, "web-01", 6401)?;
+            drop_stale(tx, None, "web-01", 6401)?;
             assert_eq!(take(tx, "web-01", 6401)?.len(), 1);
             assert!(release_on_its_way(tx, "web-01", 6402)?);
             assert_eq!(releases_for(tx, "inc-1", 6402)?[0]["status"], "sent");
@@ -1000,7 +1173,7 @@ mod tests {
             assert!(queue_release(tx, None, "inc-1", false, 10_000)?.is_ok());
             assert_eq!(agents_with_work(tx, 6400)?, ["web-01"]);
             contain(tx, "web-01", "inc-2", 6500, "isolate")?;
-            drop_overtaken(tx, None, "web-01", 6504)?;
+            drop_stale(tx, None, "web-01", 6504)?;
             let r = &releases_for(tx, "inc-1", 6504)?[0];
             assert_eq!(r["status"], "skipped", "{r}");
             let again = take(tx, "web-01", 6504)?;
@@ -1020,7 +1193,7 @@ mod tests {
             s.tx(|tx| {
                 isolated_host(tx, &[("inc-1", 900), ("inc-2", came_in)])?;
                 assert!(queue_release(tx, None, "inc-1", false, 1000)?.is_ok());
-                drop_overtaken(tx, None, "web-01", 1000)?;
+                drop_stale(tx, None, "web-01", 1000)?;
                 assert_eq!(take(tx, "web-01", 1000)?.is_empty(), overtaken, "{came_in}");
                 Ok(())
             })

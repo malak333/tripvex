@@ -20,7 +20,7 @@ use crate::config::{Config, Profile};
 use crate::state::State;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
-use tripvex_common::{Context, Finding, Severity};
+use tripvex_common::{Context, Finding, PartlyWatched, Severity};
 
 const CONTEXT_MAX_PROCS: usize = 500;
 
@@ -133,6 +133,13 @@ impl Engine {
     /// Snapshot of the host as of the last pass, for the evidence call.
     pub fn context(&self) -> Context {
         self.context.clone()
+    }
+
+    /// The watched paths that have too many entries to watch them all.
+    pub fn partly_watched(&self) -> PartlyWatched {
+        // (Longer than the time between two passes over the files.)
+        let settle = 600 + 2 * self.cfg.detect.fim_interval_secs;
+        self.fim.partly_watched(Duration::from_secs(settle))
     }
 
     /// One detection pass.

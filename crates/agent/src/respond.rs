@@ -13,6 +13,7 @@
 
 use crate::config::{ArmingMode, Config};
 use crate::hypervisor;
+use crate::release::{self, Cause};
 use crate::serverhost::{self, Sign};
 use crate::state::{Arming, ArmingReport, State};
 use crate::util::cmd_ok;
@@ -588,7 +589,7 @@ fn remember_prior(state: &mut State, user: &str, incident: &str, prior: crate::s
 
 /// Accounts to unlock on release, including one whose lock was interrupted
 /// by a crash.
-fn accounts_to_unlock(state: &State) -> Vec<String> {
+pub fn accounts_to_unlock(state: &State) -> Vec<String> {
     let mut users = state.locked_accounts.clone();
     for u in state.lock_prior.keys() {
         if !users.contains(u) {
@@ -684,6 +685,7 @@ pub fn execute(
     action: &Action,
     keep: &[IpAddr],
     lock: &[String],
+    cause: &Cause,
 ) -> Vec<String> {
     let mut failed = Vec::new();
     if action.response == ResponseKind::Alert {
@@ -703,8 +705,9 @@ pub fn execute(
     // Cut the network first: locking accounts takes time (a minute each when
     // someone holds the password file), and an attacker can add accounts.
     if action.response == ResponseKind::Isolate {
-        isolate_now(cfg, state, keep, &mut failed);
+        isolate_now(cfg, state, keep, cause, &mut failed);
     }
+    release::note_locked(state, cause, lock, tripvex_common::now());
     for user in lock {
         crate::util::alive();
         if lock_account(state, user, "") {
@@ -730,7 +733,13 @@ pub fn execute(
     failed
 }
 
-fn isolate_now(cfg: &Config, state: &mut State, keep: &[IpAddr], failed: &mut Vec<String>) {
+fn isolate_now(
+    cfg: &Config,
+    state: &mut State,
+    keep: &[IpAddr],
+    cause: &Cause,
+    failed: &mut Vec<String>,
+) {
     let allow = Allow::new(keep.iter().map(|ip| ip.to_string()).collect(), cfg);
     crate::warn!(
         "ISOLATING HOST from the network (still reachable: {:?}; TCP ports {} from {:?})",
@@ -753,6 +762,7 @@ fn isolate_now(cfg: &Config, state: &mut State, keep: &[IpAddr], failed: &mut Ve
         if methods.iter().any(|m| m == IPV6_OPEN) {
             failed.push("IPv6 could NOT be cut off (IPv4 is)".to_string());
         }
+        release::note_isolated(state, cause, tripvex_common::now());
         state.isolation = carry_over(&state.isolation, methods);
         state.isolation_managed = true;
     }
@@ -2061,7 +2071,7 @@ pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bo
             state.isolation_managed = true;
         }
     }
-    state.touch();
+    release::forget_released(state, !state.isolation.is_empty());
     state.save();
     notes
 }
@@ -2509,8 +2519,12 @@ mod tests {
             dry_run: true,
             ..Action::default()
         };
-        execute(&c, &mut st, &dry, &[], &["someone".to_string()]);
-        execute(&c, &mut st, &Action::default(), &[], &[]);
+        let cause = Cause {
+            incident: "i1",
+            title: "t",
+        };
+        execute(&c, &mut st, &dry, &[], &["someone".to_string()], &cause);
+        execute(&c, &mut st, &Action::default(), &[], &[], &cause);
         assert_eq!(st.last_response_ts, 0);
         assert!(st.locked_accounts.is_empty());
     }
