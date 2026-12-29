@@ -8,6 +8,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-29
+
 ### Fixed
 
 - A release that a host didn't answer (its agent restarted at that moment, or
@@ -548,7 +550,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/malak333/tripvex/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/malak333/tripvex/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/malak333/tripvex/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/malak333/tripvex/compare/v0.4.2...v0.4.3
