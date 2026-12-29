@@ -36,6 +36,13 @@ and versions follow [Semantic Versioning](https://semver.org/).
   API (`expires_ts`) say until when it waits. An agent whose `heartbeat_secs` is
   above 1800 may miss a release, and says so in its log when it starts.
 
+### Fixed
+
+- A path listed in `files` under `[watch]`, with the rule `fim.watched` turned on,
+  is now always reported. If a built-in rule that is off in the default profile
+  covered it too, such as `/etc/ssh/sshd_config` or a file in `/etc/cron.d`, a
+  change to it went unreported.
+
 ## [0.5.3] - 2026-12-29
 
 ### Fixed

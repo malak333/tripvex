@@ -277,7 +277,7 @@ it is the jump host's address.
 | `fim.startup` | high | All-users Startup folder (Windows) |
 | `persist.run_key` | high | `HKLM` Run / RunOnce / Winlogon values (Windows) |
 | `persist.service_installed` | medium, high when the image path looks suspicious | New Windows service (event 7045) |
-| `fim.watched` | high | Paths listed in `watch.files`. The default profile does not report them: turn the rule on when you list some |
+| `fim.watched` | high | Paths listed in `watch.files`. The default profile does not report them: turn the rule on when you list some. A path that another rule covers as well, such as `/etc/sudoers`, is reported by that rule if it is on |
 | `fim.passwd`, `fim.shadow` | medium | Account databases (Linux) |
 | `fim.cron`, `fim.systemd_unit`, `fim.init`, `fim.shell_profile` | medium | Scheduled jobs, units, boot scripts, system shell profiles (Linux) |
 | `fim.launchd` | medium | LaunchDaemons / LaunchAgents (macOS) |

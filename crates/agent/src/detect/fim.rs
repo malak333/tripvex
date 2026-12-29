@@ -900,11 +900,17 @@ pub struct Fim {
 
 impl Fim {
     pub fn new(cfg: &Config) -> Fim {
-        let mut watches = if cfg.watch.disable_defaults {
+        let defaults = if cfg.watch.disable_defaults {
             Vec::new()
         } else {
             default_watches()
         };
+        // A change is found once, by the first of the watches that cover the
+        // file. So the paths the operator names come before the rules that are
+        // off, which would find it and report nothing.
+        let (mut watches, off): (Vec<_>, Vec<_>) = defaults
+            .into_iter()
+            .partition(|w| super::rule_active(cfg, w.rule));
         for f in &cfg.watch.files {
             watches.push(Watch {
                 path: f.clone(),
@@ -913,6 +919,7 @@ impl Fim {
                 what: "watched path",
             });
         }
+        watches.extend(off);
         let canaries = cfg
             .watch
             .canaries
@@ -2197,6 +2204,16 @@ mod tests {
         let cfg = Config::default();
         let with = Fim::new(&cfg);
         assert_eq!(with.watches.len(), default_watches().len());
+        // A named path is not left to a rule that is off, nor taken from one
+        // that is on.
+        let mut cfg = Config::default();
+        cfg.watch.files = vec!["/x".into()];
+        let named = Fim::new(&cfg);
+        let at = named.watches.iter().position(|w| w.path == "/x").unwrap();
+        let on = |w: &Watch| crate::detect::rule_active(&cfg, w.rule);
+        assert!(named.watches[..at].iter().all(on));
+        assert!(!named.watches[at..].iter().any(on));
+        assert_eq!(named.watches.len(), default_watches().len() + 1);
         let without = fim_for(vec!["/x".into()], vec![]);
         assert_eq!(without.watches.len(), 1);
         assert!(without.canaries.is_empty());
