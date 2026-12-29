@@ -14,6 +14,7 @@ pub mod origin;
 pub mod playbook;
 pub mod procs;
 pub mod shells;
+pub mod updates;
 
 use crate::config::{Config, Profile};
 use crate::state::State;
@@ -100,6 +101,8 @@ pub struct Engine {
     writes_reliable: bool,
     /// When the last integrity pass started.
     fim_window: Option<Instant>,
+    /// Tells package updates of watched programs from tampering.
+    updates: updates::Updates,
 }
 
 impl Engine {
@@ -123,6 +126,7 @@ impl Engine {
             writes: Vec::new(),
             writes_reliable: false,
             fim_window: None,
+            updates: updates::Updates::new(crate::packages::Packages::here()),
         }
     }
 
@@ -202,6 +206,7 @@ impl Engine {
             let started = Instant::now();
             self.last_slow = Some(started);
             kevents::clear_fim_dirty();
+            let before = updates::fingerprints(&self.fim, &self.state);
             let mut changed = self.fim.scan(&mut self.state);
             // Read in the same window as the files, so that an account
             // configuration management added (useradd under a Puppet run)
@@ -223,7 +228,17 @@ impl Engine {
             if !self.cm.is_empty() {
                 self.judge_writers(&mut changed, started);
             }
-            out.extend(changed);
+            // (What the start-up scan finds is never acted on, so it is not
+            // held back either: it would come out as something new.)
+            let ask = !self.first && updates::matter(&self.cfg);
+            let programs = self.fim.programs();
+            out.extend(updates::hold(
+                &mut self.state,
+                programs,
+                &before,
+                changed,
+                ask,
+            ));
             out.extend(accts);
             let dirs = self.fim.watch_dirs();
             kevents::watch_dirs(&dirs);
@@ -236,6 +251,7 @@ impl Engine {
             }
             out.extend(found);
         }
+        out.extend(self.updates.judged(&mut self.state));
         if self.cfg.detect.audit_connect {
             for f in &mut out {
                 let Some(pid) = f.evidence.get("pid").and_then(|p| p.parse::<u32>().ok()) else {
@@ -303,6 +319,35 @@ impl Engine {
         }
     }
 
+    /// Is it time for a pass, because the package manager took too long?
+    pub fn waited_enough(&self) -> bool {
+        self.updates.waited_enough()
+    }
+
+    /// What the package manager is still being asked about, unanswered.
+    pub fn unchecked(&self) -> Vec<Finding> {
+        self.as_they_are(&self.state.held)
+    }
+
+    fn as_they_are(&self, held: &[updates::Held]) -> Vec<Finding> {
+        let mut f = apply_rule_overrides(&self.cfg, updates::unchecked(held));
+        f.retain(|f| f.severity >= self.cfg.alert.min_severity);
+        f
+    }
+
+    /// The same, to be handled now: there will be no time for an answer.
+    pub fn stop_waiting(&mut self) -> Vec<Finding> {
+        let out = self.unchecked();
+        self.updates.forget();
+        if !self.state.held.is_empty() {
+            self.state.held.clear();
+            self.state.pending.extend(out.iter().cloned());
+            self.state.touch();
+            self.state.save();
+        }
+        out
+    }
+
     /// Findings an earlier run saw but did not get to handle, as (to act on,
     /// only to report). Forgotten before they are handled, so they cannot
     /// crash the agent in a loop. Only recent findings that were not from a
@@ -310,13 +355,21 @@ impl Engine {
     /// with it, and powering it off again would be wrong.
     pub fn take_pending(&mut self, now: u64) -> (Vec<Finding>, Vec<Finding>) {
         let p = std::mem::take(&mut self.state.pending);
-        if !p.is_empty() {
+        let recent = |f: &Finding| now.saturating_sub(f.ts) <= LEFTOVER_SECS;
+        // The package manager is asked again about recent changes (`judged`).
+        let (held, old): (Vec<_>, Vec<_>) = std::mem::take(&mut self.state.held)
+            .into_iter()
+            .partition(|h| recent(&h.finding));
+        self.state.held = held;
+        if !p.is_empty() || !old.is_empty() {
             self.state.touch();
             self.state.save();
         }
         let startup = self.state.pending_startup;
-        p.into_iter()
-            .partition(|f| !startup && now.saturating_sub(f.ts) <= LEFTOVER_SECS)
+        let (act, mut report): (Vec<_>, Vec<_>) =
+            p.into_iter().partition(|f| !startup && recent(f));
+        report.extend(self.as_they_are(&old));
+        (act, report)
     }
 
     /// Writes to watched files from the kernel, for the next integrity pass.

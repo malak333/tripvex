@@ -16,6 +16,16 @@ and versions follow [Semantic Versioning](https://semver.org/).
   The same setup runs in local containers. See
   [its guide](deploy/gcp-ha/README.md).
 
+### Fixed
+
+- An automatic update of `sudo` (or of another program that
+  `fim.system_binary` watches) no longer isolates a host whose
+  `response.min_severity` is `high`. If the new file is exactly what dpkg, rpm
+  or pacman has on record, with the same owner and permissions as before, the
+  finding is now medium and names the package. Any other change is rated high as
+  before. The finding is sent when that has been looked up, usually within a
+  second or two. See [Package updates](docs/RULES.md#package-updates).
+
 ## [0.5.1] - 2026-12-29
 
 ### Fixed

@@ -9,6 +9,7 @@ mod config;
 mod detect;
 mod hypervisor;
 mod install;
+mod packages;
 mod respond;
 mod serverhost;
 mod state;
@@ -377,6 +378,13 @@ fn handle_incident(
             )
         };
     }
+    // Once the host is off, there is no answer to what is still being looked up.
+    if action.response == ResponseKind::Shutdown {
+        findings.extend(engine.stop_waiting());
+    }
+    let severity = findings.iter().map(|f| f.severity).max();
+    let severity = severity.unwrap_or(Severity::Info);
+    let summary = summarize(&findings);
     let acting = action.response != ResponseKind::Alert;
     let keep = if action.response == ResponseKind::Isolate {
         disp.server_ips_within(Duration::from_secs(5))
@@ -941,7 +949,9 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         {
             // The kernel reported something worth a pass now (a suspicious
             // process start, a watched file or decoy touched).
-            if wait.elapsed() >= Duration::from_secs(1) && detect::kevents::take_wake() {
+            if wait.elapsed() >= Duration::from_secs(1)
+                && (detect::kevents::take_wake() || engine.waited_enough())
+            {
                 break;
             }
             // At once, not after the next pass, which may isolate the host
@@ -956,7 +966,13 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     crate::warn!("termination signal received: reporting and stopping");
     let f = Finding::new("agent.stopped", Severity::Medium, "Tripvex agent was stopped")
         .detail("The agent received a termination signal. Expected during maintenance; otherwise someone turned monitoring off.");
-    report_self(&cfg, &disp, &mut engine, f);
+    let mut last = detect::apply_rule_overrides(&cfg, vec![f]);
+    // Asked about again after a restart, if there is one.
+    last.extend(engine.unchecked());
+    if !last.is_empty() {
+        util::alive();
+        handle_incident(&cfg, &disp, &mut engine, last, true, false);
+    }
     let _ = disp.heartbeat(&heartbeat(true, &disp, &findings_total, &cfg));
     engine.state.save();
     detect::audit::stop();

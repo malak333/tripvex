@@ -14,6 +14,8 @@ use tripvex_common::{Finding, Severity};
 const MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DIR_ENTRIES: usize = 2000;
 const ABSENT: &str = "absent";
+/// Programs that intruders replace (see `detect::updates`).
+pub const PROGRAM_RULE: &str = "fim.system_binary";
 
 #[derive(Clone, Debug)]
 pub struct Watch {
@@ -162,7 +164,7 @@ pub fn default_watches() -> Vec<Watch> {
             for dir in ["/bin", "/sbin", "/usr/bin", "/usr/sbin"] {
                 v.push(Watch {
                     path: format!("{}/{}", dir, bin),
-                    rule: "fim.system_binary",
+                    rule: PROGRAM_RULE,
                     severity: High,
                     what: "system binary (trojaned binaries hide intruders)",
                 });
@@ -452,7 +454,7 @@ pub fn fingerprint(path: &Path) -> String {
 }
 
 /// The fingerprint; `each` gets the content it was made from, piece by piece.
-fn fingerprint_and(path: &Path, each: &mut dyn FnMut(&[u8])) -> String {
+pub fn fingerprint_and(path: &Path, each: &mut dyn FnMut(&[u8])) -> String {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(e) if gone(&e) => return ABSENT.to_string(),
@@ -520,7 +522,7 @@ fn meta_suffix(meta: &std::fs::Metadata) -> String {
 }
 
 /// (content, mode/owner) parts of a fingerprint.
-fn split_fp(fp: &str) -> (&str, &str) {
+pub fn split_fp(fp: &str) -> (&str, &str) {
     fp.split_once('|').unwrap_or((fp, ""))
 }
 
@@ -887,6 +889,24 @@ impl Fim {
             })
             .collect();
         Fim { watches, canaries }
+    }
+
+    /// The programs that `PROGRAM_RULE` watches.
+    pub fn programs(&self) -> impl Iterator<Item = &str> {
+        self.watches
+            .iter()
+            .filter(|w| w.rule == PROGRAM_RULE)
+            .map(|w| w.path.as_str())
+    }
+
+    /// Watches these programs and nothing else.
+    #[cfg(test)]
+    pub fn for_programs(paths: Vec<String>) -> Fim {
+        let watch = |p: String| w(&p, PROGRAM_RULE, Severity::High, "system binary");
+        Fim {
+            watches: paths.into_iter().map(watch).collect(),
+            canaries: vec![],
+        }
     }
 
     /// Directories for the kernel to report changes in, each with the
