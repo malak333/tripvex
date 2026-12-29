@@ -50,7 +50,7 @@ jobs:
           version: 1.7.12
       - name: Scripts people run as root, and the ones that publish
         run: |
-          shellcheck --severity=warning install.sh scripts/soak-report.sh deploy/gcp/*.sh .github/scripts/*.sh scripts/tests/*.sh
+          shellcheck --severity=warning install.sh scripts/soak-report.sh deploy/gcp/*.sh deploy/gcp-ha/*.sh deploy/gcp-ha/node/*.sh lab/pair/*.sh .github/scripts/*.sh scripts/tests/*.sh
           bash .github/scripts/check-pins.sh
           bash scripts/tests/install-test.sh dash
           bash scripts/tests/publish-release-test.sh

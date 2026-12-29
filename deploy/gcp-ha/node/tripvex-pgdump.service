@@ -1,0 +1,7 @@
+[Unit]
+Description=Tripvex: dump of the database (only where the primary is)
+After=patroni.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tripvex-pgdump

@@ -1,0 +1,34 @@
+# Tripvex server, one of two on one PostgreSQL database. The same on both,
+# except public_url. No secrets here: each `file:` is a systemd credential.
+[server]
+listen = "0.0.0.0:8443"
+database_url = "file:/run/credentials/tripvex-server.service/db.url"
+db_ca_file = "/etc/tripvex/tls/pg-ca.pem"
+db_pool_size = 16
+
+agent_tokens = ["file:/run/credentials/tripvex-server.service/agent.token"]
+agent_auth = "per_agent"
+enrollment = "approval"
+agent_key_secret = "file:/run/credentials/tripvex-server.service/agent-key.secret"
+audit_key = "file:/run/credentials/tripvex-server.service/audit.key"
+admin_token = "file:/run/credentials/tripvex-server.service/admin.token"
+metrics_token = "file:/run/credentials/tripvex-server.service/metrics.token"
+admin_networks = [@ADMIN_NETWORKS@, "127.0.0.1"]
+
+tls_cert = "/etc/tripvex/tls/server.pem"
+tls_key = "/run/credentials/tripvex-server.service/tls.key"
+public_url = "https://@PUBLIC_IP@:8443"
+log_format = "json"
+offline_after_secs = 180
+
+# The tests raise more incidents from one host than a real one would.
+[limits]
+incidents_per_hour = 5000
+new_hosts_incidents_per_hour = 5000
+
+# The test's receiver on the third machine.
+[[notifier]]
+type = "webhook"
+name = "receiver"
+url = "http://@IP_W@:8080/"
+min_severity = "low"

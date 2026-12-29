@@ -8,6 +8,13 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `deploy/gcp-ha`: scripts that set up two servers in two Google Cloud regions
+  on one PostgreSQL database that is copied synchronously to both, run failure
+  tests against them, and delete everything again. The same setup runs in local
+  containers. See [its guide](deploy/gcp-ha/README.md).
+
 ### Fixed
 
 - A release that a host didn't answer (its agent restarted at that moment, or
