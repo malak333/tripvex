@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::hypervisor::ClusterFs;
-use crate::state::State;
+use crate::state::{KeyList, State};
 use sha2::{Digest, Sha256};
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
@@ -936,7 +936,7 @@ fn root_homes(passwd: &str) -> Vec<PathBuf> {
 fn check_watch(wt: &Watch, state: &mut State, out: &mut Vec<Finding>) {
     // Keys in a root account's home are as serious as root's, also when the
     // path matches a watch for ordinary users.
-    let root = if wt.rule == "fim.authorized_keys" && wt.path.contains('*') && cfg!(unix) {
+    let root = if wt.rule == KEYS_RULE && wt.path.contains('*') && cfg!(unix) {
         crate::util::read_lossy("/etc/passwd")
             .map(|t| root_homes(&t))
             .unwrap_or_default()
@@ -1024,9 +1024,13 @@ fn fingerprint_with(path: &Path, pve: &ClusterFs) -> String {
 /// Nobody changed them: same content, same owner and group.
 fn quorum_changed(old: &str, new: &str) -> bool {
     let ((oc, om), (nc, nm)) = (split_fp(old), split_fp(new));
+    oc == nc && quorum_mode(om, nm)
+}
+
+/// The mode and owner part of that.
+fn quorum_mode(om: &str, nm: &str) -> bool {
     let owner = |m| str::split_once(m, '|').map(|(_, o)| o);
-    oc == nc
-        && owner(om).is_some()
+    owner(om).is_some()
         && owner(om) == owner(nm)
         && matches!(
             (mode_of(om), mode_of(nm)),
@@ -1039,14 +1043,135 @@ fn no_change(path: &Path, old: &str, new: &str, pve: &ClusterFs) -> bool {
     same_but_older_format(old, new) || (quorum_changed(old, new) && pve.holds(path))
 }
 
+const KEYS_RULE: &str = "fim.authorized_keys";
+const MAX_KEYS_BYTES: u64 = 1024 * 1024;
+
+/// (options, type, key) of a line in an authorized_keys file, split up as sshd
+/// does it. None: a comment, or nothing sshd takes for a key.
+fn ssh_key(line: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    fn trim(l: &[u8]) -> &[u8] {
+        let n = l.iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
+        &l[n..]
+    }
+    /// The first field and the rest; blanks within quotes do not end it.
+    fn field(l: &[u8]) -> (&[u8], &[u8]) {
+        let (mut i, mut quoted) = (0, false);
+        while i < l.len() && (quoted || !matches!(l[i], b' ' | b'\t')) {
+            if l[i] == b'\\' && l.get(i + 1) == Some(&b'"') {
+                i += 1;
+            } else if l[i] == b'"' {
+                quoted = !quoted;
+            }
+            i += 1;
+        }
+        let i = i.min(l.len());
+        (&l[..i], trim(&l[i..]))
+    }
+    let is_type = |t: &[u8]| {
+        ["ssh-", "ecdsa-sha2-", "sk-ssh-", "sk-ecdsa-"]
+            .iter()
+            .any(|p| t.starts_with(p.as_bytes()))
+    };
+    let line = trim(line);
+    if line.starts_with(b"#") {
+        return None;
+    }
+    let (first, rest) = field(line);
+    let (options, kind, rest) = if is_type(first) {
+        (&line[..0], first, rest)
+    } else {
+        let (kind, rest) = field(rest);
+        (first, kind, rest)
+    };
+    let (key, _comment) = field(rest);
+    (is_type(kind) && !key.is_empty()).then_some((options, kind, key))
+}
+
+/// The keys in `text`: a line that has the same key with the same options as
+/// one before it changes nothing for sshd. Order counts, and so does every
+/// line that is no key.
+fn key_list(text: &[u8]) -> KeyList {
+    let mut seen = BTreeSet::new();
+    let mut h = Sha256::new();
+    let mut lines = 0;
+    for l in text.split(|c| *c == b'\n') {
+        if l.iter().all(|c| matches!(c, b' ' | b'\t' | b'\r')) {
+            continue;
+        }
+        lines += 1;
+        if ssh_key(l).is_none_or(|k| seen.insert(k)) {
+            h.update(l);
+            h.update(b"\n");
+        }
+    }
+    KeyList {
+        of: tripvex_common::sha256_hex(text),
+        keys: tripvex_common::hex(&h.finalize()),
+        lines,
+    }
+}
+
+/// The keys in the file that has this fingerprint. None if it cannot be read,
+/// or is another one by now.
+fn read_key_list(path: &Path, fp: &str) -> Option<KeyList> {
+    let mut text = Vec::new();
+    let f = open_regular(path).ok()??;
+    f.take(MAX_KEYS_BYTES + 1).read_to_end(&mut text).ok()?;
+    let list = (text.len() as u64 <= MAX_KEYS_BYTES).then(|| key_list(&text))?;
+    (list.of == split_fp(fp).0).then_some(list)
+}
+
+/// Was the file only rewritten without keys that it had twice? Proxmox VE does
+/// that to root's when its web service starts. Nobody gains or loses access.
+/// (A repeated key that is added is still reported.)
+fn only_repeats_removed(
+    path: &Path,
+    (old, new): (&str, &str),
+    (was, is): (Option<&KeyList>, Option<&KeyList>),
+    pve: &ClusterFs,
+) -> bool {
+    let (Some(was), Some(is)) = (was, is) else {
+        return false;
+    };
+    let ((oc, om), (nc, nm)) = (split_fp(old), split_fp(new));
+    was.of == oc
+        && is.of == nc
+        && was.keys == is.keys
+        && is.lines <= was.lines
+        && (om == nm || (quorum_mode(om, nm) && pve.holds(path)))
+}
+
 fn check_file(wt: &Watch, path: &Path, pve: &ClusterFs, state: &mut State, out: &mut Vec<Finding>) {
     let key = path.to_string_lossy().to_string();
     let new = fingerprint_with(path, pve);
     if new == UNKNOWN {
         return;
     }
+    let was = state.key_lists.get(&key).cloned();
+    let is = match &was {
+        _ if wt.rule != KEYS_RULE => None,
+        Some(w) if w.of == split_fp(&new).0 => was.clone(),
+        _ if new == ABSENT => None,
+        _ => read_key_list(path, &new),
+    };
+    if is != was {
+        match &is {
+            Some(l) => state.key_lists.insert(key.clone(), l.clone()),
+            None => state.key_lists.remove(&key),
+        };
+        state.touch();
+    }
     match state.files.get(&key) {
-        Some(old) if no_change(path, old, &new, pve) => {
+        Some(old)
+            if no_change(path, old, &new, pve)
+                || (*old != new
+                    && only_repeats_removed(
+                        path,
+                        (old, &new),
+                        (was.as_ref(), is.as_ref()),
+                        pve,
+                    )) =>
+        {
             state.files.insert(key, new);
             state.touch();
         }
@@ -2139,6 +2264,116 @@ mod tests {
         let fp = t.st.files[&key].replace("|u=", "|u=1");
         t.st.files.insert(key, fp);
         assert_eq!(t.pass().len(), 1);
+    }
+
+    #[cfg(unix)]
+    const KEY: &str = "ssh-rsa AAAAroot root@pve1\n";
+    #[cfg(unix)]
+    const EVE: &str = "ssh-rsa AAAAeve eve@example.com\n";
+
+    /// Proxmox VE rewrites root's file without repeated keys when pveproxy
+    /// starts, also just before the quorum goes.
+    #[cfg(unix)]
+    #[test]
+    fn repeated_keys_that_proxmox_removes_are_no_change() {
+        let mut t = Pve::new("pve-repeats");
+        let twice = format!("\n{KEY}{EVE}ssh-rsa AAAAeve again\n{KEY}");
+        t.write(&t.target(), &twice, 0o600);
+        assert_eq!(t.pass(), ["modified"]);
+        t.write(&t.target(), &format!("\n{KEY}{EVE}"), 0o400);
+        assert!(t.pass().is_empty());
+        assert!(t.pass().is_empty());
+        // A key that comes, goes or changes is reported, also in one go with
+        // a repeated one that is removed, and so is a repeated one that comes.
+        for (from, to) in [
+            (format!("{KEY}{KEY}"), format!("{KEY}{EVE}")),
+            (format!("{KEY}{KEY}{EVE}"), KEY.to_string()),
+            (format!("{KEY}{KEY}{EVE}"), format!("{EVE}{KEY}")),
+            (format!("{KEY}{EVE}"), format!("{KEY}{EVE}{EVE}")),
+            (
+                format!("restrict {EVE}{EVE}"),
+                EVE.to_string(), // no longer restricted
+            ),
+            (
+                format!("command=\"a b\" {KEY}command=\"a c\" {KEY}"),
+                format!("command=\"a b\" {KEY}"),
+            ),
+        ] {
+            t.write(&t.target(), &from, 0o600);
+            t.pass();
+            t.write(&t.target(), &to, 0o600);
+            assert_eq!(t.pass(), ["modified"], "{from:?} -> {to:?}");
+        }
+        // Another mode at the same time, and the like on an ordinary file.
+        t.write(&t.target(), &format!("{KEY}{KEY}"), 0o600);
+        t.pass();
+        t.write(&t.target(), KEY, 0o666);
+        assert_eq!(t.pass(), ["modified"]);
+        t.write(&t.target(), &format!("{KEY}{KEY}"), 0o600);
+        t.pass();
+        t.fs.mounted = || None;
+        t.write(&t.target(), KEY, 0o400);
+        assert_eq!(t.pass(), ["modified"]);
+    }
+
+    /// An agent that is upgraded has no list of the keys yet.
+    #[cfg(unix)]
+    #[test]
+    fn the_keys_are_learned_after_an_upgrade() {
+        let mut t = Pve::new("pve-upgrade");
+        t.write(&t.target(), &format!("{KEY}{KEY}"), 0o600);
+        t.pass();
+        t.st.key_lists.clear();
+        assert!(t.pass().is_empty());
+        t.write(&t.target(), KEY, 0o600);
+        assert!(t.pass().is_empty());
+        // Deleted, and back with a repeated key: nothing to compare with.
+        std::fs::remove_file(t.target()).unwrap();
+        assert_eq!(t.pass(), ["deleted"]);
+        assert!(t.st.key_lists.is_empty());
+        t.write(&t.target(), KEY, 0o600);
+        assert_eq!(t.pass(), ["created"]);
+    }
+
+    #[test]
+    fn authorized_keys_lines_are_split_up_as_sshd_does() {
+        let k = |l: &'static str| {
+            super::ssh_key(l.as_bytes()).map(|(o, t, k)| {
+                let s = |b| std::str::from_utf8(b).unwrap();
+                (s(o), s(t), s(k))
+            })
+        };
+        assert_eq!(k("ssh-rsa AAAA me@host"), Some(("", "ssh-rsa", "AAAA")));
+        assert_eq!(
+            k(" \tssh-ed25519\t AAAA"),
+            Some(("", "ssh-ed25519", "AAAA"))
+        );
+        assert_eq!(
+            k(r#"from="10.0.0.1",command="echo \"a b\" c" sk-ssh-ed25519@openssh.com AAAA x y"#),
+            Some((
+                r#"from="10.0.0.1",command="echo \"a b\" c""#,
+                "sk-ssh-ed25519@openssh.com",
+                "AAAA"
+            ))
+        );
+        for l in [
+            "",
+            "# ssh-rsa AAAA",
+            "ssh-rsa",
+            "hello world",
+            "command=\"ssh-rsa AAAA",
+        ] {
+            assert_eq!(k(l), None, "{l:?}");
+        }
+        // Every line that is no key counts, also a repeated one.
+        let n = |t: &str| super::key_list(t.as_bytes());
+        assert_eq!(
+            n("ssh-rsa A a\n\nssh-rsa A b").keys,
+            n("ssh-rsa A a\n").keys
+        );
+        assert_eq!(n("ssh-rsa A a\n\nssh-rsa A b").lines, 2);
+        assert_ne!(n("# a\n# a\n").keys, n("# a\n").keys);
+        assert_ne!(n("ssh-rsa A a\n").keys, n("ssh-rsa A b\n").keys);
     }
 
     #[cfg(unix)]

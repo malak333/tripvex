@@ -1227,6 +1227,27 @@ fn journal_head(f: &JFile) -> u64 {
         .unwrap_or(f.mtime)
 }
 
+/// Does journald delete archive `a` before `b`? Within one series it goes by
+/// the sequence number in the name ("system@<series>-<seqnum>-<realtime>"), not
+/// by the time: when the clock is set back, as it often is at boot, it starts a
+/// new file at once, and that one's name has the earlier time.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_before(a: &JFile, b: &JFile) -> bool {
+    let seq = |f: &JFile| {
+        let name = f.path.rsplit('/').next()?;
+        let mut parts = name.strip_suffix(".journal")?.split_once('@')?.1.split('-');
+        let (series, n) = (parts.next()?.to_string(), parts.next()?);
+        parts.next()?;
+        Some((series, u64::from_str_radix(n, 16).ok()?))
+    };
+    let (ha, hb) = (journal_head(a), journal_head(b));
+    match (seq(a), seq(b)) {
+        // (The time decides if two files claim the same number.)
+        (Some((s, x)), Some((t, y))) if s == t => (x, ha) < (y, hb),
+        _ => ha < hb,
+    }
+}
+
 /// Journal files deleted or emptied in a way journald itself never does.
 /// journald rotates (renames) the file it writes and, when space runs out,
 /// deletes its oldest archives. An intruder wiping tracks deletes the file
@@ -1286,14 +1307,29 @@ fn journal_wipes(
                     continue;
                 }
                 let suspicious = journal_active(&old.path) || {
-                    let d = dir(&old.path);
-                    let older_kept = prev.iter().any(|(i, f)| {
-                        now.contains_key(i)
-                            && !journal_active(&f.path)
-                            && dir(&f.path) == d
-                            && journal_head(f) < journal_head(old)
-                    });
-                    older_kept || ts.saturating_sub(old.mtime) < 3600
+                    let archive = |f: &JFile| !journal_active(&f.path) && dir(&f.path) == d;
+                    let older_kept = prev
+                        .iter()
+                        .any(|(i, f)| now.contains_key(i) && archive(f) && journal_before(f, old));
+                    // On a busy host the oldest archive can be minutes old
+                    // when journald makes room. It then keeps more than it
+                    // deletes; whoever wipes the journal does not.
+                    let made_room = || {
+                        let kept: u64 = now
+                            .iter()
+                            .filter(|(i, f)| {
+                                prev.contains_key(i) && archive(f) && journal_before(old, f)
+                            })
+                            .map(|(_, f)| f.size)
+                            .sum();
+                        let gone: u64 = prev
+                            .iter()
+                            .filter(|(i, f)| archive(f) && !now.contains_key(i))
+                            .map(|(_, f)| f.size)
+                            .sum();
+                        kept >= gone
+                    };
+                    older_kept || (ts.saturating_sub(old.mtime) < 3600 && !made_room())
                 };
                 if suspicious {
                     out.push((old.path.clone(), "deleted"));
@@ -1368,7 +1404,7 @@ impl JournalFiles {
             format!("System journal {} was {}", path, what),
         )
         .key(format!("journal|{}|{}", path, what))
-        .detail("Journal files were deleted or emptied in a way journald itself never does (it renames the file it writes and removes only its oldest archives). Intruders do this to erase their tracks.")
+        .detail("Journal files were deleted or emptied in a way journald itself never does (it renames the file it writes and removes only its oldest archives, to make room). Intruders do this to erase their tracks.")
         .ev("path", path)
         .ev("files", crate::util::clip(&files.join(", "), 1500))]
     }
@@ -2663,6 +2699,83 @@ mod journal_tests {
             journal_wipes(&p, &HashMap::new(), NOW),
             vec![(run.to_string(), "deleted")]
         );
+    }
+
+    /// A volatile journal as journald names its files: (inode, sequence
+    /// number, time of the first entry, last written).
+    fn volatile(archives: &[(u64, u64, u64, u64)]) -> HashMap<u64, JFile> {
+        let dir = "/run/log/journal/0123abcd";
+        let mut m: HashMap<u64, JFile> = archives
+            .iter()
+            .map(|&(ino, seq, head, mtime)| {
+                let name = format!(
+                    "{dir}/system@4a98447dbec249a9948b7b3659205f2d-{seq:016x}-{:016x}.journal",
+                    head * 1_000_000
+                );
+                (ino, jf(&name, 8 << 20, mtime))
+            })
+            .collect();
+        m.insert(99, jf(&format!("{dir}/system.journal"), 8 << 20, NOW));
+        m
+    }
+
+    /// What is reported when these files go between two looks.
+    fn reported(prev: &HashMap<u64, JFile>, gone: &[u64]) -> usize {
+        let mut now = prev.clone();
+        now.retain(|i, _| !gone.contains(i));
+        journal_wipes(prev, &now, NOW).len()
+    }
+
+    /// The clock was 15 s fast at boot and then set back: journald starts a
+    /// new file, whose name has an earlier time than the first one's.
+    #[test]
+    fn a_clock_set_back_at_boot_does_not_make_the_oldest_archive_look_newer() {
+        let boot = NOW - 90_000;
+        let p = volatile(&[
+            (1, 1, boot + 15, boot + 16),
+            (2, 0x26d, boot, NOW - 60_000),
+            (3, 0x1200, NOW - 60_000, NOW - 30_000),
+            (4, 0x2200, NOW - 30_000, NOW - 5),
+        ]);
+        assert_eq!(reported(&p, &[1]), 0, "journald made room");
+        assert_eq!(reported(&p, &[1, 2]), 0);
+        // Not the oldest by its number, whatever the names' times say.
+        assert_eq!(reported(&p, &[2]), 1);
+        assert_eq!(reported(&p, &[3]), 1);
+    }
+
+    #[test]
+    fn a_busy_host_making_room_is_quiet_and_a_recent_wipe_is_not() {
+        // Seven archives, all written within the last hour.
+        let files: Vec<_> = (0..7)
+            .map(|k| {
+                (
+                    k + 1,
+                    1 + k * 1000,
+                    NOW - 3000 + k * 400,
+                    NOW - 2600 + k * 400,
+                )
+            })
+            .collect();
+        let p = volatile(&files);
+        assert_eq!(reported(&p, &[1]), 0);
+        assert_eq!(reported(&p, &[1, 2]), 0);
+        // One that is not the oldest, most of them, or all of them.
+        assert_eq!(reported(&p, &[4]), 1);
+        assert_eq!(reported(&p, &[1, 2, 3, 4]), 4);
+        assert_eq!(reported(&p, &[1, 2, 3, 4, 5, 6, 7]), 7);
+        // All but a small one made by `journalctl --rotate` just before.
+        let mut small = p.clone();
+        small.get_mut(&7).unwrap().size = 1 << 20;
+        assert_eq!(reported(&small, &[1, 2, 3, 4, 5, 6]), 6);
+        // The only archive.
+        let one = volatile(&[(1, 1, NOW - 4000, NOW - 1800)]);
+        assert_eq!(reported(&one, &[1]), 1);
+        // Room for one archive only: the file being written took its place.
+        let mut now = volatile(&[(2, 900, NOW - 1800, NOW - 1)]);
+        let (archived, new) = (now.remove(&2).unwrap(), now.remove(&99).unwrap());
+        now.extend([(99, archived), (100, new)]);
+        assert!(journal_wipes(&one, &now, NOW).is_empty());
     }
 
     #[test]

@@ -7,6 +7,14 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/../lib.sh"
 TGT="${TVX_TARGET:-web1}"; ASSERT_HOST="$TGT"
 echo "[90] benign activity  ->  NO new incident (false-positive gate)  ($TGT)"
+if is_pve "$TGT"; then
+  # Give root's authorized_keys a repeated key (this alerts), for pveproxy to
+  # remove below (this must not).
+  EX="$(snapshot_incidents)"
+  op_sudo "$TGT" 'f=/root/.ssh/authorized_keys; k="$(grep -m1 "^ssh-rsa " $f)" && echo "$k" >> $f' >/dev/null 2>&1 || true
+  for _ in $(seq 1 25); do find_inc fim.authorized_keys "$EX" >/dev/null 2>&1 && break; sleep 2; done
+  find_inc fim.authorized_keys "$EX" >/dev/null 2>&1 && echo "  [info] a repeated key was added, and reported"
+fi
 lab_release "$TGT" >/dev/null 2>&1
 EX="$(snapshot_incidents)"
 
@@ -28,6 +36,8 @@ if is_pve "$TGT"; then
     if [ -f /etc/pve/corosync.conf ]; then systemctl stop corosync; sleep 10; systemctl start corosync; sleep 10; fi
   ' >/dev/null 2>&1 || true
   echo "  on-host: restarted Proxmox's services, ran a command in the container, lost and regained quorum"
+  op_sudo "$TGT" 'sort /root/.ssh/authorized_keys | uniq -d | grep -q ssh-rsa' 2>/dev/null \
+    && echo "  [info] Proxmox did not remove the repeated key: that part was not tested"
 fi
 sleep 12
 

@@ -227,7 +227,8 @@ Good to know on a node:
 - `/root/.ssh/authorized_keys` is a link to a file that all nodes share, in
   `/etc/pve`, and so is `/etc/cron.d/vzdump`. The agent ignores that they become
   read-only and writable again with the quorum, and that they are out of reach
-  while `/etc/pve` is not mounted.
+  while `/etc/pve` is not mounted. When its web service (`pveproxy`) starts,
+  Proxmox removes keys that are in the file twice; the agent ignores that too.
   A changed key is critical as anywhere, and is reported by every node.
 - Creating a cluster, or joining a node to one, rewrites that file. Expect a
   `fim.authorized_keys` alert from each node, which isolates it if it is armed.
