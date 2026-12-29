@@ -126,7 +126,7 @@ pc() { (cd / && runuser -u postgres -- patronictl -c /etc/patroni/config.yml "$@
 | Question or task | |
 | --- | --- |
 | Who is primary, is the copy up to date | `pc list`: one `Leader`, one `Sync Standby`, lag 0 |
-| Are the servers all right | `https://<server>:8443/readyz`: 200 when it can write to the database |
+| Are the servers all right | `https://<server>:8443/readyz`: 200 when it can write to the database and that has room on its disk |
 | Move the primary (before maintenance) | `pc switchover tripvex --candidate tvx-ha-b`. A few seconds without writes |
 | Restart a machine | The standby first; when `pc list` shows it in sync again, move the primary, then the other |
 | Upgrade Tripvex | `install.sh <new binary> server`: b, then a, with a dump before. An older server does not start again on the newer database |
