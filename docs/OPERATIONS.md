@@ -431,10 +431,13 @@ Let something on another machine or network, which does not depend on Tripvex,
 do these and page you:
 
 - Ask for `https://<server>:8443/readyz` every minute and expect 200. It answers
-  503 when the database is away, read-only or its disk is full: incidents then
-  cannot be stored (agents keep them and send them later). A small write can
-  still succeed on a disk that is nearly full, so watch the disk as well and
-  leave room for a copy of the database.
+  503 when the database is away, read-only or its disk has less than 1 MB left:
+  incidents then cannot be stored (agents keep them and send them later). The
+  server asks every ten seconds, by writing a temporary file next to the
+  database (on PostgreSQL, one of PostgreSQL's own), and logs the reason. By
+  then the disk is full, so watch the disk as well and leave room for a copy of
+  the database. With PostgreSQL, also watch disks that only hold its
+  write-ahead log or other tablespaces: `/readyz` does not ask those for room.
 - Check **when the certificate expires**, and be told a month ahead. When it
   has, every agent refuses the server: no alerts, no heartbeats, no releases.
   The server reloads `tls_cert` and `tls_key` every hour. If you use a private

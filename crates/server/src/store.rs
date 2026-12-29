@@ -12,7 +12,7 @@
 //! obtained from [`Store::tx`]; all methods are blocking and are called from
 //! the blocking thread pool (see `AppState::tx`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -161,6 +161,9 @@ pub struct Store {
     inner: Arc<Inner>,
     /// When a write last went through (see `ping`).
     written: Arc<Mutex<Option<Instant>>>,
+    /// Written and removed again to see whether a SQLite database's disk has
+    /// room (see `room`). None for one in memory.
+    room_file: Option<PathBuf>,
     /// Held (shared) while the SQLite database is open, so that a restore
     /// does not replace it underneath.
     _lock: Option<Arc<crate::restore::Held>>,
@@ -168,6 +171,10 @@ pub struct Store {
 
 /// How long a write that went through counts as "the database takes writes".
 const WRITE_CHECK_EVERY: Duration = Duration::from_secs(10);
+
+/// How much room the database's disk must have for the server to be ready:
+/// about what one large incident takes.
+const ROOM: usize = 1024 * 1024;
 
 type PgConnections =
     r2d2_postgres::PostgresConnectionManager<tokio_postgres_rustls::MakeRustlsConnect>;
@@ -211,17 +218,45 @@ struct PgConnection {
     era: u64,
 }
 
+/// A PostgreSQL error that says what happened: the driver's own text is only
+/// "db error" or "error connecting to server".
+#[derive(Debug)]
+struct PgError(postgres::Error);
+
+impl std::error::Error for PgError {}
+
+impl std::fmt::Display for PgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (Not the DETAIL: it can quote the row, and this goes to the log.)
+        if let Some(d) = self.0.as_db_error() {
+            write!(f, "{} (SQLSTATE {})", d.message(), d.code().code())?;
+            return d.hint().map_or(Ok(()), |h| write!(f, ". {}", h));
+        }
+        write!(f, "{}", self.0)?;
+        let mut cause = std::error::Error::source(&self.0);
+        while let Some(c) = cause {
+            write!(f, ": {}", c)?;
+            cause = c.source();
+        }
+        Ok(())
+    }
+}
+
+fn pg_err(e: postgres::Error) -> String {
+    format!("database: {}", PgError(e))
+}
+
 impl r2d2::ManageConnection for PgManager {
     type Connection = PgConnection;
-    type Error = postgres::Error;
+    type Error = PgError;
 
-    fn connect(&self) -> Result<PgConnection, postgres::Error> {
+    fn connect(&self) -> Result<PgConnection, PgError> {
         let era = self.era.now.load(Ordering::SeqCst);
-        let client = self.connections.connect()?;
+        let client = self.connections.connect().map_err(PgError)?;
         Ok(PgConnection { client, era })
     }
-    fn is_valid(&self, c: &mut PgConnection) -> Result<(), postgres::Error> {
-        self.connections.is_valid(&mut c.client)
+    fn is_valid(&self, c: &mut PgConnection) -> Result<(), PgError> {
+        self.connections.is_valid(&mut c.client).map_err(PgError)
     }
     fn has_broken(&self, c: &mut PgConnection) -> bool {
         c.client.is_closed() || c.era != self.era.now.load(Ordering::SeqCst)
@@ -411,7 +446,7 @@ mod pg {
                     self.read_only.store(true, Ordering::SeqCst);
                 }
             }
-            format!("database: {}", e)
+            super::pg_err(e)
         }
     }
 
@@ -620,17 +655,24 @@ impl Store {
         Store {
             inner: Arc::new(Inner::Sqlite(Mutex::new(conn))),
             written: Default::default(),
+            room_file: None,
             _lock: None,
         }
     }
 
     fn open_inner(loc: &Location, opts: &Options, copy: bool) -> Result<Store, String> {
-        let mut lock = None;
+        let (mut lock, mut room_file) = (None, None);
         let inner = match loc {
             Location::Sqlite(path) => {
                 make_dir_of(path)?;
                 lock = lock_shared(path)?;
-                Inner::Sqlite(Mutex::new(open_sqlite(path)?))
+                let conn = open_sqlite(path)?;
+                // (Its own idea of the path: that has no links left, which
+                // could lead to another disk.)
+                if let Some(real) = conn.path().filter(|_| !in_memory(path)) {
+                    room_file = Some(PathBuf::from(format!("{}-room", real)));
+                }
+                Inner::Sqlite(Mutex::new(conn))
             }
             Location::Postgres(url) => {
                 let mut cfg: postgres::Config =
@@ -682,6 +724,7 @@ impl Store {
         let s = Store {
             inner: Arc::new(inner),
             written: Default::default(),
+            room_file,
             _lock: lock.map(Arc::new),
         };
         s.migrate(loc, copy)?;
@@ -812,7 +855,7 @@ impl Store {
                             dead += 1;
                             continue;
                         }
-                        Err(e) => return Err(format!("database: {}", e)),
+                        Err(e) => return Err(pg_err(e)),
                     };
                     attempt += 1;
                     let mut t = pg::PgTx {
@@ -829,7 +872,7 @@ impl Store {
                                     c == postgres::error::SqlState::T_R_SERIALIZATION_FAILURE
                                 });
                                 if !retryable || attempt >= 3 {
-                                    return Err(format!("database: {}", e));
+                                    return Err(pg_err(e));
                                 }
                             }
                         },
@@ -850,7 +893,8 @@ impl Store {
     /// Does the database answer, and take writes? For `/readyz`: reading
     /// alone works on a full disk, a read-only file system or a PostgreSQL
     /// standby, where no incident could be stored. One small row is written,
-    /// at most every ten seconds while that works.
+    /// and the disk is asked for room, at most every ten seconds while that
+    /// works.
     pub fn ping(&self) -> Result<(), String> {
         let last = *self.written.lock().unwrap_or_else(|p| p.into_inner());
         if last.is_some_and(|t| t.elapsed() < WRITE_CHECK_EVERY) {
@@ -876,8 +920,41 @@ impl Store {
                 p![now.to_string()],
             )
         })?;
+        self.room()?;
         *self.written.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
         Ok(())
+    }
+
+    /// Has the database's disk room for another incident? The small row does
+    /// not tell: it replaces itself in space the database already has, and so
+    /// succeeds for minutes on a full disk that refuses every incident.
+    fn room(&self) -> Result<(), String> {
+        match &*self.inner {
+            Inner::Sqlite(_) => match &self.room_file {
+                Some(f) => {
+                    let r = room_for_file(f);
+                    r.map_err(|e| format!("no room next to the database ({}): {}", f.display(), e))
+                }
+                None => Ok(()),
+            },
+            // A temporary file of PostgreSQL's own, where it keeps the
+            // database: new space every time (rows would get the space of
+            // deleted ones), without a lock or a trace, and PostgreSQL
+            // removes it even after a crash.
+            Inner::Postgres(_) => self.tx(|tx| {
+                // (In kB, -1 without a limit. A refusal would say nothing
+                // about the disk.)
+                let limit = tx.one(
+                    "SELECT setting::bigint FROM pg_settings WHERE name = 'temp_file_limit'",
+                    p![],
+                )?;
+                if limit.is_some_and(|r| (0..2 * ROOM as i64 / 1024).contains(&r.int(0))) {
+                    return Ok(());
+                }
+                tx.query(PG_SMALL_MEMORY, p![])?;
+                tx.query(PG_ROOM, p![]).map(|_| ())
+            }),
+        }
     }
 
     /// Online copy of a SQLite database (`tripvex-server backup`).
@@ -890,6 +967,29 @@ impl Store {
             Inner::Postgres(_) => Err(PG_BACKUP.into()),
         }
     }
+}
+
+/// For this transaction: little memory, so that `PG_ROOM` goes to a file, and
+/// that file on the database's own disk.
+const PG_SMALL_MEMORY: &str =
+    "SELECT set_config('work_mem', '64kB', true), set_config('temp_tablespaces', '', true)";
+/// Writes a little more than `ROOM` bytes: 14 a row.
+const PG_ROOM: &str = "SELECT COUNT(*) FROM generate_series(1, 80000)";
+
+/// Write `ROOM` bytes to a new file and remove it. (Not synced: a full disk
+/// refuses the write itself, and this way it need not reach the disk.)
+fn room_for_file(path: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    // One left behind by a server that was killed.
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut f = std::fs::File::create_new(path)?;
+    let written = f.write_all(&vec![0x5a; ROOM]);
+    drop(f);
+    let removed = std::fs::remove_file(path);
+    written.and(removed)
 }
 
 const PG_BACKUP: &str =
@@ -1138,6 +1238,116 @@ Rywzbu79NzOnWaif45cYNESlVx1PZ2D6sM85XOEtEZlVnfHvRxJFgw8GWg==
             })
         }
         assert_eq!(each(&s, 4), Ok(()));
+    }
+
+    /// Run `f` on each of the pool's connections (one inside the other).
+    fn on_each(s: &Store, left: usize, f: &dyn Fn(&mut dyn Tx) -> Result<(), String>) {
+        s.tx(|tx| {
+            if left > 1 {
+                on_each(s, left - 1, f);
+            }
+            f(tx)
+        })
+        .unwrap();
+    }
+
+    /// The server is ready only if the database's disk has room, and asks for
+    /// new space: rows go into the space of deleted ones, also when the disk
+    /// is full. (`scripts/full-disk-e2e.sh` fills real disks.)
+    #[test]
+    fn a_postgresql_disk_is_asked_for_new_space() {
+        let s = Store::memory();
+        if s.dialect() != Dialect::Postgres {
+            return;
+        }
+        s.ping().unwrap();
+        let plan = s
+            .tx(|tx| {
+                tx.query(PG_SMALL_MEMORY, p![])?;
+                tx.query(&format!("EXPLAIN (ANALYZE, BUFFERS) {}", PG_ROOM), p![])
+            })
+            .unwrap();
+        let plan: Vec<String> = plan.iter().map(|r| r.text(0)).collect();
+        // "Buffers: temp read=130 written=130", in blocks of 8 kB.
+        let written: usize = plan
+            .iter()
+            .find_map(|l| l.split_once("temp ")?.1.split_once("written="))
+            .and_then(|(_, n)| n.split(' ').next()?.parse().ok())
+            .unwrap_or(0);
+        assert!(written * 8192 >= ROOM, "{} blocks: {:?}", written, plan);
+
+        // A limit on temporary files is no full disk.
+        on_each(&s, 4, &|tx| tx.batch("SET temp_file_limit = '100kB'"));
+        let refused = s.tx(|tx| {
+            tx.query(PG_SMALL_MEMORY, p![])?;
+            tx.query(PG_ROOM, p![])
+        });
+        let e = refused.err().unwrap();
+        assert!(e.contains("(SQLSTATE 53400)"), "{e}");
+        assert_eq!(s.room(), Ok(()));
+    }
+
+    /// The log must say what PostgreSQL said ("No space left on device"),
+    /// but not repeat what was in the row.
+    #[test]
+    fn a_postgresql_error_says_what_happened() {
+        let s = Store::memory();
+        if s.dialect() != Dialect::Postgres {
+            return;
+        }
+        let twice = s.tx(|tx| {
+            let sql = "INSERT INTO settings(key, value) VALUES('of-the-row', '1')";
+            tx.exec(sql, p![])?;
+            tx.exec(sql, p![])
+        });
+        let e = twice.err().unwrap();
+        assert!(e.starts_with("database: duplicate key value"), "{e}");
+        assert!(e.contains("(SQLSTATE 23505)"), "{e}");
+        assert!(!e.contains("of-the-row"), "{e}");
+        // Nobody listens there.
+        let gone = Location::parse("postgres://u:s3cret@127.0.0.1:1/db?connect_timeout=1").unwrap();
+        let options = Options {
+            pool_size: 1,
+            ca_file: None,
+        };
+        let e = Store::open(&gone, &options).err().unwrap();
+        assert!(e.to_lowercase().contains("connection refused"), "{e}");
+        assert!(!e.contains("s3cret"), "{e}");
+    }
+
+    #[test]
+    fn a_sqlite_disk_is_asked_for_room_where_the_database_is() {
+        let dir = std::env::temp_dir().join(format!("tvx-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("disk")).unwrap();
+        std::fs::File::create(dir.join("disk/t.db")).unwrap();
+        // The database is reached through a link, as from a small system disk.
+        std::os::unix::fs::symlink(dir.join("disk/t.db"), dir.join("link.db")).unwrap();
+        let loc = Location::Sqlite(dir.join("link.db").to_string_lossy().into_owned());
+        let options = Options {
+            pool_size: 1,
+            ca_file: None,
+        };
+        let s = Store::open(&loc, &options).unwrap();
+        let asked = || {
+            *s.written.lock().unwrap() = None;
+            s.ping()
+        };
+        let file = dir.join("disk/t.db-room");
+        // One that a killed server left behind is no obstacle.
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(asked(), Ok(()));
+        assert!(!file.exists());
+        assert!(!dir.join("link.db-room").exists());
+        // No file can be written there.
+        std::fs::create_dir(&file).unwrap();
+        let e = asked().unwrap_err();
+        assert!(e.contains("no room next to the database"), "{e}");
+        assert!(asked().is_err(), "asked again until it works");
+        std::fs::remove_dir(&file).unwrap();
+        assert_eq!(asked(), Ok(()));
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

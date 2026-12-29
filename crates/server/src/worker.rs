@@ -673,6 +673,16 @@ pub async fn deadman_pass(state: &Arc<AppState>, now: u64) -> Result<usize, Stri
     }
 }
 
+/// `deadman_pass`, unless this server is not ready. A load balancer then sends
+/// it no agent, so all of them look silent; and a database on a full disk may
+/// still take these alarms.
+pub async fn deadman_check(state: &Arc<AppState>, now: u64) -> Result<usize, String> {
+    if !state.check_ready().await {
+        return Err("the database takes no writes".into());
+    }
+    deadman_pass(state, now).await
+}
+
 const DEADMAN_PORTION: u32 = 100;
 
 async fn deadman_portion(state: &Arc<AppState>, now: u64) -> Result<usize, String> {
@@ -781,7 +791,7 @@ pub fn spawn_all(state: Arc<AppState>) {
         tokio::time::sleep(settle).await;
         loop {
             tokio::time::sleep(every).await;
-            if let Err(e) = deadman_pass(&s, tripvex_common::now()).await {
+            if let Err(e) = deadman_check(&s, tripvex_common::now()).await {
                 crate::error!(
                     "dead-man check failed; the next one is {} s after the database works again: {}",
                     settle.as_secs(),

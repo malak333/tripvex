@@ -532,7 +532,11 @@ async fn silent_agent_raises_offline_incident_once() {
     assert_eq!(r.status, 200);
     let now = tripvex_common::now();
     assert_eq!(worker::deadman_pass(&state, now).await.unwrap(), 0);
-    assert_eq!(worker::deadman_pass(&state, now + 61).await.unwrap(), 1);
+    // While this server is not ready, a load balancer keeps the agents away.
+    *state.ready.lock().await = Some((std::time::Instant::now(), false));
+    assert!(worker::deadman_check(&state, now + 61).await.is_err());
+    *state.ready.lock().await = None;
+    assert_eq!(worker::deadman_check(&state, now + 61).await.unwrap(), 1);
     assert_eq!(worker::deadman_pass(&state, now + 120).await.unwrap(), 0);
     wait_for(&got, 1).await;
     let first = got.lock().unwrap()[0].clone();
