@@ -40,7 +40,7 @@ pub struct Packages {
     pub root: PathBuf,
     /// Is a package manager changing something now? Its database may then not
     /// have the files yet that it just put in place.
-    pub busy: Box<dyn Fn() -> bool + Send>,
+    pub busy: Box<dyn Fn() -> bool + Send + Sync>,
     /// How long another program may take to answer.
     pub wait: Duration,
 }

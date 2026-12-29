@@ -8,6 +8,13 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- On CentOS 5 the agent of 0.5.2 keeps one processor busy all the time. It still
+  detects and reports as usual. The thread that looks up package updates now
+  only runs while there is something to look up. Other systems have a newer
+  kernel and are not affected.
+
 ## [0.5.2] - 2026-12-29
 
 ### Added
