@@ -1,10 +1,11 @@
 use super::*;
+use crate::clock::now;
 use crate::config::tests::base;
 use crate::intake::{self, tests::enrolled, Accepted, Sender};
 use crate::notify::tests::sample;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tripvex_common::{now, Finding, Severity};
+use tripvex_common::{Finding, Severity};
 
 const ATTACKER: &str = "203.0.113.9";
 const PASSWORD: &str = "example-password";

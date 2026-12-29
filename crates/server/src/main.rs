@@ -12,6 +12,7 @@ mod auth;
 mod brake;
 mod canary;
 mod clip;
+mod clock;
 mod commands;
 mod config;
 mod correlate;
@@ -172,7 +173,7 @@ fn main() -> ExitCode {
         ["agent-key", "reset", id] => Config::load(&args.config).and_then(|c| {
             let s = open_store(&c)?;
             let key = c.server.audit_key.as_deref().map(str::as_bytes);
-            let now = tripvex_common::now();
+            let now = clock::now();
             let actor = cli_actor();
             let found = s.tx(|tx| {
                 let f = agentkeys::reset(tx, id, now)?;
@@ -206,7 +207,7 @@ fn main() -> ExitCode {
                 .map_or(Ok(90), |d| d.parse())
                 .map_err(|_| "--days must be a number")?;
             let s = open_store(&c)?;
-            let v = s.tx(|tx| stats::report(tx, tripvex_common::now(), days))?;
+            let v = s.tx(|tx| stats::report(tx, clock::now(), days))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
@@ -296,7 +297,7 @@ fn cli_actor() -> String {
 fn api_key(c: &Config, rest: &[&str], args: &Args) -> Result<(), String> {
     let s = open_store(c)?;
     let key = c.server.audit_key.as_deref().map(str::as_bytes);
-    let now = tripvex_common::now();
+    let now = clock::now();
     match rest {
         ["create"] => {
             let name = args
@@ -390,7 +391,7 @@ fn agent_cmd(c: &Config, rest: &[&str], args: &Args) -> Result<(), String> {
     let s = open_store(c)?;
     let key = c.server.audit_key.as_deref().map(str::as_bytes);
     let request = args.flags.get("request").cloned();
-    let now = tripvex_common::now();
+    let now = clock::now();
     let actor = cli_actor();
     match rest {
         ["pending"] => {
@@ -498,7 +499,7 @@ fn audit_cmd(c: &Config, rest: &[&str], args: &Args) -> Result<(), String> {
             }
         }
         ["accept-start"] => {
-            let now = tripvex_common::now();
+            let now = clock::now();
             let seq = s.tx(|tx| audit::accept_start(tx, key, now))?;
             println!(
                 "the audit log now starts at entry {}; this was recorded in it",
@@ -691,7 +692,7 @@ async fn test_notify(cfg: Config) -> Result<(), String> {
         return Err("no [[notifier]] entries are configured".into());
     }
     let http = tripvex_common::http::HttpClient::new(None, Duration::from_secs(15))?;
-    let now = tripvex_common::now();
+    let now = clock::now();
     let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "tripvex-server".into());
     let finding = Finding::new("test.alert", Severity::Critical, "Tripvex notifier test")
         .detail("This is a test sent by `tripvex-server test-notify`. No action is required.")

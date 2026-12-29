@@ -31,13 +31,6 @@ pub struct Outcome {
     pub bans_queued: usize,
 }
 
-pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 /// The lane of an alarm the server raises itself. It goes ahead of the
 /// agents' own, but agents can bring such alarms about: hosts that go silent
 /// all at once, or that someone made up, wait behind each other.
@@ -84,7 +77,7 @@ fn queue(
     label: &str,
     raw: &str,
 ) -> Result<usize, String> {
-    let ms = now_ms();
+    let ms = crate::clock::now_ms();
     let mut queued = 0;
     for n in cfg
         .notifiers
@@ -197,7 +190,7 @@ pub async fn raise(state: &Arc<AppState>, env: Envelope) -> Result<Outcome, Stri
     let raw = serde_json::to_string(&env).map_err(|e| e.to_string())?;
     let env_copy = env.clone();
     let st = state.clone();
-    let now = tripvex_common::now();
+    let now = crate::clock::now();
     let out = state
         .tx(move |tx| ingest(tx, &st.cfg, &env, &raw, now, false))
         .await?;

@@ -12,6 +12,7 @@
 //! obtained from [`Store::tx`]; all methods are blocking and are called from
 //! the blocking thread pool (see `AppState::tx`).
 
+use crate::clock;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -146,6 +147,16 @@ pub trait Tx {
         }
         Ok(())
     }
+    /// Set this server's `clock` by the database's.
+    fn set_clock(&mut self) -> Result<(), String> {
+        if self.dialect() == Dialect::Postgres {
+            let before = clock::own_ms();
+            if let Some(r) = self.one(clock::PG_NOW_MS, p![])? {
+                clock::set(before, r.uint(0));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Lock ids for [`Tx::lock`].
@@ -260,7 +271,11 @@ impl r2d2::ManageConnection for PgManager {
 
     fn connect(&self) -> Result<PgConnection, PgError> {
         let era = self.era.now.load(Ordering::SeqCst);
-        let client = self.connections.connect().map_err(PgError)?;
+        let mut client = self.connections.connect().map_err(PgError)?;
+        // Another database server may have taken over, with a clock of its own.
+        let before = clock::own_ms();
+        let row = client.query_one(clock::PG_NOW_MS, &[]).map_err(PgError)?;
+        clock::set(before, row.get::<_, i64>(0).max(0) as u64);
         Ok(PgConnection { client, era })
     }
     fn is_valid(&self, c: &mut PgConnection) -> Result<(), PgError> {
@@ -922,7 +937,7 @@ impl Store {
             *self.written.lock().unwrap_or_else(|p| p.into_inner()) = None;
             writable?;
         }
-        let now = tripvex_common::now();
+        let now = crate::clock::now();
         self.tx(|tx| {
             tx.exec(
                 "INSERT INTO settings(key, value) VALUES('write_check', $1)

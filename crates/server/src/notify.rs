@@ -537,7 +537,7 @@ pub fn build(
                 .collect();
             headers.push(("Content-Type".into(), "application/json".into()));
             if let Some(secret) = n.secret.as_deref().filter(|s| !s.is_empty()) {
-                let ts = tripvex_common::now();
+                let ts = crate::clock::own();
                 headers.push((sign::HDR_TIMESTAMP.into(), ts.to_string()));
                 headers.push((sign::HDR_SIGNATURE.into(), sign::sign(secret, ts, &bytes)));
             }

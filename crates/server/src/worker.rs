@@ -3,7 +3,7 @@
 
 use crate::app::AppState;
 use crate::audit::{self, Entry};
-use crate::pipeline::now_ms;
+use crate::clock::{self, now_ms};
 use crate::util::rfc3339;
 use crate::{crowdsec, db, directory, notify, outbox};
 use serde_json::json;
@@ -319,7 +319,7 @@ pub(crate) async fn record_directory_job(
     next: u64,
     no_user: bool,
 ) {
-    let now = tripvex_common::now();
+    let now = clock::now();
     let directory::Settled {
         status,
         note,
@@ -437,7 +437,7 @@ async fn fleet_job(
     let (inc, login) = (job.incident_id.clone(), job.login.clone());
     let n = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = clock::now();
             if disable {
                 let source = tx
                     .one(
@@ -520,7 +520,7 @@ async fn record_crowdsec_job(state: &Arc<AppState>, job: crowdsec::Job, s: crowd
         "pending" => now_ms() + backoff(state, job.attempts).max(5_000),
         _ => 0,
     };
-    let (st, now) = (state.clone(), tripvex_common::now());
+    let (st, now) = (state.clone(), clock::now());
     let r = state
         .tx(move |tx| {
             if !crowdsec::finish(tx, &job, &s, next, now)? || s.status == "pending" {
@@ -636,7 +636,7 @@ pub async fn flush_heartbeats(state: &Arc<AppState>) {
         let mut g = state.heartbeats.lock().unwrap_or_else(|p| p.into_inner());
         std::mem::take(&mut *g)
     };
-    let now = tripvex_common::now();
+    let now = clock::now();
     for chunk in flush_chunks(without_stale(batch, now)) {
         let copy = chunk.clone();
         if let Err(e) = state.tx(move |tx| db::heartbeats(tx, &chunk)).await {
@@ -658,6 +658,44 @@ pub async fn heartbeat_flusher(state: Arc<AppState>) {
     }
 }
 
+/// What the database's clock said, and when it did.
+#[derive(Clone, Copy, Debug)]
+pub struct Clock {
+    time: u64,
+    asked: Instant,
+}
+
+/// The database's clock may gain this much from one question to the next
+/// without having been set.
+const CLOCK_JUMP: u64 = 10;
+
+impl Clock {
+    /// By how many seconds the clock was set ahead since `last`, if it was: by
+    /// hand or by a time server, or because another database server took over
+    /// whose clock is ahead of the old one's; or this server was suspended.
+    fn jumped(&self, last: &Clock) -> Option<u64> {
+        let passed = self.asked.saturating_duration_since(last.asked).as_secs();
+        let gained = self.time.saturating_sub(last.time.saturating_add(passed));
+        (gained > CLOCK_JUMP).then_some(gained)
+    }
+}
+
+/// Ask the database for its time, and put right what says that an agent was
+/// seen later than that.
+async fn ask_clock(state: &Arc<AppState>) -> Result<Clock, String> {
+    state
+        .tx(|tx| {
+            tx.set_clock()?;
+            let clock = Clock {
+                time: clock::now(),
+                asked: Instant::now(),
+            };
+            db::not_seen_yet(tx, clock.time)?;
+            Ok(clock)
+        })
+        .await
+}
+
 /// One pass of the dead-man switch: alert on agents that went silent
 /// without announcing containment or a clean stop.
 pub async fn deadman_pass(state: &Arc<AppState>, now: u64) -> Result<usize, String> {
@@ -673,14 +711,39 @@ pub async fn deadman_pass(state: &Arc<AppState>, now: u64) -> Result<usize, Stri
     }
 }
 
-/// `deadman_pass`, or None if this server is not ready. A load balancer then
-/// sends it no agent, so all of them look silent; and a database on a full
-/// disk may still take these alarms.
-pub async fn deadman_check(state: &Arc<AppState>, now: u64) -> Result<Option<usize>, String> {
+/// What came of a look for silent agents.
+#[derive(Debug, PartialEq)]
+pub enum Looked {
+    /// So many were found.
+    Found(usize),
+    /// This server is not ready. A load balancer then sends it no agent, so
+    /// all of them look silent; and a database on a full disk may still take
+    /// these alarms.
+    NotReady,
+    /// The clock was set ahead by so many seconds, and with it all agents look
+    /// silent for that much longer than they are.
+    ClockSet(u64),
+}
+
+/// `deadman_pass`, if its result would mean something. `last`: the clock at
+/// the look before this one.
+pub async fn deadman_check(
+    state: &Arc<AppState>,
+    now: u64,
+    last: &mut Option<Clock>,
+) -> Result<Looked, String> {
     if !state.ready_in_time().await {
-        return Ok(None);
+        return Ok(Looked::NotReady);
     }
-    deadman_pass(state, now).await.map(Some)
+    let clock = ask_clock(state).await?;
+    if let Some(by) = last.and_then(|l| clock.jumped(&l)) {
+        return Ok(Looked::ClockSet(by));
+    }
+    *last = Some(clock);
+    // (`now` is from before this look: should another database server take over
+    // in between, nobody looks silent by the new one's time.)
+    let found = deadman_pass(state, now).await?;
+    Ok(Looked::Found(found))
 }
 
 const DEADMAN_PORTION: u32 = 100;
@@ -742,30 +805,35 @@ async fn deadman_portion(state: &Arc<AppState>, now: u64) -> Result<usize, Strin
     Ok(raised.len())
 }
 
-/// Wait until `works`, asked every `every`, has said yes for as long as
-/// `settle`. A no in between that is over by the next question does not count:
-/// the agents' reports are not old enough by then to matter, and a database
-/// that hiccups now and then must not keep the check off.
-async fn works_for<F: std::future::Future<Output = bool>>(
+/// Wait until `works`, asked every `every`, has answered for as long as
+/// `settle`, and return its last answer. A no (None) in between that is over by
+/// the next question does not count: the agents' reports are not old enough by
+/// then to matter, and a database that hiccups now and then must not keep the
+/// check off. But when the clock was set ahead, they all are too old.
+async fn works_for<F: std::future::Future<Output = Option<Clock>>>(
     settle: Duration,
     every: Duration,
     works: impl Fn() -> F,
-) {
+) -> Clock {
     let gap = every * 5 / 2;
     // The first and the last yes of those without a gap. The time of the
     // answer counts: a question can hang for most of a minute.
-    let mut yes: Option<(Instant, Instant)> = None;
+    let mut yes: Option<(Instant, Instant, Clock)> = None;
     loop {
-        if works().await {
+        if let Some(clock) = works().await {
             let now = Instant::now();
             let first = match yes {
-                Some((first, last)) if now - last <= gap => first,
+                Some((first, last, before))
+                    if now - last <= gap && clock.jumped(&before).is_none() =>
+                {
+                    first
+                }
                 _ => now,
             };
             if now - first >= settle {
-                return;
+                return clock;
             }
-            yes = Some((first, now));
+            yes = Some((first, now, clock));
         }
         tokio::time::sleep(every).await;
     }
@@ -778,12 +846,18 @@ async fn dead_man(s: Arc<AppState>) {
     // report before judging, or each one would raise a false alarm. The same
     // goes for an outage of the database, also one from before the start.
     let settle = Duration::from_secs(s.cfg.server.offline_after_secs);
-    works_for(settle, every, || s.ready_in_time()).await;
+    let works = || async {
+        match s.ready_in_time().await {
+            true => ask_clock(&s).await.ok(),
+            false => None,
+        }
+    };
+    let mut clock = Some(works_for(settle, every, works).await);
     loop {
         tokio::time::sleep(every).await;
-        let why = match deadman_check(&s, tripvex_common::now()).await {
-            Ok(Some(_)) => continue,
-            Ok(None) => {
+        let why = match deadman_check(&s, clock::now(), &mut clock).await {
+            Ok(Looked::Found(_)) => continue,
+            Ok(Looked::NotReady) => {
                 // As in `works_for`: over by the next question, it does not
                 // count. Only this check is left out.
                 tokio::time::sleep(every).await;
@@ -792,6 +866,15 @@ async fn dead_man(s: Arc<AppState>) {
                 }
                 "the database takes no writes, or takes more than 5 s to answer".to_string()
             }
+            Ok(Looked::ClockSet(by)) => {
+                crate::warn!(
+                    "the database's clock is {} s further ahead than a moment ago (it was set, another database server took over, or this server was suspended). Every agent looks silent for that much longer than it is: looking for silent agents again in {} s, when they have reported. Check that the servers' clocks agree",
+                    by,
+                    settle.as_secs()
+                );
+                clock = Some(works_for(settle, every, works).await);
+                continue;
+            }
             Err(e) => e,
         };
         crate::error!(
@@ -799,7 +882,7 @@ async fn dead_man(s: Arc<AppState>) {
             settle.as_secs(),
             why
         );
-        works_for(settle, every, || s.ready_in_time()).await;
+        clock = Some(works_for(settle, every, works).await);
         crate::info!("the database works again: looking for silent agents as before");
     }
 }
@@ -807,7 +890,7 @@ async fn dead_man(s: Arc<AppState>) {
 /// Give up the releases whose host does not come back, so that it shows.
 async fn give_up_releases(s: Arc<AppState>) {
     loop {
-        if let Err(e) = give_up_waiting(&s, tripvex_common::now()).await {
+        if let Err(e) = give_up_waiting(&s, clock::now()).await {
             crate::error!("cannot look for releases to give up: {}", e);
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -830,8 +913,32 @@ async fn give_up_waiting(s: &Arc<AppState>, now: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Follow the database's clock (see `clock`), and say so when it and this
+/// machine's are apart: at once, every hour, and when it is over.
+async fn keep_clock(state: Arc<AppState>) {
+    let mut told: Option<Instant> = None;
+    loop {
+        // (Not reported here: whoever needs the database says that it fails.)
+        let _ = state.tx(|tx| tx.set_clock()).await;
+        match clock::trouble() {
+            Some(why) if told.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) => {
+                crate::warn!("{}", why);
+                told = Some(Instant::now());
+            }
+            None if told.take().is_some() => {
+                crate::info!("the database's clock and this machine's agree again");
+            }
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
 /// Spawn every background loop.
 pub fn spawn_all(state: Arc<AppState>) {
+    if state.store.dialect() == crate::store::Dialect::Postgres {
+        tokio::spawn(keep_clock(state.clone()));
+    }
     tokio::spawn(deliveries(state.clone()));
     tokio::spawn(directory_jobs(state.clone()));
     if state.cfg.crowdsec.enabled {
@@ -844,8 +951,9 @@ pub fn spawn_all(state: Arc<AppState>) {
     let s = state.clone();
     tokio::spawn(async move {
         loop {
-            let now = tripvex_common::now();
-            if s.cfg.server.retention_days > 0 {
+            let now = clock::now();
+            let may_delete = clock::may_delete();
+            if s.cfg.server.retention_days > 0 && may_delete {
                 let cutoff = now.saturating_sub(s.cfg.server.retention_days * 86_400);
                 match s.tx(move |tx| db::prune(tx, cutoff)).await {
                     Ok(0) => {}
@@ -859,7 +967,7 @@ pub fn spawn_all(state: Arc<AppState>) {
             if let Err(e) = s.tx(move |tx| crowdsec::forget_old(tx, now)).await {
                 crate::error!("cannot clean up the known addresses: {}", e);
             }
-            if s.cfg.server.audit_retention_days > 0 {
+            if s.cfg.server.audit_retention_days > 0 && may_delete {
                 let cutoff = now.saturating_sub(s.cfg.server.audit_retention_days * 86_400);
                 let mut total = 0;
                 loop {
@@ -910,7 +1018,7 @@ pub fn spawn_all(state: Arc<AppState>) {
                 if s.reviewer().is_none() {
                     continue;
                 }
-                let now = tripvex_common::now();
+                let now = clock::now();
                 match s.tx(move |tx| crate::ai::abandoned(tx, now)).await {
                     Ok(ids) => {
                         for id in ids {
@@ -945,13 +1053,25 @@ mod tests {
     /// How long `works_for` waits, with the default times, when the question
     /// asked at a second takes so long and is answered so.
     async fn waited(answer: impl Fn(u64) -> (u64, bool)) -> u64 {
+        waited_with_clock(|t| {
+            let (takes, yes) = answer(t);
+            (takes, yes.then_some(0))
+        })
+        .await
+    }
+
+    /// The same; the answer is how far the database's clock is ahead.
+    async fn waited_with_clock(answer: impl Fn(u64) -> (u64, Option<u64>)) -> u64 {
         let began = Instant::now();
         let secs = Duration::from_secs;
         let asked = || {
-            let (takes, yes) = answer(began.elapsed().as_secs());
+            let (takes, ahead) = answer(began.elapsed().as_secs());
             async move {
                 tokio::time::sleep(secs(takes)).await;
-                yes
+                ahead.map(|a| Clock {
+                    time: 1_000_000 + began.elapsed().as_secs() + a,
+                    asked: Instant::now(),
+                })
             }
         };
         let wait = works_for(secs(180), secs(30), asked);
@@ -975,6 +1095,52 @@ mod tests {
         // ...and the time a yes took is not time that it worked.
         let hung = |t| (if t == 0 { 100 } else { 0 }, true);
         assert_eq!(waited(hung).await, 280);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_begins_again_when_the_clock_is_set_ahead() {
+        // Another database server takes over at 100, between two questions.
+        let ahead = |by| move |t| (0, Some(if t < 100 { 1000 } else { by }));
+        assert_eq!(waited_with_clock(ahead(1240)).await, 120 + 180);
+        // A little is no more than a clock being kept right; and a clock that
+        // is set back makes nobody look silent.
+        assert_eq!(waited_with_clock(ahead(1008)).await, 180);
+        assert_eq!(waited_with_clock(ahead(760)).await, 180);
+        // During an outage, which counts by itself.
+        let outage = |t| match t {
+            0..60 => (0, Some(0)),
+            60..180 => (0, None),
+            _ => (0, Some(240)),
+        };
+        assert_eq!(waited_with_clock(outage).await, 180 + 180);
+    }
+
+    /// The clock was set ahead since the last look: nobody is reported, until
+    /// the agents had time to report by the new time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clock_that_is_set_ahead_makes_nobody_silent() {
+        let state = with_a_silent_agent(180).await;
+        let now = clock::now();
+        let clock = |time| Clock {
+            time,
+            asked: Instant::now(),
+        };
+        let mut last = Some(clock(now - 240));
+        for _ in 0..2 {
+            let looked = deadman_check(&state, now, &mut last).await.unwrap();
+            assert!(
+                matches!(looked, Looked::ClockSet(239..=250)),
+                "{:?}",
+                looked
+            );
+        }
+        assert!(!noticed(&state).await);
+        for usual in [now, now + 240] {
+            last = Some(clock(usual));
+            let looked = deadman_check(&state, now, &mut last).await.unwrap();
+            assert!(matches!(looked, Looked::Found(_)), "{:?}", looked);
+        }
+        assert!(noticed(&state).await);
     }
 
     /// A server with one agent, which has been silent for ages.

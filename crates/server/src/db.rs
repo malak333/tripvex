@@ -246,6 +246,22 @@ pub fn heartbeats(tx: &mut dyn Tx, batch: &[(Heartbeat, u64)]) -> Result<(), Str
     upsert_agents(tx, rows)
 }
 
+/// An agent cannot have been seen after `now`: such a time is from before the
+/// clock was set back, or from another database server whose clock was ahead of
+/// this one's. Until it is reached, it would hide that the agent went silent,
+/// and what the agent reports would count as older than what is stored.
+pub fn not_seen_yet(tx: &mut dyn Tx, now: u64) -> Result<u64, String> {
+    // (Every status there is, for the index.)
+    tx.exec(
+        "UPDATE agents SET last_seen = $1
+         WHERE status IN ('online', 'contained', 'stopped', 'offline', 'blocked') AND last_seen > $2",
+        p![now, now.saturating_add(NOT_YET)],
+    )
+}
+
+/// Two servers' heartbeats may be this much apart without either being wrong.
+const NOT_YET: u64 = 5;
+
 /// Flip every online agent that has been silent since `cutoff` to offline
 /// and return them. The update is atomic, so when several servers run this
 /// at once each agent is still returned exactly once.
@@ -472,7 +488,7 @@ pub fn record_delivery(
     let status = if ok { "ok" } else { "failed" };
     tx.exec(
         "INSERT INTO deliveries(notifier, incident_id, phase, status, attempts, last_error, ts) VALUES($1, $2, $3, $4, $5, $6, $7)",
-        p![notifier, incident, phase, status, attempts, last_error, tripvex_common::now()],
+        p![notifier, incident, phase, status, attempts, last_error, crate::clock::now()],
     )?;
     bump(tx, &["notifications", notifier, status])
 }
@@ -896,10 +912,10 @@ pub fn get_incident(tx: &mut dyn Tx, id: &str) -> Result<Option<Value>, String> 
         })
         .collect();
     let directory = crate::directory::actions_for(tx, id)?;
-    let bans = crate::crowdsec::actions_for(tx, id, tripvex_common::now())?;
+    let bans = crate::crowdsec::actions_for(tx, id, crate::clock::now())?;
     let ai = crate::ai::reviews_for(tx, id)?;
     let fleet = crate::commands::summary_for(tx, id)?;
-    let releases = crate::commands::releases_for(tx, id, tripvex_common::now())?;
+    let releases = crate::commands::releases_for(tx, id, crate::clock::now())?;
     let group = match inc["group_id"].as_str().filter(|g| !g.is_empty()) {
         Some(g) => crate::correlate::get_group(tx, g)?,
         None => None,
@@ -946,7 +962,7 @@ pub fn list_agents(
     f: &AgentFilter,
 ) -> Result<(Vec<Value>, Option<String>), String> {
     let limit = f.limit.clamp(1, 5000);
-    let now = tripvex_common::now();
+    let now = crate::clock::now();
     // Each agent's newest real (not test) incident, and its newest release.
     let rows = tx.query(
         "SELECT a.id, a.hostname, a.os, a.os_version, a.arch, a.version, a.first_seen, a.last_seen, a.response, a.status,
@@ -1877,6 +1893,47 @@ mod tests {
             )?;
             assert_eq!(a[0]["status"], "stopped");
             assert_eq!(a[0]["response"], "shutdown");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Another database server took over, and its clock is behind the old
+    /// one's; or the clock was set back.
+    #[test]
+    fn an_agent_seen_in_the_future_is_put_right() {
+        let beat = |id: &str| Heartbeat {
+            agent: AgentInfo {
+                id: id.into(),
+                ..Default::default()
+            },
+            ts: 1,
+            uptime_secs: 1,
+            response: ResponseKind::Isolate,
+            findings_total: 0,
+            alert_only_until: 0,
+            stopping: false,
+            isolated: Some(false),
+            armed: None,
+            partly_watched: None,
+        };
+        let s = Store::memory();
+        s.tx(|tx| {
+            for (id, at) in [("a", 1240), ("b", 1004), ("c", 900)] {
+                heartbeats(tx, &[(beat(id), at)])?;
+            }
+            tx.exec(
+                "UPDATE agents SET status = 'contained' WHERE id = 'a'",
+                p![],
+            )?;
+            assert_eq!(not_seen_yet(tx, 1000)?, 1);
+            assert_eq!(not_seen_yet(tx, 1000)?, 0);
+            // What it reports now counts again.
+            heartbeats(tx, &[(beat("a"), 1010)])?;
+            let r = tx.query("SELECT status, last_seen FROM agents ORDER BY id", p![])?;
+            let r: Vec<_> = r.iter().map(|r| (r.text(0), r.int(1))).collect();
+            let online = |t| ("online".to_string(), t);
+            assert_eq!(r, [online(1010), online(1004), online(900)]);
             Ok(())
         })
         .unwrap();

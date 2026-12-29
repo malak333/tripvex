@@ -538,7 +538,7 @@ pub async fn serve_dns(state: std::sync::Arc<crate::app::AppState>) -> Result<()
                 continue;
             }
         };
-        let now = tripvex_common::now();
+        let now = crate::clock::now();
         // Answers are small (no amplification), but bound the work anyway.
         if limiter.fail(peer.ip(), now) > 200 {
             continue;
@@ -596,7 +596,7 @@ pub async fn record(
     state: &std::sync::Arc<crate::app::AppState>,
     hit: Hit,
 ) -> Result<bool, String> {
-    let now = tripvex_common::now();
+    let now = crate::clock::now();
     let h = hit.clone();
     let env = match state.tx(move |tx| incident_for(tx, &h, now)).await {
         Ok(Some(env)) => env,

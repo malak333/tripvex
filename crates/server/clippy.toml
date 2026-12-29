@@ -1,0 +1,5 @@
+# Two servers share one database, but not one clock: see src/clock.rs.
+disallowed-methods = [
+    { path = "tripvex_common::now", reason = "use crate::clock::now (or own)" },
+    { path = "std::time::SystemTime::now", reason = "use crate::clock" },
+]

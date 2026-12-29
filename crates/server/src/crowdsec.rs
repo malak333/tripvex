@@ -834,7 +834,7 @@ impl Client {
     /// Ban an address from now on. Returns the alert's id and when it ends.
     fn ban(&self, ip: IpAddr, secs: u64, rule: &str) -> Result<(String, u64), Fail> {
         // The ban ends `duration` after `stop_at`.
-        let now = tripvex_common::now();
+        let now = crate::clock::now();
         let (at, ip, scenario) = (
             rfc3339(now),
             ip.to_string(),
@@ -992,7 +992,7 @@ fn refused_now(cfg: &Config, store: &Store, ip: IpAddr) -> Result<Option<String>
             Err(e) => crate::warn!("crowdsec: cannot tell the address of {}: {}", host, e),
         }
     }
-    store.tx(|tx| known(tx, ip, tripvex_common::now()))
+    store.tx(|tx| known(tx, ip, crate::clock::now()))
 }
 
 /// As far as we know: is this address banned until `until` at least?
@@ -1056,7 +1056,7 @@ fn ban(
     if !c.enabled || c.dry_run {
         return skipped("stopped: the settings changed (disabled or dry run)".into());
     }
-    let now = tripvex_common::now();
+    let now = crate::clock::now();
     if now.saturating_sub(job.created_ts) >= c.duration_secs {
         return Err(Fail::Permanent(format!(
             "given up: {} have passed since the incident, longer than a ban lasts",
