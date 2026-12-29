@@ -644,7 +644,8 @@ async function loadAgents() {
     } else {
       net.append(el("div", "normal"));
     }
-    if (rel && (isolated(g) || rel.status === "pending" || rel.status === "sent"))
+    // (Also one given up since the host's last report: it may have been switched off while isolated.)
+    if (rel && (isolated(g) || rel.status === "pending" || rel.status === "sent" || (rel.status === "skipped" && rel.done_ts > g.last_seen)))
       net.append(el("div", (releaseStates[rel.status] || rel.status) + (rel.expires_ts ? ", until " + when(rel.expires_ts) : "") + (rel.status === "skipped" && rel.result ? ": " + rel.result : ""), ["failed", "skipped", "unanswered"].includes(rel.status) ? "sev sev-critical" : "muted"));
 
     // Last breach: the newest real incident on this host and the rules that fired.

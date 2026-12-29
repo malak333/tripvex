@@ -1033,9 +1033,9 @@ impl Fim {
             let still = at.elapsed() < settle;
             if !still {
                 crate::info!(
-                    "no longer more than {} entries: {} is watched in full again",
-                    MAX_DIR_ENTRIES,
-                    path
+                    "{} no longer has more than {} entries",
+                    path,
+                    MAX_DIR_ENTRIES
                 );
             }
             still
@@ -1134,10 +1134,17 @@ fn check_watch_with(
     let appeared = glob && state.globs.contains(&wt.path);
     let mut listed: Vec<_> = of_pattern.into_iter().collect();
     for path in paths {
-        if path.is_dir() {
-            let seen = check_dir(wt, &path, pve, state, out);
-            listed.push((path.to_string_lossy().into_owned(), seen));
-            continue;
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_dir() => {
+                let seen = check_dir(wt, &path, pve, state, out);
+                listed.push((path.to_string_lossy().into_owned(), seen));
+                continue;
+            }
+            // Perhaps a directory whose file server does not answer.
+            Err(e) if !gone(&e) => {
+                listed.push((path.to_string_lossy().into_owned(), Listed::Unknown));
+            }
+            _ => {}
         }
         let new = appeared && !state.files.contains_key(&*path.to_string_lossy());
         let of_root = root_homes.iter().any(|h| path.starts_with(h));
@@ -2350,6 +2357,25 @@ mod tests {
         // One that was never over the limit is not added by it.
         fim.note_listed(vec![("/srv/x".into(), Listed::Unknown)]);
         assert!(fim.partly_watched(settle).paths.is_empty());
+        // Nor one that is gone: that is no longer too large.
+        let d = tmpdir("unknown");
+        let wt = |name: &str| Watch {
+            path: d.join(name).to_string_lossy().into_owned(),
+            rule: "fim.watch",
+            severity: Severity::Medium,
+            what: "files",
+        };
+        let mut st = State::default();
+        let mut out = Vec::new();
+        assert!(check_watch(&wt("gone"), &mut st, &mut out).is_empty());
+        // Neither there nor gone, as on a file server that does not answer.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("loop", d.join("loop")).unwrap();
+            let got = check_watch(&wt("loop"), &mut st, &mut out);
+            assert_eq!(got, [(wt("loop").path, Listed::Unknown)]);
+        }
+        let _ = std::fs::remove_dir_all(&d);
         // Many of them: some by name, the others as a number.
         for i in 0..MAX_PARTLY_NAMED + 3 {
             fim.note_listed(vec![(format!("/srv/{i:02}"), Listed::Part)]);

@@ -804,6 +804,32 @@ async fn dead_man(s: Arc<AppState>) {
     }
 }
 
+/// Give up the releases whose host does not come back, so that it shows.
+async fn give_up_releases(s: Arc<AppState>) {
+    loop {
+        if let Err(e) = give_up_waiting(&s, tripvex_common::now()).await {
+            crate::error!("cannot look for releases to give up: {}", e);
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+async fn give_up_waiting(s: &Arc<AppState>, now: u64) -> Result<(), String> {
+    for agent in s
+        .tx(move |tx| crate::commands::waited_too_long(tx, now))
+        .await?
+    {
+        let (key, id) = (s.audit_key.clone(), agent.clone());
+        let reasons = s
+            .tx(move |tx| crate::commands::drop_stale(tx, key.as_deref(), &id, now))
+            .await?;
+        for r in reasons {
+            crate::warn!("a release of {} was given up: {}", agent, r);
+        }
+    }
+    Ok(())
+}
+
 /// Spawn every background loop.
 pub fn spawn_all(state: Arc<AppState>) {
     tokio::spawn(deliveries(state.clone()));
@@ -862,32 +888,7 @@ pub fn spawn_all(state: Arc<AppState>) {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });
-    {
-        // Releases whose host does not come back: also given up, and shown
-        // so, if it never does.
-        let s = state.clone();
-        tokio::spawn(async move {
-            loop {
-                let now = tripvex_common::now();
-                let key = s.audit_key.clone();
-                match s
-                    .tx(move |tx| crate::commands::drop_expired(tx, key.as_deref(), None, now))
-                    .await
-                {
-                    Ok(agents) => {
-                        for a in agents {
-                            crate::warn!(
-                                "the release of {} was given up: the host did not report within an hour",
-                                a
-                            );
-                        }
-                    }
-                    Err(e) => crate::error!("cannot look for releases to give up: {}", e),
-                }
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }
-        });
-    }
+    tokio::spawn(give_up_releases(state.clone()));
     {
         // AI settings saved from the dashboard on another server.
         let s = state.clone();
@@ -990,6 +991,65 @@ mod tests {
             .await
             .unwrap();
         state
+    }
+
+    /// Each host is told apart: one that isolated itself again before it went
+    /// away, one that just stays away, and one that still has time.
+    #[tokio::test]
+    async fn releases_of_hosts_that_stay_away_are_given_up() {
+        let state = with_a_silent_agent(180).await;
+        state
+            .tx(|tx| {
+                tx.exec(
+                    "INSERT INTO agent_commands(agent_id, kind, arg, incident_id, status, created_ts)
+                     VALUES('web-01', 'release_host', 'unlock_accounts', 'inc-1', 'pending', 1000),
+                           ('web-02', 'release_host', 'unlock_accounts', 'inc-2', 'pending', 1000),
+                           ('web-03', 'release_host', 'unlock_accounts', 'inc-3', 'pending', 4000)",
+                    crate::p![],
+                )?;
+                tx.exec(
+                    "INSERT INTO incidents(incident_id, agent_id, first_ts, last_ts, severity, sev_rank, response)
+                     VALUES('inc-9', 'web-02', 1010, 1010, 'critical', 4, 'shutdown')",
+                    crate::p![],
+                )?;
+                tx.exec(
+                    "INSERT INTO events(incident_id, seq, phase, ts, received_ts, body) VALUES('inc-9', 3, 'action', 1010, 1010, '')",
+                    crate::p![],
+                )
+            })
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            give_up_waiting(&state, 4600).await.unwrap();
+        }
+        let got = state
+            .tx(|tx| {
+                tx.query(
+                    "SELECT status, COALESCE(result, '') FROM agent_commands ORDER BY agent_id",
+                    crate::p![],
+                )
+            })
+            .await
+            .unwrap();
+        let got: Vec<_> = got.iter().map(|r| (r.text(0), r.text(1))).collect();
+        assert!(
+            got[0].0 == "skipped" && got[0].1.contains("within an hour"),
+            "{got:?}"
+        );
+        assert!(
+            got[1].0 == "skipped" && got[1].1.contains("(incident inc-9)"),
+            "{got:?}"
+        );
+        assert_eq!(got[2].0, "pending");
+        let noted = state
+            .tx(|tx| {
+                tx.one(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'host.release'",
+                    crate::p![],
+                )
+            })
+            .await;
+        assert_eq!(noted.unwrap().unwrap().int(0), 2, "noted once each");
     }
 
     async fn noticed(state: &Arc<AppState>) -> bool {

@@ -7,7 +7,7 @@
 set -euo pipefail
 NAME="$1"; URL="$2"; OPNET="$3"; CA="$4"; BIN=/usr/local/sbin/tripvex-agent
 if [ -x "$BIN" ]; then
-  "$BIN" release >/dev/null 2>&1 || true
+  "$BIN" release --yes >/dev/null 2>&1 || true
   launchctl bootout system/com.tripvex.agent 2>/dev/null || true
 fi
 rm -rf /var/lib/tripvex /etc/tripvex /opt/tvx "$BIN" /var/log/tripvex-agent.log

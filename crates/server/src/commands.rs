@@ -122,7 +122,7 @@ fn mend_times(tx: &mut dyn Tx, agent: Option<&str>, now: u64) -> Result<(), Stri
 }
 
 /// The result of a release that waited too long for its host.
-const EXPIRED: &str = "not sent: the host did not report to the server within an hour after this release was asked for. If it is still isolated when it reports again, release it again";
+const EXPIRED: &str = "not sent: no report from this host reached the server within an hour after this release was asked for. If it is still isolated when it reports again, release it again";
 
 /// Shown for a release that the host was sent and did not answer.
 pub const UNANSWERED: &str = "unanswered";
@@ -398,13 +398,13 @@ pub fn agents_with_work(tx: &mut dyn Tx, now: u64) -> Result<Vec<String>, String
 
 /// Give up a release that still waits for its host, if the host has isolated
 /// itself again since (nobody has looked at that yet), or if it has waited
-/// for too long. The operator sees why.
+/// for too long. The operator sees why; the reasons are returned.
 pub fn drop_stale(
     tx: &mut dyn Tx,
     audit_key: Option<&[u8]>,
     agent: &str,
     now: u64,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     mend_times(tx, Some(agent), now)?;
     let newer = isolated_since("$1", "agent_commands", "$4");
     let dropped = tx.query(
@@ -418,65 +418,45 @@ pub fn drop_stale(
         ),
         p![agent, RELEASE, now, latest_time(now)],
     )?;
-    for r in dropped {
-        note_dropped(tx, audit_key, r.int(0), agent, &r.text(1), now)?;
-    }
-    drop_expired(tx, audit_key, Some(agent), now)?;
-    Ok(())
-}
-
-fn note_dropped(
-    tx: &mut dyn Tx,
-    audit_key: Option<&[u8]>,
-    id: i64,
-    agent: &str,
-    result: &str,
-    now: u64,
-) -> Result<(), String> {
-    let e = crate::audit::Entry::system("host.release", &id.to_string())
-        .outcome("failed")
-        .details(json!({ "agent": agent, "result": result }));
-    crate::audit::append(tx, audit_key, &e, now)?;
-    Ok(())
-}
-
-/// Give up the releases that have waited too long for their host, of one
-/// agent or of all. Returns the agents.
-pub fn drop_expired(
-    tx: &mut dyn Tx,
-    audit_key: Option<&[u8]>,
-    agent: Option<&str>,
-    now: u64,
-) -> Result<Vec<String>, String> {
-    // (As in `mend_times`, which comes first: a release from before the clock
-    // was set back counts as asked for now.)
-    let (whose, only) = match agent {
-        Some(a) => ("agent_id = $5", a),
-        None => {
-            mend_times(tx, None, now)?;
-            ("$5 = ''", "")
-        }
-    };
-    let dropped = tx.query(
-        &format!(
-            "UPDATE agent_commands SET status = 'skipped', done_ts = $3, result = $4
-             WHERE {whose} AND kind = $1 AND status = 'pending' AND created_ts <= $2
-             RETURNING id, agent_id"
-        ),
+    // (Only what is left: where both are true, people have to know the first.)
+    let expired = tx.query(
+        "UPDATE agent_commands SET status = 'skipped', done_ts = $3, result = $4
+         WHERE agent_id = $1 AND kind = $2 AND status = 'pending' AND created_ts <= $5
+         RETURNING id, result",
         p![
+            agent,
             RELEASE,
-            now.saturating_sub(RELEASE_WAIT_SECS),
             now,
             EXPIRED,
-            only
+            now.saturating_sub(RELEASE_WAIT_SECS)
         ],
     )?;
-    let mut agents = Vec::new();
-    for r in dropped {
-        note_dropped(tx, audit_key, r.int(0), &r.text(1), EXPIRED, now)?;
-        agents.push(r.text(1));
+    let mut reasons = Vec::new();
+    for r in dropped.iter().chain(&expired) {
+        let (id, result) = (r.int(0), r.text(1));
+        let e = crate::audit::Entry::system("host.release", &id.to_string())
+            .outcome("failed")
+            .details(json!({ "agent": agent, "result": result }));
+        crate::audit::append(tx, audit_key, &e, now)?;
+        reasons.push(result);
     }
-    Ok(agents)
+    Ok(reasons)
+}
+
+/// The agents with a release that has waited too long, for `drop_stale`. (One
+/// transaction for each: it notes what it does in the audit log, and holding
+/// on to that while waiting for the next agent's rows could deadlock.)
+pub fn waited_too_long(tx: &mut dyn Tx, now: u64) -> Result<Vec<String>, String> {
+    mend_times(tx, None, now)?;
+    Ok(tx
+        .query(
+            "SELECT DISTINCT agent_id FROM agent_commands
+             WHERE kind = $1 AND status = 'pending' AND created_ts <= $2",
+            p![RELEASE, now.saturating_sub(RELEASE_WAIT_SECS)],
+        )?
+        .iter()
+        .map(|r| r.text(0))
+        .collect())
 }
 
 /// Whether a release for this agent may have to go out once more.
@@ -991,8 +971,8 @@ mod tests {
                            ('web-01', 'lock_account', 'deploy', 'inc-7', 'pending', 100, 0)",
                     p![],
                 )?;
-                assert!(drop_expired(tx, None, None, over - 1)?.is_empty());
-                drop_stale(tx, None, "web-01", over - 1)?;
+                assert!(waited_too_long(tx, over - 1)?.is_empty());
+                assert!(drop_stale(tx, None, "web-01", over - 1)?.is_empty());
                 let r = &releases_for(tx, "inc-1", over - 1)?[0];
                 assert_eq!((&r["status"], &r["expires_ts"]), (&json!("pending"), &json!(over)));
                 assert_eq!(
@@ -1001,8 +981,11 @@ mod tests {
                 );
 
                 match by {
-                    "check" => assert_eq!(drop_expired(tx, None, None, over)?, ["web-01"]),
-                    "heartbeat" => drop_stale(tx, None, "web-01", over)?,
+                    "check" => {
+                        assert_eq!(waited_too_long(tx, over)?, ["web-01"]);
+                        assert_eq!(drop_stale(tx, None, "web-01", over)?, [EXPIRED]);
+                    }
+                    "heartbeat" => assert_eq!(drop_stale(tx, None, "web-01", over)?.len(), 1),
                     "incident" => {
                         assert!(queue_release(tx, None, "inc-1", false, over)?.is_ok())
                     }
@@ -1025,7 +1008,8 @@ mod tests {
                 assert_eq!(sent, want, "{by}");
                 assert_eq!(releases_for(tx, "inc-7", over)?[0]["status"], UNANSWERED);
                 // Noted once.
-                assert!(drop_expired(tx, None, None, over + 5)?.is_empty());
+                assert!(waited_too_long(tx, over + 5)?.is_empty());
+                assert!(drop_stale(tx, None, "web-01", over + 5)?.is_empty());
                 assert_eq!(
                     tx.one(
                         "SELECT COUNT(*) FROM audit_log WHERE action = 'host.release' AND outcome = 'failed'",
@@ -1051,7 +1035,9 @@ mod tests {
             isolated_host(tx, &[("inc-1", 900)])?;
             assert!(queue_release(tx, None, "inc-1", false, 1000)?.is_ok());
             contain(tx, "web-01", "inc-2", 1010, "isolate")?;
-            drop_stale(tx, None, "web-01", 9000)?;
+            // The check of all hosts finds it, for a host that stays away.
+            assert_eq!(waited_too_long(tx, 9000)?, ["web-01"]);
+            assert_eq!(drop_stale(tx, None, "web-01", 9000)?.len(), 1);
             let r = releases_for(tx, "inc-1", 9000)?[0]["result"].clone();
             assert!(r.as_str().unwrap().contains("(incident inc-2)"), "{r}");
             Ok(())
@@ -1063,11 +1049,11 @@ mod tests {
             isolated_host(tx, &[("inc-1", 900)])?;
             assert!(queue_release(tx, None, "inc-1", false, 20_000)?.is_ok());
             // Set back by more than an hour: it waits an hour from now.
-            assert!(drop_expired(tx, None, None, 10_000)?.is_empty());
+            assert!(waited_too_long(tx, 10_000)?.is_empty());
             let r = &releases_for(tx, "inc-1", 10_000)?[0];
             assert_eq!(r["expires_ts"], json!(10_000 + RELEASE_WAIT_SECS));
-            assert!(drop_expired(tx, None, None, 13_599)?.is_empty());
-            assert_eq!(drop_expired(tx, None, None, 13_600)?, ["web-01"]);
+            assert!(waited_too_long(tx, 13_599)?.is_empty());
+            assert_eq!(waited_too_long(tx, 13_600)?, ["web-01"]);
             Ok(())
         })
         .unwrap();

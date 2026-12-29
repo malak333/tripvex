@@ -31,7 +31,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - A release from the dashboard waits an hour for a host that does not report,
   then it is given up and shown as not carried out. Until now it waited without
   limit, and reconnected the host whenever it came back. The dashboard and the
-  API (`expires_ts`) say until when it waits.
+  API (`expires_ts`) say until when it waits. An agent whose `heartbeat_secs` is
+  above 1800 may miss a release, and says so in its log when it starts.
 
 ### Fixed
 

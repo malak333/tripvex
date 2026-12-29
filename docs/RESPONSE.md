@@ -320,7 +320,7 @@ the accounts, and asks:
 ```
 This will be released:
   The network isolation of this host, for 2 incidents:
-    2026-03-02T09:14:05Z (3 hours ago): incident 4be1c07f2a9d5e6b8c3f1a20
+    2026-03-02T09:14:05Z (2 hours ago): incident 4be1c07f2a9d5e6b8c3f1a20
         Decoy credentials were read
     2026-03-02T12:02:41Z (4 minutes ago), the newest: incident 91d3a5c8e7f60b2d4a1c9e35
         Reverse shell: bash connected to 203.0.113.9:4444
@@ -342,7 +342,8 @@ signed with its own key, and its report (what was reconnected and unlocked,
 or what could not be) is shown with the incident. A release waits an hour for a
 host that does not report, because it is switched off for example. Then it is
 given up, and the dashboard says so: if the host is still isolated when it is
-back, release it again. Until the host answers a release that it was sent, the
+back, release it again. (So `heartbeat_secs` in `agent.toml` should be 1800 or
+less.) Until the host answers a release that it was sent, the
 release is sent again for 90 seconds. If there is still no answer, the
 dashboard says so: check whether the host is still isolated, then release it
 again. (An agent up to 0.5.0 acts only after its next pass, so with a long
