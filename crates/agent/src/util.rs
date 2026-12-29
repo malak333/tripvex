@@ -81,6 +81,8 @@ pub fn timestamp(secs: u64) -> String {
 
 pub struct CmdOutput {
     pub ok: bool,
+    /// Not by the timeout, after which `stdout` can be empty or cut off.
+    pub ended: bool,
     pub stdout: String,
 }
 
@@ -92,8 +94,12 @@ pub fn run_cmd(prog: &str, args: &[&str], timeout: Duration) -> Option<CmdOutput
 /// `run_cmd`, for output whose size someone else controls: reading stops
 /// after `max` bytes, which ends the command (usually as failed).
 pub fn run_cmd_capped(prog: &str, args: &[&str], timeout: Duration, max: u64) -> Option<CmdOutput> {
-    let mut child = Command::new(prog)
-        .args(args)
+    run_capped(Command::new(prog).args(args), timeout, max)
+}
+
+/// The same, for a command that needs more than arguments.
+pub fn run_capped(cmd: &mut Command, timeout: Duration, max: u64) -> Option<CmdOutput> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -121,8 +127,35 @@ pub fn run_cmd_capped(prog: &str, args: &[&str], timeout: Duration, max: u64) ->
     let buf = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
     Some(CmdOutput {
         ok: status.map(|s| s.success()).unwrap_or(false),
+        ended: status.is_some(),
         stdout: String::from_utf8_lossy(&buf).to_string(),
     })
+}
+
+/// A program for a test to run.
+#[cfg(all(test, unix))]
+pub fn write_script(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(
+        path,
+        format!("#!/bin/sh\n[ \"$1\" = ready ] && exit\n{}\n", script),
+    )
+    .unwrap();
+    // (A test that runs as root starts some of them without root's rights.)
+    let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let below = |p: &&Path| p.starts_with(&tmp) && **p != tmp;
+    for p in path.ancestors().take_while(below) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // Another test may just have forked with this file still open for writing,
+    // and then it cannot be run (ETXTBSY) until that one has started.
+    for _ in 0..1000 {
+        if Command::new(path).arg("ready").status().is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("cannot run {}", path.display());
 }
 
 /// Convenience: stdout of a successful command.

@@ -26,7 +26,6 @@ static FIM_CHANGES: std::sync::Mutex<Option<(std::time::Instant, std::time::Inst
     std::sync::Mutex::new(None);
 
 /// Something happened that the next pass should not wait for.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn wake() {
     WAKE.store(true, Ordering::SeqCst);
 }

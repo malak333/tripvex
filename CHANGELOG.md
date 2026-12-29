@@ -18,6 +18,13 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- An automatic update of `sudo` (or of another program that
+  `fim.system_binary` watches) no longer isolates a host whose
+  `response.min_severity` is `high`. If the new file is exactly what dpkg, rpm
+  or pacman has on record, with the same owner and permissions as before, the
+  finding is now medium and names the package. Any other change is rated high as
+  before. The finding is sent when that has been looked up, usually within a
+  second or two. See [Package updates](docs/RULES.md#package-updates).
 - `/readyz` answered 200 although the database's disk was full and no incident
   could be stored: with PostgreSQL for minutes, with SQLite for some seconds. It
   now also asks for room on that disk, and answers 503 within about ten seconds.

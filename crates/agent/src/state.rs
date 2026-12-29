@@ -77,6 +77,11 @@ pub struct State {
     pub files: BTreeMap<String, String>,
     /// path -> its keys, for every watched `authorized_keys`.
     pub key_lists: BTreeMap<String, KeyList>,
+    /// path -> the file it led to when it was last judged, for every watched
+    /// program (/bin/sh -> /usr/bin/dash).
+    pub leads_to: BTreeMap<String, String>,
+    /// Changed programs that the package manager is still being asked about.
+    pub held: Vec<crate::detect::updates::Held>,
     /// Directories whose listing has been learned.
     pub dirs: BTreeSet<String>,
     /// Local accounts: name -> uid.
@@ -303,6 +308,8 @@ impl State {
     pub fn reset_baseline(&mut self) {
         self.baseline_ts = 0;
         self.files.clear();
+        self.leads_to.clear();
+        self.held.clear();
         self.dirs.clear();
         self.users.clear();
         self.users_learned = false;

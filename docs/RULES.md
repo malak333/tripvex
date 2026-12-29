@@ -272,7 +272,7 @@ it is the jump host's address.
 | `fim.sudoers` **HC** | critical; medium for files sudo skips | `/etc/sudoers`, `/etc/sudoers.d`. sudo does not read files in `sudoers.d` whose names contain a dot or end in `~`, which package upgrades and editors use for temporary files (`README.dpkg-new`): those are reported but do not contain the host, unless an `@include` could make sudo read them or there is no `/etc/sudoers` to tell |
 | `fim.sshd_config` | high | SSH daemon configuration |
 | `fim.pam` | high; medium for package tools' temporary files | `/etc/pam.d`. Files a package tool is installing or has set aside (`sudo.dpkg-new`, `common-auth.pam-new`, `.rpmnew`, `.pacnew` and the like) are reported but rated medium, unless another file in the directory mentions them. A package that changes a PAM file itself still reports high |
-| `fim.system_binary` | high | `sshd`, `sudo`, `su`, `login`, `passwd`, shells, `ps`, `netstat`, `ls` (Linux). Package upgrades also change these |
+| `fim.system_binary` | high; medium for a package update | `sshd`, `sudo`, `su`, `login`, `passwd`, shells, `ps`, `netstat`, `ls` (Linux). See [Package updates](#package-updates) |
 | `fim.accessibility_binary` | high | `sethc.exe`, `utilman.exe`, `osk.exe`, ... (Windows logon-screen backdoors) |
 | `fim.startup` | high | All-users Startup folder (Windows) |
 | `persist.run_key` | high | `HKLM` Run / RunOnce / Winlogon values (Windows) |
@@ -283,6 +283,50 @@ it is the jump host's address.
 | `fim.launchd` | medium | LaunchDaemons / LaunchAgents (macOS) |
 | `fim.scheduled_task` | medium | `System32\Tasks` (Windows) |
 | `fim.hosts` | low | hosts file |
+
+### Package updates
+
+Updates replace the programs that `fim.system_binary` watches, often at night
+and without anyone logged in. When one of them changes, the agent looks up the
+new content in the package manager's records (dpkg, rpm or pacman). The finding
+is medium and names the package (`package`) if that is exactly what a package
+has on record for this file, and the file has the same owner and permissions and
+is in the same place as before. Everything else stays high:
+
+- content that no package has on record, such as a trojaned `sudo`,
+- a program that became setuid, was deleted, is new, or is now a link to
+  another one, also when a package did that,
+- hosts with another package manager (Alpine's apk), and on CentOS 5 and 6
+  programs that `prelink` rewrote,
+- a program that changed while the agent was not running. That is found by its
+  start-up scan, which never contains the host.
+
+The finding is sent once the answer is there, usually within a second or two.
+A package manager puts a program in place just before it records it. So while
+one is running, content that is not on record is looked up again for up to 30
+seconds before it is reported as high. The finding also goes out as high, and
+says why, if
+
+- the package manager's records cannot be read, or not within 40 seconds,
+- the file is changed again before its content was looked up,
+- the agent is stopped in the meantime. It does not contain the host then. When
+  it is started again within ten minutes, it looks the content up again and
+  reports the result,
+- another finding is about to power the host off (`response.action =
+  "shutdown"`): both are in one alert.
+
+rpm is asked as an unprivileged user, so that the question can neither lock nor
+damage its database.
+
+This is no proof that a change is harmless. Someone who is already root can
+change the package database, replace the package manager, or install a package
+of their own. So a package update is still reported. To have every change rated
+high again:
+
+```toml
+[rules."fim.system_binary"]
+severity = "high"
+```
 
 ### Configuration management
 
