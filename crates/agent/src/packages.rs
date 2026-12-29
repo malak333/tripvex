@@ -64,9 +64,9 @@ impl Packages {
     }
 
     fn recorded(&self, file: &Path, sha256: &str, md5: &str) -> Known {
+        // Whichever has a record of the file knows.
         self.dpkg(file, md5)
             .or_else(|| self.pacman(file, sha256))
-            .map(Known::Ships)
             .unwrap_or_else(|| self.rpm(file, sha256, md5))
     }
 
@@ -76,48 +76,60 @@ impl Packages {
     /// another file of the same name.
     fn is(&self, listed: &str, file: &Path) -> bool {
         let listed = listed.trim_start_matches("./").trim_start_matches('/');
-        let p = self.root.join(listed);
-        if p == file {
-            return true;
+        let (dir, name) = listed.rsplit_once('/').unwrap_or(("", listed));
+        if file.file_name() != Some(name.as_ref()) {
+            return false;
         }
-        let dir = listed.rsplit_once('/').map_or("", |(dir, _)| dir);
-        ["bin", "sbin", "usr/bin", "usr/sbin"].contains(&dir)
-            && p.file_name() == file.file_name()
-            && std::fs::canonicalize(self.root.join(dir)).ok().as_deref() == file.parent()
+        let dir_now = self.root.join(dir);
+        Some(dir_now.as_path()) == file.parent()
+            || ["bin", "sbin", "usr/bin", "usr/sbin"].contains(&dir)
+                && std::fs::canonicalize(dir_now).ok().as_deref() == file.parent()
     }
 
-    fn dpkg(&self, file: &Path, md5: &str) -> Option<String> {
+    /// None if it has no record of this file.
+    fn dpkg(&self, file: &Path, md5: &str) -> Option<Known> {
         let dir = std::fs::read_dir(self.root.join("var/lib/dpkg/info")).ok()?;
-        dir.flatten().take(MAX_PACKAGES).find_map(|e| {
+        let mut known = None;
+        for e in dir.flatten().take(MAX_PACKAGES) {
             let name = e.file_name();
-            let package = name.to_str()?.strip_suffix(".md5sums")?;
-            read(&e.path())?
-                .lines()
-                .filter_map(|l| l.split_once("  "))
-                .any(|(sum, p)| sum == md5 && self.is(p, file))
-                .then(|| format!("{} (dpkg)", package))
-        })
+            let Some(package) = name.to_str().and_then(|n| n.strip_suffix(".md5sums")) else {
+                continue;
+            };
+            let list = read(&e.path()).unwrap_or_default();
+            for (sum, p) in list.lines().filter_map(|l| l.split_once("  ")) {
+                if self.is(p, file) {
+                    if sum == md5 {
+                        return Some(Known::Ships(format!("{} (dpkg)", package)));
+                    }
+                    known = Some(Known::NotOnRecord);
+                }
+            }
+        }
+        known
     }
 
-    fn pacman(&self, file: &Path, sha256: &str) -> Option<String> {
+    /// None if it has no record of this file.
+    fn pacman(&self, file: &Path, sha256: &str) -> Option<Known> {
         let dir = std::fs::read_dir(self.root.join("var/lib/pacman/local")).ok()?;
-        dir.flatten().take(MAX_PACKAGES).find_map(|e| {
-            let owns = read(&e.path().join("files"))?
-                .lines()
-                .any(|l| self.is(l, file));
-            if !owns {
-                return None;
+        let mut known = None;
+        for e in dir.flatten().take(MAX_PACKAGES) {
+            let list = read(&e.path().join("files")).unwrap_or_default();
+            if !list.lines().any(|l| self.is(l, file)) {
+                continue;
             }
             let mtree = e.path().join("mtree");
-            let o = crate::util::run_cmd_capped(
-                "/usr/bin/gzip",
-                &["-dc", "--", mtree.to_str()?],
-                ANSWER,
-                MAX_LIST_BYTES,
-            )?;
-            (o.ok && self.mtree_has(&o.stdout, file, sha256))
-                .then(|| format!("{} (pacman)", e.file_name().to_string_lossy()))
-        })
+            let args = ["-dc", "--", &mtree.to_string_lossy()];
+            let o = crate::util::run_cmd_capped("/usr/bin/gzip", &args, ANSWER, MAX_LIST_BYTES);
+            known = Some(match o.filter(|o| o.ok) {
+                Some(o) if self.mtree_has(&o.stdout, file, sha256) => {
+                    let package = e.file_name().to_string_lossy().into_owned();
+                    return Some(Known::Ships(format!("{} (pacman)", package)));
+                }
+                Some(_) => Known::NotOnRecord,
+                None => Known::NoAnswer,
+            });
+        }
+        known
     }
 
     /// "./usr/bin/sudo time=1.0 mode=4755 size=1 sha256digest=..."
@@ -136,26 +148,33 @@ impl Packages {
         let Some(rpm) = programs.into_iter().find(|p| p.is_file()) else {
             return Known::NotOnRecord;
         };
+        let ask = |args: &[&std::ffi::OsStr]| {
+            let mut c = Command::new(&rpm);
+            c.args(args);
+            without_rights(&mut c);
+            crate::util::run_capped(&mut c, ANSWER, MAX_LIST_BYTES)
+        };
         // (CentOS 5 only knows the older name.)
         for digests in ["FILEDIGESTS", "FILEMD5S"] {
-            let mut ask = Command::new(&rpm);
-            ask.arg("-qf")
-                .arg("--qf")
-                .arg(format!("[%{{=NAME}}|%{{{}}}|%{{FILENAMES}}\\n]", digests))
-                .arg("--")
-                .arg(file);
-            without_rights(&mut ask);
-            let o = crate::util::run_capped(&mut ask, ANSWER, MAX_LIST_BYTES);
-            // (It also says when no package owns the file. Nothing at all
-            // means that it could not read its database.)
-            if let Some(o) = o.filter(|o| !o.stdout.is_empty()) {
-                return match self.rpm_has(&o.stdout, file, sha256, md5) {
-                    Some(p) => Known::Ships(p),
-                    None => Known::NotOnRecord,
-                };
+            let format = format!("[%{{=NAME}}|%{{{}}}|%{{FILENAMES}}\\n]", digests);
+            let args = ["-qf", "--qf", &format, "--"].map(|a| a.as_ref());
+            let Some(o) = ask(&[&args[..], &[file.as_os_str()]].concat()) else {
+                return Known::NoAnswer;
+            };
+            if let Some(p) = self.rpm_has(&o.stdout, file, sha256, md5) {
+                return Known::Ships(p);
+            }
+            if !o.stdout.is_empty() {
+                break;
             }
         }
-        Known::NoAnswer
+        // It says "not owned by any package" also when it cannot open its
+        // database. Then it does not find itself either.
+        let itself = ["-q", "--qf", "=%{NAME}\\n", "--whatprovides", "rpm"].map(|a| a.as_ref());
+        match ask(&itself) {
+            Some(o) if o.stdout.lines().any(|l| l.starts_with('=')) => Known::NotOnRecord,
+            _ => Known::NoAnswer,
+        }
     }
 
     /// "sudo|<digest>|/usr/bin/sudo" for every file of every package that owns
@@ -279,6 +298,11 @@ mod tests {
         .unwrap();
         let rs = h.root.join("usr/lib/cargo/bin/sudo");
         assert_eq!(has(&rs, "eeee"), Ships("sudo-rs (dpkg)".into()));
+        // Nobody else is asked about a file that dpkg has on record.
+        stand_in(&h, "echo 'coreutils|ffff|/usr/bin/ls'");
+        assert_eq!(has(&ls, "ffff"), NotOnRecord);
+        std::fs::remove_file(info.join("coreutils.md5sums")).unwrap();
+        assert_eq!(has(&ls, "ffff"), Ships("coreutils (rpm)".into()));
         let _ = std::fs::remove_dir_all(&h.root);
     }
 
@@ -300,7 +324,9 @@ mod tests {
 
     /// Puts a script in place of rpm.
     fn stand_in(h: &Packages, script: &str) {
-        crate::util::write_script(&h.root.join("usr/bin/rpm"), script);
+        let itself = r#"[ "$1" = -q ] && { echo =rpm; exit; }"#;
+        let script = format!("{}\n{}", itself, script);
+        crate::util::write_script(&h.root.join("usr/bin/rpm"), &script);
     }
 
     #[test]
@@ -316,9 +342,12 @@ mod tests {
         assert_eq!(ask(), Known::Ships("sudo (rpm)".into()));
         stand_in(&h, "echo \"file $5 is not owned by any package\"; exit 1");
         assert_eq!(ask(), Known::NotOnRecord);
-        stand_in(
-            &h,
-            "echo 'error: cannot open Packages database' >&2; exit 1",
+        // A database it may not read.
+        crate::util::write_script(
+            &h.root.join("usr/bin/rpm"),
+            r#"echo "error: cannot open Packages database in /var/lib/rpm" >&2
+[ "$1" = -q ] && echo "no package provides rpm" || echo "file $5 is not owned by any package"
+exit 1"#,
         );
         assert_eq!(ask(), Known::NoAnswer);
         // The file it is asked about, and nothing of the agent's environment.
@@ -381,6 +410,11 @@ mod tests {
         assert!(locked(&path));
         assert!(locked(&path), "asking takes no lock and frees none");
         drop(f);
+        // (Another test may just have forked, with the file still open.)
+        let since = std::time::Instant::now();
+        while locked(&path) && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(!locked(&path));
         let _ = std::fs::remove_dir_all(&h.root);
     }
@@ -407,6 +441,8 @@ mod tests {
         let has = |sum: &str| h.recorded(&sudo, sum, "-");
         assert_eq!(has("5a5a"), Known::Ships("sudo-1.9-1 (pacman)".into()));
         assert_eq!(has("0101"), Known::NotOnRecord);
+        std::fs::write(&mtree, "damaged").unwrap();
+        assert_eq!(has("5a5a"), Known::NoAnswer);
         std::fs::write(local.join("files"), "%FILES%\nusr/bin/su\n").unwrap();
         assert_eq!(has("5a5a"), Known::NotOnRecord);
         let _ = std::fs::remove_dir_all(&h.root);

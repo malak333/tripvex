@@ -35,6 +35,9 @@ pub struct Held {
     pub finding: Finding,
     /// The changed file, without links.
     place: PathBuf,
+    /// Reported unchecked when the agent stopped.
+    #[serde(default)]
+    pub told: bool,
 }
 
 struct Question {
@@ -119,7 +122,11 @@ pub fn hold<'a>(
                         "{} changed: checking whether a package update did that",
                         path
                     );
-                    state.held.push(Held { finding: f, place });
+                    state.held.push(Held {
+                        finding: f,
+                        place,
+                        told: false,
+                    });
                 }
             }
             _ => out.push(f),
@@ -671,6 +678,8 @@ mod tests {
         h.watch(&["bin/sudo", "usr/bin/sudo", "bin/sh"]);
         assert!(h.settle().is_empty());
         h.update("sudo", "sudo 2", 0o4755);
+        // (dpkg has nothing to say about this one.)
+        std::fs::remove_file(h.root.join("var/lib/dpkg/info/dash.md5sums")).unwrap();
         h.put("dash", "evil", 0o755);
         let since = Instant::now();
         let mut found = h.pass();
@@ -759,6 +768,17 @@ mod tests {
         assert!(!report[0].next_steps.is_empty());
         assert!(State::load(&h.root.join("state")).held.is_empty());
 
+        // Told when the agent stopped: told again only if it is looked up.
+        let mut e = h.engine(all());
+        assert_eq!(e.unchecked_at_stop().len(), 1);
+        e.state.save();
+        h.state = State::load(&h.root.join("state"));
+        let mut e = h.engine(all());
+        assert_eq!(e.take_pending(now).1.len(), 0);
+        assert_eq!(e.state.held.len(), 1);
+        assert_eq!(e.take_pending(now + 86_400).1.len(), 0);
+        assert!(State::load(&h.root.join("state")).held.is_empty());
+
         // What nobody wants to be told about is not told either.
         let mut cfg = all();
         cfg.alert.min_severity = Severity::Critical;
@@ -818,14 +838,10 @@ mod tests {
             *t = t.checked_sub(PATIENCE).unwrap();
         }
         assert!(e.waited_enough());
-        let f = e.stop_waiting();
-        assert_eq!(f.len(), 1);
-        let saved = State::load(&h.root.join("state"));
-        assert_eq!((saved.held.len(), saved.pending.len()), (0, 1));
+        e.stop_waiting();
+        assert!(State::load(&h.root.join("state")).held.is_empty());
         assert!(!e.waited_enough());
         h.busy.store(false, Ordering::SeqCst);
-        e.handled_these(&f);
-        assert!(State::load(&h.root.join("state")).pending.is_empty());
         std::thread::sleep(Duration::from_millis(1200));
         assert!(tick(&mut e).is_empty(), "reported once");
     }

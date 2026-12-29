@@ -138,7 +138,12 @@ pub fn write_script(path: &Path, script: &str) {
         format!("#!/bin/sh\n[ \"$1\" = ready ] && exit\n{}\n", script),
     )
     .unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // (A test that runs as root starts some of them without root's rights.)
+    let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let below = |p: &&Path| p.starts_with(&tmp) && **p != tmp;
+    for p in path.ancestors().take_while(below) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     // Another test may just have forked with this file still open for writing,
     // and then it cannot be run (ETXTBSY) until that one has started.
     for _ in 0..1000 {

@@ -335,17 +335,24 @@ impl Engine {
         f
     }
 
-    /// The same, to be handled now: there will be no time for an answer.
-    pub fn stop_waiting(&mut self) -> Vec<Finding> {
-        let out = self.unchecked();
+    /// The same, when the agent stops. One that is started again soon still
+    /// looks them up, and one that is started much later is done with them.
+    pub fn unchecked_at_stop(&mut self) -> Vec<Finding> {
+        if !self.state.held.is_empty() {
+            self.state.held.iter_mut().for_each(|h| h.told = true);
+            self.state.touch();
+        }
+        self.unchecked()
+    }
+
+    /// They have been reported unchecked, and the host is about to go down.
+    pub fn stop_waiting(&mut self) {
         self.updates.forget();
         if !self.state.held.is_empty() {
             self.state.held.clear();
-            self.state.pending.extend(out.iter().cloned());
             self.state.touch();
             self.state.save();
         }
-        out
     }
 
     /// Findings an earlier run saw but did not get to handle, as (to act on,
@@ -357,7 +364,7 @@ impl Engine {
         let p = std::mem::take(&mut self.state.pending);
         let recent = |f: &Finding| now.saturating_sub(f.ts) <= LEFTOVER_SECS;
         // The package manager is asked again about recent changes (`judged`).
-        let (held, old): (Vec<_>, Vec<_>) = std::mem::take(&mut self.state.held)
+        let (held, mut old): (Vec<_>, Vec<_>) = std::mem::take(&mut self.state.held)
             .into_iter()
             .partition(|h| recent(&h.finding));
         self.state.held = held;
@@ -368,6 +375,7 @@ impl Engine {
         let startup = self.state.pending_startup;
         let (act, mut report): (Vec<_>, Vec<_>) =
             p.into_iter().partition(|f| !startup && recent(f));
+        old.retain(|h| !h.told);
         report.extend(self.as_they_are(&old));
         (act, report)
     }
