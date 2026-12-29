@@ -814,6 +814,10 @@ mod tests {
         assert!(f[0].detail.contains("not known") && !f[0].next_steps.is_empty());
         assert_eq!(e.state.held.len(), 1, "asked about again after a restart");
 
+        for t in e.updates.asked.values_mut() {
+            *t = t.checked_sub(PATIENCE).unwrap();
+        }
+        assert!(e.waited_enough());
         let f = e.stop_waiting();
         assert_eq!(f.len(), 1);
         let saved = State::load(&h.root.join("state"));

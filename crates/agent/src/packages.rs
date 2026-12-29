@@ -348,8 +348,10 @@ mod tests {
     fn an_endless_answer_ends() {
         let h = host("long");
         stand_in(&h, "exec yes 'sudo|0101|/usr/bin/sudo'");
+        let since = std::time::Instant::now();
         let got = h.recorded(&h.root.join("usr/bin/sudo"), "5a5a", "3d3d");
         assert_eq!(got, Known::NotOnRecord);
+        assert!(since.elapsed() < ANSWER, "read all it said");
         let _ = std::fs::remove_dir_all(&h.root);
     }
 

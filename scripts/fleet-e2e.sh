@@ -101,7 +101,9 @@ step "mallory is given sudo rights on host-a"
 docker exec "$C_A" usermod -aG sudo mallory
 locked_b() { [ "$(state "$C_B" mallory)" = L ]; }
 wait_for 60 "mallory locked on host-b" locked_b
-[ "$(state "$C_A" mallory)" = L ] || fail "mallory not locked on host-a"
+# host-a cuts its network first, so host-b can be done before it.
+locked_a() { [ "$(state "$C_A" mallory)" = L ]; }
+wait_for 20 "mallory locked on host-a" locked_a
 isolated_a() { docker exec "$C_A" bash -c 'iptables -S TRIPVEX_ISOLATE 2>/dev/null | grep -q -- "-j DROP" || nft list table inet tripvex_isolate 2>/dev/null | grep -q "policy drop"'; }
 isolated_a || fail "host-a not isolated"
 # The way to the server (another host, unlike in e2e.sh) must stay open.
