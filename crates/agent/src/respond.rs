@@ -519,7 +519,8 @@ fn shadow_entry(text: &str, user: &str) -> Option<(String, String)> {
     })
 }
 
-/// In `State::locked_at`: later than any release.
+/// In `State::locked_at`, while the account is being locked: later than any
+/// release. (`release::follow_notes` replaces what a killed agent left.)
 pub const LOCKING: u64 = u64::MAX;
 
 /// Lock an account and remember how it was. An account Tripvex already
@@ -550,8 +551,8 @@ pub fn lock_account(state: &mut State, user: &str, incident: &str) -> bool {
 }
 
 /// Lock an account with `lock`, on record before and after. If this process
-/// ends in the middle, the next one must know that the account may be locked,
-/// even if somebody released it meanwhile.
+/// ends in the middle, the next one knows that the account may be locked.
+/// (Unless `tripvex-agent release` took it off the record in between.)
 fn lock_on_record(
     state: &mut State,
     user: &str,

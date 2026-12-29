@@ -471,6 +471,19 @@ pub fn follow_notes(cfg: &Config, state: &mut State) {
     for did in take_notes(cfg, state) {
         crate::warn!("the command `tripvex-agent release` has released this host by itself, because this agent did not react: {}", did);
     }
+    // An agent that ended in the middle of a lock left these. That is over
+    // now, and a release from here on is later.
+    let now = tripvex_common::now();
+    let mut found = false;
+    for at in state.locked_at.values_mut() {
+        if *at == respond::LOCKING {
+            *at = now;
+            found = true;
+        }
+    }
+    if found {
+        state.touch();
+    }
 }
 
 /// Carry out a `release` asked for on the console. The running agent owns
@@ -1099,6 +1112,17 @@ mod tests {
             let left = held(&st, false, NOW).items.is_empty();
             assert_eq!(left, !again, "off the record");
         }
+        // Killed in the middle of a lock, and no release then: the mark must not
+        // make a release that comes later look like an earlier one.
+        let mut st = hung();
+        st.locked_at.insert("tvx-none".into(), respond::LOCKING);
+        st.touch();
+        st.save();
+        let mut st = State::load(dir);
+        follow_notes(&cfg, &mut st);
+        st.save();
+        let at = State::load(dir).locked_at["tvx-none"];
+        assert!(at <= tripvex_common::now(), "{at}");
         // The agent has been hanging for days: it follows the note. One that
         // starts does not: who knows what happened since.
         for (starts, days, isolated) in [(false, 3, false), (true, 3, true), (true, -3, false)] {
