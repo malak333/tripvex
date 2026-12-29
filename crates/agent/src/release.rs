@@ -30,6 +30,13 @@ const DONE_ALREADY: &str = "done-already";
 /// host. The scripts of packages up to 0.5.3 do not say `--yes`.
 const PACKAGE_REMOVED: &str = "/var/lib/tripvex/.package-removed";
 
+/// An agent starts, so its package is not being removed. (Installing it again
+/// does not always delete the mark, and with it `release --keep-accounts`
+/// would not ask.)
+pub fn installed() {
+    let _ = std::fs::remove_file(PACKAGE_REMOVED);
+}
+
 fn request_file(cfg: &Config) -> PathBuf {
     cfg.agent.state_dir.join("release.request")
 }
@@ -293,6 +300,28 @@ fn catch_up(
     notes
 }
 
+/// A request as the agent reads it.
+struct Request {
+    keep_accounts: bool,
+    /// `DONE_ALREADY`
+    already: bool,
+    /// None: everything there is.
+    shown: Option<Vec<String>>,
+}
+
+fn read_request(text: &str) -> Request {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default();
+    Request {
+        keep_accounts: first.contains("keep-accounts"),
+        already: first.contains(DONE_ALREADY),
+        // (Unreadable: as if nothing had been shown.)
+        shown: lines
+            .next()
+            .map(|l| serde_json::from_str(l).unwrap_or_default()),
+    }
+}
+
 /// The first line is all that agents up to 0.5 read. They release everything.
 fn request(keep_accounts: bool, shown: Option<&[String]>) -> String {
     let mut s = String::from("release");
@@ -338,17 +367,8 @@ pub fn serve(cfg: &Config, state: &mut State) {
     if !file.exists() {
         return;
     }
-    let text = util::read_lossy(&file).unwrap_or_default();
-    let mut lines = text.lines();
-    let first = lines.next().unwrap_or_default();
-    let (keep, already) = (
-        first.contains("keep-accounts"),
-        first.contains(DONE_ALREADY),
-    );
-    // (Unreadable: as if nothing had been shown.)
-    let shown: Option<Vec<String>> = lines
-        .next()
-        .map(|l| serde_json::from_str(l).unwrap_or_default());
+    let r = read_request(&util::read_lossy(&file).unwrap_or_default());
+    let (keep, already, shown) = (r.keep_accounts, r.already, r.shown);
     let dir = &cfg.agent.state_dir;
     let done = match &shown {
         Some(shown) if already => Ok(catch_up(state, dir, keep, shown)),
@@ -444,23 +464,47 @@ fn attempt(
     shown: Option<&[String]>,
     limit: Duration,
 ) -> Result<Result<Vec<String>, Held>, String> {
-    let again = format!("release {}", DONE_ALREADY);
+    let file = request_file(cfg);
     let mut hangs = false;
+    // What an earlier run has released by itself, if the agent has not read
+    // that yet. It goes into this request too: or the agent would take it for
+    // an isolation that came later, and put it back.
+    let mut earlier = None;
+    let mut all = shown.map(<[String]>::to_vec);
     if lock.try_lock().is_err() {
-        if let Some(a) = ask_running_agent(cfg, &request(keep_accounts, shown), limit)? {
+        earlier = util::read_lossy(&file)
+            .map(|t| read_request(&t))
+            .filter(|r| r.already);
+        if let Some(before) = &earlier {
+            all = all.zip(before.shown.clone()).map(|(a, b)| [a, b].concat());
+        }
+        let ask = request(keep_accounts, all.as_deref());
+        if let Some(a) = ask_running_agent(cfg, &ask, limit)? {
             return Ok(read_answer(&a));
         }
         println!("the agent did not react; releasing directly.");
         hangs = true;
         // Withdrawn: whoever is asked again may say no.
-        let _ = std::fs::remove_file(request_file(cfg));
+        let _ = std::fs::remove_file(&file);
     }
     let mut state = State::load(&cfg.agent.state_dir);
-    let done = carry_out(&mut state, &cfg.agent.state_dir, keep_accounts, shown);
-    if hangs && done.is_ok() {
-        // For when the agent gets to it: it would put the isolation back.
-        let r = request(keep_accounts, shown).replacen("release", &again, 1);
-        if let Err(e) = util::write_private(&request_file(cfg), r.as_bytes()) {
+    let listed = all.as_deref().or(shown);
+    let done = carry_out(&mut state, &cfg.agent.state_dir, keep_accounts, listed);
+    // For when the agent gets to it: it would put the isolation back.
+    let left = match (&done, earlier) {
+        (Ok(_), before) if hangs => Some(Request {
+            // (The list has the accounts that the earlier run unlocked.)
+            keep_accounts: keep_accounts && before.is_none_or(|b| b.keep_accounts),
+            already: true,
+            shown: all,
+        }),
+        (Err(_), before) => before,
+        _ => None,
+    };
+    if let Some(r) = left {
+        let text = request(r.keep_accounts, r.shown.as_deref());
+        let text = text.replacen("release", &format!("release {}", DONE_ALREADY), 1);
+        if let Err(e) = util::write_private(&file, text.as_bytes()) {
             println!("the agent may isolate this host again when it goes on, because it could not be told: {}. Run this again then.", e);
         }
     }
@@ -749,6 +793,46 @@ mod tests {
         assert!(st.isolation.is_empty(), "or it would be put back");
         assert_eq!(st.locked_accounts, ["tvx-none"], "nobody has seen that");
         assert!(!requested(&cfg));
+
+        // Run a second time while it still hangs, when nothing is on record
+        // any more: the agent has to learn of the first time all the same.
+        st.locked_accounts.clear();
+        st.lock_prior.clear();
+        isolate(&mut st, "aaa", "t", NOW);
+        st.save();
+        assert!(release(&seen).is_ok());
+        assert!(release(&[]).is_ok());
+        serve(&cfg, &mut st);
+        assert!(st.isolation.is_empty(), "or it would be put back");
+        // Also if it goes on during the second time,
+        isolate(&mut st, "aaa", "t", NOW);
+        st.save();
+        assert!(release(&seen).is_ok());
+        std::thread::scope(|s| {
+            let st = &mut st;
+            s.spawn(|| {
+                let first = std::fs::read(request_file(&cfg)).unwrap();
+                while std::fs::read(request_file(&cfg)).map_or(true, |r| r == first) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                serve(&cfg, st);
+            });
+            let limit = Duration::from_secs(20);
+            assert!(attempt(&cfg, &lock, true, Some(&[]), limit)
+                .unwrap()
+                .is_ok());
+        });
+        assert!(st.isolation.is_empty(), "nobody is asked about it again");
+        // and if the second time is refused, for something that is new.
+        isolate(&mut st, "aaa", "t", NOW);
+        st.save();
+        assert!(release(&seen).is_ok());
+        let mut disk = State::load(&cfg.agent.state_dir);
+        isolate(&mut disk, "ddd", "t", NOW);
+        disk.save();
+        assert!(release(&[]).is_err());
+        serve(&cfg, &mut st);
+        assert!(st.isolation.is_empty());
 
         // The same, but it has isolated itself for something else.
         isolate(&mut st, "aaa", "t", NOW);

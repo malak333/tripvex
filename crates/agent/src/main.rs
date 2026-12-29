@@ -685,6 +685,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         ));
     }
     util::log_to_dir(&cfg.agent.state_dir);
+    release::installed();
     for w in cfg.warnings(cfg_path) {
         crate::warn!("config: {}", w);
     }

@@ -1007,7 +1007,7 @@ impl Fim {
                 Listed::Part => {
                     if !partly.contains_key(&path) {
                         crate::warn!(
-                            "watched only in part: {}. There are more than {} entries, and a change to one beyond those goes unnoticed. Name the files that matter one by one in `files` under [watch]",
+                            "watched only in part: {}. There are more than {} entries, and a change to one beyond those goes unnoticed. Name the files that matter one by one in `files` under [watch], and turn on the rule fim.watched",
                             path,
                             MAX_DIR_ENTRIES
                         );

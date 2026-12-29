@@ -277,7 +277,7 @@ it is the jump host's address.
 | `fim.startup` | high | All-users Startup folder (Windows) |
 | `persist.run_key` | high | `HKLM` Run / RunOnce / Winlogon values (Windows) |
 | `persist.service_installed` | medium, high when the image path looks suspicious | New Windows service (event 7045) |
-| `fim.watched` | high | Paths listed in `watch.files` |
+| `fim.watched` | high | Paths listed in `watch.files`. The default profile does not report them: turn the rule on when you list some |
 | `fim.passwd`, `fim.shadow` | medium | Account databases (Linux) |
 | `fim.cron`, `fim.systemd_unit`, `fim.init`, `fim.shell_profile` | medium | Scheduled jobs, units, boot scripts, system shell profiles (Linux) |
 | `fim.launchd` | medium | LaunchDaemons / LaunchAgents (macOS) |
@@ -296,13 +296,18 @@ names the path, `tripvex-agent check` prints the same, and the dashboard's Agent
 tab shows it at the host. It goes away about ten minutes after there are few
 enough entries again.
 
-Until then, name the files that matter one by one, and restart the agent. Each
-of these is watched whatever else is in its directory. (The notice stays: the
-files you did not name are still not watched.)
+Until then, name the files that matter one by one, turn on the rule that
+reports them, and restart the agent. Each of these is watched whatever else is
+in its directory. (The notice stays: the files you did not name are still not
+watched.)
 
 ```toml
 [watch]
 files = ["/home/alice/.ssh/authorized_keys", "/home/bob/.ssh/authorized_keys"]
+
+# Without this the default profile reports no change to them.
+[rules."fim.watched"]
+enabled = true
 ```
 
 ### Package updates

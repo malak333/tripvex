@@ -685,7 +685,7 @@ async function loadAgents() {
       const p = g.partly_watched;
       hc.style.whiteSpace = "normal"; hc.style.overflowWrap = "anywhere"; hc.style.minWidth = "200px";
       hc.append(el("div", "watched only in part: " + p.paths.join(", ") + (p.more ? " and " + p.more + " more" : ""), "sev sev-medium"));
-      hc.append(el("div", "more than " + p.limit + " entries: a change to one beyond those goes unnoticed. Name the files that matter one by one in `files` under [watch] in its agent.toml", "muted"));
+      hc.append(el("div", "more than " + p.limit + " entries: a change to one beyond those goes unnoticed. Name the files that matter one by one in `files` under [watch] in its agent.toml, and turn on the rule fim.watched there", "muted"));
     }
     // Armed: would a critical finding really cut this host off?
     const arm = el("td"); arm.style.whiteSpace = "normal"; arm.style.minWidth = "120px";
