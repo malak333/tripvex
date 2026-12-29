@@ -207,8 +207,10 @@ impl HttpClient {
         body: &[u8],
     ) -> Result<Response, String> {
         let u = parse_url(url)?;
-        let deadline = Instant::now() + self.timeout;
-        let (tcp, reach) = match &self.proxy {
+        // (Name resolution comes on top: it can take as long as a timeout when
+        // DNS is gone, and what then helps is that the last known addresses
+        // are asked.)
+        let (tcp, deadline, reach) = match &self.proxy {
             Some(p) => connect(&p.host, p.port, self.timeout, self.reach)
                 .map_err(|e| format!("proxy {}:{}: {}", p.host, p.port, e))?,
             None => connect(&u.host, u.port, self.timeout, self.reach)?,
@@ -216,7 +218,7 @@ impl HttpClient {
         let peer = tcp.peer_addr().ok().map(|a| a.ip());
         let mut tcp = Bounded {
             tcp,
-            deadline: deadline.min(reach),
+            deadline: reach,
         };
         if let (Some(p), true) = (&self.proxy, u.https) {
             tunnel(&mut tcp, p, &u.host, u.port)?;
@@ -365,33 +367,38 @@ pub fn remember(host: &str, port: u16, ips: &[IpAddr]) {
     }
 }
 
-/// A server that is there takes a connection well within this, also when a
-/// packet got lost on the way (it is sent again after a second).
+/// A server that is there takes a connection within this, also when a packet
+/// got lost on the way (it is sent again after a second; by a kernel older than
+/// 3.1 after three).
 pub const REACH: Duration = Duration::from_secs(2);
 
 /// Time for one address when `n` are still to be tried: a dead one must
-/// leave enough for the rest, and not cost more than it has to.
+/// leave enough for the rest.
 fn share(left: Duration, n: usize) -> Duration {
-    match n {
-        0 | 1 => left,
-        n => (left / n as u32).min(REACH),
-    }
+    left / n.max(1) as u32
 }
 
-/// A connection to the host, and until when the rest of it (a proxy's tunnel,
-/// the TLS handshake) has to be there: `reach` from when its name was resolved.
+/// Time to reach a host with `n` addresses: a name with a dead one (IPv6 that
+/// leads nowhere, say) must not get less for the one that works.
+fn reach_all(reach: Duration, n: usize, timeout: Duration) -> Duration {
+    reach.saturating_mul(n as u32).min(timeout)
+}
+
+/// A connection to the host, until when its answer has to be there, and until
+/// when the rest of the connection (a proxy's tunnel, the TLS handshake): `reach`
+/// for each address. Both from when the name was resolved.
 fn connect(
     host: &str,
     port: u16,
     timeout: Duration,
     reach: Duration,
-) -> Result<(TcpStream, Instant), String> {
+) -> Result<(TcpStream, Instant, Instant), String> {
     let addrs = resolve(host, port)?;
     let mut last = format!("no addresses for {}", host);
     // One budget for all addresses: a firewall that silently drops packets
     // must cost one timeout, not one per address.
-    let deadline = Instant::now() + reach;
-    let total = addrs.len();
+    let (start, total) = (Instant::now(), addrs.len());
+    let deadline = start + reach_all(reach, total, timeout);
     for (i, a) in addrs.into_iter().enumerate() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -402,7 +409,7 @@ fn connect(
                 let _ = s.set_read_timeout(Some(timeout));
                 let _ = s.set_write_timeout(Some(timeout));
                 let _ = s.set_nodelay(true);
-                return Ok((s, deadline));
+                return Ok((s, start + timeout, deadline));
             }
             Err(e) => last = format!("connect {}: {}", a, e),
         }
@@ -737,9 +744,13 @@ mod tests {
     #[test]
     fn a_dead_address_leaves_time_for_the_others() {
         let t = Duration::from_secs(10);
-        assert_eq!(share(t, 2), REACH);
-        assert_eq!(share(Duration::from_secs(3), 3), Duration::from_secs(1));
+        assert_eq!(share(t, 2), Duration::from_secs(5));
         assert_eq!(share(t, 1), t);
+        // In a hurry: each has as long as a single one would have.
+        assert_eq!(reach_all(REACH, 1, t), REACH);
+        assert_eq!(share(reach_all(REACH, 2, t), 2), REACH);
+        assert_eq!(reach_all(REACH, 16, t), t);
+        assert_eq!(reach_all(t, 2, t), t);
     }
 
     /// A loopback peer for one connection: runs `step` on it every 50 ms,

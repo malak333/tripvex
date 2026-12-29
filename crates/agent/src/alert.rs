@@ -4,7 +4,7 @@
 
 use crate::config::Config;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -51,6 +51,8 @@ pub struct Dispatcher {
     urls: Vec<String>,
     token: String,
     client: HttpClient,
+    /// The client's timeout (`server.timeout_secs`).
+    timeout: Duration,
     spool: PathBuf,
     pub agent: AgentInfo,
     /// This agent's own key, once enrolled (see `enroll`).
@@ -63,8 +65,10 @@ pub struct Dispatcher {
     asked_at: Arc<AtomicU64>,
     /// Where the servers have answered from in this run.
     answers: Arc<Mutex<HashMap<String, Answers>>>,
-    /// The servers that did not answer when they were last asked.
+    /// The servers that were waited for in vain when they were last asked.
     absent: Arc<Mutex<HashMap<String, Absent>>>,
+    /// How long that counts: longer than from one heartbeat to the next.
+    absent_for: Duration,
     waits: Arc<Mutex<Waits>>,
     dropped: Arc<Mutex<Dropping>>,
     /// The incidents this host contained itself for whose call about that no
@@ -102,7 +106,7 @@ struct Answers {
     elsewhere: bool,
 }
 
-/// A server that did not answer.
+/// A server that was waited for in vain.
 #[derive(Clone, Copy, Debug)]
 struct Absent {
     /// When it was last asked in vain.
@@ -111,8 +115,19 @@ struct Absent {
     heartbeat: bool,
 }
 
-/// How long a server that did not answer comes after the others.
+/// How long a server that did not answer comes after the others, at least.
 const ABSENT_FOR: Duration = Duration::from_secs(600);
+
+/// A server that fails sooner than this has cost nothing: it keeps its place.
+const WAITED: Duration = Duration::from_secs(1);
+
+/// A server to ask next.
+#[derive(Clone, Copy, Debug)]
+struct Turn<'a> {
+    base: &'a str,
+    /// It must be there within `REACH`: there is another to turn to.
+    quick: bool,
+}
 
 enum SendError {
     /// No server could be asked, or none knows this agent: the next call
@@ -455,6 +470,7 @@ impl Dispatcher {
             asked_at: Arc::new(AtomicU64::new(0)),
             answers: Arc::default(),
             absent: Arc::default(),
+            absent_for: ABSENT_FOR.max(Duration::from_secs(2 * cfg.server.heartbeat_secs)),
             waits: Arc::default(),
             untold: Arc::new(Mutex::new(untold_in(&spool))),
             dropped: Arc::new(Mutex::new(Dropping {
@@ -472,6 +488,7 @@ impl Dispatcher {
                 .collect(),
             token: cfg.server.token.clone(),
             client,
+            timeout: Duration::from_secs(cfg.server.timeout_secs),
             spool,
             agent: AgentInfo {
                 id: cfg.agent_id(),
@@ -528,54 +545,75 @@ impl Dispatcher {
         self.absent.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The servers in the order to ask them, each with whether there is another
-    /// to turn to.
+    /// The servers in the order to ask them.
     ///
     /// One that swallows what it is sent must not hold up a containment, which
-    /// waits for four calls: whoever did not answer the last time comes last.
-    /// Heartbeats keep to the order of the configuration. They have the time,
-    /// and this is how the agent learns that a server is gone before it
+    /// waits for four calls: whoever was waited for in vain the last time comes
+    /// last, and the others have to be quick as long as there is another to
+    /// turn to. Heartbeats keep to the order of the configuration. They have the
+    /// time, and this is how the agent learns that a server is gone before it
     /// matters, and that it is back.
-    fn servers(&self, api: &str) -> Vec<(&str, bool)> {
+    fn servers(&self, api: &str) -> VecDeque<Turn<'_>> {
         let known = self.absent();
-        let is_absent = |u: &&str| known.get(*u).is_some_and(|a| a.at.elapsed() < ABSENT_FOR);
+        let is_absent = |u: &&str| {
+            known
+                .get(*u)
+                .is_some_and(|a| a.at.elapsed() < self.absent_for)
+        };
         let mut urls: Vec<&str> = self.urls.iter().map(String::as_str).collect();
-        if api != API_HEARTBEAT {
+        let has_time = api == API_HEARTBEAT;
+        if !has_time {
             urls.sort_by_key(is_absent);
         }
         let another = |i: usize| urls[i + 1..].iter().any(|u| !is_absent(u));
-        (0..urls.len()).map(|i| (urls[i], another(i))).collect()
+        let turn = |i: usize| Turn {
+            base: urls[i],
+            quick: !has_time && another(i),
+        };
+        (0..urls.len()).map(turn).collect()
     }
 
-    /// Ask one server. While there is another to turn to, this one has to be
-    /// there within `REACH`; only then does it get the whole timeout.
-    fn ask(
+    /// Ask one server. If it has to be quick, it must be there within `REACH`;
+    /// only then does it get the whole timeout. One that was not has another
+    /// turn, with all the time, after the others (`turns`): it may only be slow
+    /// to reach.
+    fn ask<'a>(
         &self,
-        base: &str,
+        turn: Turn<'a>,
+        turns: &mut VecDeque<Turn<'a>>,
         api: &str,
         timeout: Option<Duration>,
-        another: bool,
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<tripvex_common::http::Response, String> {
         let mut client = self.client.clone();
         if let Some(t) = timeout {
-            client = client.with_timeout(t);
+            // (More than the usual timeout is for the answer alone.)
+            client = client.with_timeout(t).with_reach(self.timeout);
         }
-        if another {
+        if turn.quick {
             client = client.with_reach(REACH);
         }
-        let r = client.post_json(&format!("{}{}", base, api), headers, body);
-        self.note_presence(base, api, r.as_ref().ok().map(|r| r.status));
+        let start = Instant::now();
+        let r = client.post_json(&format!("{}{}", turn.base, api), headers, body);
+        let took = start.elapsed();
+        self.note_presence(turn.base, api, r.as_ref().ok().map(|r| r.status), took);
+        if r.is_err() && turn.quick && took >= REACH {
+            turns.push_back(Turn {
+                quick: false,
+                ..turn
+            });
+        }
         r
     }
 
-    /// Remember whether this server answered. (`status`: None if not at all.)
-    fn note_presence(&self, base: &str, api: &str, status: Option<u16>) {
+    /// Remember whether this server was waited for in vain. (`status`: None if
+    /// it did not answer at all.)
+    fn note_presence(&self, base: &str, api: &str, status: Option<u16>, took: Duration) {
         let heartbeat = api == API_HEARTBEAT;
         let mut g = self.absent();
         let before = g.get(base).copied();
-        if status.is_some_and(|s| s < 500 && s != 408) {
+        if took < WAITED || status.is_some_and(|s| s < 500 && s != 408) {
             // A server that has lost its database still takes heartbeats.
             if before.is_some_and(|a| a.heartbeat || !heartbeat) {
                 g.remove(base);
@@ -680,9 +718,11 @@ impl Dispatcher {
         })
         .map_err(|e| e.to_string())?;
         let mut last = "no server urls configured".to_string();
-        for (base, another) in self.servers(API_ENROLL) {
+        let mut turns = self.servers(API_ENROLL);
+        while let Some(turn) = turns.pop_front() {
+            let base = turn.base;
             let headers = self.auth_headers(&body, true);
-            match self.ask(base, API_ENROLL, None, another, &headers, &body) {
+            match self.ask(turn, &mut turns, API_ENROLL, None, &headers, &body) {
                 Ok(r) if r.status == 202 => {
                     // enrollment = "approval": recorded, waiting for an
                     // administrator. Asked again on the next try.
@@ -778,13 +818,17 @@ impl Dispatcher {
         let mut last = SendError::Unreachable("no server urls configured".into());
         let mut refused = None;
         let mut reenrolled = false;
-        for (base, another) in self.servers(api) {
+        // One that could not be asked, or not take it now, may take it later.
+        let mut undecided = false;
+        let mut turns = self.servers(api);
+        while let Some(turn) = turns.pop_front() {
+            let base = turn.base;
             let mut attempt = 0;
             loop {
                 attempt += 1;
                 let used = self.current_key();
                 let headers = self.auth_headers(body, false);
-                match self.ask(base, api, None, another, &headers, body) {
+                match self.ask(turn, &mut turns, api, None, &headers, body) {
                     Ok(r) if r.ok() => {
                         self.note_answer(base, r.peer, crate::serverhost::is_own_address);
                         self.waits().accepted = Some(Instant::now());
@@ -845,8 +889,12 @@ impl Dispatcher {
                         };
                     }
                 }
+                undecided |= !matches!(last, SendError::Rejected(_));
                 break;
             }
+        }
+        if let (SendError::Rejected(e), true) = (&last, undecided) {
+            last = SendError::Transient(format!("{} (kept for another server)", e));
         }
         // One that is only full for now will take it later.
         Err(refused.map_or(last, |(wait, over_limit, why)| {
@@ -1276,38 +1324,29 @@ impl Dispatcher {
         let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
         let until = Instant::now() + timeout;
         let mut last = "no server urls configured".to_string();
-        // Once more if one had to be quick and none could answer: a server that
-        // is only slow to reach then has all the time that is left.
-        for _ in 0..2 {
-            let mut hurried = false;
-            for (base, another) in self.servers(API_REVIEW) {
-                let left = until.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                let headers = self.auth_headers(&body, false);
-                match self.ask(base, API_REVIEW, Some(left), another, &headers, &body) {
-                    Ok(r) if r.ok() => {
-                        return serde_json::from_str(&r.body)
-                            .map_err(|_| "unreadable review answer".to_string())
-                    }
-                    // An older server without the endpoint: no review to wait for.
-                    Ok(r) if r.status == 404 && !r.body.contains("no such incident") => {
-                        return Ok(tripvex_common::ReviewDecision {
-                            proceed: true,
-                            status: "disabled".into(),
-                            ..Default::default()
-                        })
-                    }
-                    Ok(r) => last = format!("{} answered HTTP {}", base, r.status),
-                    Err(e) => {
-                        hurried |= another;
-                        last = format!("{}: {}", base, e);
-                    }
-                }
-            }
-            if !hurried {
+        let mut turns = self.servers(API_REVIEW);
+        while let Some(turn) = turns.pop_front() {
+            let left = until.saturating_duration_since(Instant::now());
+            // (Too late for an answer: nobody would be waiting for it.)
+            if left < Duration::from_millis(500) {
                 break;
+            }
+            let headers = self.auth_headers(&body, false);
+            match self.ask(turn, &mut turns, API_REVIEW, Some(left), &headers, &body) {
+                Ok(r) if r.ok() => {
+                    return serde_json::from_str(&r.body)
+                        .map_err(|_| "unreadable review answer".to_string())
+                }
+                // An older server without the endpoint: no review to wait for.
+                Ok(r) if r.status == 404 && !r.body.contains("no such incident") => {
+                    return Ok(tripvex_common::ReviewDecision {
+                        proceed: true,
+                        status: "disabled".into(),
+                        ..Default::default()
+                    })
+                }
+                Ok(r) => last = format!("{} answered HTTP {}", turn.base, r.status),
+                Err(e) => last = format!("{}: {}", turn.base, e),
             }
         }
         Err(last)
@@ -1931,6 +1970,73 @@ mod key_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Takes connections at once, but is ready for the first one only after
+    /// `after`; answers 200.
+    fn slow_server(after: Duration) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                std::thread::sleep(after);
+                let _ = s.read(&mut [0u8; 65536]);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            }
+        });
+        url
+    }
+
+    /// The second server says that the call is no good (a proxy's limit, say),
+    /// the first one cannot be asked: it may take it, so the call is kept.
+    #[test]
+    fn a_call_is_not_dropped_while_a_server_has_not_seen_it() {
+        for refused in [400, 403, 413] {
+            let (picky, seen) = judging_server(move |_, _| (refused, None));
+            let gone = "http://127.0.0.1:1".to_string();
+            let (mut disp, d) = agent(&format!("unseen-{}", refused), &gone, true);
+            let c = call(&disp, "crit", 1, 1, Severity::Critical);
+            for urls in [[gone.clone(), picky.clone()], [picky.clone(), gone.clone()]] {
+                disp.urls = urls.to_vec();
+                assert_eq!(disp.send_envelope(&c), Sent::Failed);
+                assert_eq!(spooled(&d), 1);
+            }
+            // Everybody has seen it: it will never be taken.
+            disp.urls = vec![picky.clone(), picky];
+            assert_eq!(disp.send_envelope(&c), Sent::Failed);
+            assert_eq!(spooled(&d), 0);
+            assert!(!taken(&seen).is_empty());
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// An answer may take longer than it takes to see that somebody is there.
+    #[test]
+    fn a_server_that_is_slow_to_answer_is_heard_out() {
+        let (mut disp, d) = agent("slow", &slow_server(REACH + WAITED), true);
+        let (up, seen) = judging_server(|_, _| (200, None));
+        disp.urls.push(up);
+        let c = call(&disp, "crit", 1, 1, Severity::Critical);
+        assert_eq!(disp.send_envelope(&c), Sent::Delivered);
+        assert!(taken(&seen).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Somebody is there, but behind a slow way: once nobody else took the
+    /// call, there is all the time for it.
+    #[test]
+    fn a_server_that_is_slow_to_reach_gets_the_call_all_the_same() {
+        let (slow, asked) = frozen_server();
+        let (gone, _) = judging_server(|_, _| (500, None));
+        let (mut disp, d) = agent("slow-to-reach", &slow, true);
+        disp.urls.push(gone);
+        let start = Instant::now();
+        assert!(disp
+            .post(tripvex_common::API_COMMAND_RESULT, b"{}")
+            .is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert!(start.elapsed() >= REACH + disp.timeout);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     fn ask_for_review(
         disp: &Dispatcher,
         secs: u64,
@@ -1977,10 +2083,12 @@ mod key_tests {
         let (slow, asked) = frozen_server();
         let (mut disp, d) = agent("review-slow", &slow, true);
         disp.urls.push("http://127.0.0.1:1".into());
-        let (r, took) = ask_for_review(&disp, 7);
+        let (r, took) = ask_for_review(&disp, 20);
         assert!(r.is_err());
         assert_eq!(asked.load(Ordering::SeqCst), 2);
-        assert!(took > Duration::from_secs(6), "gave up after {:?}", took);
+        // Two seconds, then the usual timeout.
+        assert!(took >= REACH + disp.timeout, "gave up after {:?}", took);
+        assert!(took < Duration::from_secs(8), "gave up after {:?}", took);
 
         let (refusing, seen) = judging_server(|_, _| (403, None));
         disp.urls = vec![refusing.clone(), refusing];
@@ -1997,34 +2105,43 @@ mod key_tests {
             let servers = disp.servers(api).into_iter();
             // An exclamation mark: has the whole timeout.
             servers
-                .map(|(u, another)| format!("{}{}", u, if another { "" } else { "!" }))
+                .map(|t| format!("{}{}", t.base, if t.quick { "" } else { "!" }))
                 .collect::<Vec<_>>()
                 .join(" ")
         };
+        // (Each time after a wait.)
+        let note = |u: &str, api: &str, status| disp.note_presence(u, api, status, WAITED);
         assert_eq!(order(API_EVENTS), "a b c!");
-        disp.note_presence("a", API_HEARTBEAT, None);
+        note("a", API_HEARTBEAT, None);
         assert_eq!(order(API_EVENTS), "b c! a!");
         assert_eq!(order(API_REVIEW), "b c! a!");
-        assert_eq!(order(API_HEARTBEAT), "a b c!", "looks whether it is back");
-        disp.note_presence("a", API_HEARTBEAT, Some(200));
+        // Looks whether it is back, and has the time to.
+        assert_eq!(order(API_HEARTBEAT), "a! b! c!");
+        note("a", API_HEARTBEAT, Some(200));
         assert_eq!(order(API_EVENTS), "a b c!");
         // A server without its database takes a heartbeat, but no incident.
         for lost in [None, Some(500), Some(408)] {
-            disp.note_presence("a", API_EVENTS, lost);
-            disp.note_presence("a", API_HEARTBEAT, None);
-            disp.note_presence("a", API_HEARTBEAT, Some(200));
+            note("a", API_EVENTS, lost);
+            note("a", API_HEARTBEAT, None);
+            note("a", API_HEARTBEAT, Some(200));
             assert_eq!(order(API_EVENTS), "b c! a!");
-            disp.note_presence("a", API_EVENTS, Some(200));
+            note("a", API_EVENTS, Some(200));
             assert_eq!(order(API_EVENTS), "a b c!");
         }
         // A refusal is an answer too.
         for s in [401, 404, 429] {
-            disp.note_presence("b", API_EVENTS, Some(s));
+            note("b", API_EVENTS, Some(s));
+        }
+        // Who says no at once keeps its place: this may be the machine of that
+        // server, which must hear its answer to know (`note_answer`); or one
+        // call it fails on.
+        for s in [None, Some(500)] {
+            disp.note_presence("a", API_EVENTS, s, Duration::from_millis(10));
         }
         assert_eq!(order(API_EVENTS), "a b c!");
         // Nobody answers: as if nothing were known, and no hurry.
         for u in ["c", "a", "b"] {
-            disp.note_presence(u, API_EVENTS, None);
+            note(u, API_EVENTS, None);
         }
         assert_eq!(order(API_EVENTS), "a! b! c!");
         // Not for good: nothing else would clear it.
