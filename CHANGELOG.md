@@ -11,11 +11,13 @@ and versions follow [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - A host you released while its agent hung stays released, also if the agent
-  hung for more than a day and goes on only while it is being stopped. In 0.6.0
-  the next start isolated the host again.
+  hung for more than a day and goes on only while it is being stopped or is
+  killed right after. In 0.6.0 the next start isolated the host again.
 - An account that several incidents had locked is unlocked when the last of them
   ends, also after a release during which the agent hung. In 0.6.0 it could stay
   locked until you ran `tripvex-agent release` again.
+- An account you lock by hand after a release stays locked. If the agent hung
+  during the release, it unlocked the account once more when it went on.
 
 ## [0.6.0] - 2026-12-29
 

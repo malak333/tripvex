@@ -555,6 +555,14 @@ pub fn lock_account(state: &mut State, user: &str, incident: &str) -> bool {
     ok
 }
 
+/// Does the account look the way `lock_account` leaves it?
+pub fn looks_locked_by_us(user: &str) -> bool {
+    cfg!(target_os = "linux")
+        && crate::util::read_lossy("/etc/shadow")
+            .and_then(|t| shadow_entry(&t, user))
+            .is_some_and(|(pw, expire)| pw.starts_with('!') && expire == "1")
+}
+
 /// Lock an account that Tripvex has on record already. The record stays.
 pub fn lock_again(user: &str) -> bool {
     !is_local_user(user) || lock_now(user)

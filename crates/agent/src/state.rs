@@ -270,6 +270,11 @@ impl State {
         }
     }
 
+    /// Is this the state of an agent, rather than a throwaway one?
+    pub fn is_kept(&self) -> bool {
+        !self.path.as_os_str().is_empty()
+    }
+
     /// Did the last `save` fail? Then a restart forgets what changed.
     pub fn unsaved(&self) -> bool {
         self.dirty && !self.path.as_os_str().is_empty()
