@@ -69,7 +69,7 @@ back)
     q="$(command -v sshd)" && "$q" -t && for s in sshd ssh rsyslog; do systemctl restart $s 2>/dev/null || service $s restart 2>/dev/null; done
   fi
   rm -rf $S ${C%/*}/ca-pair.pem; for x in $H; do rm -rf $x; done
-  for x in $C $S $H; do [ -e $x.prod ] && mv $x.prod $x; done; rm -rf "${K:?}"   # all is back in its place: nothing to repeat
+  for x in $C $S $H; do [ -e $x.prod ] && mv $x.prod $x; done; sync; rm -rf "${K:?}"   # all is back in its place, on the disk too: nothing to repeat
   start || die "all is back, but the old agent did not start: see $L, then start it by hand"; sleep 12
   awk '/heartbeat failed/{b=1} /server reachable again/{b=0} END{exit !b}' $L && die "back, but not reporting (it goes on trying): see $L"
   echo "$(uname -n): back on $(grep '^urls' $C)" ;;

@@ -17,6 +17,7 @@ import collections, hashlib, json, os, re, shlex, shutil, ssl, subprocess, sys, 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAIR = os.environ.get("PAIR_DIR") or os.path.expanduser("~/tvx-rehearsal")
 if sys.argv[1:2] == ["unhost"]:   # also after teardown.sh, which takes the cloud pair's pair.env away
+    if not os.path.isdir(PAIR): sys.exit(f"There is no directory {PAIR}: see PAIR_DIR above")
     box = "tvxha" if os.path.exists(f"{PAIR}/pair.env") and "BACKEND=docker" in open(f"{PAIR}/pair.env").read() else "tvxpair"
     for x in subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True, check=True).stdout.split():
         if re.fullmatch(box + r"-(h\d|iso)", x): subprocess.run(["docker", "rm", "-f", x], check=True)
