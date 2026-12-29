@@ -1230,26 +1230,38 @@ fn journal_active(path: &str) -> bool {
     name.ends_with(".journal") && !name.contains('@')
 }
 
-/// When an archived journal file begins, in microseconds, as journald sees it:
-/// the earliest of the time in its name and its times in the file system. The
-/// name ends in the realtime of its first entry
-/// ("system@<id>-<seqnum>-<realtime>.journal"), which is too late if the clock
-/// was ahead then. The name of one that was not closed properly, after a crash,
-/// has the time it was found ("system@<realtime>-<random>.journal~").
+/// When an archived journal file begins, in microseconds, by its name: that ends
+/// in the realtime of its first entry
+/// ("system@<id>-<seqnum>-<realtime>.journal"). The name of one that was not
+/// closed properly, after a crash, has the time it was found
+/// ("system@<realtime>-<random>.journal~").
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn journal_head(f: &JFile) -> u64 {
+fn journal_named(f: &JFile) -> u64 {
     let name = f.path.rsplit('/').next().unwrap_or(&f.path);
     let stem = name.trim_end_matches('~').trim_end_matches(".journal");
-    let named = stem
-        .split_once('@')
+    stem.split_once('@')
         .and_then(|(_, rest)| {
             let parts: Vec<&str> = rest.split('-').collect();
             let hex = if parts.len() >= 3 { parts[2] } else { parts[0] };
             u64::from_str_radix(hex, 16).ok()
         })
-        .unwrap_or(f.mtime.saturating_mul(1_000_000));
-    let first = if name.ends_with('~') { f.first } else { 0 };
-    [first, f.born, f.changed]
+        .unwrap_or(f.mtime.saturating_mul(1_000_000))
+}
+
+/// The same as journald sees it: the earliest of the time in the name and the
+/// times in the file system. The name is too late if the clock was ahead then,
+/// or if the file was set aside after a crash.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_head(f: &JFile) -> u64 {
+    let named = journal_named(f);
+    // The first entry is close to the creation, where that is not known: the
+    // file system does not tell, or the file was restored from a backup.
+    let born = match f.born {
+        t if t != 0 && t <= named => t,
+        _ if f.path.ends_with('~') => f.first,
+        _ => 0,
+    };
+    [born, f.changed]
         .into_iter()
         .filter(|t| *t != 0)
         .fold(named, u64::min)
@@ -1274,8 +1286,10 @@ fn journal_system(f: &JFile) -> bool {
 /// Does journald delete archive `a` before `b`? Within one series it goes by
 /// the sequence number in the name ("system@<series>-<seqnum>-<realtime>"), not
 /// by the time: when the clock is set back, as it often is at boot, it starts a
-/// new file at once, and that one's name has the earlier time. Files of two
-/// series can be from the same rotation: within a second, neither is first.
+/// new file at once, and that one's name has the earlier time. Between two
+/// series it goes by time, and that can be wrong in the name or in the file
+/// system: only if both agree, and by more than a second (files of one
+/// rotation), is one before the other.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn journal_before(a: &JFile, b: &JFile) -> bool {
     let seq = |f: &JFile| {
@@ -1285,11 +1299,15 @@ fn journal_before(a: &JFile, b: &JFile) -> bool {
         parts.next()?;
         Some((series, u64::from_str_radix(n, 16).ok()?))
     };
-    let (ha, hb) = (journal_head(a), journal_head(b));
+    let (ha, hb) = (journal_named(a), journal_named(b));
+    let earlier = |x: u64, y: u64| x.saturating_add(1_000_000) < y;
+    // A file set aside after a crash ended, not began, at the time in its name.
+    let aside = |f: &JFile| f.path.ends_with('~');
+    let named = earlier(ha, hb) || aside(a) && !aside(b) && !earlier(hb, ha);
     match (seq(a), seq(b)) {
         // (The time decides if two files claim the same number.)
         (Some((s, x)), Some((t, y))) if s == t => (x, ha) < (y, hb),
-        _ => ha.saturating_add(1_000_000) < hb,
+        _ => named && earlier(journal_head(a), journal_head(b)),
     }
 }
 
@@ -3142,6 +3160,60 @@ mod journal_tests {
             (f.born, f.changed) = (us(NOW - 60), us(NOW - 60));
         }
         assert_eq!(reported(&p, &[3]), 0);
+    }
+
+    #[test]
+    fn a_wrong_clock_at_boot_does_not_change_the_order() {
+        let boot = NOW - 500_000;
+        let us = |s: u64| s * 1_000_000;
+        let name = |rest: String| format!("/run/log/journal/0123abcd/system@{rest}");
+        // The clock was 6 hours behind until just before the flush, so the
+        // file has older entries than itself. Then the power failed.
+        let mut p = volatile(&[
+            (1, 1, boot - 90_000, boot - 9000),
+            (2, 900, boot - 9000, boot - 100),
+            (4, 2000, boot + 40_000, NOW - 100),
+        ]);
+        let crashed = JFile {
+            first: us(boot - 21_600),
+            born: us(boot),
+            ..jf(
+                &name(format!(
+                    "{:016x}-0123456789abcdef.journal~",
+                    us(boot + 40_000)
+                )),
+                8 << 20,
+                boot + 39_990,
+            )
+        };
+        p.insert(3, crashed);
+        assert_eq!(reported(&p, &[3]), 1, "the log of the crashed boot");
+        assert_eq!(reported(&p, &[1]), 0);
+        assert_eq!(reported(&p, &[1, 2]), 0);
+        // No clock at boot: the flush archives the last boot's file 200 days
+        // in the past. Each boot has a series of its own.
+        let of = |series: char, n: u64, head: u64| {
+            jf(
+                &name(format!(
+                    "{}-{n:016x}-{:016x}.journal",
+                    String::from(series).repeat(32),
+                    us(head)
+                )),
+                8 << 20,
+                head + 8000,
+            )
+        };
+        let mut late = of('b', 900, boot + 9000);
+        late.changed = us(boot - 200 * 86_400);
+        let p = HashMap::from([
+            (1u64, of('a', 1, boot - 90_000)),
+            (2, of('b', 1, boot)),
+            (3, late),
+            (4, of('c', 1, boot + 30_000)),
+        ]);
+        assert_eq!(reported(&p, &[1]), 0, "the oldest, whatever the times say");
+        assert_eq!(reported(&p, &[2]), 1);
+        assert_eq!(reported(&p, &[4]), 1);
     }
 
     #[cfg(target_os = "linux")]

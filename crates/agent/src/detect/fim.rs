@@ -402,6 +402,9 @@ pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
             }
             match open_checked(Path::new(&format!("/proc/self/fd/{}", at.as_raw_fd()))) {
                 Err(e) if gone(&e) => {} // no /proc
+                // On a network file system: replaced on the server, and the
+                // name still led to the old file. Opening by name looks again.
+                Err(e) if e.raw_os_error() == Some(libc::ESTALE) => {}
                 r => return r,
             }
         }

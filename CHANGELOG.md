@@ -37,8 +37,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 ### Security
 
 - A local user who put a link to a device in place of their `authorized_keys` at
-  the right moment could make the agent open the device as root. On Linux the
-  agent now checks what it has before it opens it.
+  the right moment could make the agent open the device as root. On Linux 3.6
+  and later the agent now checks what it has before it opens it.
 
 ## [0.5.0] - 2026-12-28
 

@@ -13,7 +13,7 @@ if is_pve "$TGT"; then
   # not report the same content again within 10 minutes.
   MARK="tvx90-$$-$RANDOM"
   drop_key() { # if it is still there (removing a repeated key is no finding)
-    op_sudo "$TGT" "f=/root/.ssh/authorized_keys; k=\$(grep -v ' $MARK\$' \$f) && grep -q ' $MARK\$' \$f && echo \"\$k\" > \$f" >/dev/null 2>&1 || true
+    op_sudo "$TGT" "f=/root/.ssh/authorized_keys; k=\$(LC_ALL=C grep -av ' $MARK\$' \$f) && grep -q ' $MARK\$' \$f && echo \"\$k\" > \$f" >/dev/null 2>&1 || true
   }
   EX="$(snapshot_incidents)"
   op_sudo "$TGT" "f=/root/.ssh/authorized_keys; k=\$(awk '/^ssh-rsa /{print \$1, \$2; exit}' \$f) && [ -n \"\$k\" ] && { [ -z \"\$(tail -c1 \$f)\" ] || echo >> \$f; } && echo \"\$k $MARK\" >> \$f" >/dev/null 2>&1 \
