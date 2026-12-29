@@ -8,6 +8,7 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
 . "$(dirname "$0")/lib.sh"
 export BIN="${1:?usage: install.sh <tripvex-server binary> [server]}"
+case "${2:-all}" in all|server) ;; *) die "not understood: '$2'. usage: install.sh <tripvex-server binary> [server]" ;; esac
 [ "$BACKEND" != gcp ] || { guard; [[ "$(file "$BIN")" = *x86-64* ]] || die "$BIN is not an x86_64 binary"; }
 T=/root/tvx-node
 "$HERE/render.sh"

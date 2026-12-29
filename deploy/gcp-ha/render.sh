@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Writes PAIR_DIR/nodes/{a,b,w}: everything node/install.sh needs on each
-# machine. Env: BIN (tripvex-server for Linux), ADMIN_NETWORKS (default: LAB_CIDRS),
+# machine. Env: BIN (tripvex-server for Linux), ADMIN_NETWORKS (default: LAB_CIDRS;
+# a line in pair.env keeps it for every later run),
 # LIMITS=off (for a server before 0.5.0, which does not know that section).
+# PAIR_DIR/notifiers.toml, if there is one, is added to both servers' configuration.
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
 . "$(dirname "$0")/lib.sh"
 : "${BIN:?the tripvex-server binary}" "${PUB_a:?}" "${PUB_b:?}"
+case "${ADMIN_NETWORKS:-$LAB_CIDRS}" in *0.0.0.0/0*) die "the admin API would answer everyone: set ADMIN_NETWORKS (README.md, Create)" ;; esac
 ADMIN_NETWORKS="${ADMIN_NETWORKS:-$(sed 's/[^,][^,]*/"&"/g; s/,/, /g' <<<"${LAB_CIDRS:?}")}"
 if [ "$BACKEND" = docker ]; then WATCHDOG=off; else WATCHDOG="${WATCHDOG:-automatic}"; fi
 umask 077; S="$PAIR_DIR/secrets"
@@ -29,6 +32,7 @@ for n in $NODES; do
   if [ "${LIMITS:-on}" = off ]; then
     sed '/^# The tests raise more/,/^$/d' "$D/server.toml" > "$D/server.toml.old"; mv "$D/server.toml.old" "$D/server.toml"
   fi
+  [ ! -f "$PAIR_DIR/notifiers.toml" ] || { echo; cat "$PAIR_DIR/notifiers.toml"; } >> "$D/server.toml"
   cp "$BIN" "$D/tripvex-server"; chmod 755 "$D/tripvex-server"
   cp "$ROOT/packaging/tripvex-server.service" "$ROOT/packaging/tripvex-server.sysusers" "$D/"
   cp "$PAIR_DIR/server.pem" "$D/server.pem"; cp "$PAIR_DIR/ca.pem" "$D/agents-ca.pem"; cp "$S/db.password" "$D/db.password"

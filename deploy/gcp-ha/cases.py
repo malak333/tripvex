@@ -9,12 +9,19 @@
 All the while two hosts that only alert change a watched file every few seconds, each data node writes
 a row a second to a database of its own, and /readyz of both servers is asked every second. After each
 case the standard check compares what the hosts did, what they were told, and what is there.
-Env: AGENT (tripvex-agent for this machine's Docker), PAIR_DIR, HOLD (seconds that a fault lasts).
+Env: AGENT (tripvex-agent for this machine's Docker), BIN (the tripvex-server that case 22 installs), HOLD (seconds
+that a fault lasts), and PAIR_DIR, which says which pair: ~/tvx-rehearsal, the one in the cloud, unless set. The local one is in ~/tvx-rehearsal-local.
 Needs Docker for the hosts, one of which isolates itself: never point this at a real machine."""
 import collections, hashlib, json, os, re, shlex, shutil, ssl, subprocess, sys, threading, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAIR = os.environ.get("PAIR_DIR") or os.path.expanduser("~/tvx-rehearsal")
+if sys.argv[1:2] == ["unhost"]:   # also after teardown.sh, which takes the cloud pair's pair.env away
+    box = "tvxha" if os.path.exists(f"{PAIR}/pair.env") and "BACKEND=docker" in open(f"{PAIR}/pair.env").read() else "tvxpair"
+    for x in subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True, check=True).stdout.split():
+        if re.fullmatch(box + r"-(h\d|iso)", x): subprocess.run(["docker", "rm", "-f", x], check=True)
+    sys.exit()
+if not os.path.exists(f"{PAIR}/pair.env"): print(__doc__); sys.exit(f"There is no pair in {PAIR}: see PAIR_DIR above")
 ENV = dict(l.split("=", 1) for l in subprocess.run(
     ["bash", "-c", f"set -a; PAIR_DIR={shlex.quote(PAIR)}; . {shlex.quote(HERE)}/lib.sh; env"],
     capture_output=True, text=True, check=True).stdout.splitlines() if re.match(r"\w+=", l))
@@ -237,10 +244,11 @@ class Case:
     def __init__(s, k, title): s.k, s.title, s.t, s.rows = k, title, time.time(), []; say(f"== {k}. {title}")
     def must(s, ok, what, got=""):
         s.rows.append((bool(ok), what, str(got))); say(("   ok   " if ok else "   FAIL ") + what + (f": {got}" if got != "" else "")); return ok
-    def within(s, secs, what, fn, every=0.5, grace=None):
-        """Must hold within secs; waits up to grace to learn how long it does take."""
+    def within(s, secs, what, fn, every=0.5, grace=None, since=None):
+        """Must hold within secs, from since (a time) or from now; waits up to grace to learn how long it does take."""
         try: t = wait(grace or secs * 3, what, fn, every)
         except Failed: s.must(False, f"{what} within {secs}s", f"not in {grace or secs * 3}s"); return None
+        if since: t = round(time.time() - since, 1)
         s.must(t <= secs, f"{what} within {secs}s", f"{t}s"); return t
     def note(s, what, got): s.rows.append((None, what, str(got))); say(f"   --   {what}: {got}")
 HEAD = [None]
@@ -363,13 +371,14 @@ def c4(c):
 
 @case("5", "Enrollment, approval and key reset while A is down")
 def c5(c):
+    entries = lambda: int(sql("SELECT count(*) FROM audit_log WHERE target = 'pair-h5' AND action = 'agent.enroll_approved'")); before = entries()
     on("a", "systemctl stop tripvex-server"); start_host("h5", "ab"); c.must(True, "a new host joins through b, seconds after its approval", approve("h5", "b", False))
     # After a reset its next request is refused; it then asks again, at most every ten minutes. A restart asks at once.
     c.must(True, "after a reset of its key through b it joins again", approve("h5", "b"))
     on("a", "systemctl start tripvex-server"); c.within(20, "a ready", lambda: ready("a", time.time() - 1.5))
     c.within(20, "a sees it online too", lambda: agent("a", "h5")["status"] == "online")
     # (`actor` differs, one entry for each thing done)
-    c.must(sql("SELECT count(*) FROM audit_log WHERE target = 'pair-h5' AND action = 'agent.enroll_approved'") == "2", "one audit entry for each approval")
+    c.must(entries() - before == 2, "one audit entry for each approval")
     docker("stop", "-t", "10", f"{BOX}-h5"); docker("rm", f"{BOX}-h5")
 
 @case("6", "A host is isolated while its first server does not answer")
@@ -390,7 +399,8 @@ def c7(c):
     l = leader(); runs = lambda: [on(x, "systemctl show -p InvocationID --value tripvex-server") for x in "ab"]
     for to in (other(l), l):
         was = runs(); t = time.time(); on(to, PATRONICTL + f"switchover tripvex --candidate tvx-ha-{to} --force", 90)
-        c.within(30, f"{to} takes writes", lambda: acked(to, t)); wait(120, "standby", healthy); c.note(f"to {to}, longest time without", gaps(t)); c.must(runs() == was, "no server was restarted")
+        wait(90, f"{to} takes writes", lambda: acked(to, t)); wait(120, "standby", healthy); g = gaps(t)
+        c.must(g["writes"] <= 30, f"{to} leads, never more than 30s without writes", g); c.must(runs() == was, "no server was restarted")
 
 @case("8", "PostgreSQL crashes on the primary")
 def c8(c):
@@ -402,7 +412,7 @@ def c9(c):
     n = leader(); fault(n, "freeze", "postgres"); t = time.time() + 2
     c.within(20, "/readyz 503 on both", lambda: all(http(x, "/readyz", timeout=8, auth=False)[0] == 503 for x in "ab"), 0.5, 60)
     # Either the other one takes over, or the watchdog resets the machine and it is back before its lease runs out.
-    c.within(90, "writes again on their own", lambda: acked("a", t) or acked("b", t), grace=200); SSH.clear()
+    c.within(90, "writes again on their own", lambda: acked("a", t) or acked("b", t), grace=200, since=t - 2); SSH.clear()
     wait(180, "both machines to answer (the watchdog may have reset one)", lambda: all(on(x, "echo y", 10) == "y" for x in "ab"), 3); c.note("on", [x for x in "ab" if acked(x, t)])
     on(n, "tvx-fault thaw postgres", check=False)
 
@@ -423,7 +433,7 @@ def c10(c):
 def c11(c):
     if leader() != "a": switchover("a")
     isolate(c); time.sleep(5); t = time.time(); lose("a")
-    c.within(45, "b takes writes", lambda: acked("b", t), 0.5, 120); c.within(90, "/readyz 200 on b", lambda: ready("b", t + 5))
+    c.within(45, "b takes writes", lambda: acked("b", t), 0.5, 120); c.within(90, "/readyz 200 on b", lambda: ready("b", t + 5), since=t)
     c.must(isolated("iso"), "the host is still isolated"); incident_through(c, "b", 60)
     release(c, "b", 40); start_host("h6", "ab"); c.must(True, "a new host joins through b, seconds after its approval", approve("h6", "b")); time.sleep(HOLD)
     docker("stop", "-t", "40", f"{BOX}-h6"); docker("rm", f"{BOX}-h6")
@@ -562,24 +572,24 @@ def c30(c):
     l = leader(); f = other(l)
     c.must("nothing to do" in on(f, "tripvex-pgdump"), "the standby makes no dump"); out = on(l, "tripvex-pgdump", 120); c.must("backup tripvex-" in out, "the primary does", out[-120:])
     dump = on(l, "ls /var/backups/tripvex/tripvex-*.dump | tail -1")
-    on(l, f"cd /; chmod 755 /var/backups /var/backups/tripvex; install -m 600 -o postgres {dump} /var/lib/postgresql/restore.dump; runuser -u postgres -- createdb -O tripvex tripvex_restoretest; runuser -u postgres -- pg_restore --no-owner --role=tripvex --exit-on-error -d tripvex_restoretest /var/lib/postgresql/restore.dump", 120)
+    on(l, f"cd /; runuser -u postgres -- createdb -O tripvex tripvex_restoretest; runuser -u postgres -- pg_restore --no-owner --role=tripvex --exit-on-error -d tripvex_restoretest < {dump}", 120)
     conf = "/root/restoretest.toml"
     on(l, f"umask 077; sed 's|/run/credentials/tripvex-server.service/|/etc/tripvex/secrets/|; /^\\[\\[notifier/,$d' /etc/tripvex/server.toml | sed 's|secrets/db.url|secrets/restoretest.url|' > {conf}; sed 's|/tripvex?|/tripvex_restoretest?|' /etc/tripvex/secrets/db.url > /etc/tripvex/secrets/restoretest.url")
     v = on(l, f"cd /; tripvex-server audit verify --config {conf} 2>&1; echo exit=$?"); c.must('"ok": true' in v and v.endswith("exit=0"), "the restored audit log verifies", v[-160:])
     n = [sql("SELECT count(*) FROM incidents", d) for d in ("tripvex_restoretest", "tripvex")]; c.must(0 < int(n[0]) <= int(n[1]), "incidents in the copy, and now", n)
-    on(l, f"rm -f {conf} /etc/tripvex/secrets/restoretest.url /var/lib/postgresql/restore.dump; cd /; runuser -u postgres -- dropdb tripvex_restoretest")
+    on(l, f"rm -f {conf} /etc/tripvex/secrets/restoretest.url; cd /; runuser -u postgres -- dropdb tripvex_restoretest")
 
 LIVE_ONLY_NOTE = "applies to the cloud only"
 def main():
     global START
     cmd, args = (sys.argv[1:2] or ["help"])[0], sys.argv[2:]
-    if cmd == "unhost":
-        for x in docker("ps", "-a", "--format", "{{.Names}}").split():
-            if re.fullmatch(BOX + r"-(h\d|iso)", x): docker("rm", "-f", x)
-        return
     if cmd not in ("hosts", "run", "check"): print(__doc__); [print(f"  {k:>3}  {t}" + ("" if w == "both" else f" ({w} only)")) for k, (t, w, _) in CASES.items()]; return
     if cmd == "run" and args != ["all"] and (not args or any(k not in CASES or (LOCAL and CASES[k][1] == "live") for k in args)): sys.exit("no such case here; there are: " + " ".join(CASES))
-    if cmd == "run" and (args == ["all"] or "22" in args) and not os.environ.get("BIN"): sys.exit("BIN is not set (case 22 needs it)")
+    if cmd == "run" and (args == ["all"] or "22" in args) and not os.path.isfile(os.environ.get("BIN", "")): sys.exit("BIN is not set to the tripvex-server that case 22 installs")
+    if (cmd == "hosts" or {"5", "11", "20", "all"} & set(args)) and not os.path.isfile(os.environ.get("AGENT", "")): sys.exit("AGENT is not set to a tripvex-agent for this machine's Docker")
+    say(f"the pair in {PAIR}:", "containers on this machine" if LOCAL else f"Google Cloud, project {P}")
+    if not docker("images", "-q", "tvxha-node"):
+        subprocess.run([f"{HERE}/local.sh", "image"], check=True, env={**os.environ, "PAIR_DIR": os.path.expanduser("~/tvx-rehearsal-local")})
     for n in "ab": threading.Thread(target=poller, args=(n,), daemon=True).start()
     if cmd == "hosts":
         start_probes()

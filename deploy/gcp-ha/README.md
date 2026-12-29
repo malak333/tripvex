@@ -4,10 +4,26 @@ Two Tripvex servers on Google Cloud, each in a region of its own, on one
 PostgreSQL database that is copied synchronously to the other region. Losing
 either server, or a whole region, stops neither alerts nor notifications.
 
-The setup is made to be created when it is needed and deleted afterwards: for a
-rehearsal, or before moving production to it. It gets a project of its own and
-shares nothing with [the single server](../gcp/README.md): no network, secret,
-certificate or service account.
+It is made to be created for a rehearsal and deleted afterwards. It gets a
+project of its own and shares nothing with [the single server](../gcp/README.md):
+no network, secret, certificate or service account.
+
+**Not to be kept as it is.** Read it as an example if you plan such a setup for
+good. As the scripts make it,
+
+- all three machines stop after `HOURS` (72);
+- the certificates end after 60 days and their CA after 90, and there are no
+  steps here to renew them;
+- notifications go to a test receiver on the third machine, which only writes
+  them to a file (see [Create](#create) for your own);
+- nothing tells you that a server, the standby or a dump has failed: look at
+  `pc list` yourself, or set up monitoring as [the single server](../gcp/README.md)
+  has it;
+- there are no steps to replace a machine that is gone for good (its etcd member
+  has to be removed and added again), and nothing deletes old dumps from the
+  bucket;
+- one agent may send 5000 incidents an hour, for the tests, instead of 300;
+- `cases.py` may cut the power of every machine in the project.
 
 ```
         agents (each knows both servers, half of them b first)
@@ -25,7 +41,7 @@ certificate or service account.
 | --- | --- |
 | Failover of the servers | The agents': `server.urls` lists both. No load balancer |
 | Failover of the database | Patroni. A commit is acknowledged when both regions have it. When the primary's region is lost, the other takes over by itself, about 30 to 45 seconds later |
-| The third machine | Only votes. Without it, neither side could tell a lost region from a cut line. It holds no data and no secret |
+| The third machine | Votes: without it, neither side could tell a lost region from a cut line. It holds no database and none of Tripvex's secrets, but its etcd key can change the database cluster's configuration: protect it like the other two. The test receiver runs there too, and gets every notification unencrypted |
 | Database address | Both hosts are in the servers' URL, `target_session_attrs=read-write`. Each server asks its own machine first |
 | Notifications, silent-agent checks | Both servers do both; the database sees to it that each is done once |
 | Backups | A dump every six hours by whichever node is primary, in a bucket that spans several regions. The machines can add dumps, not read or delete them |
@@ -48,8 +64,9 @@ What it does not do:
 About **$4.50 a day** with the default machines (two e2-standard-2, one
 e2-small, three disks, two addresses), or about $135 a month if it is left
 running. `TYPE=e2-medium` halves that. The machines stop by themselves after
-`HOURS` (72), and a budget alert is set at $25; stopped machines still cost
-their disks and addresses, so run `teardown.sh`.
+`HOURS` (72). A budget alert is set at 25 in the billing account's currency, if
+you may manage its budgets. Stopped machines still cost their disks and
+addresses, so run `teardown.sh`.
 
 ## Create
 
@@ -58,10 +75,22 @@ billing account; `openssl`; and Python 3. Everything that belongs to this one
 pair goes to `PAIR_DIR` (`~/tvx-rehearsal`), outside the repository: keep it
 private, it has every key.
 
+`LAB_CIDRS` says who may reach port 8443; the binary is the one for x86_64 Linux:
+
 ```bash
-LAB_CIDRS=198.51.100.7/32 deploy/gcp-ha/create.sh      # who may reach port 8443
-deploy/gcp-ha/install.sh path/to/tripvex-server        # x86_64 Linux
+LAB_CIDRS=198.51.100.7/32 deploy/gcp-ha/create.sh
+deploy/gcp-ha/install.sh path/to/tripvex-server
 ```
+
+- `create.sh` says which billing account pays: the one of `gcloud`'s default
+  project, unless you set `BILLING=<account id>`. If you belong to several
+  organizations, it asks for `ORG=<id>` (or `ORG=none`).
+- Everyone in `LAB_CIDRS` also reaches the dashboard and the admin API, which
+  then ask for the admin token (`PAIR_DIR/secrets/admin.token`). To limit that to yourself, add a line to
+  `PAIR_DIR/pair.env` before `install.sh`: `ADMIN_NETWORKS='"198.51.100.7/32"'`.
+- To be notified yourself, put your `[[notifier]]` sections into
+  `PAIR_DIR/notifiers.toml` before `install.sh`. Don't edit
+  `/etc/tripvex/server.toml` on the machines: every `install.sh` writes it anew.
 
 Then in each agent's `agent.toml` (half of the hosts with the two the other way
 round), with `PAIR_DIR/ca.pem` as `ca_file` and the token in
@@ -81,8 +110,14 @@ both: [TESTPLAN.md](TESTPLAN.md).
 
 ## Run
 
-A root shell on a node: `gcloud compute ssh tvx-ha-a --project "$P" --zone us-east4-c --tunnel-through-iap`,
-then `sudo -i`. On `a` or `b`:
+A root shell on a node (`b` is in `us-east5-a`, `w` in `us-central1-c`):
+
+```bash
+gcloud compute ssh tvx-ha-a --zone us-east4-c --tunnel-through-iap --project "$(. ~/tvx-rehearsal/pair.env; echo "$P")"
+sudo -i
+```
+
+Then, on `a` or `b`:
 
 ```bash
 pc() { (cd / && runuser -u postgres -- patronictl -c /etc/patroni/config.yml "$@"); }
@@ -113,13 +148,22 @@ note when the standby was lost, then on the node that is left:
 
 ### Restore a dump
 
-1. Stop `tripvex-server` on both machines.
-2. On the primary: `createdb -O tripvex tripvex_new`, then
-   `pg_restore --no-owner --role=tripvex --single-transaction -d tripvex_new <file>`
-   (as `postgres`). The standby receives it by itself.
-3. Rename `tripvex` to `tripvex_old` and `tripvex_new` to `tripvex`.
-4. Start one server, run `tripvex-server audit verify`, start the other. Then
-   the list "After a restore" in [OPERATIONS.md](../../docs/OPERATIONS.md).
+The dumps are in `/var/backups/tripvex` on the machine that was primary at the
+time (the last 3), and all of them in the bucket `tvx-ha-backups-<project>`. The
+machines can't read the bucket: fetch a dump from there with your own account.
+
+1. On both machines: `systemctl stop tripvex-server`.
+2. On the primary, as root. The standby receives it by itself.
+
+   ```bash
+   cd /
+   runuser -u postgres -- createdb -O tripvex tripvex_new
+   runuser -u postgres -- pg_restore --no-owner --role=tripvex --single-transaction -d tripvex_new < /var/backups/tripvex/<dump>
+   runuser -u postgres -- psql -d postgres -c 'ALTER DATABASE tripvex RENAME TO tripvex_old' -c 'ALTER DATABASE tripvex_new RENAME TO tripvex'
+   ```
+3. Start one server and look at `/api/v1/audit/verify` (or run
+   `tripvex-server audit verify`), then start the other. Then the list "After a
+   restore" in [OPERATIONS.md](../../docs/OPERATIONS.md).
 
 ### Never
 
@@ -134,11 +178,13 @@ note when the standby was lost, then on the node that is left:
 
 ## Delete
 
-Bring the agents back to their own server first. Then:
+Bring the agents back to their own server first, and remove the tests' own hosts
+with `deploy/gcp-ha/cases.py unhost`. `teardown.sh` lists what there is; with
+`--delete` it asks, then deletes the project and everything in it:
 
 ```bash
-deploy/gcp-ha/teardown.sh            # lists what there is
-deploy/gcp-ha/teardown.sh --delete   # asks, then deletes the project and everything in it
+deploy/gcp-ha/teardown.sh
+deploy/gcp-ha/teardown.sh --delete
 ```
 
 It refuses any project that `create.sh` did not make.

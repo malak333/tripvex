@@ -4,9 +4,11 @@
 # This costs money from here on (README.md says how much). teardown.sh deletes
 # the project again.
 #
-#   LAB_CIDRS=198.51.100.7/32 [HOURS=72] deploy/gcp-ha/create.sh
+#   LAB_CIDRS=198.51.100.7/32 [HOURS=72] [BILLING=<account>] [ORG=<id>] deploy/gcp-ha/create.sh
 #
 # LAB_CIDRS: who may reach the servers' port 8443 (agents and operator).
+# BILLING: who pays; without it the account of gcloud's default project.
+# ORG: where the project goes (ORG=none: in none); needed if you see several.
 # HOURS: the VMs stop by themselves after this time, whatever happens here.
 # Can be run again after an error: what exists is kept.
 set -euo pipefail
@@ -23,19 +25,27 @@ case "$(cd "$PAIR_DIR" && pwd)/" in "$ROOT"/*) die "PAIR_DIR is inside the repos
 # --- the project ----------------------------------------------------------------
 if [ -z "${P:-}" ]; then
   P="tvx-rehearsal-$(openssl rand -hex 3)"
-  # The billing account that pays for gcloud's default project; BILLING=... names another.
-  BILLING="${BILLING:-$(gcloud billing projects describe "$(gcloud config get-value core/project 2>/dev/null)" --format='value(billingAccountName.basename())')}"
+  BILLING="${BILLING:-$(gcloud billing projects describe "$(gcloud config get-value core/project 2>/dev/null)" --format='value(billingAccountName.basename())' || true)}"
   [ -n "$BILLING" ] || die "no billing account found: set BILLING"
   printf 'P=%s\nBACKEND=gcp\nBILLING=%s\nLAB_CIDRS=%s\n' "$P" "$BILLING" "$LAB_CIDRS" > "$PAIR_DIR/pair.env"
 fi
+{ grep -v -e '^LAB_CIDRS=' -e '^BILLING=' "$PAIR_DIR/pair.env"; printf 'LAB_CIDRS=%s\nBILLING=%s\n' "$LAB_CIDRS" "$BILLING"; } > "$PAIR_DIR/pair.env.new"
+mv "$PAIR_DIR/pair.env.new" "$PAIR_DIR/pair.env"
 # HOURS counts from the run that makes the first VM; the others then get the same end.
 if [ -z "$(gcloud compute instances list --project "$P" --format='value(name)' </dev/null 2>/dev/null)" ]; then
   END="$(python3 -c 'import datetime,sys; print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(hours=int(sys.argv[1]))).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$HOURS")"
   { grep -v '^END=' "$PAIR_DIR/pair.env"; echo "END=$END"; } > "$PAIR_DIR/pair.env.new"; mv "$PAIR_DIR/pair.env.new" "$PAIR_DIR/pair.env"
 fi
-if ! gcloud projects describe "$P" >/dev/null 2>&1; then
-  ORG="$(gcloud organizations list --format='value(name.basename())' | head -1)"
-  say "project $P; the VMs stop by themselves at $END"
+if gcloud projects describe "$P" >/dev/null 2>&1; then
+  guard                                  # before anything is changed there
+  say "project $P is there already; paid by billing account $BILLING"
+else
+  if [ -z "${ORG:-}" ]; then
+    ORG="$(gcloud organizations list --format='value(name.basename())' || true)"
+    [ "$(wc -w <<<"$ORG")" -le 1 ] || die "you see several organizations: set ORG to one of them ($(tr '\n' ' ' <<<"$ORG")) or to none"
+  fi
+  [ "$ORG" != none ] || ORG=""
+  say "project $P in ${ORG:+organization }${ORG:-no organization}, paid by billing account $BILLING; the VMs stop by themselves at $END"
   gcloud projects create "$P" ${ORG:+--organization "$ORG"} --name "Tripvex rehearsal" --labels purpose=tvx-rehearsal
 fi
 [ "$(gcloud billing projects describe "$P" --format='value(billingAccountName.basename())')" = "$BILLING" ] ||
@@ -49,10 +59,10 @@ guard
 have() { "$@" </dev/null >/dev/null 2>&1; }         # have gcloud ... describe ...
 
 if [ -z "$(gcloud billing budgets list --billing-account "$BILLING" --billing-project "$P" --filter="displayName=$P" --format='value(name)' </dev/null 2>/dev/null)" ]; then
-  # Only a warning by mail. The VMs' termination time is what limits the cost.
+  # Only a warning by mail, in the account's own currency. The VMs' termination time is what limits the cost.
   gcloud billing budgets create --billing-account "$BILLING" --billing-project "$P" --display-name "$P" \
-    --budget-amount "${BUDGET:-25USD}" --filter-projects "projects/$P" --threshold-rule percent=0.5 --threshold-rule percent=1.0 >/dev/null ||
-    say "no budget alert (the VMs still stop at $END)"
+    --budget-amount "${BUDGET:-25}" --filter-projects "projects/$P" --threshold-rule percent=0.5 --threshold-rule percent=1.0 >/dev/null ||
+    NO_BUDGET="No budget alert could be made: nobody gets a mail about the cost."
 fi
 
 # --- network --------------------------------------------------------------------
@@ -126,4 +136,5 @@ for n in $NODES; do
   t="$(gcloud compute instances describe "tvx-ha-$n" --project "$P" --zone "$(zone_of "$n")" --format='value(scheduling.terminationTime)')"
   [ -n "$t" ] || die "tvx-ha-$n has no termination time: it would run, and cost, until somebody deletes it"
 done
-say "created. Next: deploy/gcp-ha/install.sh <tripvex-server for x86_64 Linux>"
+[ -z "${NO_BUDGET:-}" ] || say "$NO_BUDGET"
+say "created; it costs money until teardown.sh. Next: deploy/gcp-ha/install.sh <tripvex-server for x86_64 Linux>"

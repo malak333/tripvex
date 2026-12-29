@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Deletes the pair and its whole project: VMs, disks, addresses, secrets,
-# backups and logs. Bring the agents back first (lab/pair/move-all.sh back) and
-# copy off what you want to keep. Asks before it deletes.
+# backups and logs. First bring the agents back (lab/pair/move-all.sh back),
+# remove the tests' own hosts (cases.py unhost) and copy off what you want to
+# keep. Asks before it deletes.
 #   deploy/gcp-ha/teardown.sh          what is there
 #   deploy/gcp-ha/teardown.sh --delete
 set -euo pipefail
@@ -24,7 +25,8 @@ printf 'Delete project %s with all of this? Type its name: ' "$P"; read -r answe
 for n in $NODES; do gcloud compute instances delete "tvx-ha-$n" --project "$P" --zone "$(zone_of "$n")" --quiet || true; done
 gcloud compute addresses delete tvx-ha-a-ip --project "$P" --region $RA --quiet || true
 gcloud compute addresses delete tvx-ha-b-ip --project "$P" --region $RB --quiet || true
-[ -z "${BUCKET:-}" ] || gcloud storage rm --recursive "gs://$BUCKET" >/dev/null 2>&1 || true
+B="gs://tvx-ha-backups-$P"   # the one create.sh made, whatever pair.env says
+! gcloud storage buckets describe "$B" >/dev/null 2>&1 </dev/null || gcloud storage rm --recursive "$B" >/dev/null || true
 for s in $(gcloud secrets list --project "$P" --format='value(name.basename())'); do gcloud secrets delete "$s" --project "$P" --quiet; done
 REST="$(left | grep -v '^networks ' || true)"
 [ -z "$REST" ] || die "still there, so the project was kept: $REST"

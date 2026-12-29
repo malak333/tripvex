@@ -30,11 +30,20 @@ switch ($Do) {
     } | Set-Content -Encoding ascii "$d\agent.toml"
     Start-Agent; 'moved' } finally { Remove-Item C:\tvx\pair -Recurse -Force -ErrorAction SilentlyContinue } }
   'back' {
-    if (-not (Test-Path "$d.prod")) { throw 'nothing set aside' }
+    if (-not (Test-Path "$d.prod")) {   # already back, or out was interrupted before it moved anything
+      if (-not (Test-Path $k) -and -not (Runs)) { throw 'nothing is set aside, and no agent runs' }
+      Remove-Item $k -Recurse -Force -ErrorAction SilentlyContinue; if (-not (Runs)) { Start-Agent }
+      'already back'; Select-String '^urls' "$d\agent.toml" | ForEach-Object Line; return }
+    if (-not (Test-Path "$d\agent.toml")) {   # out was interrupted before it wrote the pair's config
+      if (Test-Path $d) { Remove-Item $d -Recurse -Force }
+      if (Test-Path "$h.prod") { if (Test-Path $h) { Remove-Item $h -Recurse -Force }; Rename-Item "$h.prod" Backup }
+      Rename-Item "$d.prod" Tripvex   # last: while it is there, back is not done
+      Remove-Item $k -Recurse -Force -ErrorAction SilentlyContinue; Start-Agent
+      'it had not left'; Select-String '^urls' "$d\agent.toml" | ForEach-Object Line; return }
     if (Test-Path "$d\agent.toml") { & $x release; Stop-Agent; if (Isolated) { throw 'still isolated' } }
     Copy-Item "$k\canary?.txt" C:\tvx -Force
     foreach ($p in $d, $h) { if (Test-Path $p) { Remove-Item $p -Recurse -Force } }
-    Rename-Item "$d.prod" Tripvex; if (Test-Path "$h.prod") { Rename-Item "$h.prod" Backup }
+    if (Test-Path "$h.prod") { Rename-Item "$h.prod" Backup }; Rename-Item "$d.prod" Tripvex   # last: see above
     $g = "$d\state\agent.log"; $n = @(Get-Content $g -ErrorAction SilentlyContinue).Count
     Remove-Item $k -Recurse -Force -ErrorAction SilentlyContinue   # all is back in its place: nothing to repeat
     try { Start-Agent } catch { throw 'all is back, but the old agent did not start: run Start-ScheduledTask TripvexAgent' }; Start-Sleep 12

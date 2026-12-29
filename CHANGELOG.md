@@ -11,9 +11,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 ### Added
 
 - `deploy/gcp-ha`: scripts that set up two servers in two Google Cloud regions
-  on one PostgreSQL database that is copied synchronously to both, run failure
-  tests against them, and delete everything again. The same setup runs in local
-  containers. See [its guide](deploy/gcp-ha/README.md).
+  on one PostgreSQL database that is copied synchronously to both, for a
+  rehearsal: they run failure tests against them and delete everything again.
+  The same setup runs in local containers. See
+  [its guide](deploy/gcp-ha/README.md).
+
+## [0.5.1] - 2026-12-29
 
 ### Fixed
 
@@ -555,7 +558,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/malak333/tripvex/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/malak333/tripvex/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/malak333/tripvex/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/malak333/tripvex/compare/v0.4.2...v0.4.3

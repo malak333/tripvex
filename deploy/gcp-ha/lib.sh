@@ -41,7 +41,9 @@ guard() {
 } </dev/null   # gcloud would ask, unseen, whether to enable a service that is off
 
 # on <node> <shell command>: as root there. put <node> <local dir> <new remote dir>.
-SSH_REUSE=(-o ControlMaster=auto -o "ControlPath=/tmp/tvxha-%C" -o ControlPersist=15m -o ServerAliveInterval=5 -o ServerAliveCountMax=2)
+# (ssh expands the ~. Not in /tmp, where somebody else could put a socket of that name.)
+# shellcheck disable=SC2088
+SSH_REUSE=(-o ControlMaster=auto -o "ControlPath=~/.ssh/tvxha-%C" -o ControlPersist=15m -o ServerAliveInterval=5 -o ServerAliveCountMax=2)
 if [ "$BACKEND" = docker ]; then
   on() { local n="$1"; shift; docker exec -i "tvxha-$n" bash -c "$*" </dev/null; }
   put() { docker exec "tvxha-$1" rm -rf "${3:?}" && docker cp -q "$2" "tvxha-$1:$3" && docker exec "tvxha-$1" chown -R root:root "$3"; }
@@ -68,7 +70,7 @@ wait_for() { # wait_for <seconds> <what> <command...>
 # What Patroni says, asked on node $1 (default: a, then b).
 patroni_list() { on "$1" "cd /; runuser -u postgres -- patronictl -c /etc/patroni/config.yml list${2:+ -f $2}"; }
 patroni_json() { patroni_list a json 2>/dev/null || patroni_list b json; }
-leader() { patroni_json | python3 -c '
+leader() { { patroni_json || echo '[]'; } | python3 -c '
 import json, sys
 print(next((m["Member"][-1] for m in json.load(sys.stdin) if m["Role"] == "Leader" and m["State"] == "running"), ""))'; }
 in_sync() { [[ "$(patroni_json)" = *'"Sync Standby"'* ]]; }

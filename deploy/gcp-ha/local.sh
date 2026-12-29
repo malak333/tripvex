@@ -6,6 +6,7 @@
 #   deploy/gcp-ha/local.sh lose a      as when a VM disappears: silence, then gone
 #   deploy/gcp-ha/local.sh back a
 #   deploy/gcp-ha/local.sh down
+#   deploy/gcp-ha/local.sh image       only the containers' image (cases.py needs it for a pair in the cloud too)
 # The servers are at https://127.0.0.1:18441 (a) and :18442 (b).
 set -euo pipefail
 export BACKEND=docker PAIR_DIR="${PAIR_DIR:-$HOME/tvx-rehearsal-local}"
@@ -18,10 +19,7 @@ port_of() { case "$1" in a) echo 18441 ;; b) echo 18442 ;; esac; }
 delay() { case "$1$2" in ab|ba) echo 4.5 ;; aw|wa) echo 12.5 ;; bw|wb) echo 10 ;; esac; }
 net() { docker exec -i "tvxha-net-$1" bash -c "$2"; }
 
-up() {
-  local bin="$1" n m i pub
-  mkdir -p "$PAIR_DIR"
-  printf 'BACKEND=docker\nPUB_a=%s\nPUB_b=%s\nLAB_CIDRS=10.88.0.0/13\n' "$IP_a" "$IP_b" > "$PAIR_DIR/pair.env"
+image() {
   # (systemd hands over credentials through a mount that has to propagate. And
   # systemd-binfmt would clear Docker's own emulation of other processors.)
   docker build -q -t $IMG - <<D
@@ -34,6 +32,12 @@ RUN bash /tmp/install.sh packages a
 RUN systemctl mask systemd-udevd systemd-logind getty.target systemd-modules-load systemd-binfmt proc-sys-fs-binfmt_misc.automount; systemctl disable etcd patroni postgresql || true
 CMD ["/bin/sh", "-c", "mount --make-rshared / && exec /sbin/init"]
 D
+}
+up() {
+  local bin="$1" n m i pub
+  mkdir -p "$PAIR_DIR"; chmod 700 "$PAIR_DIR"
+  printf 'BACKEND=docker\nPUB_a=%s\nPUB_b=%s\nLAB_CIDRS=10.88.0.0/13\n' "$IP_a" "$IP_b" > "$PAIR_DIR/pair.env"
+  image
   docker network inspect $NET >/dev/null 2>&1 || docker network create --subnet 10.88.0.0/13 --gateway 10.88.0.1 $NET >/dev/null
   for n in $NODES; do
     # The address belongs to a container of its own, so that it can fall
@@ -61,6 +65,7 @@ start() {
 }
 case "${1:-}" in
   up) up "${2:?the tripvex-server binary}" ;;
+  image) image ;;
   lose)
     net "$2" 'nft -f -' <<'N'
 table inet tvxlost {
@@ -75,5 +80,5 @@ N
     for n in $NODES; do docker rm -f "tvxha-$n" "tvxha-net-$n" >/dev/null 2>&1 || true; docker volume rm -f "tvxha-data-$n" >/dev/null 2>&1 || true; done
     docker network rm $NET >/dev/null 2>&1 || true
     echo "gone; keys and results stay in $PAIR_DIR" ;;
-  *) sed -n '2,11p' "$0"; exit 2 ;;
+  *) sed -n '2,12p' "$0"; exit 2 ;;
 esac

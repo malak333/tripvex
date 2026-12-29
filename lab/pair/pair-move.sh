@@ -36,12 +36,24 @@ out) trap 'rm -rf "${P:?}"' EXIT; preflight; for f in urls token ca.pem; do [ -s
   stop || { gone && start; die "did not stop in time: it stays on its old server"; }
   mkdir -m 700 $K; entries > $K/entries; there > $K/list; tar -C / -cpf $K/files.tar -T $K/list || { rm -rf "${K:?}"; start; die "tar failed: nothing was moved, the old agent runs again"; }
   [ -n "$D" ] && [ -e $A ] && cat $A > $K/root_keys
+  sync                                                                  # or a reset could leave the renames and an empty record
   for x in $C $S $H; do [ -e $x ] && mv $x $x.prod; done                # renames in place keep the decoys' access times
   install -m 644 $P/ca.pem ${C%/*}/ca-pair.pem
   U="$(cat $P/urls)" T="$(cat $P/token)" CA="${C%/*}/ca-pair.pem" awk '/^ca_file = /{next} /^urls = /{$0="urls = [" ENVIRON["U"] "]"}
     /^token = /{$0="token = \"" ENVIRON["T"] "\"\nca_file = \"" ENVIRON["CA"] "\""} {print}' $C.prod > $C
   rm -rf $P; start || die "pair agent did not start: see $L"; echo "$(uname -n): moved" ;;
-back) [ -d $K ] && [ -f $C.prod ] && [ -d $S.prod ] || die "nothing set aside"
+back)
+  if [ ! -e $K ] && [ ! -e $C.prod ]; then
+    running || die "nothing is set aside, and no agent runs"
+    echo "$(uname -n): already back on $(grep '^urls' $C)"; exit 0; fi
+  if [ ! -f $C ] || [ ! -e $C.prod ]; then                              # out was interrupted before it wrote the pair's config
+    [ -e $S ] && [ -e $S.prod ] && die "both $S and $S.prod are there: look which is the old one"
+    for x in $C $S $H; do [ ! -e $x.prod ] || [ -e $x ] || mv $x.prod $x; done; rm -rf "${K:?}" ${C%/*}/ca-pair.pem
+    running || start || die "all is back, but the old agent did not start: see $L, then start it by hand"
+    echo "$(uname -n): it had not left: on $(grep '^urls' $C)"; exit 0; fi
+  [ -d $K ] && [ -d $S.prod ] || die "not all of it is set aside: look at $K and $S.prod"
+  # What is not in the record is deleted below, so an empty one would cost /etc/passwd and every home directory.
+  tar -tf $K/files.tar >/dev/null 2>&1 && { [ -z "$D" ] || { [ -s $K/entries ] && grep -qx etc/passwd $K/list; }; } || die "the record in $K is damaged: nothing was changed"
   if [ -f $C ]; then $B release --config $C; running && { stop || die "did not stop"; }; fi
   [ -f $S/state.json ] && isolated && die "still isolated"; fenced && die "isolation rules still there"
   if [ -n "$D" ]; then                                                  # leftovers go BEFORE the old agent starts
@@ -54,7 +66,7 @@ back) [ -d $K ] && [ -f $C.prod ] && [ -d $S.prod ] || die "nothing set aside"
     if [ -f $K/root_keys ]; then cmp -s $K/root_keys $A || cat $K/root_keys > $A; else rm -f $A; fi
     command -v restorecon >/dev/null && restorecon -RF /etc /root/.ssh /var/spool/cron /root/.tvx-* 2>/dev/null
     systemctl daemon-reload 2>/dev/null
-    "$(command -v sshd)" -t && for s in sshd ssh rsyslog; do systemctl restart $s 2>/dev/null || service $s restart 2>/dev/null; done
+    q="$(command -v sshd)" && "$q" -t && for s in sshd ssh rsyslog; do systemctl restart $s 2>/dev/null || service $s restart 2>/dev/null; done
   fi
   rm -rf $S ${C%/*}/ca-pair.pem; for x in $H; do rm -rf $x; done
   for x in $C $S $H; do [ -e $x.prod ] && mv $x.prod $x; done; rm -rf "${K:?}"   # all is back in its place: nothing to repeat
