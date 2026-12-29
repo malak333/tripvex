@@ -284,6 +284,9 @@ fn catch_up(
             notes.push(format!("account '{}' could not be unlocked", user));
         }
     }
+    if notes.is_empty() {
+        notes.push("the command had done it by itself, because this agent did not react".into());
+    }
     let isolated = !state.isolation.is_empty();
     forget_released(state, isolated);
     state.save();
