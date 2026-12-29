@@ -30,6 +30,15 @@ and versions follow [Semantic Versioning](https://semver.org/).
   when the clock was set back at boot (common on virtual machines), after a
   crash, or when a busy host fills its whole journal within an hour. If you
   lowered `response.min_severity` to `high`, this could isolate a host.
+- `log.truncated` missed a deleted journal when a new journal file got its place
+  on the disk (its inode), as after `rm -rf /var/log/journal/*` and a restart of
+  journald on ext4.
+
+### Security
+
+- A local user who put a link to a device in place of their `authorized_keys` at
+  the right moment could make the agent open the device as root. On Linux the
+  agent now checks what it has before it opens it.
 
 ## [0.5.0] - 2026-12-28
 

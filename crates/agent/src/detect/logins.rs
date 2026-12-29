@@ -1159,8 +1159,13 @@ struct JFile {
     /// The random id journald gives each file it creates, from its header.
     /// A copy of the file keeps it.
     id: Option<[u8; 16]>,
-    /// Time of the first entry in seconds, from its header; 0 when unknown.
+    // Times in microseconds, 0 when unknown.
+    /// Of the first entry, from its header.
     first: u64,
+    /// When the file was created.
+    born: u64,
+    /// When it was last changed, renamed included (ctime).
+    changed: u64,
 }
 
 /// The file id in a journal file header (file_id at 24).
@@ -1205,13 +1210,13 @@ fn journal_entries(header: &[u8]) -> u64 {
     u64::from_le_bytes(b)
 }
 
-/// When the first entry was written, from a journal file header
-/// (head_entry_realtime at 184).
+/// When the first entry was written, in microseconds, from a journal file
+/// header (head_entry_realtime at 184).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn journal_first(header: &[u8]) -> u64 {
     match header.get(184..192) {
         Some(b) if &header[..8] == b"LPKSHHRH" => {
-            u64::from_le_bytes(b.try_into().unwrap_or_default()) / 1_000_000
+            u64::from_le_bytes(b.try_into().unwrap_or_default())
         }
         _ => 0,
     }
@@ -1225,10 +1230,12 @@ fn journal_active(path: &str) -> bool {
     name.ends_with(".journal") && !name.contains('@')
 }
 
-/// When an archived journal file begins: its name ends in the realtime of
-/// its first entry ("system@<id>-<seqnum>-<realtime>.journal"). The name of one
-/// that was not closed properly, after a crash, has the time it was found
-/// ("system@<realtime>-<random>.journal~"): that one's header knows better.
+/// When an archived journal file begins, in microseconds, as journald sees it:
+/// the earliest of the time in its name and its times in the file system. The
+/// name ends in the realtime of its first entry
+/// ("system@<id>-<seqnum>-<realtime>.journal"), which is too late if the clock
+/// was ahead then. The name of one that was not closed properly, after a crash,
+/// has the time it was found ("system@<realtime>-<random>.journal~").
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn journal_head(f: &JFile) -> u64 {
     let name = f.path.rsplit('/').next().unwrap_or(&f.path);
@@ -1240,13 +1247,33 @@ fn journal_head(f: &JFile) -> u64 {
             let hex = if parts.len() >= 3 { parts[2] } else { parts[0] };
             u64::from_str_radix(hex, 16).ok()
         })
-        .map(|us| us / 1_000_000)
-        .unwrap_or(f.mtime);
-    if name.ends_with('~') && f.first != 0 {
-        named.min(f.first)
-    } else {
-        named
-    }
+        .unwrap_or(f.mtime.saturating_mul(1_000_000));
+    // Where the file system does not tell when a file was created, the first
+    // entry is close to it.
+    let born = match f.born {
+        0 if name.ends_with('~') => f.first,
+        t => t,
+    };
+    [born, f.changed]
+        .into_iter()
+        .filter(|t| *t != 0)
+        .fold(named, u64::min)
+}
+
+/// Is this still the same file? A new file can get the inode of one that was
+/// deleted, but not its id.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_same(old: &JFile, new: &JFile) -> bool {
+    old.id.is_none() || new.id.is_none() || old.id == new.id
+}
+
+/// Is it the system's own journal, not that of a user ("user-1000@...")?
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_system(f: &JFile) -> bool {
+    !f.path
+        .rsplit('/')
+        .next()
+        .is_some_and(|n| n.starts_with("user-"))
 }
 
 /// Does journald delete archive `a` before `b`? Within one series it goes by
@@ -1275,11 +1302,14 @@ fn journal_before(a: &JFile, b: &JFile) -> bool {
 /// deletes its oldest archives. An intruder wiping tracks deletes the file
 /// being written, or recent archives, or empties them.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn journal_wipes(
-    prev: &HashMap<u64, JFile>,
-    now: &HashMap<u64, JFile>,
+fn journal_wipes<K: Eq + std::hash::Hash>(
+    prev: &HashMap<K, JFile>,
+    now: &HashMap<K, JFile>,
     ts: u64,
 ) -> Vec<(String, &'static str)> {
+    // The file with this inode, if it is the same one in both.
+    let was = |i: &K, f: &JFile| prev.get(i).filter(|p| journal_same(p, f));
+    let is = |i: &K, f: &JFile| now.get(i).filter(|n| journal_same(f, n));
     let dir = |p: &str| {
         p.rsplit_once('/')
             .map(|(d, _)| d.to_string())
@@ -1292,11 +1322,11 @@ fn journal_wipes(
         .any(|f| f.path.starts_with("/var/log/journal/") && journal_active(&f.path));
     let copied = |old: &JFile| {
         now.iter()
-            .any(|(i, f)| !prev.contains_key(i) && journal_copy_of(old, f))
+            .any(|(i, f)| was(i, f).is_none() && journal_copy_of(old, f))
     };
     let mut out = Vec::new();
     for (ino, old) in prev {
-        match now.get(ino) {
+        match is(ino, old) {
             Some(new) => {
                 let both_active = journal_active(&old.path) && journal_active(&new.path);
                 if new.size < old.size && (both_active || new.size < 4096) {
@@ -1321,7 +1351,7 @@ fn journal_wipes(
                     .peekable();
                 if copied(old)
                     && (others.peek().is_none()
-                        || others.any(|(i, f)| now.contains_key(i) || copied(f)))
+                        || others.any(|(i, f)| is(i, f).is_some() || copied(f)))
                 {
                     continue;
                 }
@@ -1330,30 +1360,33 @@ fn journal_wipes(
                 }
                 let suspicious = journal_active(&old.path) || {
                     let archive = |f: &JFile| !journal_active(&f.path) && dir(&f.path) == d;
-                    // (A new file may have the inode of one that went.)
-                    let still = |i: &u64| now.get(i).is_some_and(archive);
+                    let still = |i: &K, f: &JFile| is(i, f).is_some_and(archive);
                     let older_kept = prev
                         .iter()
-                        .any(|(i, f)| still(i) && archive(f) && journal_before(f, old));
+                        .any(|(i, f)| archive(f) && still(i, f) && journal_before(f, old));
                     // On a busy host the oldest archive can be minutes old
                     // when journald makes room. It then keeps more than it
                     // deletes; whoever wipes the journal does not. Files
                     // take 8 MiB however little is in them, so what counts is
-                    // the entries, too: roughly, as their size varies.
+                    // the entries, too: roughly, as their size varies. And
+                    // what users' programs logged makes up for nothing that
+                    // is gone from the system's own journal.
+                    let counts =
+                        |f: &JFile| archive(f) && (journal_system(f) || !journal_system(old));
                     let made_room = || {
                         let (mut kept, mut kept_entries) = (0u64, 0u64);
                         for (i, f) in now {
-                            if prev.contains_key(i) && archive(f) && journal_before(old, f) {
-                                kept += f.size;
+                            if was(i, f).is_some() && counts(f) && journal_before(old, f) {
+                                kept = kept.saturating_add(f.size);
                                 if f.entries != u64::MAX {
-                                    kept_entries += f.entries;
+                                    kept_entries = kept_entries.saturating_add(f.entries);
                                 }
                             }
                         }
                         let (mut gone, mut gone_entries) = (0u64, 0u64);
                         for (i, f) in prev {
-                            if archive(f) && !still(i) {
-                                gone += f.size;
+                            if counts(f) && !still(i, f) {
+                                gone = gone.saturating_add(f.size);
                                 gone_entries = gone_entries.saturating_add(f.entries);
                             }
                         }
@@ -1374,12 +1407,50 @@ fn journal_wipes(
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct JournalFiles {
-    known: Option<HashMap<u64, JFile>>,
+    /// By device and inode.
+    known: Option<HashMap<(u64, u64), JFile>>,
+}
+
+/// When a file was created, in microseconds: 0 if the kernel (before 4.11) or
+/// the file system does not tell. (The standard library leaves this out for musl.)
+#[cfg(target_os = "linux")]
+fn created_us(f: &std::fs::File) -> u64 {
+    use std::os::fd::AsRawFd;
+    const STATX_BTIME: u32 = 0x800;
+    // struct statx: 256 bytes, stx_mask at 0, stx_btime at 80 (i64 seconds,
+    // u32 nanoseconds).
+    let mut b = [0u64; 32];
+    // SAFETY: the path ends in a NUL byte and `b` has the size the kernel fills.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            f.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            STATX_BTIME,
+            b.as_mut_ptr(),
+        )
+    };
+    let b: Vec<u8> = b.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    let u32_at = |i: usize| u32::from_ne_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    if r != 0 || u32_at(0) & STATX_BTIME == 0 {
+        return 0;
+    }
+    let secs = i64::from_ne_bytes(b[80..88].try_into().unwrap_or_default());
+    micros(secs, u32_at(88).into())
+}
+
+#[cfg(target_os = "linux")]
+fn micros(secs: i64, nanos: i64) -> u64 {
+    (secs.max(0) as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add(nanos.max(0) as u64 / 1000)
 }
 
 #[cfg(target_os = "linux")]
 impl JournalFiles {
-    fn list() -> HashMap<u64, JFile> {
+    fn list() -> HashMap<(u64, u64), JFile> {
+        use std::io::Read;
         use std::os::unix::fs::MetadataExt;
         let mut out = HashMap::new();
         for d in JOURNAL_DIRS {
@@ -1395,20 +1466,38 @@ impl JournalFiles {
                     if !(path.ends_with(".journal") || path.ends_with(".journal~")) {
                         continue;
                     }
-                    if let Ok(m) = std::fs::symlink_metadata(f.path()) {
-                        let header = crate::util::read_capped(f.path(), 192).unwrap_or_default();
-                        out.insert(
-                            m.ino(),
-                            JFile {
-                                path,
-                                size: m.len(),
-                                mtime: m.mtime().max(0) as u64,
-                                entries: journal_entries(&header),
-                                id: journal_id(&header),
-                                first: journal_first(&header),
-                            },
-                        );
+                    let Ok(mut m) = std::fs::symlink_metadata(f.path()) else {
+                        continue;
+                    };
+                    if !m.is_file() {
+                        continue;
                     }
+                    // Everything from one open file: journald may put a new
+                    // one in its place at any moment.
+                    let (mut header, mut born) = (Vec::new(), 0);
+                    match super::fim::open_regular(&f.path()) {
+                        Ok(Some(mut j)) => {
+                            let Ok(opened) = j.metadata() else { continue };
+                            m = opened;
+                            born = created_us(&j);
+                            let _ = j.by_ref().take(192).read_to_end(&mut header);
+                        }
+                        Err(e) if !super::fim::gone(&e) => {}
+                        _ => continue,
+                    }
+                    out.insert(
+                        (m.dev(), m.ino()),
+                        JFile {
+                            path,
+                            size: m.len(),
+                            mtime: m.mtime().max(0) as u64,
+                            entries: journal_entries(&header),
+                            id: journal_id(&header),
+                            first: journal_first(&header),
+                            born,
+                            changed: micros(m.ctime(), m.ctime_nsec()),
+                        },
+                    );
                 }
             }
         }
@@ -1416,11 +1505,18 @@ impl JournalFiles {
     }
 
     fn scan(&mut self) -> Vec<Finding> {
-        let now = Self::list();
-        let Some(prev) = self.known.replace(now.clone()) else {
+        let mut now = Self::list();
+        let Some(prev) = self.known.take() else {
+            self.known = Some(now);
             return Vec::new();
         };
-        let wipes = journal_wipes(&prev, &now, tripvex_common::now());
+        let mut wipes = journal_wipes(&prev, &now, tripvex_common::now());
+        if !wipes.is_empty() {
+            // A file that journald renames while they are listed can be missed.
+            now = Self::list();
+            wipes = journal_wipes(&prev, &now, tripvex_common::now());
+        }
+        self.known = Some(now);
         if wipes.is_empty() {
             return Vec::new();
         }
@@ -2551,6 +2647,8 @@ mod journal_tests {
             entries: 10,
             id: None,
             first: 0,
+            born: 0,
+            changed: 0,
         }
     }
 
@@ -2598,7 +2696,7 @@ mod journal_tests {
         assert_eq!(journal_first(&h), 0, "a short header");
         h.resize(192, 0);
         h[184..192].copy_from_slice(&(NOW * 1_000_000 + 7).to_le_bytes());
-        assert_eq!(journal_first(&h), NOW);
+        assert_eq!(journal_first(&h), NOW * 1_000_000 + 7);
         h[0] = b'X';
         assert_eq!(journal_first(&h), 0, "no journal file");
         h[0] = b'L';
@@ -2862,7 +2960,7 @@ mod journal_tests {
     fn files_set_aside_after_a_crash_go_first() {
         let boot = NOW - 500_000;
         let aside = |name: &str, found: u64, first: u64| JFile {
-            first,
+            first: first * 1_000_000,
             ..jf(
                 &format!(
                     "/run/log/journal/0123abcd/{name}@{:016x}-0123456789abcdef.journal~",
@@ -2885,6 +2983,124 @@ mod journal_tests {
         assert_eq!(reported(&p, &[2]), 1);
         assert_eq!(reported(&p, &[3]), 1);
         assert_eq!(reported(&p, &[4]), 1);
+    }
+
+    /// What users' programs log makes up for nothing that is gone from the
+    /// system's own journal, however much it is.
+    #[test]
+    fn user_journals_do_not_hide_a_wiped_system_journal() {
+        let mut p = volatile(&[(1, 1, NOW - 90_000, NOW - 20)]);
+        let big = |name: &str, entries| JFile {
+            entries,
+            ..jf(
+                &format!("/run/log/journal/0123abcd/{name}.journal"),
+                64 << 20,
+                NOW - 20,
+            )
+        };
+        let series = "4a98447dbec249a9948b7b3659205f2d";
+        let at = |s: u64| format!("{:016x}", s * 1_000_000);
+        let user = format!("user-1001@{series}-0000000000000009-{}", at(NOW - 80_000));
+        p.insert(2, big(&user, 20_000));
+        p.insert(3, big("user-1001", 5));
+        assert_eq!(reported(&p, &[1]), 1);
+        // The other way round, the user's goes to make room.
+        let next = format!("system@{series}-0000000000000900-{}", at(NOW - 5000));
+        let mut next = big(&next, 20_000);
+        next.size *= 2;
+        p.insert(4, next);
+        p.get_mut(&1).unwrap().mtime = NOW - 5000;
+        assert_eq!(reported(&p, &[1, 2]), 0);
+        // And enough of the system's own journal does make up for it.
+        p.get_mut(&1).unwrap().mtime = NOW - 20;
+        assert_eq!(reported(&p, &[1]), 0);
+    }
+
+    /// `rm -rf /var/log/journal/*` and a restart of journald: ext4 gives the new
+    /// file the inode that has just become free.
+    #[test]
+    fn a_new_file_with_the_inode_of_a_deleted_one_does_not_hide_it() {
+        let of = |f: &JFile, id: u8| JFile {
+            id: Some([id; 16]),
+            ..f.clone()
+        };
+        let active = jf("/var/log/journal/0123abcd/system.journal", 8 << 20, NOW);
+        let one = |f: JFile| HashMap::from([(1u64, f)]);
+        let was = one(of(&active, 1));
+        assert_eq!(journal_wipes(&was, &one(of(&active, 1)), NOW), vec![]);
+        assert_eq!(
+            journal_wipes(&was, &one(of(&active, 2)), NOW),
+            vec![(active.path.clone(), "deleted")]
+        );
+        // Not known: taken for the same.
+        assert_eq!(journal_wipes(&was, &one(active.clone()), NOW), vec![]);
+        // Rotated: another name, the same file.
+        let mut p = volatile(&[
+            (1, 1, NOW - 9000, NOW - 8000),
+            (2, 9, NOW - 8000, NOW - 7000),
+            (3, 20, NOW - 7000, NOW - 6000),
+        ]);
+        for (i, f) in p.iter_mut() {
+            f.id = Some([*i as u8; 16]);
+        }
+        // An archive from the middle goes, and its inode to the next file.
+        let mut now = p.clone();
+        let next = of(&now[&99], 7);
+        now.insert(2, next);
+        assert_eq!(journal_wipes(&p, &now, NOW).len(), 1);
+        // The oldest one, to make room: nothing to report.
+        let mut now = p.clone();
+        let next = of(&now[&99], 7);
+        now.insert(1, next);
+        assert_eq!(journal_wipes(&p, &now, NOW), vec![]);
+    }
+
+    /// Between two series journald goes by the earliest of the time in the
+    /// name, of creation and of the last change.
+    #[test]
+    fn series_are_in_the_order_journald_sees() {
+        let boot = NOW - 900_000;
+        let us = |s: u64| s * 1_000_000;
+        // The clock was 3 hours ahead for the first 15 seconds.
+        let mut p = volatile(&[
+            (1, 1, boot + 10_800, boot + 15),
+            (2, 900, boot + 15, boot + 90_000),
+        ]);
+        let user = |uid: u32, series: char, head: u64, born: u64| JFile {
+            born,
+            ..jf(
+                &format!(
+                    "/run/log/journal/0123abcd/user-{uid}@{}-0000000000000001-{:016x}.journal",
+                    String::from(series).repeat(32),
+                    us(head)
+                ),
+                8 << 20,
+                boot + 95_000,
+            )
+        };
+        p.insert(3, user(1000, 'a', boot + 1200, 0));
+        assert_eq!(reported(&p, &[1]), 1, "nothing but the name to go by");
+        p.get_mut(&1).unwrap().changed = us(boot + 15);
+        assert_eq!(reported(&p, &[1]), 0);
+        // Files of two users, created right after each other at a rotation:
+        // the one that logged first is not the one that goes first.
+        let ann = user(1001, 'b', boot + 9000, us(boot) + 1000);
+        let bob = user(1002, 'c', boot + 600, us(boot) + 5000);
+        let p = HashMap::from([(1u64, ann), (2, bob)]);
+        assert_eq!(reported(&p, &[1]), 0);
+        assert_eq!(reported(&p, &[2]), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn creation_times_are_read() {
+        let p = std::env::temp_dir().join(format!("tvx-born-{}", std::process::id()));
+        std::fs::write(&p, "x").unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        let (born, now) = (created_us(&f), tripvex_common::now() * 1_000_000);
+        let _ = std::fs::remove_file(&p);
+        // (0: not every file system has it.)
+        assert!(born == 0 || born.abs_diff(now) < 60_000_000, "{born}");
     }
 
     #[test]

@@ -9,14 +9,20 @@ TGT="${TVX_TARGET:-web1}"; ASSERT_HOST="$TGT"
 echo "[90] benign activity  ->  NO new incident (false-positive gate)  ($TGT)"
 if is_pve "$TGT"; then
   # Give root's authorized_keys a repeated key (this alerts), for pveproxy to
-  # remove below (this must not).
+  # remove below (this must not). Its comment is new each time: the agent does
+  # not report the same content again within 10 minutes.
+  MARK="tvx90-$$-$RANDOM"
+  drop_key() { # if it is still there (removing a repeated key is no finding)
+    op_sudo "$TGT" "f=/root/.ssh/authorized_keys; k=\$(grep -v ' $MARK\$' \$f) && grep -q ' $MARK\$' \$f && echo \"\$k\" > \$f" >/dev/null 2>&1 || true
+  }
   EX="$(snapshot_incidents)"
-  op_sudo "$TGT" 'f=/root/.ssh/authorized_keys; k="$(grep -m1 "^ssh-rsa " $f)" && echo "$k" >> $f' >/dev/null 2>&1 || true
+  op_sudo "$TGT" "f=/root/.ssh/authorized_keys; k=\$(awk '/^ssh-rsa /{print \$1, \$2; exit}' \$f) && [ -n \"\$k\" ] && echo \"\$k $MARK\" >> \$f" >/dev/null 2>&1 \
+    || echo "  [info] root has no ssh-rsa key to repeat"
   if [ -n "$(wait_inc fim.authorized_keys "$EX" 50)" ]; then
     echo "  [info] a repeated key was added, and reported"
   else
     echo "  [FAIL] the repeated key that was added was not reported"
-    lab_release "$TGT" >/dev/null 2>&1; exit 1
+    drop_key; lab_release "$TGT" >/dev/null 2>&1; exit 1
   fi
 fi
 lab_release "$TGT" >/dev/null 2>&1
@@ -40,7 +46,7 @@ if is_pve "$TGT"; then
     if [ -f /etc/pve/corosync.conf ]; then systemctl stop corosync; sleep 10; systemctl start corosync; sleep 10; fi
   ' >/dev/null 2>&1 || true
   echo "  on-host: restarted Proxmox's services, ran a command in the container, lost and regained quorum"
-  op_sudo "$TGT" 'sort /root/.ssh/authorized_keys | uniq -d | grep -q ssh-rsa' 2>/dev/null \
+  op_sudo "$TGT" "grep -q ' $MARK\$' /root/.ssh/authorized_keys" 2>/dev/null \
     && echo "  [info] Proxmox did not remove the repeated key: that part was not tested"
 fi
 sleep 12
@@ -54,5 +60,7 @@ if [ "${NEW:-0}" -eq 0 ]; then
   printf '  [PASS] %-26s 0 new incidents after benign activity\n' "no-false-positive"; R=0
 else
   printf '  [FAIL] %-26s %s new incident(s) after benign activity\n' "no-false-positive" "$NEW"; R=1
+  lab_release "$TGT" >/dev/null 2>&1 # it may have been isolated for them
 fi
+is_pve "$TGT" && drop_key
 exit $R

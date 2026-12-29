@@ -385,9 +385,35 @@ pub fn gone(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::NotADirectory
 }
 
-/// Open without ever blocking, and only if what was opened is a regular
-/// file (it may have been swapped since it was looked at).
+/// Open a regular file, without ever blocking. None: it is something else.
+/// Whoever owns the directory can swap the file for a link to a device at any
+/// moment, and just opening one can have effects (a watchdog starts, a tape
+/// rewinds). So Linux first only takes hold of what is there, and opens that
+/// once it is known to be a file.
 pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        // (Kernels before 2.6.39 ignore O_PATH: hence the other flags.)
+        let at = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)?;
+        // (Before 3.6 it could not be looked at: opened as elsewhere.)
+        if let Ok(m) = at.metadata() {
+            if !m.is_file() {
+                return Ok(None);
+            }
+            match open_checked(Path::new(&format!("/proc/self/fd/{}", at.as_raw_fd()))) {
+                Err(e) if gone(&e) => {} // no /proc
+                r => return r,
+            }
+        }
+    }
+    open_checked(path)
+}
+
+fn open_checked(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     let mut o = std::fs::OpenOptions::new();
     o.read(true);
     #[cfg(unix)]
@@ -400,6 +426,11 @@ pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
 }
 
 pub fn fingerprint(path: &Path) -> String {
+    fingerprint_and(path, &mut |_| ())
+}
+
+/// The fingerprint; `each` gets the content it was made from, piece by piece.
+fn fingerprint_and(path: &Path, each: &mut dyn FnMut(&[u8])) -> String {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(e) if gone(&e) => return ABSENT.to_string(),
@@ -437,7 +468,10 @@ pub fn fingerprint(path: &Path) -> String {
     loop {
         match f.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => h.update(&buf[..n]),
+            Ok(n) => {
+                h.update(&buf[..n]);
+                each(&buf[..n]);
+            }
             Err(e) => return format!("unreadable:{:?}", e.kind()),
         }
     }
@@ -1003,7 +1037,11 @@ fn same_but_older_format(old: &str, new: &str) -> bool {
 /// authorized_keys is a link into it) is UNKNOWN, not deleted, while that is
 /// not mounted: at boot, and when its service restarts.
 fn fingerprint_with(path: &Path, pve: &ClusterFs) -> String {
-    let fp = fingerprint(path);
+    settled(path, pve, &mut || fingerprint(path))
+}
+
+fn settled(path: &Path, pve: &ClusterFs, read: &mut dyn FnMut() -> String) -> String {
+    let fp = read();
     if (fp != ABSENT && !fp.starts_with("unreadable:")) || !pve.is_named_by(path) {
         return fp;
     }
@@ -1012,7 +1050,7 @@ fn fingerprint_with(path: &Path, pve: &ClusterFs) -> String {
     };
     // It may have come or gone while it was read. What is at that place now
     // is reported, also if it cannot be read: sshd may be able to.
-    let fp = fingerprint(path);
+    let fp = read();
     if fp == ABSENT && !mounted {
         return UNKNOWN.to_string();
     }
@@ -1044,7 +1082,7 @@ fn no_change(path: &Path, old: &str, new: &str, pve: &ClusterFs) -> bool {
 }
 
 const KEYS_RULE: &str = "fim.authorized_keys";
-const MAX_KEYS_BYTES: u64 = 1024 * 1024;
+const MAX_KEYS_BYTES: usize = 1024 * 1024;
 
 /// (options, type, key) of a line in an authorized_keys file, split up as sshd
 /// does it. None: a comment, or nothing sshd takes for a key.
@@ -1111,19 +1149,23 @@ fn key_list(text: &[u8]) -> KeyList {
     }
 }
 
-/// The keys in the file that has this fingerprint. None if it cannot be read,
-/// or is another one by now. Only a regular file is opened: any user can put a
-/// device in their file's place, and opening one can have effects.
-fn read_key_list(path: &Path, fp: &str) -> Option<KeyList> {
-    let sha = split_fp(fp).0;
-    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
+/// The fingerprint of a file with SSH keys, and its content if that is of a
+/// size to look into. Both are from one read: the file can be another one a
+/// moment later.
+fn fingerprint_keys(path: &Path, pve: &ClusterFs) -> (String, Option<Vec<u8>>) {
     let mut text = Vec::new();
-    let f = open_regular(path).ok()??;
-    f.take(MAX_KEYS_BYTES + 1).read_to_end(&mut text).ok()?;
-    let list = (text.len() as u64 <= MAX_KEYS_BYTES).then(|| key_list(&text))?;
-    (list.of == sha).then_some(list)
+    let fp = settled(path, pve, &mut || {
+        text.clear();
+        fingerprint_and(path, &mut |b| {
+            let room = (MAX_KEYS_BYTES + 1).saturating_sub(text.len());
+            text.extend_from_slice(&b[..b.len().min(room)]);
+        })
+    });
+    let hashed = split_fp(&fp).0;
+    let whole = hashed.len() == 64
+        && hashed.bytes().all(|b| b.is_ascii_hexdigit())
+        && text.len() <= MAX_KEYS_BYTES;
+    (fp, whole.then_some(text))
 }
 
 /// Was the file only rewritten without keys that it had twice? Proxmox VE does
@@ -1149,7 +1191,11 @@ fn only_repeats_removed(
 
 fn check_file(wt: &Watch, path: &Path, pve: &ClusterFs, state: &mut State, out: &mut Vec<Finding>) {
     let key = path.to_string_lossy().to_string();
-    let new = fingerprint_with(path, pve);
+    let (new, text) = if wt.rule == KEYS_RULE {
+        fingerprint_keys(path, pve)
+    } else {
+        (fingerprint_with(path, pve), None)
+    };
     if new == UNKNOWN {
         return;
     }
@@ -1159,7 +1205,7 @@ fn check_file(wt: &Watch, path: &Path, pve: &ClusterFs, state: &mut State, out: 
         was = state.key_lists.get(&key).cloned();
         is = match &was {
             Some(w) if w.of == split_fp(&new).0 => was.clone(),
-            _ => read_key_list(path, &new),
+            _ => text.as_deref().map(key_list),
         };
         if is != was {
             match &is {
@@ -2405,6 +2451,63 @@ mod tests {
         assert!(!was_opened, "the agent opened the FIFO");
         assert_eq!(out.len(), 1);
         assert!(st.key_lists.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Also when it was put there a moment ago, after the file was looked at.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_but_a_regular_file_is_opened() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tmpdir("open-fifo");
+        let (f, link) = (d.join("fifo"), d.join("link"));
+        let c = std::ffi::CString::new(f.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        // A writer waits in open() until someone opens the other end.
+        let (p, opened) = (f.clone(), std::sync::Arc::new(std::sync::Mutex::new(false)));
+        let done = opened.clone();
+        let writer = std::thread::spawn(move || {
+            let _f = std::fs::OpenOptions::new().write(true).open(p);
+            *done.lock().unwrap() = true;
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(open_regular(&f).unwrap().is_none());
+        assert!(open_regular(&link).unwrap().is_none());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let was_opened = *opened.lock().unwrap();
+        let _reader = open_checked(&f); // lets the writer go
+        writer.join().unwrap();
+        assert!(!was_opened, "the FIFO was opened");
+        // A file is read as ever, also through a link.
+        let _ = std::fs::remove_file(&link);
+        std::fs::write(d.join("file"), "text").unwrap();
+        std::os::unix::fs::symlink(d.join("file"), &link).unwrap();
+        let mut s = String::new();
+        let mut file = open_regular(&link).unwrap().unwrap();
+        file.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "text");
+        assert!(gone(&open_regular(&d.join("none")).unwrap_err()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The keys are those of the content that was hashed: a second look at the
+    /// path could find another file.
+    #[cfg(unix)]
+    #[test]
+    fn keys_come_from_what_was_hashed() {
+        let d = tmpdir("keys-once");
+        let f = d.join("authorized_keys");
+        std::fs::write(&f, KEY).unwrap();
+        let (fp, text) = fingerprint_keys(&f, &NO_PVE());
+        assert_eq!(text.as_deref(), Some(KEY.as_bytes()));
+        assert_eq!(key_list(KEY.as_bytes()).of, split_fp(&fp).0);
+        // Too long to look into, but hashed; and nothing to look into.
+        std::fs::write(&f, "k".repeat(MAX_KEYS_BYTES + 1)).unwrap();
+        let (fp, text) = fingerprint_keys(&f, &NO_PVE());
+        assert_eq!((split_fp(&fp).0.len(), text), (64, None));
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(fingerprint_keys(&f, &NO_PVE()), (ABSENT.to_string(), None));
         let _ = std::fs::remove_dir_all(&d);
     }
 
