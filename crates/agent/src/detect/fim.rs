@@ -1112,13 +1112,18 @@ fn key_list(text: &[u8]) -> KeyList {
 }
 
 /// The keys in the file that has this fingerprint. None if it cannot be read,
-/// or is another one by now.
+/// or is another one by now. Only a regular file is opened: any user can put a
+/// device in their file's place, and opening one can have effects.
 fn read_key_list(path: &Path, fp: &str) -> Option<KeyList> {
+    let sha = split_fp(fp).0;
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let mut text = Vec::new();
     let f = open_regular(path).ok()??;
     f.take(MAX_KEYS_BYTES + 1).read_to_end(&mut text).ok()?;
     let list = (text.len() as u64 <= MAX_KEYS_BYTES).then(|| key_list(&text))?;
-    (list.of == split_fp(fp).0).then_some(list)
+    (list.of == sha).then_some(list)
 }
 
 /// Was the file only rewritten without keys that it had twice? Proxmox VE does
@@ -1134,7 +1139,8 @@ fn only_repeats_removed(
         return false;
     };
     let ((oc, om), (nc, nm)) = (split_fp(old), split_fp(new));
-    was.of == oc
+    oc != nc
+        && was.of == oc
         && is.of == nc
         && was.keys == is.keys
         && is.lines <= was.lines
@@ -1147,30 +1153,26 @@ fn check_file(wt: &Watch, path: &Path, pve: &ClusterFs, state: &mut State, out: 
     if new == UNKNOWN {
         return;
     }
-    let was = state.key_lists.get(&key).cloned();
-    let is = match &was {
-        _ if wt.rule != KEYS_RULE => None,
-        Some(w) if w.of == split_fp(&new).0 => was.clone(),
-        _ if new == ABSENT => None,
-        _ => read_key_list(path, &new),
-    };
-    if is != was {
-        match &is {
-            Some(l) => state.key_lists.insert(key.clone(), l.clone()),
-            None => state.key_lists.remove(&key),
+    // (Another watch may be on the same file: it leaves the list alone.)
+    let (mut was, mut is) = (None, None);
+    if wt.rule == KEYS_RULE {
+        was = state.key_lists.get(&key).cloned();
+        is = match &was {
+            Some(w) if w.of == split_fp(&new).0 => was.clone(),
+            _ => read_key_list(path, &new),
         };
-        state.touch();
+        if is != was {
+            match &is {
+                Some(l) => state.key_lists.insert(key.clone(), l.clone()),
+                None => state.key_lists.remove(&key),
+            };
+            state.touch();
+        }
     }
     match state.files.get(&key) {
         Some(old)
             if no_change(path, old, &new, pve)
-                || (*old != new
-                    && only_repeats_removed(
-                        path,
-                        (old, &new),
-                        (was.as_ref(), is.as_ref()),
-                        pve,
-                    )) =>
+                || only_repeats_removed(path, (old, &new), (was.as_ref(), is.as_ref()), pve) =>
         {
             state.files.insert(key, new);
             state.touch();
@@ -2333,6 +2335,95 @@ mod tests {
         assert!(t.st.key_lists.is_empty());
         t.write(&t.target(), KEY, 0o600);
         assert_eq!(t.pass(), ["created"]);
+    }
+
+    /// The operator watches root's file as well, by its path.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_watch_on_the_keys_leaves_their_list_alone() {
+        let d = tmpdir("keys-twice");
+        let f = d.join("authorized_keys");
+        let watches = [KEYS_RULE, "fim.watched"]
+            .map(|rule| w(f.to_str().unwrap(), rule, Severity::Critical, "keys"));
+        let mut st = State::default();
+        let mut pass = || {
+            let mut out = Vec::new();
+            for wt in &watches {
+                check_watch(wt, &mut st, &mut out);
+            }
+            let lists = st.key_lists.len();
+            (out.into_iter().map(|f| f.rule).collect::<Vec<_>>(), lists)
+        };
+        std::fs::write(&f, format!("{KEY}{KEY}")).unwrap();
+        for _ in 0..3 {
+            assert_eq!(pass(), (vec![], 1));
+        }
+        std::fs::write(&f, KEY).unwrap();
+        assert_eq!(pass(), (vec![], 1));
+        std::fs::write(&f, EVE).unwrap();
+        assert_eq!(pass().0, [KEYS_RULE]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Any user can put a FIFO or a link to a device in their file's place:
+    /// it is reported, and never opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_in_place_of_the_keys_is_never_opened() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let d = tmpdir("keys-fifo");
+        let f = d.join("authorized_keys");
+        let wt = w(f.to_str().unwrap(), KEYS_RULE, Severity::High, "keys");
+        let mut st = State::default();
+        std::fs::write(&f, KEY).unwrap();
+        check_watch(&wt, &mut st, &mut Vec::new());
+        std::fs::remove_file(&f).unwrap();
+        let c = std::ffi::CString::new(f.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // A writer waits in open() until someone opens the other end.
+        let (p, done) = (f.clone(), std::sync::Arc::new(std::sync::Mutex::new(false)));
+        let opened = done.clone();
+        let writer = std::thread::spawn(move || {
+            let _f = std::fs::OpenOptions::new().write(true).open(p);
+            *opened.lock().unwrap() = true;
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            check_watch(&wt, &mut st, &mut out);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let was_opened = *done.lock().unwrap();
+        // Let the writer go.
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&f)
+            .unwrap();
+        writer.join().unwrap();
+        assert!(!was_opened, "the agent opened the FIFO");
+        assert_eq!(out.len(), 1);
+        assert!(st.key_lists.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The backup jobs, /etc/cron.d/vzdump: a link in a watched directory.
+    #[cfg(unix)]
+    #[test]
+    fn backup_jobs_without_quorum_are_no_change() {
+        let mut t = Pve::new("pve-vzdump");
+        let (jobs, dir) = (t.d.join("pve/vzdump.cron"), t.d.join("cron.d"));
+        t.write(&jobs, "# backups\n", 0o640);
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&jobs, dir.join("vzdump")).unwrap();
+        let wt = w(dir.to_str().unwrap(), "fim.cron", Severity::High, "cron");
+        for (mode, want) in [(0o640, 0), (0o440, 0), (0o640, 0), (0o660, 1)] {
+            t.chmod(&jobs, mode);
+            let mut out = Vec::new();
+            super::check_watch_with(&wt, &[], &t.fs, &mut t.st, &mut out);
+            assert_eq!(out.len(), want, "{mode:o}");
+        }
     }
 
     #[test]

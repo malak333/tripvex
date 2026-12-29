@@ -288,7 +288,7 @@ signal is what must be validated.
 
 | # | Scenario | Checks |
 |---|----------|--------|
-| 90 | Benign activity; on Proxmox VE also restarts of its services and a lost quorum | **no** new incident (false-positive gate) |
+| 90 | Benign activity; on Proxmox VE also restarts of its services, a lost quorum, and a repeated SSH key that Proxmox removes (adding it alerts first, on purpose) | **no** new incident (false-positive gate) |
 | 91 | Threat present at agent start | alerts but does **not** isolate (startup suppression) |
 | 92 | Windows and macOS: isolated twice, released on the console and from the server | the firewall is exactly as before, the network is back (`win11`, `mac27`) |
 

@@ -1159,6 +1159,8 @@ struct JFile {
     /// The random id journald gives each file it creates, from its header.
     /// A copy of the file keeps it.
     id: Option<[u8; 16]>,
+    /// Time of the first entry in seconds, from its header; 0 when unknown.
+    first: u64,
 }
 
 /// The file id in a journal file header (file_id at 24).
@@ -1203,6 +1205,18 @@ fn journal_entries(header: &[u8]) -> u64 {
     u64::from_le_bytes(b)
 }
 
+/// When the first entry was written, from a journal file header
+/// (head_entry_realtime at 184).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn journal_first(header: &[u8]) -> u64 {
+    match header.get(184..192) {
+        Some(b) if &header[..8] == b"LPKSHHRH" => {
+            u64::from_le_bytes(b.try_into().unwrap_or_default()) / 1_000_000
+        }
+        _ => 0,
+    }
+}
+
 /// The file journald is writing now ("system.journal", "user-1000.journal"),
 /// as opposed to an archived one ("system@...journal").
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1212,19 +1226,27 @@ fn journal_active(path: &str) -> bool {
 }
 
 /// When an archived journal file begins: its name ends in the realtime of
-/// its first entry ("system@<id>-<seqnum>-<realtime>.journal").
+/// its first entry ("system@<id>-<seqnum>-<realtime>.journal"). The name of one
+/// that was not closed properly, after a crash, has the time it was found
+/// ("system@<realtime>-<random>.journal~"): that one's header knows better.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn journal_head(f: &JFile) -> u64 {
     let name = f.path.rsplit('/').next().unwrap_or(&f.path);
     let stem = name.trim_end_matches('~').trim_end_matches(".journal");
-    stem.split_once('@')
+    let named = stem
+        .split_once('@')
         .and_then(|(_, rest)| {
             let parts: Vec<&str> = rest.split('-').collect();
             let hex = if parts.len() >= 3 { parts[2] } else { parts[0] };
             u64::from_str_radix(hex, 16).ok()
         })
         .map(|us| us / 1_000_000)
-        .unwrap_or(f.mtime)
+        .unwrap_or(f.mtime);
+    if name.ends_with('~') && f.first != 0 {
+        named.min(f.first)
+    } else {
+        named
+    }
 }
 
 /// Does journald delete archive `a` before `b`? Within one series it goes by
@@ -1308,26 +1330,34 @@ fn journal_wipes(
                 }
                 let suspicious = journal_active(&old.path) || {
                     let archive = |f: &JFile| !journal_active(&f.path) && dir(&f.path) == d;
+                    // (A new file may have the inode of one that went.)
+                    let still = |i: &u64| now.get(i).is_some_and(archive);
                     let older_kept = prev
                         .iter()
-                        .any(|(i, f)| now.contains_key(i) && archive(f) && journal_before(f, old));
+                        .any(|(i, f)| still(i) && archive(f) && journal_before(f, old));
                     // On a busy host the oldest archive can be minutes old
                     // when journald makes room. It then keeps more than it
-                    // deletes; whoever wipes the journal does not.
+                    // deletes; whoever wipes the journal does not. Files
+                    // take 8 MiB however little is in them, so what counts is
+                    // the entries, too: roughly, as their size varies.
                     let made_room = || {
-                        let kept: u64 = now
-                            .iter()
-                            .filter(|(i, f)| {
-                                prev.contains_key(i) && archive(f) && journal_before(old, f)
-                            })
-                            .map(|(_, f)| f.size)
-                            .sum();
-                        let gone: u64 = prev
-                            .iter()
-                            .filter(|(i, f)| archive(f) && !now.contains_key(i))
-                            .map(|(_, f)| f.size)
-                            .sum();
-                        kept >= gone
+                        let (mut kept, mut kept_entries) = (0u64, 0u64);
+                        for (i, f) in now {
+                            if prev.contains_key(i) && archive(f) && journal_before(old, f) {
+                                kept += f.size;
+                                if f.entries != u64::MAX {
+                                    kept_entries += f.entries;
+                                }
+                            }
+                        }
+                        let (mut gone, mut gone_entries) = (0u64, 0u64);
+                        for (i, f) in prev {
+                            if archive(f) && !still(i) {
+                                gone += f.size;
+                                gone_entries = gone_entries.saturating_add(f.entries);
+                            }
+                        }
+                        kept >= gone && kept_entries >= gone_entries / 2
                     };
                     older_kept || (ts.saturating_sub(old.mtime) < 3600 && !made_room())
                 };
@@ -1366,7 +1396,7 @@ impl JournalFiles {
                         continue;
                     }
                     if let Ok(m) = std::fs::symlink_metadata(f.path()) {
-                        let header = crate::util::read_capped(f.path(), 160).unwrap_or_default();
+                        let header = crate::util::read_capped(f.path(), 192).unwrap_or_default();
                         out.insert(
                             m.ino(),
                             JFile {
@@ -1375,6 +1405,7 @@ impl JournalFiles {
                                 mtime: m.mtime().max(0) as u64,
                                 entries: journal_entries(&header),
                                 id: journal_id(&header),
+                                first: journal_first(&header),
                             },
                         );
                     }
@@ -2519,6 +2550,7 @@ mod journal_tests {
             mtime,
             entries: 10,
             id: None,
+            first: 0,
         }
     }
 
@@ -2563,6 +2595,13 @@ mod journal_tests {
         h[152] = 3;
         assert_eq!(journal_entries(&h), 3);
         assert_eq!(journal_entries(b"short"), u64::MAX);
+        assert_eq!(journal_first(&h), 0, "a short header");
+        h.resize(192, 0);
+        h[184..192].copy_from_slice(&(NOW * 1_000_000 + 7).to_le_bytes());
+        assert_eq!(journal_first(&h), NOW);
+        h[0] = b'X';
+        assert_eq!(journal_first(&h), 0, "no journal file");
+        h[0] = b'L';
         // Boot: the runtime journal is flushed to /var/log/journal.
         let run = HashMap::from([(
             9,
@@ -2776,6 +2815,76 @@ mod journal_tests {
         let (archived, new) = (now.remove(&2).unwrap(), now.remove(&99).unwrap());
         now.extend([(99, archived), (100, new)]);
         assert!(journal_wipes(&one, &now, NOW).is_empty());
+        // Files take 8 MiB however little is in them: `journalctl --rotate`,
+        // then rm of all but an archive with next to nothing in it. How many
+        // entries a full one has varies.
+        for (had, has, want) in [(9000, 12, 1), (9000, 3, 1), (9400, 9000, 0)] {
+            let mut p = volatile(&[
+                (1, 1, NOW - 80_000, NOW - 60),
+                (2, 9001, NOW - 70_000, NOW - 60),
+            ]);
+            p.get_mut(&1).unwrap().entries = had;
+            p.get_mut(&2).unwrap().entries = has;
+            assert_eq!(reported(&p, &[1]), want, "{had} entries, {has} kept");
+            p.get_mut(&2).unwrap().entries = u64::MAX;
+            assert_eq!(reported(&p, &[1]), 1, "what is kept cannot be read");
+        }
+    }
+
+    /// Two archives go between two looks, and a new file gets the inode of one.
+    #[test]
+    fn a_reused_inode_is_not_an_older_archive_that_was_kept() {
+        let p = volatile(&[
+            (1, 1, NOW - 90_000, NOW - 80_000),
+            (2, 1000, NOW - 80_000, NOW - 70_000),
+            (3, 2000, NOW - 70_000, NOW - 60_000),
+        ]);
+        let mut now = volatile(&[
+            (99, 3000, NOW - 60_000, NOW - 1),
+            (3, 2000, NOW - 70_000, NOW - 60_000),
+        ]);
+        // (`volatile` puts the active file at 99.)
+        let active = now.insert(
+            99,
+            volatile(&[(5, 3000, NOW - 60_000, NOW - 1)])[&5].clone(),
+        );
+        now.insert(1, active.unwrap());
+        assert!(journal_wipes(&p, &now, NOW).is_empty());
+        // The same with the older archive really kept.
+        now.insert(1, p[&1].clone());
+        assert_eq!(journal_wipes(&p, &now, NOW).len(), 1);
+    }
+
+    /// After a crash journald sets the files aside that were open, with the
+    /// time of that in their names, and starts a new series. It still deletes
+    /// them first: they began first.
+    #[test]
+    fn files_set_aside_after_a_crash_go_first() {
+        let boot = NOW - 500_000;
+        let aside = |name: &str, found: u64, first: u64| JFile {
+            first,
+            ..jf(
+                &format!(
+                    "/run/log/journal/0123abcd/{name}@{:016x}-0123456789abcdef.journal~",
+                    found * 1_000_000
+                ),
+                8 << 20,
+                boot - 100,
+            )
+        };
+        let mut p = volatile(&[
+            (3, 1, boot, NOW - 300_000),
+            (4, 1000, NOW - 300_000, NOW - 100_000),
+        ]);
+        p.insert(1, aside("system", boot, boot - 900_000));
+        // This user logged in an hour after the restart.
+        p.insert(2, aside("user-1000", boot + 3600, boot - 899_000));
+        assert_eq!(reported(&p, &[1]), 0);
+        assert_eq!(reported(&p, &[1, 2]), 0);
+        // Out of order, also across series.
+        assert_eq!(reported(&p, &[2]), 1);
+        assert_eq!(reported(&p, &[3]), 1);
+        assert_eq!(reported(&p, &[4]), 1);
     }
 
     #[test]

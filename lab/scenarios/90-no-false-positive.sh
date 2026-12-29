@@ -12,8 +12,12 @@ if is_pve "$TGT"; then
   # remove below (this must not).
   EX="$(snapshot_incidents)"
   op_sudo "$TGT" 'f=/root/.ssh/authorized_keys; k="$(grep -m1 "^ssh-rsa " $f)" && echo "$k" >> $f' >/dev/null 2>&1 || true
-  for _ in $(seq 1 25); do find_inc fim.authorized_keys "$EX" >/dev/null 2>&1 && break; sleep 2; done
-  find_inc fim.authorized_keys "$EX" >/dev/null 2>&1 && echo "  [info] a repeated key was added, and reported"
+  if [ -n "$(wait_inc fim.authorized_keys "$EX" 50)" ]; then
+    echo "  [info] a repeated key was added, and reported"
+  else
+    echo "  [FAIL] the repeated key that was added was not reported"
+    lab_release "$TGT" >/dev/null 2>&1; exit 1
+  fi
 fi
 lab_release "$TGT" >/dev/null 2>&1
 EX="$(snapshot_incidents)"
