@@ -994,6 +994,12 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         }
     }
 
+    // It may have been told to stop because it hung, and somebody has released
+    // this host in the meantime. If that is more than a day ago, the next agent
+    // no longer follows the note: the state saved below must not say isolated.
+    release::serve(&cfg, &mut engine.state);
+    note_isolation(&engine.state);
+
     // A stop request may be routine (upgrade) or an intruder switching the
     // agent off, so it is always reported.
     crate::warn!("termination signal received: reporting and stopping");

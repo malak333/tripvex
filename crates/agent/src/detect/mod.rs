@@ -288,6 +288,10 @@ impl Engine {
         if !self.state.pending.is_empty() {
             self.state.touch();
         }
+        // If this pass hung, somebody may have released this host by now.
+        if self.state.is_kept_in(&self.cfg.agent.state_dir) {
+            crate::release::follow_notes(&self.cfg, &mut self.state);
+        }
         self.state.save();
 
         let mut processes = evidence_first(plist, &out);
