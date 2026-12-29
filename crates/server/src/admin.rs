@@ -393,7 +393,7 @@ pub async fn release_host(
     let queued = state
         .tx(move |tx| {
             let now = tripvex_common::now();
-            let q = crate::commands::queue_release(tx, &iid, keep, now)?;
+            let q = crate::commands::queue_release(tx, key.as_deref(), &iid, keep, now)?;
             if let Ok(agent) = &q {
                 audit::append(
                     tx,
@@ -452,7 +452,7 @@ pub async fn release_agent(
     let queued = state
         .tx(move |tx| {
             let now = tripvex_common::now();
-            let q = crate::commands::queue_release_agent(tx, &aid, keep, now)?;
+            let q = crate::commands::queue_release_agent(tx, key.as_deref(), &aid, keep, now)?;
             if let Ok((agent, incident)) = &q {
                 audit::append(
                     tx,

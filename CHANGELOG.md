@@ -13,15 +13,31 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - A release that a host didn't answer (its agent restarted at that moment, or
   the connection broke) was sent again ten minutes later. By then it could undo
   a newer isolation and unlock the accounts locked with it, and until then the
-  host couldn't be released from the dashboard. A release is now sent once.
-  After 90 seconds without an answer the dashboard says so, and you can release
-  the host again. The server needs the update for this; if several servers share
-  a database, update all of them, because one that is still on 0.5.0 sends the
-  releases it handed out again.
-- The agent carries out a release as soon as it receives it. Before, it waited
-  for its next pass, so a release could undo what that pass had just isolated
-  the host for. If the server doesn't answer when the agent reports the result,
-  the agent tries again for a minute.
+  host couldn't be released from the dashboard. A release is now sent again only
+  for 90 seconds. After that the dashboard says that there was no answer, and
+  you can release the host again. The server needs the update for this; if
+  several servers share a database, update all of them, because one that is
+  still on 0.5.0 sends the releases it handed out again.
+- A release from the dashboard no longer undoes an isolation that is newer than
+  the release. This could happen when the release waited for a host that was
+  away, when the host isolated itself while it couldn't reach a server, or when
+  the release arrived while the agent was isolating the host for something else.
+  Such a release is now not carried out, and the dashboard names the newer
+  incident. (Update both the server and the agent: each does a part of this.)
+- A release that only partly worked is reported as failed, also when the host
+  receives it a second time. (Needs the update of the agent.)
+- The agent carries out a release as soon as it receives it, not after its next
+  pass. If the server doesn't answer when the agent reports the result, the
+  agent tries again for a minute.
+- A release that was asked for while the agent was being stopped or the host
+  restarted waits until the agent is back. Before, the stopping agent's last
+  message could fetch it, and it got lost.
+- After a release, the Agents tab could show the host as isolated for up to
+  another minute.
+- After the server's clock was set back, releases and account locks waited
+  until the clock had reached the old time again.
+- When more than 20 commands were waiting for a host, the rest, possibly with a
+  release among them, waited for up to ten more minutes.
 - A Proxmox VE node no longer isolates itself when its web service starts and
   removes a repeated key from root's `authorized_keys`. On every host,
   `fim.authorized_keys` ignores a rewrite that only removes repeated keys. A key
