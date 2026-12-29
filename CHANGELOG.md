@@ -34,6 +34,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
   API (`expires_ts`) say until when it waits. An agent whose `heartbeat_secs` is
   above 1800 may miss a release, and says so in its log when it starts.
 
+## [0.5.3] - 2026-12-29
+
 ### Fixed
 
 - On CentOS 5 the agent of 0.5.2 keeps one processor busy all the time. It still
@@ -614,7 +616,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/malak333/tripvex/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/malak333/tripvex/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/malak333/tripvex/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/malak333/tripvex/compare/v0.4.4...v0.5.0
