@@ -903,7 +903,10 @@ pub fn list_agents(
                 (SELECT c.status FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
                 (SELECT c.done_ts FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
                 a.armed,
-                (SELECT c.sent_ts FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1)
+                (SELECT c.sent_ts FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
+                (SELECT c.created_ts FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
+                (SELECT MAX(x.first_ts) FROM incidents x WHERE x.agent_id = a.id AND x.test = FALSE
+                    AND x.dry_run = FALSE AND x.response IN ('isolate', 'shutdown'))
          FROM agents a
          LEFT JOIN incidents i ON i.incident_id = (SELECT x.incident_id FROM incidents x
                                                    WHERE x.agent_id = a.id AND x.test = FALSE ORDER BY x.last_ts DESC LIMIT 1)
@@ -952,7 +955,12 @@ pub fn list_agents(
                     "rules": rules.get(&incident).cloned().unwrap_or_default(),
                 })
             });
-            let release = crate::commands::release_status(r.text(18), r.int(21) as u64, now);
+            let mut release = crate::commands::release_status(r.text(18), r.int(21) as u64, now);
+            // What came of a release from before the newest isolation says
+            // nothing about this one.
+            if r.int(22) < r.int(23) && !matches!(release.as_str(), "pending" | "sent") {
+                release.clear();
+            }
             json!({
                 "id": r.text(0),
                 "hostname": r.text(1),

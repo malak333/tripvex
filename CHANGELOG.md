@@ -15,7 +15,13 @@ and versions follow [Semantic Versioning](https://semver.org/).
   a newer isolation and unlock the accounts locked with it, and until then the
   host couldn't be released from the dashboard. A release is now sent once.
   After 90 seconds without an answer the dashboard says so, and you can release
-  the host again. Only the server needs the update.
+  the host again. The server needs the update for this; if several servers share
+  a database, update all of them, because one that is still on 0.5.0 sends the
+  releases it handed out again.
+- The agent carries out a release as soon as it receives it. Before, it waited
+  for its next pass, so a release could undo what that pass had just isolated
+  the host for. If the server doesn't answer when the agent reports the result,
+  the agent tries again for a minute.
 
 ## [0.5.0] - 2026-12-28
 

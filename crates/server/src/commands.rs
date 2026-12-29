@@ -33,7 +33,7 @@ pub const UNLOCK_ACCOUNTS: &str = "unlock_accounts";
 pub const KEEP_ACCOUNTS: &str = "keep_accounts";
 const RESEND_SECS: u64 = 600;
 /// How long a host has to answer a release before another can be asked for.
-/// It acts between two passes, and reports within seconds.
+/// It acts at once, up to 0.5.0 after its next pass, and reports within seconds.
 const RELEASE_ANSWER_SECS: u64 = 90;
 /// Shown for a release that the host was sent and did not answer.
 pub const UNANSWERED: &str = "unanswered";
@@ -110,10 +110,15 @@ pub fn cancel_locks(tx: &mut dyn Tx, incident: &str, now: u64) -> Result<u64, St
 
 /// A release's status as people see it. A late answer still replaces it.
 pub fn release_status(status: String, sent_ts: u64, now: u64) -> String {
-    if status == "sent" && now.saturating_sub(sent_ts) >= RELEASE_ANSWER_SECS {
-        return UNANSWERED.to_string();
+    if !matches!(status.as_str(), "sent" | "recalled") {
+        return status;
     }
-    status
+    // (`abs_diff`: sent by a server whose clock is, or was, ahead.)
+    if now.abs_diff(sent_ts) >= RELEASE_ANSWER_SECS {
+        UNANSWERED.to_string()
+    } else {
+        "sent".to_string()
+    }
 }
 
 /// Why a release could not be queued.
@@ -207,8 +212,8 @@ fn queue_release_on(
     if tx
         .one(
             "SELECT 1 FROM agent_commands WHERE agent_id = $1 AND kind = $2
-             AND (status = 'pending' OR (status = 'sent' AND sent_ts > $3))",
-            p![&agent, RELEASE, now.saturating_sub(RELEASE_ANSWER_SECS)],
+             AND (status = 'pending' OR (status IN ('sent', 'recalled') AND sent_ts > $3 AND sent_ts < $4))",
+            p![&agent, RELEASE, now.saturating_sub(RELEASE_ANSWER_SECS), now + RELEASE_ANSWER_SECS],
         )?
         .is_some()
     {
@@ -268,7 +273,9 @@ pub fn take(
 ) -> Result<Vec<(i64, String, String, String)>, String> {
     Ok(tx
         .query(
-            "UPDATE agent_commands SET status = 'sent', sent_ts = $2
+            // A release is stored as recalled from the start: 0.5.0, beside this
+            // server or after going back to it, sends whatever is `sent` again.
+            "UPDATE agent_commands SET status = CASE WHEN kind = $4 THEN 'recalled' ELSE 'sent' END, sent_ts = $2
              WHERE id IN (SELECT id FROM agent_commands WHERE agent_id = $1
                           AND (status = 'pending' OR (status = 'sent' AND sent_ts < $3 AND kind <> $4)) ORDER BY id LIMIT 20)
              RETURNING id, kind, arg, incident_id",
@@ -531,6 +538,15 @@ mod tests {
             let long = 9000 + 10 * RESEND_SECS;
             assert!(agents_with_work(tx, long)?.is_empty());
             assert!(take(tx, "web-01", long)?.is_empty());
+            // Nor from 0.5.0, which sends whatever is `sent` again.
+            assert!(tx
+                .one("SELECT 1 FROM agent_commands WHERE status = 'sent'", p![])?
+                .is_none());
+            // Sent by a server whose clock was ahead: it does not block for longer.
+            assert_eq!(
+                release_status("recalled".into(), 9000 + 600, 9000),
+                UNANSWERED
+            );
 
             // Asking again works, and sends only the new one.
             assert!(queue_release(tx, "inc-1", false, after)?.is_ok());

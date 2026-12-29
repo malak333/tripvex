@@ -807,6 +807,26 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         engine.state.save();
     }
     let mut last_reminder: Option<Instant> = None;
+    let serve_commands = |state: &mut State| {
+        while let Ok(c) = cmd_rx.try_recv() {
+            let (status, result) = commands::run(&cfg, state, &c);
+            note_isolation(state);
+            let d = disp.clone();
+            std::thread::spawn(move || {
+                // The server does not send a release again to ask what came
+                // of it: tell it, also when it is just being restarted.
+                for left in (0..5).rev() {
+                    match d.command_result(c.id, status, &result) {
+                        Ok(()) => return,
+                        Err(e) if left == 0 => {
+                            crate::warn!("could not report command {} result: {}", c.id, e)
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_secs(15)),
+                    }
+                }
+            });
+        }
+    };
     while !STOP.load(Ordering::SeqCst) {
         util::alive();
         serve_release(&cfg, &mut engine.state);
@@ -871,15 +891,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             }
         }
         engine.handled();
-        while let Ok(c) = cmd_rx.try_recv() {
-            let (status, result) = commands::run(&cfg, &mut engine.state, &c);
-            let d = disp.clone();
-            std::thread::spawn(move || {
-                if let Err(e) = d.command_result(c.id, status, &result) {
-                    crate::warn!("could not report command {} result: {}", c.id, e);
-                }
-            });
-        }
+        serve_commands(&mut engine.state);
         note_isolation(&engine.state);
         startup = false;
         if last_flush.elapsed() >= Duration::from_secs(60) {
@@ -910,6 +922,9 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             if wait.elapsed() >= Duration::from_secs(1) && detect::kevents::take_wake() {
                 break;
             }
+            // At once, not after the next pass: a release must not undo what
+            // that pass isolates the host for.
+            serve_commands(&mut engine.state);
             std::thread::sleep(Duration::from_millis(200));
         }
     }

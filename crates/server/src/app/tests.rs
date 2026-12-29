@@ -2951,7 +2951,7 @@ async fn an_isolated_host_is_released_from_the_dashboard() {
 /// one without going through its incident.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_isolated_host_is_shown_and_released_from_the_agents_tab() {
-    let (base, _state) = spawn_server("").await;
+    let (base, state) = spawn_server("").await;
     let k: tripvex_common::AgentKey =
         serde_json::from_str(&enroll_agent(&base, "web-01").await.body).unwrap();
     let mut act = sample(Phase::Action);
@@ -3053,6 +3053,32 @@ async fn an_isolated_host_is_shown_and_released_from_the_agents_tab() {
         (c.kind.as_str(), c.arg.as_str()),
         ("release_host", "unlock_accounts")
     );
+    assert_eq!(agent().await["release"]["status"], "sent");
+
+    // The host never answers: the tab says so, and another can be asked for.
+    let age = |secs: i64| {
+        state.tx(move |tx| {
+            tx.exec(
+                "UPDATE agent_commands SET sent_ts = sent_ts - $1, created_ts = created_ts - $1",
+                crate::p![secs],
+            )?;
+            tx.exec(
+                "UPDATE incidents SET first_ts = first_ts - $1",
+                crate::p![secs],
+            )
+        })
+    };
+    age(90).await.unwrap();
+    assert_eq!(agent().await["release"]["status"], "unanswered");
+    // Isolated again since: that release says nothing about this isolation.
+    state
+        .tx(|tx| tx.exec("UPDATE incidents SET first_ts = first_ts + 60", crate::p![]))
+        .await
+        .unwrap();
+    assert!(agent().await["release"].is_null());
+    let r = admin_send("POST", &base, path, &responder, json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(agent().await["release"]["status"], "pending");
 }
 
 /// A host on the shared token cannot take commands: say so instead of
