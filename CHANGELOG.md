@@ -8,6 +8,15 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A release that a host didn't answer (its agent restarted at that moment, or
+  the connection broke) was sent again ten minutes later. By then it could undo
+  a newer isolation and unlock the accounts locked with it, and until then the
+  host couldn't be released from the dashboard. A release is now sent once.
+  After 90 seconds without an answer the dashboard says so, and you can release
+  the host again. Only the server needs the update.
+
 ## [0.5.0] - 2026-12-28
 
 **Read before upgrading.** Upgrade the server first, then the agents, and take
