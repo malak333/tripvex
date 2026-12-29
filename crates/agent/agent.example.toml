@@ -123,7 +123,10 @@ config_management = []
 # match = "prefix"
 
 [watch]
-# Extra files or directories to integrity-check (rule fim.watched, high).
+# Extra files or directories to integrity-check (rule fim.watched, high). The
+# default profile reports them only with this further down in this file:
+#   [rules."fim.watched"]
+#   enabled = true
 # A single `*` path component is expanded, e.g. "/srv/*/config.yml".
 files = []
 # Canary files nobody should ever touch (rule canary.tripped, critical).

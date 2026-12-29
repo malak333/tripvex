@@ -14,6 +14,7 @@ use crate::config::Config;
 use crate::respond;
 use crate::state::{plain, Containment, State};
 use crate::util;
+use serde::{Deserialize, Serialize};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -23,12 +24,31 @@ use std::time::{Duration, Instant};
 const MAX_CONTAINMENTS: usize = 50;
 /// First line of the agent's answer when it released nothing.
 const REFUSED: &str = "refused";
-/// In the request: the command has released what it lists by itself, because
-/// the agent did not react.
-const DONE_ALREADY: &str = "done-already";
 /// Written before a package is removed, just before the script releases the
 /// host. The scripts of packages up to 0.5.3 do not say `--yes`.
 const PACKAGE_REMOVED: &str = "/var/lib/tripvex/.package-removed";
+
+/// An agent starts.
+pub fn starting(cfg: &Config) {
+    // So its package is not being removed. (Installing it again does not
+    // always delete the mark, and with it `release --keep-accounts` would not
+    // ask.)
+    let _ = std::fs::remove_file(PACKAGE_REMOVED);
+    // A note may be left from before somebody went back to a version that does
+    // not read it. (An agent that was running when it was written follows it,
+    // however long it hangs.)
+    for file in notes_left(cfg) {
+        let at = read_note(&file).at;
+        // (Not old if the clock has been set back since.)
+        if tripvex_common::now().saturating_sub(at) > MAX_NOTE_AGE_SECS {
+            crate::warn!(
+                "not following what the command `tripvex-agent release` noted for this agent on {}: that is too long ago",
+                util::timestamp(at)
+            );
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+}
 
 fn request_file(cfg: &Config) -> PathBuf {
     cfg.agent.state_dir.join("release.request")
@@ -40,7 +60,54 @@ fn answer_file(cfg: &Config) -> PathBuf {
 
 /// Is a release waiting for the running agent?
 pub fn requested(cfg: &Config) -> bool {
-    request_file(cfg).exists()
+    request_file(cfg).exists() || !notes_left(cfg).is_empty()
+}
+
+/// What the command released by itself, because the agent did not react. The
+/// agent still has it in memory, and has to be told: or it would put the
+/// isolation back when it goes on.
+#[derive(Serialize, Deserialize, Default, Debug)]
+#[serde(default)]
+struct Released {
+    keep_accounts: bool,
+    /// `Held::items` that someone agreed to, or all that were on record.
+    items: Vec<String>,
+    at: u64,
+}
+
+/// An agent that starts does not follow an older note.
+const MAX_NOTE_AGE_SECS: u64 = 86_400;
+
+/// Each run of the command leaves a file of its own here, so none can undo
+/// what an earlier one has to say.
+fn notes_dir(cfg: &Config) -> PathBuf {
+    cfg.agent.state_dir.join("release.already")
+}
+
+fn leave_note(cfg: &Config, note: &Released) -> std::io::Result<()> {
+    let dir = notes_dir(cfg);
+    std::fs::create_dir_all(&dir)?;
+    let at = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    let name = format!("{:020}-{}.json", at.as_nanos(), std::process::id());
+    util::write_private(&dir.join(name), &serde_json::to_vec(note)?)
+}
+
+fn read_note(file: &Path) -> Released {
+    // (Unreadable: as if it had listed nothing.)
+    let text = util::read_lossy(file).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// The oldest first. (Not those that are still being written.)
+fn notes_left(cfg: &Config) -> Vec<PathBuf> {
+    let list = std::fs::read_dir(notes_dir(cfg)).into_iter().flatten();
+    let mut notes: Vec<PathBuf> = list
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    notes.sort();
+    notes
 }
 
 /// Why this host is being contained, for whoever releases it.
@@ -114,6 +181,13 @@ struct Held {
     /// The same, to compare: one for each isolation, and for each reason why
     /// an account is locked.
     items: Vec<String>,
+}
+
+impl Held {
+    /// (None: whoever asked wants all of it released, whatever it is.)
+    fn all_in(&self, shown: Option<&[String]>) -> bool {
+        shown.is_none_or(|s| self.items.iter().all(|i| s.contains(i)))
+    }
 }
 
 fn held(state: &State, keep_accounts: bool, now: u64) -> Held {
@@ -240,11 +314,9 @@ fn carry_out(
     keep_accounts: bool,
     shown: Option<&[String]>,
 ) -> Result<Vec<String>, Held> {
-    if let Some(shown) = shown {
-        let h = held(state, keep_accounts, tripvex_common::now());
-        if h.items.iter().any(|i| !shown.contains(i)) {
-            return Err(h);
-        }
+    let h = held(state, keep_accounts, tripvex_common::now());
+    if !h.all_in(shown) {
+        return Err(h);
     }
     let notes = respond::release(state, state_dir, keep_accounts);
     state.touch();
@@ -252,21 +324,39 @@ fn carry_out(
     Ok(notes)
 }
 
-/// What was shown has been released while this agent did not react, and its
-/// state still says otherwise. So it does the same again: or it would soon
-/// put the isolation back. What came later stays.
-fn catch_up(
-    state: &mut State,
-    state_dir: &Path,
-    keep_accounts: bool,
-    shown: &[String],
-) -> Vec<String> {
+/// An account is no longer locked for the incidents in `released`.
+fn forget_reasons(state: &mut State, user: &str, released: &[String]) {
+    let gone = |i: &str| released.contains(&format!("account:{}:{}", user, i));
+    for c in &mut state.containments {
+        if gone(&c.incident) {
+            c.accounts.retain(|a| a != user);
+        }
+    }
+    let own = state
+        .containments
+        .iter()
+        .any(|c| c.accounts.iter().any(|a| a == user));
+    if let Some(p) = state.lock_prior.get_mut(user) {
+        p.also.retain(|i| !gone(i));
+        // (Empty: for incidents of this host.)
+        if gone(&p.incident) || (p.incident.is_empty() && !own) {
+            p.incident = p.also.pop_first().unwrap_or_default();
+        }
+    }
+}
+
+/// The command has released this host while the agent did not react, and the
+/// agent's state still says otherwise. So it does the same again. What came
+/// later stays.
+fn catch_up(state: &mut State, state_dir: &Path, done: &Released) -> Vec<String> {
+    let keep_accounts = done.keep_accounts;
+    let known = &done.items;
     let items = held(state, keep_accounts, tripvex_common::now()).items;
     let new = |of: &str| {
         let below = format!("{}:", of);
         items
             .iter()
-            .any(|i| (i == of || i.starts_with(&below)) && !shown.contains(i))
+            .any(|i| (i == of || i.starts_with(&below)) && !known.contains(i))
     };
     let mut notes = Vec::new();
     if new("isolated") {
@@ -276,7 +366,22 @@ fn catch_up(
         notes.retain(|n| !n.ends_with("stays locked"));
     }
     for user in respond::accounts_to_unlock(state) {
-        if keep_accounts || new(&format!("account:{}", user)) {
+        let item = format!("account:{}", user);
+        if !keep_accounts && known.contains(&item) && new(&item) {
+            // The command has unlocked it, and it is wanted for something
+            // else since: that may have found it locked, and done nothing.
+            let ok = respond::lock_again(&user);
+            if !ok {
+                // Not "locked already" for whoever wants it next.
+                state.locked_accounts.retain(|a| *a != user);
+            }
+            forget_reasons(state, &user, known);
+            notes.push(format!(
+                "account '{}' {} again, for a newer incident",
+                user,
+                if ok { "locked" } else { "could not be locked" }
+            ));
+        } else if keep_accounts || new(&item) {
             notes.push(format!("account '{}' stays locked", user));
         } else if respond::unlock_account(state, &user) {
             notes.push(format!("account '{}' unlocked", user));
@@ -285,7 +390,7 @@ fn catch_up(
         }
     }
     if notes.is_empty() {
-        notes.push("the command had done it by itself, because this agent did not react".into());
+        notes.push("nothing was left to do".into());
     }
     let isolated = !state.isolation.is_empty();
     forget_released(state, isolated);
@@ -331,9 +436,24 @@ fn read_answer(text: &str) -> Result<Vec<String>, Held> {
     })
 }
 
+/// Do what the command has done by itself, one note after the other.
+fn take_notes(cfg: &Config, state: &mut State) -> Vec<String> {
+    let mut did = Vec::new();
+    for file in notes_left(cfg) {
+        let done = read_note(&file);
+        did.push(catch_up(state, &cfg.agent.state_dir, &done).join("; "));
+        let _ = std::fs::remove_file(&file);
+    }
+    did
+}
+
 /// Carry out a `release` asked for on the console. The running agent owns
 /// the state, so it is the one to do it.
 pub fn serve(cfg: &Config, state: &mut State) {
+    // First: whoever asks now takes these for done.
+    for did in take_notes(cfg, state) {
+        crate::warn!("the command `tripvex-agent release` has released this host by itself, because this agent did not react: {}", did);
+    }
     let file = request_file(cfg);
     if !file.exists() {
         return;
@@ -341,19 +461,13 @@ pub fn serve(cfg: &Config, state: &mut State) {
     let text = util::read_lossy(&file).unwrap_or_default();
     let mut lines = text.lines();
     let first = lines.next().unwrap_or_default();
-    let (keep, already) = (
-        first.contains("keep-accounts"),
-        first.contains(DONE_ALREADY),
-    );
-    // (Unreadable: as if nothing had been shown.)
-    let shown: Option<Vec<String>> = lines
-        .next()
-        .map(|l| serde_json::from_str(l).unwrap_or_default());
-    let dir = &cfg.agent.state_dir;
-    let done = match &shown {
-        Some(shown) if already => Ok(catch_up(state, dir, keep, shown)),
-        shown => carry_out(state, dir, keep, shown.as_deref()),
+    let keep = first.contains("keep-accounts");
+    // Unreadable, or just withdrawn: as if nothing had been shown.
+    let shown: Option<Vec<String>> = match lines.next() {
+        None if first.starts_with("release") => None,
+        list => Some(serde_json::from_str(list.unwrap_or_default()).unwrap_or_default()),
     };
+    let done = carry_out(state, &cfg.agent.state_dir, keep, shown.as_deref());
     // Before the answer: whoever gets it may ask again at once.
     let _ = std::fs::remove_file(&file);
     let _ = util::write_private(&answer_file(cfg), answer(&done).as_bytes());
@@ -444,7 +558,6 @@ fn attempt(
     shown: Option<&[String]>,
     limit: Duration,
 ) -> Result<Result<Vec<String>, Held>, String> {
-    let again = format!("release {}", DONE_ALREADY);
     let mut hangs = false;
     if lock.try_lock().is_err() {
         if let Some(a) = ask_running_agent(cfg, &request(keep_accounts, shown), limit)? {
@@ -456,14 +569,20 @@ fn attempt(
         let _ = std::fs::remove_file(request_file(cfg));
     }
     let mut state = State::load(&cfg.agent.state_dir);
-    let done = carry_out(&mut state, &cfg.agent.state_dir, keep_accounts, shown);
-    if hangs && done.is_ok() {
-        // For when the agent gets to it: it would put the isolation back.
-        let r = request(keep_accounts, shown).replacen("release", &again, 1);
-        if let Err(e) = util::write_private(&request_file(cfg), r.as_bytes()) {
+    let now = tripvex_common::now();
+    let h = held(&state, keep_accounts, now);
+    // Before the release: if this command is interrupted, the agent does it.
+    if hangs && h.all_in(shown) {
+        let note = Released {
+            keep_accounts,
+            items: shown.map_or(h.items, <[String]>::to_vec),
+            at: now,
+        };
+        if let Err(e) = leave_note(cfg, &note) {
             println!("the agent may isolate this host again when it goes on, because it could not be told: {}. Run this again then.", e);
         }
     }
+    let done = carry_out(&mut state, &cfg.agent.state_dir, keep_accounts, shown);
     // Not kept while someone is asked again: the agent could not start.
     let _ = lock.unlock();
     Ok(done)
@@ -709,6 +828,9 @@ mod tests {
         for shown in ["[", "[]"] {
             assert!(ask(&mut st, false, shown).is_err(), "{shown}");
         }
+        std::fs::write(request_file(&cfg), "").unwrap();
+        serve(&cfg, &mut st);
+        assert_eq!(st.isolation.len(), 1, "a request that is empty");
         // An account that was locked in the meantime matters, unless the
         // accounts stay locked anyway.
         lock_for(&mut st, "tvx-none", "ccc");
@@ -759,6 +881,144 @@ mod tests {
         assert_eq!(st.isolation.len(), 1);
         assert_eq!(held(&st, true, NOW).items, ["isolated:aaa", "isolated:ccc"]);
         let _ = std::fs::remove_dir_all(&cfg.agent.state_dir);
+    }
+
+    /// The command is run again while the agent still hangs. What the agent
+    /// has in memory when it goes on is what it had before the first time.
+    #[test]
+    fn a_second_release_does_not_undo_what_the_first_one_did() {
+        let cfg = setup("twice");
+        let dir = &cfg.agent.state_dir;
+        let agent = crate::open_lock(&cfg).unwrap();
+        agent.try_lock().unwrap();
+        let lock = crate::open_lock(&cfg).unwrap();
+        let hung = || {
+            for note in notes_left(&cfg) {
+                std::fs::remove_file(note).unwrap();
+            }
+            let mut st = State::load(dir);
+            st.containments.clear();
+            st.locked_accounts.clear();
+            st.lock_prior.clear();
+            isolate(&mut st, "aaa", "t", NOW);
+            note_locked(&mut st, &cause("aaa", ""), &["tvx-none".into()], NOW);
+            lock_for(&mut st, "tvx-none", "");
+            st.save();
+            st
+        };
+        // Both ways to ask: someone looks at the list, or `--yes`.
+        let run = |keep: bool, yes: bool, limit: Duration| {
+            let shown = held(&State::load(dir), keep, NOW).items;
+            attempt(&cfg, &lock, keep, (!yes).then_some(shown.as_slice()), limit).unwrap()
+        };
+        // (There is no such account, so unlocking it fails: but it is tried.)
+        let unlocked = |did: &[String], user: &str| {
+            let tried = format!("account '{user}' could not be unlocked");
+            did.iter().any(|d| d.contains(&tried))
+        };
+        for (first_yes, second_yes) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let case = format!("--yes: {first_yes}, {second_yes}");
+            // Unlocked by either of them, whatever the other says.
+            for (first_keeps, second_keeps) in
+                [(false, true), (true, false), (false, false), (true, true)]
+            {
+                let case = format!("{case}, --keep-accounts: {first_keeps}, {second_keeps}");
+                let mut st = hung();
+                run(first_keeps, first_yes, Duration::ZERO).unwrap();
+                run(second_keeps, second_yes, Duration::ZERO).unwrap();
+                let did = take_notes(&cfg, &mut st);
+                assert_eq!(did.len(), 2, "{case}");
+                assert!(st.isolation.is_empty(), "{case}: or it is put back");
+                assert_eq!(
+                    unlocked(&did, "tvx-none"),
+                    !(first_keeps && second_keeps),
+                    "{case}: {did:?}"
+                );
+                assert!(!requested(&cfg));
+            }
+            // Isolated again before it gets to that, and another account is
+            // locked: nobody has agreed to either.
+            let mut st = hung();
+            run(true, first_yes, Duration::ZERO).unwrap();
+            run(false, second_yes, Duration::ZERO).unwrap();
+            isolate(&mut st, "ccc", "t", NOW);
+            note_locked(&mut st, &cause("ccc", ""), &["tvx-none2".into()], NOW);
+            lock_for(&mut st, "tvx-none2", "");
+            let did = take_notes(&cfg, &mut st);
+            assert_eq!(st.isolation.len(), 1, "{case}");
+            assert!(unlocked(&did, "tvx-none"), "{case}: {did:?}");
+            assert!(!unlocked(&did, "tvx-none2"), "{case}: {did:?}");
+
+            // The account itself is wanted for another host meanwhile. The
+            // agent took it for locked, but it has been unlocked.
+            let mut st = hung();
+            run(false, first_yes, Duration::ZERO).unwrap();
+            let prior = st.lock_prior.get_mut("tvx-none").unwrap();
+            prior.also.insert("xxx".into());
+            let did = take_notes(&cfg, &mut st);
+            assert!(st.isolation.is_empty(), "{case}");
+            assert!(did[0].contains("locked again"), "{case}: {did:?}");
+            // For that one only, and it is still on record how it was.
+            assert_eq!(st.lock_prior["tvx-none"].incident, "xxx", "{case}");
+            assert_eq!(reasons(&st, "tvx-none"), ["xxx"], "{case}");
+
+            // The second one is interrupted while it waits.
+            let mut st = hung();
+            run(false, first_yes, Duration::ZERO).unwrap();
+            let left = request(false, (!second_yes).then_some(&[]));
+            std::fs::write(request_file(&cfg), left).unwrap();
+            run(false, second_yes, Duration::ZERO).unwrap();
+            serve(&cfg, &mut st);
+            assert!(st.isolation.is_empty(), "{case}");
+
+            // The agent goes on while the second one waits.
+            let mut st = hung();
+            run(false, first_yes, Duration::ZERO).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !request_file(&cfg).exists() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    // (The other way round, it would say that there is more to
+                    // release than was listed.)
+                    serve(&cfg, &mut st);
+                });
+                run(true, second_yes, Duration::from_secs(20)).unwrap();
+            });
+            assert!(st.isolation.is_empty(), "{case}");
+
+            // It isolates the host again, and hangs again: whoever is asked
+            // about that says no.
+            let mut st = hung();
+            run(false, first_yes, Duration::ZERO).unwrap();
+            isolate(&mut st, "ccc", "t", NOW);
+            st.save();
+            assert!(attempt(&cfg, &lock, false, Some(&[]), Duration::ZERO)
+                .unwrap()
+                .is_err());
+            serve(&cfg, &mut st);
+            assert_eq!(st.isolation.len(), 1, "{case}: they said no");
+        }
+        // The agent has been hanging for days: it follows the note. One that
+        // starts does not: who knows what happened since.
+        for (starts, days, isolated) in [(false, 3, false), (true, 3, true), (true, -3, false)] {
+            let mut st = hung();
+            let ago = days * MAX_NOTE_AGE_SECS as i64;
+            let note = Released {
+                items: held(&st, false, NOW).items,
+                at: tripvex_common::now().saturating_add_signed(-ago),
+                ..Default::default()
+            };
+            leave_note(&cfg, &note).unwrap();
+            if starts {
+                starting(&cfg);
+            }
+            serve(&cfg, &mut st);
+            assert_eq!(!st.isolation.is_empty(), isolated, "{starts}, {days}");
+            assert!(!requested(&cfg));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The command and the agent, each with its own view of the state.

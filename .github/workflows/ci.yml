@@ -153,17 +153,15 @@ jobs:
       # previous minor version with each minor release.
       - name: The previous release's agent with this server
         env:
-          PREVIOUS: v0.4.4
-          PREVIOUS_SHA256: 9f6d01f6689b8e0e692097f8ad4c40ae66514a49313a80240a0630f1077c2673
+          PREVIOUS: v0.5.3
+          PREVIOUS_SHA256: c5b4ce84fd19251e798c0237bcf3365564c03e866e0d75107b35fb0009de7e3e
         run: |
           mkdir skew
           curl -fsSL -o skew/tripvex-agent "https://github.com/malak333/tripvex/releases/download/$PREVIOUS/tripvex-agent-x86_64-unknown-linux-musl"
           echo "$PREVIOUS_SHA256  skew/tripvex-agent" | sha256sum -c
           chmod +x skew/tripvex-agent
           cp target/debug/tripvex-server skew/
-          # Without the settings that agent does not know yet.
-          sed '/^contain_server_host = /d' scripts/e2e.sh > skew/e2e.sh
-          bash skew/e2e.sh skew
+          scripts/e2e.sh skew
       # The agent really cuts a (throwaway, privileged) container off the
       # network with iptables/ip6tables, the server stays reachable, and
       # `release` restores it.

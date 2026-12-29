@@ -900,11 +900,17 @@ pub struct Fim {
 
 impl Fim {
     pub fn new(cfg: &Config) -> Fim {
-        let mut watches = if cfg.watch.disable_defaults {
+        let defaults = if cfg.watch.disable_defaults {
             Vec::new()
         } else {
             default_watches()
         };
+        // A change is found once, by the first of the watches that cover the
+        // file. So the paths the operator names come before the rules that are
+        // off, which would find it and report nothing.
+        let (mut watches, off): (Vec<_>, Vec<_>) = defaults
+            .into_iter()
+            .partition(|w| super::rule_active(cfg, w.rule));
         for f in &cfg.watch.files {
             watches.push(Watch {
                 path: f.clone(),
@@ -913,6 +919,7 @@ impl Fim {
                 what: "watched path",
             });
         }
+        watches.extend(off);
         let canaries = cfg
             .watch
             .canaries
@@ -1007,7 +1014,7 @@ impl Fim {
                 Listed::Part => {
                     if !partly.contains_key(&path) {
                         crate::warn!(
-                            "watched only in part: {}. There are more than {} entries, and a change to one beyond those goes unnoticed. Name the files that matter one by one in `files` under [watch]",
+                            "watched only in part: {}. There are more than {} entries, and a change to one beyond those goes unnoticed. Name the files that matter one by one in `files` under [watch], and turn on the rule fim.watched",
                             path,
                             MAX_DIR_ENTRIES
                         );
@@ -1361,8 +1368,10 @@ fn check_file(wt: &Watch, path: &Path, pve: &ClusterFs, state: &mut State, out: 
         }
     }
     match state.files.get(&key) {
+        // (Unknown: from the directory's own watch, when it was learned.)
         Some(old)
-            if no_change(path, old, &new, pve)
+            if old == UNKNOWN
+                || no_change(path, old, &new, pve)
                 || only_repeats_removed(path, (old, &new), (was.as_ref(), is.as_ref()), pve) =>
         {
             state.files.insert(key, new);
@@ -1537,6 +1546,13 @@ mod tests {
         assert_eq!(out[2].evidence["change"], "created");
         check_watch(&wt, &mut st, &mut out);
         assert_eq!(out.len(), 3, "each change alerts once");
+        // It could not be read when the baseline was learned.
+        st.files.insert(wt.path.clone(), UNKNOWN.into());
+        check_watch(&wt, &mut st, &mut out);
+        assert_eq!(out.len(), 3, "nobody changed it");
+        std::fs::write(&f, "v4").unwrap();
+        check_watch(&wt, &mut st, &mut out);
+        assert_eq!(out.len(), 4);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2197,6 +2213,16 @@ mod tests {
         let cfg = Config::default();
         let with = Fim::new(&cfg);
         assert_eq!(with.watches.len(), default_watches().len());
+        // A named path is not left to a rule that is off, nor taken from one
+        // that is on.
+        let mut cfg = Config::default();
+        cfg.watch.files = vec!["/x".into()];
+        let named = Fim::new(&cfg);
+        let at = named.watches.iter().position(|w| w.path == "/x").unwrap();
+        let on = |w: &Watch| crate::detect::rule_active(&cfg, w.rule);
+        assert!(named.watches[..at].iter().all(on));
+        assert!(!named.watches[at..].iter().any(on));
+        assert_eq!(named.watches.len(), default_watches().len() + 1);
         let without = fim_for(vec!["/x".into()], vec![]);
         assert_eq!(without.watches.len(), 1);
         assert!(without.canaries.is_empty());

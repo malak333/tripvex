@@ -28,10 +28,10 @@ cd "$(dirname "$0")/.."
 
 # Move these to the last release of the previous minor version with each
 # minor release (docs/COMPATIBILITY.md).
-OLD=v0.4.4
-OLD_SCHEMA=8
-OLD_SUMS=4ba1bfe77959e47f540cb32282894e6d7bac57f79698e77beb39ea0c26fa686a
-OLD_CONFIG=83d2cfc1c666de59382053f91d7a285539dd4d490e9c888e1e345b2c66ce04a6
+OLD=v0.5.3
+OLD_SCHEMA=10
+OLD_SUMS=7a546b06e789540fbc1ee31137ec2e4dd007a210a0a2a021f8e3a8815eb67648
+OLD_CONFIG=9b7a922dc74adbdfadd98492e7ade756c36efdf211745331ac6c97fa46c9c364
 # ubuntu:24.04, postgres:17-alpine
 UBUNTU="ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
 POSTGRES="postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325"
@@ -199,6 +199,15 @@ agent_running() { docker exec "$N-$1" pidof tripvex-agent; }
 agent_stopped() { ! agent_running "$1"; }
 service() { docker exec "$N-$1" /etc/init.d/tripvex-agent "$2" >/dev/null; }
 stop_agent() { service "$1" stop; wait_for 30 "agent on host-$1 stopped" agent_stopped "$1"; }
+# A host that asks to join is let in. (It would ask again within a minute:
+# started again, it does so at once.)
+asks_to_join() { server_cli agent pending | grep -q "^host-$1 "; }
+join() {
+    wait_for 100 "host-$1 asking to join" asks_to_join "$1"
+    server_cli agent approve "host-$1" >/dev/null || fail "host-$1 cannot be approved"
+    stop_agent "$1"; service "$1" start
+    reporting "$1"
+}
 installed() { [ "$(docker exec "$N-$1" sha256sum /usr/local/sbin/tripvex-agent | cut -d' ' -f1)" = "$(sha "$WORK/bin/$2/tripvex-agent")" ]; }
 config_sum() { docker exec "$N-$1" sha256sum /etc/tripvex/agent.toml; }
 armed() { docker exec "$N-$1" tripvex-agent check --config /etc/tripvex/agent.toml 2>&1 | grep '^armed: '; }
@@ -299,6 +308,7 @@ run() {
     URL="https://$(docker port "$SRV" 8443/tcp | head -n 1)"
 
     sed -e "s/^agent_tokens = .*/agent_tokens = [\"$TOKEN\"]/" -e "s/^admin_token = .*/admin_token = \"$ADMIN\"/" \
+        -e "s/^audit_key = .*/audit_key = \"$(gen)\"/" -e "s/^agent_key_secret = .*/agent_key_secret = \"$(gen)\"/" \
         -e 's|^# tls_cert = .*|tls_cert = "/etc/tripvex/tls/server.pem"|' -e 's|^# tls_key = .*|tls_key = "/etc/tripvex/tls/server.key"|' \
         "$WORK/old/server.example.toml" > "$WORK/$DB-server.toml"
     [ "$DB" = sqlite ] || sed -i.orig "s|^# database_url = .*|database_url = \"postgres://tripvex:$PGPASS@db:5432/tripvex?sslmode=disable\"|" "$WORK/$DB-server.toml"
@@ -330,13 +340,9 @@ run() {
         docker exec "$N-$h" sh -c "cp /tls/ca.pem /etc/tripvex/server-ca.pem; chown root:root /etc/tripvex/agent.toml; chmod 600 /etc/tripvex/agent.toml
             for n in 1 2 3 4 5 6 7 8 9; do echo x > /srv/watched/watched-$h-\$n; echo x > /srv/canary/canary-$h-\$n; done"
         docker exec "$N-$h" /old/tripvex-agent install >/dev/null || fail "$OLD does not install on host-$h"
+        join "$h"
     done
-    reporting a b
-    # Host a has been there for twenty days: its alert-only time is over.
-    stop_agent a
-    docker exec "$N-a" sed -i -E "s/\"first_seen_ts\":[0-9]+/\"first_seen_ts\":$(($(date +%s) - 20 * 86400))/" /var/lib/tripvex/state.json
-    service a start
-    reporting a
+    docker exec "$N-a" tripvex-agent arm --yes >/dev/null || fail "$OLD does not arm host-a"
 
     incident a watched 1; FALSE_ALARM=$INC
     AS=$ALICE api -X POST -H 'Content-Type: application/json' -d '{"verdict": "false_positive", "note": "our own deployment"}' "$URL/api/v1/incidents/$INC/verdict" >/dev/null
@@ -421,8 +427,7 @@ run() {
     docker exec "$N-c" sh -c 'mkdir -p /srv/x'
     installer c agent --server https://srv:8443 --ca-file /tls/ca.pem
     docker exec "$N-c" sh -c "sed -i -e 's|^heartbeat_secs = .*|heartbeat_secs = 1|' -e 's|^interval_secs = .*|interval_secs = 1|' /etc/tripvex/agent.toml"
-    stop_agent c; service c start
-    reporting c
+    join c
     [ "$(agent_field c armed)" = False ] || fail "a new host is armed"
     incident a watched 5; SINCE=$INC
 
@@ -452,20 +457,11 @@ run() {
     reporting a b
     incident b watched 5
     contains_and_releases 4
-    # Unknown to the restored database: it joins again (enrollment is open).
-    reporting c
-    say "host-c, which had joined since, joined again by itself"
+    # Unknown to the restored database.
+    join c
+    say "host-c, which had joined since, asked again and was let in"
 
     step "the agents go back to $OLD"
-    # Host b uses a setting that the old version does not know.
-    docker exec "$N-b" sed -i 's/^alert_only_days = .*/&\narming = "manual"/' /etc/tripvex/agent.toml
-    if docker exec "$N-b" /old/tripvex-agent check --config /etc/tripvex/agent.toml > "$WORK/$DB-check" 2>&1; then fail "$OLD accepts arming"; fi
-    grep -q arming "$WORK/$DB-check" || fail "$OLD does not name the setting it does not know"
-    docker exec "$N-b" sed -i '/^arming = /d' /etc/tripvex/agent.toml
-    [ "$(config_sum b)" = "$SUM_B" ] || fail "agent.toml is not what it was"
-    if docker exec -i -e TRIPVEX_TOKEN="$TOKEN" "$N-a" sh -s -- agent --version "$OLD" --server https://srv:8443 < install.sh >/dev/null 2>&1; then
-        fail "the installer let $OLD write over the config"
-    fi
     for h in a b; do
         installer $h agent --version "$OLD"
         installed $h old || fail "host-$h does not have $OLD"
@@ -473,9 +469,14 @@ run() {
         [ "$(config_sum $h)" = "$([ $h = a ] && echo "$SUM_A" || echo "$SUM_B")" ] || fail "going back changed agent.toml"
         reporting $h
     done
-    # By the calendar again: host a is over its fourteen days, host b is not.
+    # Both were armed, and still are.
     contains_and_releases 5
-    only_alerts b 4
+    [ "$(armed b)" = "armed: yes" ] || fail "host-b was armed and is not any more: $(armed b)"
+    incident b canary 4
+    [ "$RESPONSE" = isolate ] || fail "armed host-b answered with '$RESPONSE'"
+    wait_for 15 "host-b isolated" isolated b
+    docker exec "$N-b" tripvex-agent release >/dev/null
+    connected b || fail "host-b is still isolated after release"
     incident b watched 6
     audit_verifies
     echo "[$DB $((SECONDS - STARTED))s] PASS: upgrade from $OLD and back on $DB"

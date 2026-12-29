@@ -8,6 +8,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
 ### Added
 
 - The agent says when it watches a path only in part. It looks at up to 2,000
@@ -33,6 +35,13 @@ and versions follow [Semantic Versioning](https://semver.org/).
   limit, and reconnected the host whenever it came back. The dashboard and the
   API (`expires_ts`) say until when it waits. An agent whose `heartbeat_secs` is
   above 1800 may miss a release, and says so in its log when it starts.
+
+### Fixed
+
+- A path listed in `files` under `[watch]`, with the rule `fim.watched` turned on,
+  is now reported in every profile. If a built-in rule that is off in the default profile
+  covered it too, such as `/etc/ssh/sshd_config` or a file in `/etc/cron.d`, a
+  change to it went unreported.
 
 ## [0.5.3] - 2026-12-29
 
@@ -616,7 +625,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/malak333/tripvex/compare/v0.5.3...v0.6.0
 [0.5.3]: https://github.com/malak333/tripvex/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/malak333/tripvex/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/malak333/tripvex/compare/v0.5.0...v0.5.1

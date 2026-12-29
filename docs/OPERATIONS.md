@@ -330,8 +330,10 @@ What happened after the backup is forgotten. So after a restore:
 - Incidents since then are gone from the server; agents do not send again what
   was delivered.
 - What was waiting when the backup was made happens now, a second time:
-  notifications, account lockouts, host releases, address bans. Check that no
-  account is locked that you had restored since. Bans that were taken back
+  notifications, account lockouts, address bans, and host releases that were
+  asked for less than an hour ago. (An older release is given up: if the host is
+  still isolated, release it again.) Check that no account is locked that you
+  had restored since. Bans that were taken back
   since the backup show as in force; if CrowdSec bans an address again, end it
   with **Unban** in the incident.
 
