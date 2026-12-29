@@ -327,8 +327,10 @@ impl AppState {
                 // (`abs_diff`: a clock that was set back must not hold
                 // commands until it is the old time again.)
                 now.abs_diff(g.checked) >= 5,
-                // (Also at once after it was set back: see `mend_times`.)
-                g.loaded == 0 || now < g.loaded || now.saturating_sub(g.loaded) >= 600,
+                // (Also at once after it was set back: see `mend_times`.
+                // `checked` tells, because it is never older than the last
+                // heartbeat by more than those five seconds.)
+                g.loaded == 0 || g.checked > now + 5 || now.abs_diff(g.loaded) >= 600,
                 g.version.clone(),
             )
         };

@@ -3089,6 +3089,13 @@ async fn a_release_behind_many_locks_comes_with_the_next_answer() {
 /// was sent, and its answer got lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clock_set_back_a_little_holds_no_command_back() {
+    // The waiting set was read just before that, or a while ago.
+    for read_before in [2, 400] {
+        clock_set_back_after_a_lock(read_before).await;
+    }
+}
+
+async fn clock_set_back_after_a_lock(read_before: u64) {
     let (base, state) = spawn_server("").await;
     let k: tripvex_common::AgentKey =
         serde_json::from_str(&enroll_agent(&base, "web-01").await.body).unwrap();
@@ -3110,7 +3117,7 @@ async fn a_clock_set_back_a_little_holds_no_command_back() {
     {
         let mut g = state.pending_commands.lock().unwrap();
         g.agents.clear();
-        (g.loaded, g.checked) = (before, before);
+        (g.loaded, g.checked) = (before - read_before, before);
     }
     for expected in [1, 0] {
         let r = post_as_agent(
