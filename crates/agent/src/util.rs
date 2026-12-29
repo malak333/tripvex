@@ -81,6 +81,8 @@ pub fn timestamp(secs: u64) -> String {
 
 pub struct CmdOutput {
     pub ok: bool,
+    /// Not by the timeout, after which `stdout` can be empty or cut off.
+    pub ended: bool,
     pub stdout: String,
 }
 
@@ -125,6 +127,7 @@ pub fn run_capped(cmd: &mut Command, timeout: Duration, max: u64) -> Option<CmdO
     let buf = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
     Some(CmdOutput {
         ok: status.map(|s| s.success()).unwrap_or(false),
+        ended: status.is_some(),
         stdout: String::from_utf8_lossy(&buf).to_string(),
     })
 }

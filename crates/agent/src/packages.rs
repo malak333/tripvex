@@ -18,7 +18,7 @@ use std::time::Duration;
 const MAX_PACKAGES: usize = 50_000;
 /// Of one package's list of files (the largest are a few megabytes).
 const MAX_LIST_BYTES: u64 = 32 * 1024 * 1024;
-/// For one answer of another program.
+/// For one answer of another program (`Packages::wait`).
 const ANSWER: Duration = Duration::from_secs(10);
 /// Any user without rights will do.
 #[cfg(unix)]
@@ -41,6 +41,8 @@ pub struct Packages {
     /// Is a package manager changing something now? Its database may then not
     /// have the files yet that it just put in place.
     pub busy: Box<dyn Fn() -> bool + Send>,
+    /// How long another program may take to answer.
+    pub wait: Duration,
 }
 
 impl Packages {
@@ -48,6 +50,7 @@ impl Packages {
         Packages {
             root: "/".into(),
             busy: Box::new(at_work),
+            wait: ANSWER,
         }
     }
 
@@ -119,7 +122,7 @@ impl Packages {
             }
             let mtree = e.path().join("mtree");
             let args = ["-dc", "--", &mtree.to_string_lossy()];
-            let o = crate::util::run_cmd_capped("/usr/bin/gzip", &args, ANSWER, MAX_LIST_BYTES);
+            let o = crate::util::run_cmd_capped("/usr/bin/gzip", &args, self.wait, MAX_LIST_BYTES);
             known = Some(match o.filter(|o| o.ok) {
                 Some(o) if self.mtree_has(&o.stdout, file, sha256) => {
                     let package = e.file_name().to_string_lossy().into_owned();
@@ -152,19 +155,21 @@ impl Packages {
             let mut c = Command::new(&rpm);
             c.args(args);
             without_rights(&mut c);
-            crate::util::run_capped(&mut c, ANSWER, MAX_LIST_BYTES)
+            let o = crate::util::run_capped(&mut c, self.wait, MAX_LIST_BYTES)?;
+            o.ended.then_some(o.stdout)
         };
         // (CentOS 5 only knows the older name.)
         for digests in ["FILEDIGESTS", "FILEMD5S"] {
             let format = format!("[%{{=NAME}}|%{{{}}}|%{{FILENAMES}}\\n]", digests);
             let args = ["-qf", "--qf", &format, "--"].map(|a| a.as_ref());
-            let Some(o) = ask(&[&args[..], &[file.as_os_str()]].concat()) else {
+            // (Nothing more is asked of one that hangs: there is a next round.)
+            let Some(list) = ask(&[&args[..], &[file.as_os_str()]].concat()) else {
                 return Known::NoAnswer;
             };
-            if let Some(p) = self.rpm_has(&o.stdout, file, sha256, md5) {
+            if let Some(p) = self.rpm_has(&list, file, sha256, md5) {
                 return Known::Ships(p);
             }
-            if !o.stdout.is_empty() {
+            if !list.is_empty() {
                 break;
             }
         }
@@ -172,7 +177,7 @@ impl Packages {
         // database. Then it does not find itself either.
         let itself = ["-q", "--qf", "=%{NAME}\\n", "--whatprovides", "rpm"].map(|a| a.as_ref());
         match ask(&itself) {
-            Some(o) if o.stdout.lines().any(|l| l.starts_with('=')) => Known::NotOnRecord,
+            Some(names) if names.lines().any(|l| l.starts_with('=')) => Known::NotOnRecord,
             _ => Known::NoAnswer,
         }
     }
@@ -261,6 +266,7 @@ mod tests {
         Packages {
             root: std::fs::canonicalize(&d).unwrap(),
             busy: Box::new(|| false),
+            wait: ANSWER,
         }
     }
 
@@ -369,6 +375,20 @@ exit 1"#,
         );
         let got = h.recorded(&h.root.join("usr/bin/sudo"), "5a5a", "3d3d");
         assert_eq!(got, Known::Ships("sudo (rpm)".into()));
+        let _ = std::fs::remove_dir_all(&h.root);
+    }
+
+    #[test]
+    fn an_rpm_that_hangs_is_not_asked_more() {
+        let mut h = host("hangs");
+        h.wait = Duration::from_secs(1);
+        // It would find itself, and answer to the older name.
+        stand_in(
+            &h,
+            r#"case "$3" in *FILEMD5S*) echo "sudo|3d3d|/usr/bin/sudo";; *) exec sleep 30;; esac"#,
+        );
+        let got = h.recorded(&h.root.join("usr/bin/sudo"), "5a5a", "3d3d");
+        assert_eq!(got, Known::NoAnswer);
         let _ = std::fs::remove_dir_all(&h.root);
     }
 

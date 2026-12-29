@@ -316,6 +316,7 @@ mod tests {
         Packages {
             root: root.into(),
             busy: Box::new(move || busy.load(Ordering::SeqCst)),
+            wait: Duration::from_secs(10),
         }
     }
 
@@ -657,6 +658,7 @@ mod tests {
                 std::fs::write(&list, &line).unwrap();
                 false
             }),
+            wait: Duration::from_secs(10),
         };
         let mut told = Vec::new();
         super::look_up(&finishing, &mut ago(0), &mut |_, known| told.push(known));
