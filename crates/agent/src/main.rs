@@ -1136,6 +1136,7 @@ fn cmd_baseline(cfg_path: &std::path::Path) -> Result<(), String> {
     if lock.try_lock().is_err() {
         return Err("the agent is running: stop it first (systemctl stop tripvex-agent)".into());
     }
+    release::drop_old_notes(&cfg);
     let mut state = State::load(&cfg.agent.state_dir);
     state.reset_baseline();
     let mut engine = Engine::new(cfg, state);
