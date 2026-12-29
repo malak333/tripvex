@@ -315,7 +315,7 @@ impl AppState {
     /// Signed commands waiting for this agent. Cheap on the heartbeat path:
     /// one small row (`commands_version`) is read at most every five
     /// seconds, and the full waiting set only when it changed, or every ten
-    /// minutes so unacknowledged commands are sent again.
+    /// minutes so unacknowledged commands are sent again (not releases).
     async fn commands_for(&self, agent: &str) -> Vec<tripvex_common::Command> {
         let now = tripvex_common::now();
         let (check, reload_due, known) = {

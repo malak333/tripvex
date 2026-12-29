@@ -11,8 +11,13 @@
 //! signed with that key, so neither another host nor someone in the middle
 //! can make an agent lock accounts. Each agent applies its own safety rules
 //! (never root / uid 0, never `response.never_lock`, only accounts that
-//! exist there) and reports back. Commands not acknowledged within ten
-//! minutes are sent again.
+//! exist there) and reports back. Lock and unlock commands not acknowledged
+//! within ten minutes are sent again.
+//!
+//! A release is sent once. It undoes whatever isolates the host at that
+//! moment, so a second delivery minutes later could undo a newer isolation
+//! that nobody has looked at. Without an answer it is shown as `unanswered`,
+//! and a person decides whether to ask again.
 
 use crate::p;
 use crate::store::Tx;
@@ -27,6 +32,11 @@ pub const RELEASE: &str = "release_host";
 pub const UNLOCK_ACCOUNTS: &str = "unlock_accounts";
 pub const KEEP_ACCOUNTS: &str = "keep_accounts";
 const RESEND_SECS: u64 = 600;
+/// How long a host has to answer a release before another can be asked for.
+/// It acts at once, up to 0.5.0 after its next pass, and reports within seconds.
+const RELEASE_ANSWER_SECS: u64 = 90;
+/// Shown for a release that the host was sent and did not answer.
+pub const UNANSWERED: &str = "unanswered";
 
 /// Marker that changes whenever commands are queued, so servers know when
 /// to re-read the waiting set instead of scanning it constantly.
@@ -96,6 +106,19 @@ pub fn cancel_locks(tx: &mut dyn Tx, incident: &str, now: u64) -> Result<u64, St
          WHERE incident_id = $1 AND kind = $3 AND status IN ('pending', 'sent')",
         p![incident, now, LOCK],
     )
+}
+
+/// A release's status as people see it. A late answer still replaces it.
+pub fn release_status(status: String, sent_ts: u64, now: u64) -> String {
+    if !matches!(status.as_str(), "sent" | "recalled") {
+        return status;
+    }
+    // (`abs_diff`: sent by a server whose clock is, or was, ahead.)
+    if now.abs_diff(sent_ts) >= RELEASE_ANSWER_SECS {
+        UNANSWERED.to_string()
+    } else {
+        "sent".to_string()
+    }
 }
 
 /// Why a release could not be queued.
@@ -188,8 +211,9 @@ fn queue_release_on(
     }
     if tx
         .one(
-            "SELECT 1 FROM agent_commands WHERE agent_id = $1 AND kind = $2 AND status IN ('pending', 'sent')",
-            p![&agent, RELEASE],
+            "SELECT 1 FROM agent_commands WHERE agent_id = $1 AND kind = $2
+             AND (status = 'pending' OR (status IN ('sent', 'recalled') AND sent_ts > $3 AND sent_ts < $4))",
+            p![&agent, RELEASE, now.saturating_sub(RELEASE_ANSWER_SECS), now + RELEASE_ANSWER_SECS],
         )?
         .is_some()
     {
@@ -210,10 +234,10 @@ fn queue_release_on(
 }
 
 /// The releases asked for from this incident, newest first.
-pub fn releases_for(tx: &mut dyn Tx, incident: &str) -> Result<Vec<Value>, String> {
+pub fn releases_for(tx: &mut dyn Tx, incident: &str, now: u64) -> Result<Vec<Value>, String> {
     Ok(tx
         .query(
-            "SELECT c.agent_id, a.hostname, c.arg, c.status, c.result, c.created_ts, c.done_ts FROM agent_commands c
+            "SELECT c.agent_id, a.hostname, c.arg, c.status, c.result, c.created_ts, c.done_ts, c.sent_ts FROM agent_commands c
              LEFT JOIN agents a ON a.id = c.agent_id
              WHERE c.incident_id = $1 AND c.kind = $2 ORDER BY c.id DESC LIMIT 20",
             p![incident, RELEASE],
@@ -221,7 +245,8 @@ pub fn releases_for(tx: &mut dyn Tx, incident: &str) -> Result<Vec<Value>, Strin
         .iter()
         .map(|r| {
             json!({"agent_id": r.text(0), "hostname": r.text(1), "keep_accounts": r.text(2) == KEEP_ACCOUNTS,
-                   "status": r.text(3), "result": r.text(4), "created_ts": r.int(5), "done_ts": r.int(6)})
+                   "status": release_status(r.text(3), r.int(7) as u64, now), "result": r.text(4),
+                   "created_ts": r.int(5), "done_ts": r.int(6)})
         })
         .collect())
 }
@@ -231,15 +256,16 @@ pub fn agents_with_work(tx: &mut dyn Tx, now: u64) -> Result<Vec<String>, String
     Ok(tx
         .query(
             "SELECT DISTINCT agent_id FROM agent_commands
-             WHERE status = 'pending' OR (status = 'sent' AND sent_ts < $1)",
-            p![now.saturating_sub(RESEND_SECS)],
+             WHERE status = 'pending' OR (status = 'sent' AND sent_ts < $1 AND kind <> $2)",
+            p![now.saturating_sub(RESEND_SECS), RELEASE],
         )?
         .iter()
         .map(|r| r.text(0))
         .collect())
 }
 
-/// Take up to 20 commands for an agent and mark them sent.
+/// Take up to 20 commands for an agent and mark them sent: the new ones, and
+/// those it never acknowledged except releases.
 pub fn take(
     tx: &mut dyn Tx,
     agent: &str,
@@ -247,11 +273,13 @@ pub fn take(
 ) -> Result<Vec<(i64, String, String, String)>, String> {
     Ok(tx
         .query(
-            "UPDATE agent_commands SET status = 'sent', sent_ts = $2
+            // A release is stored as recalled from the start: 0.5.0, beside this
+            // server or after going back to it, sends whatever is `sent` again.
+            "UPDATE agent_commands SET status = CASE WHEN kind = $4 THEN 'recalled' ELSE 'sent' END, sent_ts = $2
              WHERE id IN (SELECT id FROM agent_commands WHERE agent_id = $1
-                          AND (status = 'pending' OR (status = 'sent' AND sent_ts < $3)) ORDER BY id LIMIT 20)
+                          AND (status = 'pending' OR (status = 'sent' AND sent_ts < $3 AND kind <> $4)) ORDER BY id LIMIT 20)
              RETURNING id, kind, arg, incident_id",
-            p![agent, now, now.saturating_sub(RESEND_SECS)],
+            p![agent, now, now.saturating_sub(RESEND_SECS), RELEASE],
         )?
         .iter()
         .map(|r| (r.int(0), r.text(1), r.text(2), r.text(3)))
@@ -447,7 +475,7 @@ mod tests {
                 Some(RELEASE)
             );
             assert!(queue_release(tx, "inc-r", false, 504)?.is_ok(), "answered");
-            let rel = releases_for(tx, "inc-r")?;
+            let rel = releases_for(tx, "inc-r", 504)?;
             assert_eq!(rel.len(), 2);
             assert_eq!((&rel[0]["status"], &rel[0]["keep_accounts"]), (&json!("pending"), &json!(false)));
             assert_eq!((&rel[1]["status"], &rel[1]["result"]), (&json!("done"), &json!("ok")));
@@ -457,6 +485,86 @@ mod tests {
                 c.sig,
                 tripvex_common::sign::hmac_hex(b"k", b"7|lock_account|deploy|inc-1")
             );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The host was restarted just as its release arrived, so nobody
+    /// answered. Sent again ten minutes later, the release undid a newer
+    /// isolation; and until then no other could be asked for.
+    #[test]
+    fn an_unanswered_release_is_not_sent_again() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            let a = AgentInfo {
+                id: "web-01".into(),
+                ..Default::default()
+            };
+            upsert_agent(tx, &a, 100, "online", None)?;
+            crate::agentkeys::enroll(tx, "web-01", &Default::default(), "", false, 100)?;
+            tx.exec(
+                "INSERT INTO incidents(incident_id, agent_id, first_ts, last_ts, severity, sev_rank)
+                 VALUES('inc-1', 'web-01', 1, 1, 'critical', 4)",
+                p![],
+            )?;
+            let shown = |tx: &mut dyn Tx, now| -> Result<Vec<String>, String> {
+                Ok(releases_for(tx, "inc-1", now)?
+                    .iter()
+                    .map(|r| r["status"].as_str().unwrap_or_default().to_string())
+                    .collect())
+            };
+            // Waiting for a host that is away is not the same: it was never sent.
+            assert!(queue_release(tx, "inc-1", false, 1000)?.is_ok());
+            assert_eq!(shown(tx, 9000)?, ["pending"]);
+            assert_eq!(
+                queue_release(tx, "inc-1", false, 9000)?,
+                Err(NoRelease::Waiting)
+            );
+            assert_eq!(agents_with_work(tx, 9000)?, ["web-01"]);
+
+            let first = take(tx, "web-01", 9000)?;
+            assert_eq!(first.len(), 1);
+            let last = 9000 + RELEASE_ANSWER_SECS - 1;
+            assert_eq!(shown(tx, last)?, ["sent"]);
+            assert_eq!(
+                queue_release(tx, "inc-1", false, last)?,
+                Err(NoRelease::Waiting)
+            );
+
+            // No answer: people see it, and it never goes out by itself.
+            let after = 9000 + RELEASE_ANSWER_SECS;
+            assert_eq!(shown(tx, after)?, [UNANSWERED]);
+            let long = 9000 + 10 * RESEND_SECS;
+            assert!(agents_with_work(tx, long)?.is_empty());
+            assert!(take(tx, "web-01", long)?.is_empty());
+            // Nor from 0.5.0, which sends whatever is `sent` again.
+            assert!(tx
+                .one("SELECT 1 FROM agent_commands WHERE status = 'sent'", p![])?
+                .is_none());
+            // Sent by a server whose clock was ahead: it does not block for longer.
+            assert_eq!(
+                release_status("recalled".into(), 9000 + 600, 9000),
+                UNANSWERED
+            );
+
+            // Asking again works, and sends only the new one.
+            assert!(queue_release(tx, "inc-1", false, after)?.is_ok());
+            let second = take(tx, "web-01", after)?;
+            assert_eq!(second.len(), 1);
+            assert_ne!(second[0].0, first[0].0);
+            assert_eq!(shown(tx, after)?, ["sent", UNANSWERED]);
+
+            // An answer that comes late is still taken.
+            finish(tx, "web-01", first[0].0, "done", "reconnected", after + 1)?;
+            assert_eq!(shown(tx, after + 1)?, ["sent", "done"]);
+
+            // Other commands are sent again as before.
+            fan_out(tx, "inc-1", "", LOCK, "deploy", after)?;
+            assert_eq!(take(tx, "web-01", after)?.len(), 1);
+            let again = take(tx, "web-01", after + RESEND_SECS + 1)?;
+            assert_eq!(again.len(), 1);
+            assert_eq!(again[0].1, LOCK);
             Ok(())
         })
         .unwrap();

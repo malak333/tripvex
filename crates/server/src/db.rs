@@ -848,7 +848,7 @@ pub fn get_incident(tx: &mut dyn Tx, id: &str) -> Result<Option<Value>, String> 
     let bans = crate::crowdsec::actions_for(tx, id, tripvex_common::now())?;
     let ai = crate::ai::reviews_for(tx, id)?;
     let fleet = crate::commands::summary_for(tx, id)?;
-    let releases = crate::commands::releases_for(tx, id)?;
+    let releases = crate::commands::releases_for(tx, id, tripvex_common::now())?;
     let group = match inc["group_id"].as_str().filter(|g| !g.is_empty()) {
         Some(g) => crate::correlate::get_group(tx, g)?,
         None => None,
@@ -895,13 +895,18 @@ pub fn list_agents(
     f: &AgentFilter,
 ) -> Result<(Vec<Value>, Option<String>), String> {
     let limit = f.limit.clamp(1, 5000);
+    let now = tripvex_common::now();
     // Each agent's newest real (not test) incident, and its newest release.
     let rows = tx.query(
         "SELECT a.id, a.hostname, a.os, a.os_version, a.arch, a.version, a.first_seen, a.last_seen, a.response, a.status,
                 i.incident_id, i.severity, i.summary, i.first_ts, i.last_ts, i.response, i.dry_run, i.verdict,
                 (SELECT c.status FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
                 (SELECT c.done_ts FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
-                a.armed
+                a.armed,
+                (SELECT c.sent_ts FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
+                (SELECT c.created_ts FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
+                (SELECT MAX(x.first_ts) FROM incidents x WHERE x.agent_id = a.id AND x.test = FALSE
+                    AND x.dry_run = FALSE AND x.response IN ('isolate', 'shutdown'))
          FROM agents a
          LEFT JOIN incidents i ON i.incident_id = (SELECT x.incident_id FROM incidents x
                                                    WHERE x.agent_id = a.id AND x.test = FALSE ORDER BY x.last_ts DESC LIMIT 1)
@@ -950,7 +955,12 @@ pub fn list_agents(
                     "rules": rules.get(&incident).cloned().unwrap_or_default(),
                 })
             });
-            let release = r.text(18);
+            let mut release = crate::commands::release_status(r.text(18), r.int(21) as u64, now);
+            // What came of a release from before the newest isolation says
+            // nothing about this one.
+            if r.int(22) < r.int(23) && !matches!(release.as_str(), "pending" | "sent") {
+                release.clear();
+            }
             json!({
                 "id": r.text(0),
                 "hostname": r.text(1),
