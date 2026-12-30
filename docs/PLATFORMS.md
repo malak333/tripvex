@@ -287,7 +287,9 @@ Both hosts are in the lab: `pve9` and `nixos` in
   default, on Windows.
 - **Kernel audit** (listeners, module loads, ptrace) needs the initial PID
   namespace: in a WSL distribution or a container the agent polls instead.
-- **`allow.config_management`** needs kernel audit (Linux). Without it, every
-  change is judged as before and the agent says so at start.
+- **Who changed a file** (`writer` in the evidence) and
+  **`allow.config_management`** need kernel audit (Linux). Without it an alert says
+  what changed and when, but not who did it, and no change is excused as
+  configuration management.
 - **The server** is supported on Linux. It also runs on macOS, for trying
   things out.

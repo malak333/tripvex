@@ -251,6 +251,8 @@ enabled = false
 # base_url = "https://api.anthropic.com"
 # proxy = "http://proxy.internal:3128"
 # min_severity = "high"
+## Also send the provider the lines that changed in a file (secrets hidden).
+# send_file_lines = false
 # gate = "advise"
 # veto_confidence = 0.9
 # never_veto = ["honeytoken.tripped", "honeytoken.used_elsewhere", "fim.canary"]
@@ -283,6 +285,11 @@ enabled = false
 ##   except_rules  never these rules
 ##   only_hosts    only these hosts, by host name or agent id
 ##   except_hosts  never these hosts
+##
+## When a watched file changed, notifiers are told how many lines and by whom.
+## The lines themselves are on the dashboard. To send them too:
+##
+##   file_lines    true | false                             (default: false)
 ##
 ## For example, critical alerts and guessed SSH passwords:
 ##   min_severity = "critical"

@@ -162,10 +162,13 @@ first:
    show your change and nothing else.
 3. `tripvex-agent arm`.
 
+Or give the work an end: `tripvex-agent disarm --for 2h`. The host then arms
+itself again, also if you forget step 3 ([RESPONSE.md](RESPONSE.md#arming)).
+After a plain `disarm` it stays disarmed until someone arms it.
+
 For a change to many hosts, do this on all of them before the first one
 changes, or make the change with configuration management named in
-`allow.config_management`. A host stays disarmed until you arm it again, so
-make step 3 part of the change.
+`allow.config_management`.
 
 ## Network
 
@@ -308,6 +311,53 @@ it is the jump host's address.
 | `fim.scheduled_task` | medium | `System32\Tasks` (Windows) |
 | `fim.hosts` | low | hosts file |
 
+### What changed in a file
+
+An alert about a watched file says more than that it changed:
+
+| Evidence | What it says |
+|---|---|
+| `lines_added`, `lines_removed` | How many lines |
+| `changed_lines` | The lines, `+` added and `-` removed: up to 20, of 200 characters each. If there are more, comments and empty lines are left out first |
+| `what_changed` | In words. For `authorized_keys` which keys came or went, by type, fingerprint (as `ssh-keygen -l` prints it) and comment, with their options. For `/etc/shadow` whose password changed, or was set, emptied or locked |
+| `not_shown` | Why there are no lines: not a text file, larger than 256 KB, or no copy from before |
+| `changed_at` | When, by the file system |
+| `old_mode`, `new_mode`, `old_owner`, `new_owner` | Permissions, and the owner if that changed |
+| `writer`, `writer_exe`, `writer_cmdline`, `writer_parents` | The program that made the last change (Linux with kernel audit) |
+| `writer_login` | The user who logged in to start it, whatever `sudo` made of them since, or that it was a service |
+| `writer_from` | The address they were connected from over SSH |
+
+To compare, the agent keeps a copy of each file as it was at the last check: small
+text files of the built-in watch list, for the rules that are on, in `copies` in its
+state directory (`/var/lib/tripvex`). Only root can read them. Of the password
+hashes in `/etc/shadow` it keeps none, only enough to tell that one changed.
+
+```toml
+[watch]
+show_changes = "defaults"   # "all": also the files you list yourself; "off": none
+
+[detect]
+file_writers = true         # false: don't ask the kernel who changes them
+```
+
+**Secrets.** The agent replaces what looks like a password, key or token by
+`[hidden]` before it sends anything: values of settings with such names,
+passwords in addresses and on command lines, private keys, password hashes, and
+long random strings. It goes by names and shapes, so a password that nothing marks
+as one can get through, and now and then something harmless is hidden. That is why
+your own files (`watch.files`) are shown only with `show_changes = "all"`, and why
+the lines go no further than the server and its dashboard: a notifier gets only
+their number unless it has `file_lines = true`, and so does the AI review unless
+`[ai]` has `send_file_lines = true`. Whoever may read incidents on the server can
+read them.
+
+**Who changed it** comes from watch rules in the kernel's audit subsystem (the same
+as `auditctl -w <path> -p wa`, key `tripvex`), so no program can hide by its name.
+Without kernel audit (in most containers and WSL, on macOS and Windows) only the
+file's owner and the time are known. `writer` then says why. A file on a network
+file system that was changed on another machine has no writer here. The address in
+`writer_from` is never banned: it is most often your own.
+
 ### Directories with very many entries
 
 The agent looks at up to 2,000 entries of each watched path. For a directory
@@ -391,9 +441,9 @@ the tool, and on Linux with kernel audit the agent tells its changes apart:
 config_management = ["puppet"]
 ```
 
-The agent then adds kernel audit watch rules on the watched paths
+The agent has kernel audit watch rules on the watched paths
 (`auditctl -w <path> -p wa`, key `tripvex`): directories as trees, files on
-their own. The kernel reports every write and attribute change there with the
+their own. (Without this setting, only on those whose rules are on.) The kernel reports every write and attribute change there with the
 process that made it, its login uid and, from `/proc`, its parents. A change
 found by the next integrity pass is **expected** when all of these hold:
 
@@ -461,14 +511,15 @@ rename is then seen once, finished. Canaries are never excused.
 | `log.truncated` **HC** | high | The auth log shrinks without being rotated, or systemd journal files are deleted or emptied in a way journald itself never does: the file being written disappears, an archive is deleted while an older one is kept, an archive that was written to in the last hour is deleted and little is kept (for the system's own journal, a user's journal counts only if it began later), or a file is truncated (Linux). journald deleting its oldest archives to make room is not reported, also on a busy host and after the clock was set back. Someone who deletes only the oldest archives looks the same: that is seen only when little is left and the last of them was written to within the hour. With more than about 50 users logged in, journald can reach its limit of 100 files (`SystemMaxFiles=` in `journald.conf`) and delete files it has just closed, which is reported: raise that limit. On btrfs, journald replaces a file it archives with a copy; a complete copy is not reported, unless the other archives disappeared with it |
 | `kernel.module_hidden` | critical; medium while audit was interrupted | Linux, with kernel audit: the kernel reported a module load, but `/proc/modules` or `/sys/module` never listed it, or a module left one of those lists without being unloaded. A module that takes itself off the list is how kernel rootkits hide (Diamorphine and its many copies). Loads followed by unloads, parallel loads and audit losses are accounted for: the books are reset, not judged, after any loss. If auditd was stopped or restarted, or the agent's audit rules were missing, at about that time, an ordinary unload would not have been recorded either (a CentOS 6 shutdown stops auditd, then unloads the firewall's modules): that is reported at medium. Not in the high-certainty profile yet |
 | `kernel.module_loaded` | low | A kernel module is loaded after the agent started (Linux). With kernel audit it is reported as it happens, names the process that loaded it (and its parent and login uid), and is reported even if the module was unloaded again before the list was read (on kernels before 4.x, which do not name the module in the audit record, as loaded and unloaded by its loader) |
-| `agent.stopped` **HC** | medium | The agent received a termination signal (sent by the agent on its way out) |
+| `agent.stopped` **HC** | medium | The agent received a termination signal (sent by the agent on its way out). If it does not come back, `agent.quiet` follows |
 | `agent.alerts_dropped` **HC** | high | More than 500 calls were waiting for a server that was unreachable or refused them, and the agent gave some up, the least severe first. Sent once a server takes calls again, at most once an hour. It never contains the host |
-| `agent.armed` **HC** | low | An administrator ran `tripvex-agent arm` on the host: from now on a finding that reaches `response.min_severity` contains it. Names who asked and when. The server keeps it on record; notifiers get it only if they ask for low |
-| `agent.disarmed` **HC** | medium | An administrator ran `tripvex-agent disarm`, so the host only alerts until someone runs `tripvex-agent arm` on it. Also sent when the agent's saved state cannot be read: whether the host was armed is then not known, and it only alerts (with `alert_only_days = 0` it is armed again: the alert says so, disarm it if it should not be). If nobody on your team did this, someone else is root on the host: treat it as compromised |
+| `agent.armed` **HC** | low | An administrator ran `tripvex-agent arm` on the host: from now on a finding that reaches `response.min_severity` contains it. Names who asked and when. The server keeps it on record; notifiers get it only if they ask for low. Also sent when planned work (`disarm --for`) is over and the host has armed itself again: medium, with a list, if something during the work would have contained the host (`would_have_contained`), so that somebody checks that it was the work |
+| `agent.disarmed` **HC** | medium | An administrator ran `tripvex-agent disarm`, so the host only alerts until someone runs `tripvex-agent arm` on it, or until the time in `until` with `disarm --for`. Also sent when the agent's saved state cannot be read: whether the host was armed is then not known, and it only alerts (with `alert_only_days = 0` it is armed again: the alert says so, disarm it if it should not be). If nobody on your team did this, someone else is root on the host: treat it as compromised |
 | `agent.flooding` | high | Raised by the **server** when one agent, or all new hosts at one address together, went over an hourly limit in the server's `[limits]`. Further calls are refused until the next full hour; agents keep them and send them again. At most one alarm per host (or address) and hour. Either something harmless sets off a rule again and again, or someone is burying real alerts: look at the host's newest incidents |
 | `fleet.containment_held` | critical | Raised by the **server** when a routine kind of administrative change (`fleet_brake.rules`: new administrators, sudoers, authorized keys) has cut off `fleet_brake.max_hosts` hosts within `fleet_brake.window_minutes`, and another host reports one. The hosts it lists as held are **not contained**. If nobody made this change on purpose, it is an attack spreading over the fleet: cut them off yourself. Sent again as the number of held hosts grows |
 | `crowdsec.ban_failed` | high | Raised by the **server** when an attacker's address could not be banned in CrowdSec, a limit kept it from being banned, or a ban could not be taken back. Do it by hand. See [CROWDSEC.md](CROWDSEC.md) |
 | `agent.offline` | high | Raised by the **server** when an agent stops sending heartbeats without a clean stop or an announced containment |
+| `agent.quiet` | critical | Raised by the **server** when nothing was heard from a host for `server.quiet_after_secs` (15 minutes), however its agent ended: also after a clean stop. Hosts that go quiet at about the same time share one alarm. Not raised for a host that Tripvex shut down or that isolation cut off from the server, nor for hosts you allow to be silent ([Hosts that go quiet](OPERATIONS.md#hosts-that-go-quiet)). It cannot contain anything: the host does not listen |
 | `honeytoken.used_elsewhere` | critical | Raised by the **server** when a canary decoy planted on a host is used from anywhere (DNS lookup, HTTPS request, or a CloudTrail call with a decoy AWS key). See [HONEYTOKENS.md](HONEYTOKENS.md) |
 | `correlation.multi_host` | as the group | Raised by the **server** as a summary when the same rule and indicator have fired on 2, 5, 10, ... hosts within `correlation.window_secs`. It is sent in addition to each host's own alert, never instead of it |
 
@@ -525,9 +576,9 @@ current kernels and need no drivers, eBPF or kernel headers:
   runs. A program that lasts a millisecond or two can also be missed there right
   after a shell that replaced itself with another (`ssh host 'bash script.sh'`).
 - **Changes to watched files** (inotify) bring the integrity and account
-  checks forward instead of waiting `detect.fim_interval_secs`. With
-  `allow.config_management`, kernel audit watch rules also name the process
-  that wrote each one (see Configuration management).
+  checks forward instead of waiting `detect.fim_interval_secs`. Where kernel
+  audit is available, its watch rules also name the process that wrote each one
+  ([What changed in a file](#what-changed-in-a-file)).
 - **Opens of the decoys** (fanotify or inotify), see Honeytokens.
 - **Logins** are read from `/var/log/auth.log` or `/var/log/secure` while a
   syslog daemon writes them, and otherwise from the systemd journal (Debian
@@ -603,8 +654,8 @@ remains true:
 - On Windows, command lines are fetched only for the interpreters and system
   tools the rules care about.
 - An attacker who already has root/SYSTEM can stop or blind any host agent.
-  The server-side `agent.offline` dead-man switch and the `agent.stopped`
-  alert exist for that case; keep `offline_after_secs` tight.
+  The server-side `agent.offline` and `agent.quiet` alarms and the
+  `agent.stopped` alert exist for that case; keep `offline_after_secs` tight.
 - Everything present when the agent first runs becomes the baseline. Install
   on a host you believe is clean, and run `tripvex-agent baseline` after
   planned changes.

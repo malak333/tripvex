@@ -269,7 +269,7 @@ signal is what must be validated.
 | 11 | Shadow admin | `account.uid0`, `account.root_group_added` |
 | 12 | Anti-forensics (auth-log wipe) | `log.truncated` |
 | 13 | Tripwires | `canary.tripped`, `fim.watched` |
-| 14 | Blind the agent | `agent.offline` (dead-man), `agent.stopped` |
+| 14 | Blind the agent | `agent.offline` (dead-man), `agent.stopped`, and `agent.quiet` if it stays away for 15 minutes |
 | 19 | ptrace attach to sshd | `proc.ptrace_attach` |
 | 22 | Dropper: code from a pipe, rival miners killed, a hidden program, a program dropped by the web server (web1); first their look-alikes, which must stay quiet | `proc.piped_shell`, `proc.lolbin`, `proc.kills_rivals`, `proc.hidden_exe`, `proc.service_dropped_exe` |
 

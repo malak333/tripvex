@@ -460,9 +460,81 @@ own medium `agent.stopped` incident, and since 0.4.3 each one is notified: with
 the default notifier settings that is two messages per host, plus the group
 summaries. Before upgrading many hosts, warn whoever is on call, or set
 `min_severity = "high"` on notifiers that page. Start with a few hosts of each
-kind and wait a day.
+kind and wait a day. An agent that is back within 15 minutes raises no
+`agent.quiet` alarm.
 
-## 7. Monitoring
+## 7. Alerts and monitoring
+
+### Which alerts go where
+
+Each `[[notifier]]` gets the alerts of its `min_severity` and higher. Settings by rule
+and by host change that:
+
+| Setting | Meaning |
+|---|---|
+| `also_rules` | These rules too, whatever their severity |
+| `only_rules` | Only these rules, at `min_severity` or higher |
+| `except_rules` | Never these rules, also if they are critical |
+| `only_hosts` | Only these hosts, by host name or agent id |
+| `except_hosts` | Never these hosts |
+
+`*` stands for any text, and [RULES.md](RULES.md) lists the rules. For example, the
+phone rings for what is critical and for guessed SSH passwords, and the database
+team gets what concerns its hosts:
+
+```toml
+[[notifier]]
+type = "ntfy"
+name = "phone"
+min_severity = "critical"
+also_rules = ["auth.guessed_login"]
+url = "https://ntfy.sh/<a long random topic>"
+
+[[notifier]]
+type = "slack"
+name = "databases"
+min_severity = "medium"
+only_hosts = ["db-*"]
+except_rules = ["agent.stopped"]
+url = "https://hooks.slack.com/services/..."
+```
+
+`tripvex-server check-config` prints in words who is told of what, and points out a
+rule name that does not exist or critical alerts that reach nobody. Two things hold
+whatever you set:
+
+- That Tripvex isolated a host or shut it down goes to every notifier that covers the
+  host, whatever the rule. If none covers it, it goes to all of them. (Only to those
+  whose `phases` include `"action"`, which is the default.)
+- An alarm about several hosts goes to every notifier that covers one of them.
+
+The dashboard always has everything.
+
+### Hosts that go quiet
+
+A host whose agent does not run is not watched. The server raises `agent.quiet`,
+critical, when it has not heard from a host for `server.quiet_after_secs` (900, that
+is 15 minutes; 0 switches it off), however the agent ended. That is more than an
+upgrade or a restart takes. A host that vanishes without a clean stop also raises
+the high `agent.offline` before that, after `offline_after_secs`.
+
+It is one alarm per host and silence, and one for all hosts that go quiet at about the
+same time. A host that Tripvex shut down, or that cannot reach the server since it
+was isolated, raises none.
+
+Some hosts are meant to be silent. Say so for each of them, on the dashboard (Agents,
+"If it goes quiet...") or on the server:
+
+```bash
+sudo tripvex-server agent quiet laptop-7 --allow always   # not always on, or retired
+sudo tripvex-server agent quiet db-3 --allow 4h           # longer work on it
+sudo tripvex-server agent quiet db-3 --allow no           # raise the alarm again
+```
+
+This is on the audit record. Only the `admin` role can do it: whoever can switch the
+alarm off can blind you. `disarm --for` on the host does not switch it off either.
+
+### Metrics
 
 Scrape `/metrics` (set `metrics_token`). Alert on:
 
@@ -632,6 +704,7 @@ without:
 ```bash
 sudo tripvex-agent arm        # shows what the host would have acted on, then asks
 sudo tripvex-agent disarm     # only alert again
+sudo tripvex-agent disarm --for 2h   # for planned work: arms itself again
 ```
 
 Hosts that were armed before an upgrade stay armed. See
