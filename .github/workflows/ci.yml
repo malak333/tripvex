@@ -195,6 +195,10 @@ jobs:
       # In a container that refuses what the kernel of CentOS 5 doesn't have.
       - name: The agent rests on an old kernel
         run: scripts/idle-e2e.sh target/debug
+      # Two servers, one of them four minutes ahead: they go by the database's
+      # clock, so nobody is falsely reported as silent and nothing is sent twice.
+      - name: Servers whose clocks differ
+        run: scripts/clock-e2e.sh target/debug
       # The agent hangs, somebody releases the isolated host, and the agent
       # goes on, or is stopped after days and started again.
       - name: A host stays released when its agent hung

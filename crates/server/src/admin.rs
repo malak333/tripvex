@@ -219,7 +219,7 @@ pub async fn set_verdict(
     );
     let changed = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             let mut ids = vec![iid.clone()];
             if group {
                 if let Some(r) = tx.one(
@@ -276,7 +276,7 @@ pub async fn restore_accounts(
     let (actor, role, ipstr, iid) = (p.actor.clone(), p.role, p.ip.clone(), id.clone());
     let queued = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             if tx
                 .one(
                     "SELECT 1 FROM incidents WHERE incident_id = $1",
@@ -324,7 +324,7 @@ pub async fn unban_addresses(
     let (actor, role, ipstr, iid) = (p.actor.clone(), p.role, p.ip.clone(), id.clone());
     let undone = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             if tx
                 .one(
                     "SELECT 1 FROM incidents WHERE incident_id = $1",
@@ -392,7 +392,7 @@ pub async fn release_host(
     );
     let queued = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             let q = crate::commands::queue_release(tx, key.as_deref(), &iid, keep, now)?;
             if let Ok(agent) = &q {
                 audit::append(
@@ -451,7 +451,7 @@ pub async fn release_agent(
     );
     let queued = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             let q = crate::commands::queue_release_agent(tx, key.as_deref(), &aid, keep, now)?;
             if let Ok((agent, incident)) = &q {
                 audit::append(
@@ -559,7 +559,7 @@ pub async fn list_agents(
         counts.into_iter().map(|(s, n)| (s, json!(n))).collect();
     // Whether the agent is still in touch with this server. An isolated host
     // keeps its route to the server, so "contained" is not "disconnected".
-    let (now, after) = (tripvex_common::now(), state.cfg.server.offline_after_secs);
+    let (now, after) = (crate::clock::now(), state.cfg.server.offline_after_secs);
     let rows: Vec<Value> = rows
         .into_iter()
         .map(|mut a| {
@@ -620,7 +620,7 @@ pub async fn false_alarms(
     authorize(&state, &headers, ip, Perm::Read).await?;
     let days = q.days.unwrap_or(90).clamp(1, 3650);
     let v = state
-        .tx(move |tx| stats::report(tx, tripvex_common::now(), days))
+        .tx(move |tx| stats::report(tx, crate::clock::now(), days))
         .await
         .map_err(internal)?;
     Ok(Json(v).into_response())
@@ -637,7 +637,7 @@ pub async fn public_false_alarms(
     }
     let days = q.days.unwrap_or(90).clamp(7, 3650);
     let v = state
-        .tx(move |tx| stats::report(tx, tripvex_common::now(), days))
+        .tx(move |tx| stats::report(tx, crate::clock::now(), days))
         .await
         .map_err(internal)?;
     Ok((
@@ -761,7 +761,7 @@ pub async fn keys_create(
     let (name, expires_days) = (b.name.clone(), b.expires_days);
     let (id, token, expires) = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             let expires = if expires_days == 0 {
                 0
             } else {
@@ -806,7 +806,7 @@ pub async fn keys_revoke(
     let kid = id.clone();
     let revoked = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             let r = auth::revoke(tx, &kid, now)?;
             if let Some(name) = &r {
                 audit::append(
@@ -846,7 +846,7 @@ pub async fn block_agent(
     let aid = id.clone();
     state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             crate::agentkeys::block(tx, &aid, now)?;
             audit::append(tx, key.as_deref(), &Entry::by(&p, "agent.block", &aid), now)
         })
@@ -869,7 +869,7 @@ pub async fn reset_agent_key(
     let (actor, role, ipstr, aid) = (p.actor.clone(), p.role, p.ip.clone(), id.clone());
     let found = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             let found = crate::agentkeys::reset(tx, &aid, now)?;
             if found {
                 audit::append(
@@ -902,7 +902,7 @@ pub async fn list_enrollments(
 ) -> ApiResult {
     authorize(&state, &headers, ip, Perm::Read).await?;
     let rows = state
-        .tx(|tx| crate::agentkeys::pending(tx, tripvex_common::now()))
+        .tx(|tx| crate::agentkeys::pending(tx, crate::clock::now()))
         .await
         .map_err(internal)?;
     Ok(Json(json!({
@@ -941,7 +941,7 @@ pub async fn approve_enrollment(
     let (actor, role, ipstr, aid) = (p.actor.clone(), p.role, p.ip.clone(), id.clone());
     let done = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             let r = crate::agentkeys::approve(tx, &aid, request.as_deref(), now);
             if let Err(e) = r.as_ref() {
                 if crate::store::failed(e) {
@@ -989,7 +989,7 @@ pub async fn reject_enrollment(
     let (actor, role, ipstr, aid) = (p.actor.clone(), p.role, p.ip.clone(), id.clone());
     let done = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             let r = crate::agentkeys::reject(tx, &aid, request.as_deref());
             if let Err(e) = r.as_ref() {
                 if crate::store::failed(e) {
@@ -1182,7 +1182,7 @@ pub async fn ai_put(
     if eff.enabled {
         crate::ai::Reviewer::new(&eff).map_err(|e| fail(StatusCode::BAD_REQUEST, &e))?;
     }
-    let now = tripvex_common::now();
+    let now = crate::clock::now();
     s.updated_by = p.actor.clone();
     s.updated_ts = now;
     let key_changed = current.as_ref().map(|c| &c.api_key) != Some(&s.api_key);
@@ -1225,7 +1225,7 @@ pub async fn ai_delete(
                     tx,
                     key.as_deref(),
                     &Entry::new(&actor, role.as_str(), "ai.settings.remove", "ai").ip(&ipstr),
-                    tripvex_common::now(),
+                    crate::clock::now(),
                 )?;
             }
             Ok(())
@@ -1313,7 +1313,7 @@ pub async fn analyze_incident(
             "AI analysis is not set up: an administrator can add a Claude or ChatGPT API key in the dashboard's AI analysis tab",
         ));
     };
-    if !state.may_analyze(&p.actor, tripvex_common::now() / 3600) {
+    if !state.may_analyze(&p.actor, crate::clock::now() / 3600) {
         return Err(fail(
             StatusCode::TOO_MANY_REQUESTS,
             "too many AI analyses this hour: try again later",
@@ -1339,7 +1339,7 @@ pub async fn analyze_incident(
             {
                 return Ok(None);
             }
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             let ok = crate::ai::claim_again(tx, &iid, now)?;
             if ok {
                 audit::append(

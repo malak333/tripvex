@@ -85,6 +85,8 @@ impl Response {
 #[derive(Clone)]
 pub struct HttpClient {
     timeout: Duration,
+    /// The part of `timeout` in which the server has to be there (`with_reach`).
+    reach: Duration,
     #[cfg(feature = "tls")]
     tls: std::sync::Arc<rustls::ClientConfig>,
     proxy: Option<Proxy>,
@@ -149,6 +151,7 @@ impl HttpClient {
         {
             Ok(HttpClient {
                 timeout,
+                reach: timeout,
                 tls: tls_config(ca_file)?,
                 proxy: None,
             })
@@ -158,6 +161,7 @@ impl HttpClient {
             let _ = ca_file;
             Ok(HttpClient {
                 timeout,
+                reach: timeout,
                 proxy: None,
             })
         }
@@ -166,6 +170,15 @@ impl HttpClient {
     /// The same client with another per-request timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> HttpClient {
         self.timeout = timeout;
+        self.reach = timeout;
+        self
+    }
+
+    /// Give up a server that is not there after this long: no connection to
+    /// it, or (with https) no finished TLS handshake. One that is there still
+    /// has the whole timeout for its answer.
+    pub fn with_reach(mut self, reach: Duration) -> HttpClient {
+        self.reach = reach.min(self.timeout);
         self
     }
 
@@ -194,16 +207,21 @@ impl HttpClient {
         body: &[u8],
     ) -> Result<Response, String> {
         let u = parse_url(url)?;
-        let deadline = Instant::now() + self.timeout;
-        let tcp = match &self.proxy {
-            Some(p) => connect(&p.host, p.port, self.timeout)
+        // (Name resolution comes on top: it can take as long as a timeout when
+        // DNS is gone, and what then helps is that the last known addresses
+        // are asked.)
+        let (tcp, deadline, reach) = match &self.proxy {
+            Some(p) => connect(&p.host, p.port, self.timeout, self.reach)
                 .map_err(|e| format!("proxy {}:{}: {}", p.host, p.port, e))?,
-            None => connect(&u.host, u.port, self.timeout)?,
+            None => connect(&u.host, u.port, self.timeout, self.reach)?,
         };
         let peer = tcp.peer_addr().ok().map(|a| a.ip());
-        let mut tcp = Bounded { tcp, deadline };
+        let mut tcp = Bounded {
+            tcp,
+            deadline: reach,
+        };
         if let (Some(p), true) = (&self.proxy, u.https) {
-            tunnel(&mut tcp, p, &u.host, u.port, deadline)?;
+            tunnel(&mut tcp, p, &u.host, u.port)?;
         }
         let host_hdr = if (u.https && u.port == 443) || (!u.https && u.port == 80) {
             u.host.clone()
@@ -245,14 +263,23 @@ impl HttpClient {
             {
                 let name = rustls::pki_types::ServerName::try_from(u.host.clone())
                     .map_err(|e| format!("bad tls server name: {}", e))?;
-                let conn = rustls::ClientConnection::new(self.tls.clone(), name)
+                let mut conn = rustls::ClientConnection::new(self.tls.clone(), name)
                     .map_err(|e| format!("tls: {}", e))?;
+                // The handshake alone. A frozen server's machine still takes
+                // the connection; only this shows that somebody is there. (It
+                // also returns when a read ran into the socket's timeout.)
+                while conn.is_handshaking() {
+                    conn.complete_io(&mut tcp)
+                        .map_err(|e| format!("tls: {}", e))?;
+                }
+                tcp.deadline = deadline;
                 let mut s = rustls::StreamOwned::new(conn, tcp);
                 return exchange(&mut s, &bytes, deadline).map(|r| Response { peer, ..r });
             }
             #[cfg(not(feature = "tls"))]
             return Err("this build has no TLS support".into());
         }
+        tcp.deadline = deadline;
         exchange(&mut tcp, &bytes, deadline).map(|r| Response { peer, ..r })
     }
 }
@@ -340,19 +367,38 @@ pub fn remember(host: &str, port: u16, ips: &[IpAddr]) {
     }
 }
 
+/// A server that is there takes a connection within this, also when a packet
+/// got lost on the way (it is sent again after a second; by a kernel older than
+/// 3.1 after three).
+pub const REACH: Duration = Duration::from_secs(2);
+
 /// Time for one address when `n` are still to be tried: a dead one must
 /// leave enough for the rest.
 fn share(left: Duration, n: usize) -> Duration {
     left / n.max(1) as u32
 }
 
-fn connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+/// Time to reach a host with `n` addresses: a name with a dead one (IPv6 that
+/// leads nowhere, say) must not get less for the one that works.
+fn reach_all(reach: Duration, n: usize, timeout: Duration) -> Duration {
+    reach.saturating_mul(n as u32).min(timeout)
+}
+
+/// A connection to the host, until when its answer has to be there, and until
+/// when the rest of the connection (a proxy's tunnel, the TLS handshake): `reach`
+/// for each address. Both from when the name was resolved.
+fn connect(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    reach: Duration,
+) -> Result<(TcpStream, Instant, Instant), String> {
     let addrs = resolve(host, port)?;
     let mut last = format!("no addresses for {}", host);
     // One budget for all addresses: a firewall that silently drops packets
     // must cost one timeout, not one per address.
-    let deadline = Instant::now() + timeout;
-    let total = addrs.len();
+    let (start, total) = (Instant::now(), addrs.len());
+    let deadline = start + reach_all(reach, total, timeout);
     for (i, a) in addrs.into_iter().enumerate() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -363,7 +409,7 @@ fn connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String
                 let _ = s.set_read_timeout(Some(timeout));
                 let _ = s.set_write_timeout(Some(timeout));
                 let _ = s.set_nodelay(true);
-                return Ok(s);
+                return Ok((s, start + timeout, deadline));
             }
             Err(e) => last = format!("connect {}: {}", a, e),
         }
@@ -445,13 +491,7 @@ impl Write for Bounded {
 }
 
 /// Open a CONNECT tunnel to host:port through the proxy.
-fn tunnel(
-    tcp: &mut Bounded,
-    p: &Proxy,
-    host: &str,
-    port: u16,
-    deadline: Instant,
-) -> Result<(), String> {
+fn tunnel(tcp: &mut Bounded, p: &Proxy, host: &str, port: u16) -> Result<(), String> {
     let authority = if host.contains(':') {
         format!("[{}]:{}", host, port)
     } else {
@@ -469,7 +509,7 @@ fn tunnel(
     let mut head = Vec::new();
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        if Instant::now() > deadline || head.len() > 8192 {
+        if Instant::now() > tcp.deadline || head.len() > 8192 {
             return Err("proxy did not answer the CONNECT".into());
         }
         match tcp.read(&mut b) {
@@ -705,7 +745,12 @@ mod tests {
     fn a_dead_address_leaves_time_for_the_others() {
         let t = Duration::from_secs(10);
         assert_eq!(share(t, 2), Duration::from_secs(5));
-        assert_eq!(share(Duration::from_secs(5), 1), Duration::from_secs(5));
+        assert_eq!(share(t, 1), t);
+        // In a hurry: each has as long as a single one would have.
+        assert_eq!(reach_all(REACH, 1, t), REACH);
+        assert_eq!(share(reach_all(REACH, 2, t), 2), REACH);
+        assert_eq!(reach_all(REACH, 16, t), t);
+        assert_eq!(reach_all(t, 2, t), t);
     }
 
     /// A loopback peer for one connection: runs `step` on it every 50 ms,
@@ -769,10 +814,58 @@ mod tests {
         let r = client.request("POST", &format!("https://127.0.0.1:{}/", port), &[], b"{}");
         let took = start.elapsed();
         let e = r.unwrap_err();
-        assert!(e.starts_with("write: "), "{}", e);
+        assert!(e.starts_with("tls: "), "{}", e);
         assert!(took < Duration::from_secs(5), "gave up after {:?}", took);
         drop(stop);
         peer.join().unwrap();
+    }
+
+    /// A server that is not there costs `reach`, not the whole timeout. (Its
+    /// machine takes the connection: that is not yet the server.)
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_frozen_server_is_given_up_early() {
+        let frozen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = frozen.local_addr().unwrap().port();
+        let client = HttpClient::new(None, Duration::from_secs(30))
+            .unwrap()
+            .with_reach(Duration::from_millis(300));
+        let start = Instant::now();
+        let direct = client.request("POST", &format!("https://127.0.0.1:{}/", port), &[], b"{}");
+        assert!(direct.unwrap_err().starts_with("tls: "));
+        // The same through a proxy that does not get through to it.
+        let proxied = client
+            .clone()
+            .with_proxy(&format!("http://127.0.0.1:{}", port))
+            .unwrap()
+            .request("POST", "https://tripvex.example.com/", &[], b"{}");
+        assert!(proxied.unwrap_err().starts_with("proxy read: "));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    /// One that is there may take its time to answer.
+    #[test]
+    fn a_slow_answer_has_the_whole_timeout() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut some = [0u8; 4096];
+            let _ = s.read(&mut some);
+            std::thread::sleep(Duration::from_millis(900));
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        });
+        let client = HttpClient::new(None, Duration::from_secs(20))
+            .unwrap()
+            .with_reach(Duration::from_millis(300));
+        let r = client.request("POST", &url, &[], b"{}").unwrap();
+        assert_eq!(r.status, 200);
+        peer.join().unwrap();
+        assert_eq!(
+            client.with_timeout(Duration::from_secs(1)).reach,
+            Duration::from_secs(1),
+            "a new timeout is a new start"
+        );
     }
 
     #[test]

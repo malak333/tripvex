@@ -36,7 +36,7 @@ pub fn graph_base(d: &DirectoryCfg) -> String {
 }
 
 fn token(http: &HttpClient, d: &DirectoryCfg) -> Result<String, Fail> {
-    let now = tripvex_common::now();
+    let now = crate::clock::own();
     if let Some((t, exp)) = TOKENS
         .lock()
         .unwrap_or_else(|p| p.into_inner())

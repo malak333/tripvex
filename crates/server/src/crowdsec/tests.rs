@@ -1,10 +1,11 @@
 use super::*;
+use crate::clock::now;
 use crate::config::tests::base;
 use crate::intake::{self, tests::enrolled, Accepted, Sender};
 use crate::notify::tests::sample;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tripvex_common::{now, Finding, Severity};
+use tripvex_common::{Finding, Severity};
 
 const ATTACKER: &str = "203.0.113.9";
 const PASSWORD: &str = "example-password";
@@ -26,7 +27,7 @@ fn cfg(extra: &str) -> Config {
 }
 
 fn finding(rule: &str, key: &str, v: &str) -> Finding {
-    Finding::new(rule, Severity::Critical, "t").ev(key, v)
+    crate::clock::finding(rule, Severity::Critical, "t").ev(key, v)
 }
 
 /// The third call about an incident that names `ip` as a shell's peer.

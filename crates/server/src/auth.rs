@@ -164,7 +164,7 @@ pub fn lookup(
         return Ok(None);
     };
     // Record use at most once a minute: no write on every request.
-    if now.saturating_sub(r.uint(5)) >= 60 {
+    if now.abs_diff(r.uint(5)) >= 60 {
         tx.exec(
             "UPDATE api_keys SET last_used_ts = $2 WHERE id = $1",
             p![id, now],

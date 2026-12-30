@@ -105,6 +105,11 @@ impl Finding {
             expected: false,
         }
     }
+    /// Made at this time, by another clock than this machine's.
+    pub fn at(mut self, ts: u64) -> Finding {
+        self.ts = ts;
+        self
+    }
     pub fn detail(mut self, d: impl Into<String>) -> Finding {
         self.detail = d.into();
         self

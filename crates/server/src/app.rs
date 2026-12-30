@@ -114,6 +114,8 @@ pub struct AppState {
     /// each with a database connection: a change that reaches a thousand hosts
     /// at once would leave none for their incidents.
     brake_turn: tokio::sync::Mutex<()>,
+    /// The database's clock as last read (see `worker::ask_clock`).
+    pub clock_read: Mutex<Option<crate::worker::Clock>>,
     /// Client connections of this process, and their limits.
     pub connections: Arc<crate::listener::Connections>,
     /// Enrollments refused by this process, by reason.
@@ -195,6 +197,7 @@ impl AppState {
             denied_enroll: Mutex::new(HashMap::new()),
             metrics_page: Mutex::new(None),
             ready: Default::default(),
+            clock_read: Mutex::new(None),
             slots,
             uploads: Mutex::new(Uploads {
                 budget: UPLOAD_BUDGET,
@@ -229,10 +232,12 @@ impl AppState {
     /// Key generation of an enrolled agent, cached. A reset by any server
     /// changes `agent_keys_version`, which is checked every five seconds.
     pub async fn agent_generation(&self, id: &str) -> Result<Option<(i64, bool)>, String> {
-        let now = tripvex_common::now();
+        let now = crate::clock::now();
         let check = {
             let mut g = self.keys_version.lock().unwrap_or_else(|p| p.into_inner());
-            let due = now.saturating_sub(g.1) >= 5;
+            // (`abs_diff`, here and below: a clock that was set back must not
+            // hold this up until it is the old time again.)
+            let due = now.abs_diff(g.1) >= 5;
             if due {
                 g.1 = now;
             }
@@ -260,7 +265,7 @@ impl AppState {
             // "Enrolled" is safe to keep (resets bump a version, below);
             // "not enrolled" goes stale the moment the agent enrolls.
             let ttl = if g.is_some() { 600 } else { 30 };
-            if now.saturating_sub(*at) < ttl {
+            if now.abs_diff(*at) < ttl {
                 return Ok(*g);
             }
         }
@@ -288,7 +293,7 @@ impl AppState {
 
     /// Re-read which agents have commands waiting.
     pub async fn refresh_pending_commands(&self) {
-        let now = tripvex_common::now();
+        let now = crate::clock::now();
         match self
             .tx(move |tx| {
                 let v = crate::commands::version(tx)?;
@@ -317,7 +322,7 @@ impl AppState {
     /// seconds, and the full waiting set only when it changed, or every ten
     /// minutes so unacknowledged commands are sent again.
     async fn commands_for(&self, agent: &str) -> Vec<tripvex_common::Command> {
-        let now = tripvex_common::now();
+        let now = crate::clock::now();
         let (check, reload_due, known) = {
             let g = self
                 .pending_commands
@@ -402,10 +407,10 @@ impl AppState {
     fn may_recheck(&self, ip: IpAddr, id: &str, now: u64) -> bool {
         let mut g = self.rechecked.lock().unwrap_or_else(|p| p.into_inner());
         if g.len() > 100_000 {
-            g.retain(|_, (t, _)| now.saturating_sub(*t) < RECHECK_WINDOW_SECS);
+            g.retain(|_, (t, _)| now.abs_diff(*t) < RECHECK_WINDOW_SECS);
         }
         let e = g.entry((ip, id.to_string())).or_insert((now, 0));
-        if now.saturating_sub(e.0) >= RECHECK_WINDOW_SECS {
+        if now.abs_diff(e.0) >= RECHECK_WINDOW_SECS {
             *e = (now, 0);
         }
         e.1 += 1;
@@ -433,9 +438,9 @@ impl AppState {
     fn audit_denied(&self, id: &str, now: u64) -> bool {
         let mut g = self.denied_enroll.lock().unwrap_or_else(|p| p.into_inner());
         if g.len() > 100_000 {
-            g.retain(|_, t| now.saturating_sub(*t) < 600);
+            g.retain(|_, t| now.abs_diff(*t) < 600);
         }
-        let due = g.get(id).is_none_or(|t| now.saturating_sub(*t) >= 600);
+        let due = g.get(id).is_none_or(|t| now.abs_diff(*t) >= 600);
         if due {
             g.insert(id.to_string(), now);
         }
@@ -489,9 +494,11 @@ impl AppState {
         let r = &self.refused_enrollments;
         let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
         format!(
-            "{}# HELP tripvex_enrollments_refused_total Enrollments refused since this server started: the id has a key already (taken), too many are waiting (full), or the agent is too old to be approved (no_proof).\n# TYPE tripvex_enrollments_refused_total counter\n\
+            "{}# HELP tripvex_clock_difference_seconds How far the database's clock is ahead of this server's (negative: behind).\n# TYPE tripvex_clock_difference_seconds gauge\ntripvex_clock_difference_seconds {}\n\
+             # HELP tripvex_enrollments_refused_total Enrollments refused since this server started: the id has a key already (taken), too many are waiting (full), or the agent is too old to be approved (no_proof).\n# TYPE tripvex_enrollments_refused_total counter\n\
              tripvex_enrollments_refused_total{{reason=\"taken\"}} {}\ntripvex_enrollments_refused_total{{reason=\"full\"}} {}\ntripvex_enrollments_refused_total{{reason=\"no_proof\"}} {}\n",
             self.connections.metrics(),
+            crate::clock::ahead_ms() / 1000,
             n(&r.taken),
             n(&r.full),
             n(&r.no_proof)
@@ -546,7 +553,7 @@ impl AppState {
         {
             return;
         }
-        if !self.may_review(&env.agent.id, tripvex_common::now() / 3600) {
+        if !self.may_review(&env.agent.id, crate::clock::now() / 3600) {
             crate::warn!(
                 "AI review of {} skipped: too many from {} this hour",
                 env.incident_id,
@@ -592,7 +599,7 @@ impl AppState {
             let Ok(_slot) = st.ai_slots.clone().acquire_owned().await else {
                 return;
             };
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             let iid = id.clone();
             let (events, group) = match st
                 .tx(move |tx| {
@@ -631,15 +638,7 @@ impl AppState {
             let iid = id.clone();
             if let Err(e) = st
                 .tx(move |tx| {
-                    crate::ai::store(
-                        tx,
-                        &iid,
-                        "advisory",
-                        &model,
-                        &out,
-                        ms,
-                        tripvex_common::now(),
-                    )
+                    crate::ai::store(tx, &iid, "advisory", &model, &out, ms, crate::clock::now())
                 })
                 .await
             {
@@ -662,7 +661,7 @@ impl AppState {
         if !self.cfg.crowdsec.enabled {
             return;
         }
-        let now = tripvex_common::now();
+        let now = crate::clock::now();
         {
             let mut g = self
                 .addresses_seen
@@ -672,7 +671,7 @@ impl AppState {
                 g.clear();
             }
             let key = (ip, format!("{}:{}", kind, who));
-            if g.get(&key).is_some_and(|at| now.saturating_sub(*at) < 600) {
+            if g.get(&key).is_some_and(|at| now.abs_diff(*at) < 600) {
                 return;
             }
             g.insert(key, now);
@@ -697,7 +696,7 @@ impl AppState {
     /// Append to the audit log; failures are logged, never fatal to the caller.
     pub async fn audit(&self, e: Entry) {
         let key = self.audit_key.clone();
-        let now = tripvex_common::now();
+        let now = crate::clock::now();
         let action = e.action.clone();
         if let Err(err) = self
             .tx(move |tx| audit::append(tx, key.as_deref(), &e, now).map(|_| ()))
@@ -769,7 +768,7 @@ pub async fn authorize(
     ip: IpAddr,
     perm: Perm,
 ) -> Result<Principal, ApiError> {
-    let now = tripvex_common::now();
+    let now = crate::clock::now();
     // A valid credential always gets in: otherwise anyone behind the same
     // address could lock every responder out with twenty bad requests.
     let blocked = state.admin_throttle.blocked(ip, now);
@@ -789,7 +788,7 @@ pub async fn authorize(
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 let last = g.insert(ip, now).unwrap_or(0);
-                now.saturating_sub(last) >= 600
+                now.abs_diff(last) >= 600
             };
             if first_in_a_while {
                 state
@@ -853,6 +852,17 @@ pub async fn authorize(
     Ok(p)
 }
 
+/// When an agent signed its request, by the agent's clock.
+fn timestamp(headers: &HeaderMap) -> Option<u64> {
+    let v = headers.get(sign::HDR_TIMESTAMP)?.to_str().ok()?;
+    v.trim().parse().ok()
+}
+
+/// The time to judge an agent's `timestamp` by.
+fn time_for(headers: &HeaderMap) -> u64 {
+    crate::clock::closest_to(timestamp(headers).unwrap_or(0))
+}
+
 /// Authenticate an agent request: bearer token plus HMAC over the raw body.
 pub fn check_agent_auth(
     tokens: &[String],
@@ -870,9 +880,7 @@ pub fn check_agent_auth(
     }
     let token = matched.ok_or("invalid token")?;
     let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let ts: u64 = get(sign::HDR_TIMESTAMP)
-        .and_then(|v| v.trim().parse().ok())
-        .ok_or("missing or invalid timestamp")?;
+    let ts = timestamp(headers).ok_or("missing or invalid timestamp")?;
     if now.abs_diff(ts) > sign::MAX_SKEW_SECS {
         return Err("timestamp outside the allowed clock skew");
     }
@@ -898,7 +906,7 @@ pub enum AgentIdentity {
 fn reject(state: &AppState, ip: IpAddr, why: &str) -> ApiError {
     // Agent credentials are long and random: no lockout (it would also lock
     // out healthy agents behind the same NAT), but keep the log readable.
-    if state.agent_failures.fail(ip, tripvex_common::now()) <= 10 {
+    if state.agent_failures.fail(ip, crate::clock::now()) <= 10 {
         crate::warn!("rejected agent request from {}: {}", ip, why);
     }
     fail(StatusCode::UNAUTHORIZED, "unauthorized")
@@ -912,10 +920,15 @@ pub async fn agent_auth(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<AgentIdentity, ApiError> {
-    let now = tripvex_common::now();
+    let now = crate::clock::now();
     let Some(id) = headers.get(sign::HDR_AGENT).and_then(|v| v.to_str().ok()) else {
-        check_agent_auth(&state.cfg.server.agent_tokens, headers, body, now)
-            .map_err(|why| reject(state, ip, why))?;
+        check_agent_auth(
+            &state.cfg.server.agent_tokens,
+            headers,
+            body,
+            time_for(headers),
+        )
+        .map_err(|why| reject(state, ip, why))?;
         return Ok(AgentIdentity::Shared);
     };
     let id = id.trim().to_string();
@@ -924,10 +937,8 @@ pub async fn agent_auth(
     }
     let secret = state.agent_secret().await.map_err(internal)?;
     let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let ts: u64 = get(sign::HDR_TIMESTAMP)
-        .and_then(|v| v.trim().parse().ok())
-        .ok_or_else(|| reject(state, ip, "missing or invalid timestamp"))?;
-    if now.abs_diff(ts) > sign::MAX_SKEW_SECS {
+    let ts = timestamp(headers).ok_or_else(|| reject(state, ip, "missing or invalid timestamp"))?;
+    if time_for(headers).abs_diff(ts) > sign::MAX_SKEW_SECS {
         return Err(reject(
             state,
             ip,
@@ -1038,7 +1049,7 @@ async fn ingest_event(
     };
     let accepted = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             intake::accept(tx, &st.cfg, &stored, &raw, &from, now)
         })
         .await
@@ -1110,7 +1121,7 @@ async fn ingest_heartbeat(
     }
     bind_agent(&state, ip, &who, &hb.agent.id).await?;
     clip::heartbeat(&mut hb);
-    let now = tripvex_common::now();
+    let now = crate::clock::now();
     let stopping = hb.stopping;
     if stopping {
         crate::info!("agent {} announced a clean stop", hb.agent.id);
@@ -1164,7 +1175,7 @@ async fn register_decoys(
     let st = state.clone();
     let (agent, decoys) = (reg.agent.clone(), reg.decoys.clone());
     let n = state
-        .tx(move |tx| canary::register(tx, &st.cfg.canary, &agent, &decoys, tripvex_common::now()))
+        .tx(move |tx| canary::register(tx, &st.cfg.canary, &agent, &decoys, crate::clock::now()))
         .await
         .map_err(|e| {
             if e.starts_with("invalid decoy") || e.starts_with("too many") {
@@ -1201,7 +1212,7 @@ async fn command_result(
     let rr = r.clone();
     let found = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             let kind =
                 crate::commands::finish(tx, &rr.agent.id, rr.id, &rr.status, &rr.result, now)?;
             // (Answered already: sent again before its first answer was in.)
@@ -1284,7 +1295,7 @@ async fn review(
             let st = state.clone();
             state
                 .tx(move |tx| {
-                    let now = tripvex_common::now();
+                    let now = crate::clock::now();
                     brake::check(tx, &st.cfg, st.audit_key.as_deref(), &agent, &iid, now)
                 })
                 .await
@@ -1400,7 +1411,7 @@ async fn review(
     );
     let res = state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             crate::ai::store(tx, &iid, "gate", &model, &out, ms, now)?;
             if !proceed {
                 brake::not_contained(tx, &iid)?;
@@ -1448,7 +1459,7 @@ async fn enroll(
         &state.cfg.server.agent_tokens,
         &headers,
         &body,
-        tripvex_common::now(),
+        time_for(&headers),
     )
     .map_err(|why| reject(&state, ip, why))?;
     let req: tripvex_common::EnrollRequest = serde_json::from_slice(&body)
@@ -1471,7 +1482,7 @@ async fn enroll(
     let outcome = state
         .tx(move |tx| {
             use crate::agentkeys::Enrollment;
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             let who = crate::agentkeys::Asker {
                 ip: &ipstr,
                 hostname: &host,
@@ -1509,7 +1520,7 @@ async fn enroll(
         .await
         .map_err(internal)?;
     let denied = matches!(outcome, crate::agentkeys::Enrollment::Taken);
-    if denied && state.audit_denied(&aid2, tripvex_common::now()) {
+    if denied && state.audit_denied(&aid2, crate::clock::now()) {
         let word = crate::util::shell_word(&id);
         crate::warn!(
             "refused to enroll {} ({}, from {}): that agent id already has a key. If this host was rebuilt or lost its key, run `tripvex-server agent-key reset {}`, then `tripvex-server agent approve {}`. If not, another machine uses its name",
@@ -1587,9 +1598,9 @@ async fn enroll(
             ))
         }
         crate::agentkeys::Enrollment::Full(why) => {
-            let (r, now) = (&state.refused_enrollments, tripvex_common::now());
+            let (r, now) = (&state.refused_enrollments, crate::clock::now());
             r.full.fetch_add(1, Ordering::Relaxed);
-            if now.saturating_sub(r.full_logged.load(Ordering::Relaxed)) >= 60 {
+            if now.abs_diff(r.full_logged.load(Ordering::Relaxed)) >= 60 {
                 r.full_logged.store(now, Ordering::Relaxed);
                 crate::warn!(
                     "refused to enroll {} from {}: {}. Look through `tripvex-server agent pending`: approve or reject what is there, and change agent_tokens if you do not know these hosts",
@@ -1615,7 +1626,7 @@ async fn canary_aws(
     if expected.is_empty() {
         return Err(fail(StatusCode::NOT_FOUND, "not found"));
     }
-    let now = tripvex_common::now();
+    let now = crate::clock::now();
     let presented = bearer(&headers)
         .or_else(|| {
             headers
@@ -1687,7 +1698,7 @@ async fn edge(
             .unwrap_or_default();
         if canary::is_canary_host(&host, domain) {
             if let Some(token) = canary::token_from_host(&host, domain) {
-                let now = tripvex_common::now();
+                let now = crate::clock::now();
                 if state.canary_throttle.fail(ip, now) <= 600 {
                     let mut detail = BTreeMap::new();
                     detail.insert("http_method".to_string(), req.method().to_string());
@@ -1903,7 +1914,7 @@ async fn metrics(
     Caller(ip): Caller,
     headers: HeaderMap,
 ) -> ApiResult {
-    let now = tripvex_common::now();
+    let now = crate::clock::now();
     if let Some(expected) = &state.cfg.server.metrics_token {
         // The right token always gets in, whatever others at that address do.
         if !bearer(&headers).is_some_and(|t| ct_eq(t, expected)) {
@@ -1929,7 +1940,7 @@ async fn metrics(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
-        .filter(|(at, _)| now.saturating_sub(*at) < METRICS_CACHE_SECS)
+        .filter(|(at, _)| now.abs_diff(*at) < METRICS_CACHE_SECS)
         .map(|(_, t)| t.clone());
     let text = match cached {
         Some(t) => t,

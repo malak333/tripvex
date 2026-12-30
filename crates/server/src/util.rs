@@ -35,7 +35,7 @@ pub fn set_json_logs(on: bool) {
 }
 
 pub fn log_line(level: &str, msg: &str) {
-    let ts = rfc3339(tripvex_common::now());
+    let ts = rfc3339(crate::clock::own());
     // Logs go to stderr (journald and container runtimes collect it), so a
     // command's real output on stdout stays clean for scripts.
     if JSON_LOGS.load(std::sync::atomic::Ordering::Relaxed) {

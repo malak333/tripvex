@@ -89,6 +89,9 @@ firewall. All of these end the same way:
   may be blocking it); proceeding as configured".
 - After any failure a circuit breaker skips calls for `breaker_secs` (300 s),
   so a blocked API costs one timeout, not one per incident.
+- With several servers in `server.urls`, one that is not there gets 2 seconds,
+  then the next one is asked, all within `review_timeout_secs`. One that stops
+  answering in the middle of the review can use up that time.
 - If the agent cannot reach the Tripvex server at all, it decides by its own
   `response.review_unreachable` (default `proceed`).
 

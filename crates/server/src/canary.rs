@@ -24,9 +24,7 @@ use crate::store::Tx;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
-use tripvex_common::{
-    AgentInfo, AwsDecoyKey, Decoy, DecoyConfig, Envelope, Finding, Phase, Severity,
-};
+use tripvex_common::{AgentInfo, AwsDecoyKey, Decoy, DecoyConfig, Envelope, Phase, Severity};
 
 pub fn valid_dns_token(t: &str) -> bool {
     (16..=40).contains(&t.len())
@@ -214,7 +212,7 @@ pub fn incident_for(tx: &mut dyn Tx, hit: &Hit, now: u64) -> Result<Option<Envel
     } else {
         "source"
     };
-    let mut f = Finding::new(
+    let mut f = crate::clock::finding(
         "honeytoken.used_elsewhere",
         Severity::Critical,
         format!("A {} planted on {} was used from {}", what, host_text, if hit.source.is_empty() { "an unknown address" } else { &hit.source }),
@@ -538,7 +536,7 @@ pub async fn serve_dns(state: std::sync::Arc<crate::app::AppState>) -> Result<()
                 continue;
             }
         };
-        let now = tripvex_common::now();
+        let now = crate::clock::now();
         // Answers are small (no amplification), but bound the work anyway.
         if limiter.fail(peer.ip(), now) > 200 {
             continue;
@@ -596,7 +594,7 @@ pub async fn record(
     state: &std::sync::Arc<crate::app::AppState>,
     hit: Hit,
 ) -> Result<bool, String> {
-    let now = tripvex_common::now();
+    let now = crate::clock::now();
     let h = hit.clone();
     let env = match state.tx(move |tx| incident_for(tx, &h, now)).await {
         Ok(Some(env)) => env,

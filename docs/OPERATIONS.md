@@ -263,6 +263,12 @@ rehearsals; its guide names the main things that are missing for keeping it.
   is lost.
 - When a server dies, the notifications it was just sending go out up to two
   minutes later, from another one.
+- **List each server on its own in `server.urls`**, not one name that has the
+  addresses of both: an agent turns to the next entry when a server takes
+  connections but does not answer, not to the next address. A server that does
+  not answer costs a call 2 seconds and is then asked last for ten minutes, or
+  until it takes a call again. If only a heartbeat went unanswered, the next one
+  it answers ends that sooner.
 - Set `trusted_proxies` to the balancer's addresses, if it is an HTTP balancer:
   audit entries, sign-in throttling, `admin_networks` and the limits on
   enrollments then see real client addresses, and the balancer is exempt from
@@ -273,6 +279,28 @@ rehearsals; its guide names the main things that are missing for keeping it.
   one address. Prefer one that passes them through; otherwise raise
   `max_connections_per_address`.
 - Two servers cannot share a SQLite file.
+
+#### Clocks
+
+Servers on PostgreSQL go by the database's clock, not by their own, so it does
+no harm when the machines' clocks differ. Still keep the time service on
+everywhere, on the standby's machine as well: when the standby takes over, its
+clock is the one that counts.
+
+The server's log says when the two are 30 seconds or more apart, at once and then
+every hour, and `tripvex_clock_difference_seconds` in `/metrics` has the
+difference (negative: the database's clock is behind). It cannot tell which one
+is wrong: run `timedatectl` on both machines. While they are more than 10 minutes
+apart, no old incidents or audit entries are deleted.
+
+When the database's clock jumps ahead (another machine took over, or it was
+set), the server waits for `offline_after_secs` before it reports silent hosts
+again, so that they can report first. When it jumps back, notifications and
+account lockouts that are waiting go out by the new time. The log names both. A
+notification that is being sent just when the clock jumps may arrive twice.
+
+The log lines themselves, and the timestamps in signed webhooks, are by the
+server's own clock.
 
 ## 5. Backups and restore
 
@@ -428,6 +456,7 @@ Scrape `/metrics` (set `metrics_token`). Alert on:
 |---|---|
 | `tripvex_agents{status="offline"}` rising | hosts going dark (each also raises an incident) |
 | `tripvex_outbox_pending` growing for minutes | notifications not getting out |
+| `tripvex_clock_difference_seconds` beyond 30 or -30 | the server's clock or the database's is wrong ([Clocks](#clocks)) |
 | `tripvex_notifications_total{status="failed"}` | a notifier is misconfigured or down |
 | `tripvex_directory_actions_total{status="failed"}` rising | lockouts that did not happen (each also raises a `directory.lockout_failed` alarm) |
 | `tripvex_directory_actions_pending` | account lockouts waiting on an identity provider |

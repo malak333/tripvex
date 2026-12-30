@@ -210,7 +210,7 @@ async fn post_signed(
     token: &str,
     body: Vec<u8>,
 ) -> tripvex_common::http::Response {
-    let ts = tripvex_common::now();
+    let ts = crate::clock::now();
     let headers = vec![
         ("Authorization".to_string(), format!("Bearer {}", token)),
         (sign::HDR_TIMESTAMP.to_string(), ts.to_string()),
@@ -500,7 +500,7 @@ async fn three_phase_incident_end_to_end() {
 
     // A contained agent going quiet is expected: no offline alert.
     assert_eq!(
-        worker::deadman_pass(&state, tripvex_common::now() + 10_000)
+        worker::deadman_pass(&state, crate::clock::now() + 10_000)
             .await
             .unwrap(),
         0
@@ -513,7 +513,7 @@ async fn silent_agent_raises_offline_incident_once() {
     let (base, state) = spawn_server(&hook(&hook_url)).await;
     let hb = Heartbeat {
         agent: sample(Phase::Detected).agent,
-        ts: tripvex_common::now(),
+        ts: crate::clock::now(),
         uptime_secs: 5,
         response: ResponseKind::Alert,
         findings_total: 0,
@@ -531,13 +531,22 @@ async fn silent_agent_raises_offline_incident_once() {
     )
     .await;
     assert_eq!(r.status, 200);
-    let now = tripvex_common::now();
+    let now = crate::clock::now();
     assert_eq!(worker::deadman_pass(&state, now).await.unwrap(), 0);
+    // A minute goes by.
+    let later = "UPDATE agents SET last_seen = last_seen - 61";
+    state.tx(|tx| tx.exec(later, crate::p![])).await.unwrap();
     // While this server is not ready, a load balancer keeps the agents away.
     *state.ready.lock().await = Some((std::time::Instant::now(), false));
-    assert_eq!(worker::deadman_check(&state, now + 61).await, Ok(None));
+    assert_eq!(
+        worker::deadman_check(&state, now, &mut None).await,
+        Ok(worker::Looked::NotReady)
+    );
     *state.ready.lock().await = None;
-    assert_eq!(worker::deadman_check(&state, now + 61).await, Ok(Some(1)));
+    assert_eq!(
+        worker::deadman_check(&state, now, &mut None).await,
+        Ok(worker::Looked::Found(1))
+    );
     assert_eq!(worker::deadman_pass(&state, now + 120).await.unwrap(), 0);
     wait_for(&got, 1).await;
     let first = got.lock().unwrap()[0].clone();
@@ -575,7 +584,7 @@ async fn heartbeats_are_coalesced() {
         armed: None,
         partly_watched: None,
     };
-    let at = tripvex_common::now() - 10;
+    let at = crate::clock::now() - 10;
     for i in 0..5 {
         hb.uptime_secs = i;
         state
@@ -622,7 +631,7 @@ async fn metrics_token_and_body_limit() {
     let big = vec![b'a'; BODY_LIMIT + 1024];
     let url = format!("{}{}", base, API_EVENTS);
     let res = tokio::task::spawn_blocking(move || {
-        let ts = tripvex_common::now();
+        let ts = crate::clock::now();
         let headers = vec![
             (
                 "Authorization".to_string(),
@@ -1128,7 +1137,7 @@ async fn post_as_agent(
     key: &str,
     body: Vec<u8>,
 ) -> tripvex_common::http::Response {
-    let ts = tripvex_common::now();
+    let ts = crate::clock::now();
     let headers = vec![
         (sign::HDR_AGENT.to_string(), agent_id.to_string()),
         (sign::HDR_TIMESTAMP.to_string(), ts.to_string()),
@@ -1171,7 +1180,7 @@ fn heartbeat_for(id: &str, stopping: bool) -> Vec<u8> {
     agent.id = id.into();
     serde_json::to_vec(&Heartbeat {
         agent,
-        ts: tripvex_common::now(),
+        ts: crate::clock::now(),
         uptime_secs: 1,
         response: ResponseKind::Isolate,
         findings_total: 0,
@@ -1249,7 +1258,7 @@ async fn per_agent_keys_stop_one_host_speaking_for_another() {
     assert_eq!(enroll_agent(&base, "db-01").await.status, 409);
     // db-01 is still being watched: going quiet raises the alarm.
     assert_eq!(
-        worker::deadman_pass(&state, tripvex_common::now() + 1000)
+        worker::deadman_pass(&state, crate::clock::now() + 1000)
             .await
             .unwrap(),
         2
@@ -1803,7 +1812,7 @@ async fn a_blocked_agent_stays_out() {
     assert_eq!(status().await.unwrap().as_deref(), Some("blocked"));
     let late: Heartbeat = serde_json::from_slice(&hb()).unwrap();
     _state
-        .tx(move |tx| db::heartbeats(tx, &[(late.clone(), tripvex_common::now())]))
+        .tx(move |tx| db::heartbeats(tx, &[(late.clone(), crate::clock::now())]))
         .await
         .unwrap();
     assert_eq!(status().await.unwrap().as_deref(), Some("blocked"));
@@ -1899,7 +1908,7 @@ async fn reviews_beyond_the_limit_are_not_started() {
     );
     let (_base, state) = spawn_server(&extra).await;
     let env = sample(Phase::Evidence);
-    let hour = tripvex_common::now() / 3600;
+    let hour = crate::clock::now() / 3600;
     while state.may_review(&env.agent.id, hour) {}
     let raw = serde_json::to_string(&env).unwrap();
     let (st, e) = (state.clone(), env.clone());
@@ -1968,7 +1977,7 @@ async fn refused_enrollments_do_not_flood_the_audit_log() {
         .await
         .unwrap();
     assert_eq!(n, 1);
-    assert!(state.audit_denied("web-44", tripvex_common::now() + 600));
+    assert!(state.audit_denied("web-44", crate::clock::now() + 600));
     // Every one is counted, for an alert rule.
     let m = admin_get(&base, "/metrics", ADMIN_TOKEN).await;
     let line = "tripvex_enrollments_refused_total{reason=\"taken\"} 5\n";
@@ -2159,7 +2168,7 @@ async fn the_metrics_page_is_rendered_once_in_a_while() {
     let (base, state) = spawn_server("").await;
     let get = || admin_get(&base, "/metrics", ADMIN_TOKEN);
     assert!(get().await.body.contains("tripvex_build_info"));
-    let soon = tripvex_common::now() + 1;
+    let soon = crate::clock::now() + 1;
     *state.metrics_page.lock().unwrap() = Some((soon, "cached".into()));
     assert_eq!(get().await.body, "cached");
     *state.metrics_page.lock().unwrap() = Some((soon - 60, "old".into()));
@@ -2256,7 +2265,7 @@ async fn junk_does_not_disturb_the_key_cache() {
 /// directly: nothing listens, nothing connects.)
 async fn review_and_result_for(state: &Arc<AppState>, id: &str) -> (StatusCode, StatusCode) {
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let signed = |body: &[u8]| signed_headers(AGENT_TOKEN, tripvex_common::now(), body);
+    let signed = |body: &[u8]| signed_headers(AGENT_TOKEN, crate::clock::now(), body);
     let status = |r: ApiResult| match r {
         Ok(answer) => answer.status(),
         Err((code, _)) => code,
@@ -2919,8 +2928,8 @@ async fn an_isolated_host_is_released_from_the_dashboard() {
     // The server's clock is set back: the release does not wait until it is
     // the old time again.
     *state.pending_commands.lock().unwrap() = PendingCommands {
-        checked: tripvex_common::now() + 500,
-        loaded: tripvex_common::now() + 500,
+        checked: crate::clock::now() + 500,
+        loaded: crate::clock::now() + 500,
         ..Default::default()
     };
 
@@ -3065,7 +3074,7 @@ async fn a_release_behind_many_locks_comes_with_the_next_answer() {
     let (base, state) = spawn_server("").await;
     let k: tripvex_common::AgentKey =
         serde_json::from_str(&enroll_agent(&base, "web-01").await.body).unwrap();
-    let now = tripvex_common::now();
+    let now = crate::clock::now();
     state
         .tx(move |tx| {
             let a = tripvex_common::AgentInfo {
@@ -3123,7 +3132,7 @@ async fn clock_set_back_after_a_lock(read_before: u64) {
     let (base, state) = spawn_server("").await;
     let k: tripvex_common::AgentKey =
         serde_json::from_str(&enroll_agent(&base, "web-01").await.body).unwrap();
-    let before = tripvex_common::now() + 300;
+    let before = crate::clock::now() + 300;
     state
         .tx(move |tx| {
             let a = tripvex_common::AgentInfo {
@@ -3295,7 +3304,7 @@ async fn an_isolated_host_is_shown_and_released_from_the_agents_tab() {
         .tx(|tx| {
             tx.exec(
                 "UPDATE agent_commands SET sent_ts = $1",
-                crate::p![tripvex_common::now()],
+                crate::p![crate::clock::now()],
             )
         })
         .await
@@ -3324,7 +3333,7 @@ async fn an_isolated_host_is_shown_and_released_from_the_agents_tab() {
         .tx(|tx| {
             tx.exec(
                 "UPDATE agent_commands SET status = 'skipped', result = 'isolated again', done_ts = $1",
-                crate::p![tripvex_common::now()],
+                crate::p![crate::clock::now()],
             )
         })
         .await
@@ -3667,7 +3676,7 @@ async fn a_notifier_busy_for_a_day_does_not_keep_a_queue_forever() {
         url
     ))
     .await;
-    let day_ago = tripvex_common::now() - 25 * 3600;
+    let day_ago = crate::clock::now() - 25 * 3600;
     let old = serde_json::to_string(&incident_on("web-01", "old", Phase::Detected)).unwrap();
     state
         .tx(move |tx| {
@@ -3921,9 +3930,13 @@ async fn a_database_that_takes_no_writes_is_not_ready() {
 async fn a_database_that_hangs_is_not_ready() {
     let state = AppState::build(Config::parse(&base()).unwrap(), 10, 20).unwrap();
     let _asking = state.ready.clone().lock_owned().await;
-    let check = worker::deadman_check(&state, 1000);
+    let mut last = None;
+    let check = worker::deadman_check(&state, 1000, &mut last);
     let answer = tokio::time::timeout(Duration::from_secs(60), check).await;
-    assert_eq!(answer.expect("it does not wait for good"), Ok(None));
+    assert_eq!(
+        answer.expect("it does not wait for good"),
+        Ok(worker::Looked::NotReady)
+    );
 }
 
 /// One host is attacked and contained; the address is banned for all of
@@ -4000,7 +4013,7 @@ async fn an_attackers_address_is_banned_and_freed_again() {
         let mut e = sample(Phase::Action);
         e.incident_id = id.into();
         e.agent.id = agent.into();
-        e.ts = tripvex_common::now();
+        e.ts = crate::clock::now();
         e.findings[0].rule = "proc.socket_shell".into();
         e.findings[0]
             .evidence
@@ -4093,7 +4106,7 @@ async fn an_attackers_address_is_banned_and_freed_again() {
             tx.exec(
                 "INSERT INTO ip_bans(incident_id, address, action, status, next_ms, created_ts, updated_ts)
                  VALUES('x', '203.0.113.77', 'ban', 'pending', $1, 1, 1)",
-                crate::p![crate::pipeline::now_ms() + 3_600_000],
+                crate::p![crate::clock::now_ms() + 3_600_000],
             )
         })
         .await
@@ -4126,14 +4139,14 @@ async fn a_ban_that_fails_is_reported() {
     ))
     .await;
     let mut e = sample(Phase::Action);
-    e.ts = tripvex_common::now();
+    e.ts = crate::clock::now();
     e.findings[0]
         .evidence
         .insert("session_source".into(), "203.0.113.9".into());
     let st = state.clone();
     state
         .tx(move |tx| {
-            let now = tripvex_common::now();
+            let now = crate::clock::now();
             let raw = serde_json::to_string(&e).unwrap();
             let lane = crate::outbox::Lane {
                 name: "a:web-01".into(),

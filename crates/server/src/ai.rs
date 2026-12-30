@@ -34,7 +34,7 @@ use crate::config::AiCfg;
 use crate::p;
 use crate::store::Tx;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tripvex_common::http::HttpClient;
 use tripvex_common::{Action, Envelope, ResponseKind};
@@ -160,8 +160,8 @@ pub struct Reviewer {
     pub cfg: AiCfg,
     gate_http: HttpClient,
     http: HttpClient,
-    /// Unix time until which calls are skipped.
-    open_until: AtomicU64,
+    /// Calls are skipped until then, if there is a time.
+    open_until: Mutex<Option<Instant>>,
 }
 
 fn clip(s: &str, n: usize) -> String {
@@ -311,19 +311,18 @@ impl Reviewer {
             cfg: cfg.clone(),
             gate_http: build(cfg.gate_timeout_secs)?,
             http: build(cfg.timeout_secs)?,
-            open_until: AtomicU64::new(0),
+            open_until: Mutex::new(None),
         })
     }
 
     pub fn breaker_open(&self) -> bool {
-        tripvex_common::now() < self.open_until.load(Ordering::Relaxed)
+        let g = self.open_until.lock().unwrap_or_else(|p| p.into_inner());
+        g.is_some_and(|t| Instant::now() < t)
     }
 
     pub fn trip(&self) {
-        self.open_until.store(
-            tripvex_common::now() + self.cfg.breaker_secs,
-            Ordering::Relaxed,
-        );
+        *self.open_until.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(Instant::now() + Duration::from_secs(self.cfg.breaker_secs));
     }
 
     /// One blocking call to the Messages API.

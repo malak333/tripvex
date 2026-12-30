@@ -481,7 +481,7 @@ pub fn run(store: &Store) -> Result<(), String> {
                 .map_err(|e| format!("schema migration {}: {}", v, e))?;
             tx.exec(
                 "INSERT INTO schema_migrations(version, applied_ts) VALUES($1, $2)",
-                p![v, tripvex_common::now()],
+                p![v, crate::clock::now()],
             )?;
             crate::info!("database schema migrated to version {}", v);
             Ok(())

@@ -214,9 +214,8 @@ LOST=$(docker exec "$ID-hook" grep -c '^lost' /log)
 say "killed with $LOST notification(s) on their way that never arrived, and others that did arrive without server a knowing"
 wait_for 20 "more incidents" raised_enough "$KILLED_AT" 1
 NEXT=$(first_since "$KILLED_AT")
-# Each call asks server a first and gives it 5 seconds (timeout_secs), and the
-# incident before this one has up to three calls to get through: about 20
-# seconds is normal, and more on a busy machine.
+# The agent finds out with one call that server a is gone, and then asks server b
+# first: a few seconds are normal, and more on a busy machine.
 wait_for 60 "an incident through server b" stored "$NEXT"
 ready b || fail "server b is not ready"
 say "the agent goes on through server b: $NEXT was stored after $((SECONDS - KILLED))s"

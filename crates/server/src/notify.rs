@@ -537,7 +537,7 @@ pub fn build(
                 .collect();
             headers.push(("Content-Type".into(), "application/json".into()));
             if let Some(secret) = n.secret.as_deref().filter(|s| !s.is_empty()) {
-                let ts = tripvex_common::now();
+                let ts = crate::clock::own();
                 headers.push((sign::HDR_TIMESTAMP.into(), ts.to_string()));
                 headers.push((sign::HDR_SIGNATURE.into(), sign::sign(secret, ts, &bytes)));
             }
@@ -631,10 +631,10 @@ pub async fn deliver_once(
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use tripvex_common::{Action, AgentInfo, Context, Finding, Session};
+    use tripvex_common::{Action, AgentInfo, Context, Session};
 
     pub fn sample(phase: Phase) -> Envelope {
-        let finding = Finding::new(
+        let finding = crate::clock::finding(
             "proc.reverse_shell",
             Severity::Critical,
             "Reverse shell: bash -i",

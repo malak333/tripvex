@@ -55,9 +55,11 @@ What it does not do:
 - Writes wait for the other region: about 10 ms each.
 - When the standby disappears, writes stop for 15 to 45 seconds, until the
   primary has given it up. Agents keep their alerts and send them again.
-- **The clocks have to agree.** One minute apart does no harm. If one server's
-  clock is about four minutes ahead of the other's, it reports every agent as
-  silent. Google's time service keeps them within milliseconds: leave it on.
+- **It does not correct a wrong clock.** Both servers go by the clock of the
+  primary's machine, so a wrong one on the standby does no harm until the
+  standby takes over. The server there says so in its log and in `/metrics`, but
+  nobody is notified ([Clocks](../../docs/OPERATIONS.md#clocks)). Google's time
+  service keeps them within milliseconds: leave it on.
 
 ## Cost
 

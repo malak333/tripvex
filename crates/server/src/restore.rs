@@ -58,7 +58,7 @@ fn sql(e: rusqlite::Error) -> String {
 
 /// "20261227T101500Z"
 fn stamp() -> String {
-    util::rfc3339(tripvex_common::now()).replace(['-', ':'], "")
+    util::rfc3339(crate::clock::now()).replace(['-', ':'], "")
 }
 
 /// A new file only its owner can read.
@@ -627,7 +627,7 @@ pub fn restore(
         .and_then(|key| {
             s.tx(|tx| {
                 let key = key.as_deref().map(str::as_bytes);
-                audit::append(tx, key, &entry, tripvex_common::now()).map(|_| ())
+                audit::append(tx, key, &entry, crate::clock::now()).map(|_| ())
             })
         })
         .err();
