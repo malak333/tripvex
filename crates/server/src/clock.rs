@@ -30,6 +30,7 @@ const TELL_MS: u64 = 30_000;
 /// Further apart than this, one of the two may be off by any amount: nothing is
 /// deleted for its age.
 const DELETE_MS: u64 = 600_000;
+const DAY_MS: i64 = 86_400_000;
 
 /// The database's time, to the millisecond.
 pub const PG_NOW_MS: &str =
@@ -79,11 +80,16 @@ fn trouble_with(ahead: i64) -> Option<String> {
     let by = ahead.unsigned_abs();
     (by >= TELL_MS).then(|| {
         format!(
-            "the database's clock is {} s {} this machine's, so one of them is wrong: check the time service on both machines (`timedatectl`). Tripvex goes by the database's{}",
+            "the database's clock is {} s {} this machine's, so one of them is wrong: check the time service on both machines (`timedatectl`). Tripvex goes by the database's{}{}",
             by / 1000,
             if ahead > 0 { "ahead of" } else { "behind" },
             if by > DELETE_MS {
                 ", and deletes no old incidents or audit entries until they agree"
+            } else {
+                ""
+            },
+            if ahead < -DAY_MS {
+                ". If it is the database's clock that is wrong, read \"Clocks\" in docs/OPERATIONS.md before you put it right: what was stored by it can then count as old and be deleted"
             } else {
                 ""
             }
@@ -157,6 +163,10 @@ mod tests {
         let t = trouble_with(601_000).unwrap();
         assert!(t.contains("601 s ahead of this machine's"), "{}", t);
         assert!(t.contains("deletes no old"), "{}", t);
+        assert!(!t.contains("count as old"), "{}", t);
+        let t = trouble_with(-90 * DAY_MS).unwrap();
+        assert!(t.contains("count as old"), "{}", t);
+        assert!(!trouble_with(90 * DAY_MS).unwrap().contains("count as old"));
     }
 
     #[test]

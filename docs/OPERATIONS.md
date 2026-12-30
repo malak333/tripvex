@@ -291,9 +291,13 @@ The server's log says when the two are 30 seconds or more apart, at once and the
 every hour, and `tripvex_clock_difference_seconds` in `/metrics` has the
 difference (negative: the database's clock is behind). It cannot tell which one
 is wrong: run `timedatectl` on both machines. While they are more than 10 minutes
-apart, no old incidents or audit entries are deleted. (If it was the database's
-clock, and it was behind by more than `retention_days`, set that to 0 before you
-put it right: what was stored meanwhile looks that old, and would be deleted.)
+apart, no old incidents or audit entries are deleted.
+
+If it was the database's clock, and it was months behind, set `retention_days`
+and `audit_retention_days` to 0 on every server before you put it right. What was
+stored meanwhile keeps its wrong date, looks that old, and is deleted within the
+hour otherwise. Leave them at 0 for as long as you need those incidents and
+entries, or export them first.
 
 When the database's clock jumps ahead (another machine took over, or it was
 set), the server waits for `offline_after_secs` before it reports silent hosts
@@ -405,7 +409,8 @@ servers and of the database's machine (`date`, and `SELECT now()`). Up to 0.6.1
 each server goes by its own clock, later ones by the database's. More than a
 minute apart, the two kinds do not go together: healthy hosts are reported as
 silent, over and over, until the last server is upgraded. Put the clocks right
-first, or stop all servers for the upgrade.
+first, or stop all servers for the upgrade. (Stop a server of 0.6.1 or older
+while you set its machine's clock ahead: it reports hosts as silent otherwise.)
 
 The first new server that starts changes the database's layout if the release
 needs it (`tripvex-server migrate` does it ahead of time). On SQLite it first
