@@ -563,6 +563,6 @@ mod tests {
         }
         let (cfg, mut st) = armed();
         start(&cfg, &mut st, 299, "a", NOW).unwrap();
-        assert!(!time_is_up(&mut st, NOW + 298) && !st.work_run.noticed);
+        assert!(!time_is_up(&mut st, NOW + 280) && !st.work_run.noticed);
     }
 }

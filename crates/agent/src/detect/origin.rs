@@ -364,6 +364,13 @@ mod linux {
         let all = || std::iter::once(p).chain(ancestors);
         all().for_each(|a| remember(&mut links, a));
         let first = all().find(|a| a.pid != 0 && a.start != 0)?;
+        // The process itself is gone, and this is one above it: for root,
+        // whose sessions have one sshd less, the one with the connection.
+        if first.pid != p.pid {
+            if let Some(client) = session_client(first.pid, first.start) {
+                return client;
+            }
+        }
         find(first.pid, first.start, &links, MAX_STEPS_AT_START)
     }
 
@@ -720,6 +727,12 @@ mod tests {
             source(4_194_305, Severity::High, &links),
             Some(me.to_string())
         );
+        // `ssh root@host 'echo ... >> file'`: only the sshd is still there
+        // when the kernel's report of the write is read.
+        let sshd_of = |pid: u32| crate::detect::procs::read_proc(pid, &HashMap::new()).unwrap();
+        let above = [sshd_of(seen.ppid)];
+        assert_eq!(client(&seen, &above), Some(me));
+        assert_eq!(client(&proc(4_194_305, seen.ppid, 0), &above), Some(me));
         // Behind an sshd or a network service that was started by hand in
         // that session: whoever uses those is not who started them.
         for name in ["sshd", "nginx"] {

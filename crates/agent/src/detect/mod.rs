@@ -277,12 +277,17 @@ impl Engine {
             let dirs = self.fim.watch_dirs();
             kevents::watch_dirs(&dirs);
             if !self.cm.is_empty() {
-                audit::watch_writes(&dirs);
+                audit::watch_writes(&dirs, true);
             } else if name_writers {
                 // Only for what would be reported.
                 let cfg = &self.cfg;
-                let active = |rule: &str| rule_active(cfg, rule);
-                audit::watch_writes(&self.fim.dirs_of(&active));
+                let own = |rule: &str| rule == OWN_FILES;
+                let mut dirs = self.fim.dirs_of(&|r| rule_active(cfg, r) && !own(r));
+                // Not whole directories of the operator's own: there can be
+                // any amount of writing in those.
+                let files = self.fim.dirs_of(&|r| rule_active(cfg, r) && own(r));
+                dirs.extend(files.into_iter().filter(|(_, names)| names.is_some()));
+                audit::watch_writes(&dirs, false);
             }
             let found = self.kernel_modules(&[]);
             if !found.is_empty() {
@@ -470,8 +475,11 @@ impl Engine {
                     continue;
                 }
                 let path = f.evidence.get("path").map(|p| audit::canonical(p));
+                let watched = path.as_ref().is_some_and(|p| cm::Host::watched(&host, p));
                 let why = if !audit::active() {
                     "not known: kernel audit is not available on this host, or switched off"
+                } else if f.rule == OWN_FILES && !watched {
+                    "not known: the kernel is asked about files that watch.files names one by one, not about whole directories"
                 } else if !path.is_some_and(|p| cm::Host::covered(&host, &p)) {
                     "not known: the kernel did not watch this file for the agent when it changed"
                 } else {
@@ -827,6 +835,9 @@ fn evidence_first(
     procs.sort_by_key(|p| (!named.contains(&p.pid), std::cmp::Reverse((p.start, p.pid))));
     procs
 }
+
+/// The rule for what the operator lists in `watch.files`.
+const OWN_FILES: &str = "fim.watched";
 
 /// The default rule set: detections that are almost never benign.
 pub const HIGH_CERTAINTY: &[&str] = &[

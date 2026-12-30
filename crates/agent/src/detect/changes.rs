@@ -502,7 +502,13 @@ impl Copies {
             _ => read(w, path)?,
         };
         if was == is {
-            return Err("the agent was stopped while it looked at this change");
+            return Err(if was == old {
+                "it was changed and put back at once: what it said in between is not known"
+            } else if was == new {
+                "it is back to what it was before the change reported last, or the agent was stopped while it looked at this change"
+            } else {
+                "it changed several times at once, and is back to what it was"
+            });
         }
         let mut c = describe(holds(w.rule, path), w.rule, &before, &after);
         if was != old || is != new {
@@ -891,24 +897,37 @@ fn accounts(before: &str, after: &str) -> Vec<String> {
         changed: &'a str,
         rest: &'a str,
     }
-    fn parse(t: &str) -> BTreeMap<&str, Account<'_>> {
-        t.lines()
-            .filter_map(|l| {
-                let mut f = l.splitn(5, ':');
-                let name = f.next()?;
-                let a = Account {
-                    kind: f.next()?,
-                    digest: f.next()?,
-                    changed: f.next().unwrap_or_default(),
-                    rest: f.next().unwrap_or_default(),
-                };
-                Some((name, a))
-            })
-            .collect()
+    /// Also how many lines each has: the first counts.
+    #[allow(clippy::type_complexity)]
+    fn parse(t: &str) -> (BTreeMap<&str, Account<'_>>, BTreeMap<&str, usize>) {
+        let (mut first, mut lines) = (BTreeMap::new(), BTreeMap::new());
+        for l in t.lines() {
+            let mut f = l.splitn(5, ':');
+            let (Some(name), Some(kind), Some(digest)) = (f.next(), f.next(), f.next()) else {
+                continue;
+            };
+            first.entry(name).or_insert(Account {
+                kind,
+                digest,
+                changed: f.next().unwrap_or_default(),
+                rest: f.next().unwrap_or_default(),
+            });
+            *lines.entry(name).or_insert(0) += 1;
+        }
+        (first, lines)
     }
-    let (a, b) = (parse(before), parse(after));
+    let ((a, lines_a), (b, lines_b)) = (parse(before), parse(after));
     let shown = |n: &str| plain(n, 64);
     let mut out = Vec::new();
+    for (name, n) in lines_b.iter().filter(|(_, n)| **n > 1) {
+        if lines_a.get(name).is_none_or(|was| was < n) {
+            out.push(format!(
+                "account {} is in the file {} times now, and the first line counts",
+                shown(name),
+                n
+            ));
+        }
+    }
     for (name, is) in &b {
         let name = shown(name);
         let Some(was) = a.get(name.as_str()) else {
@@ -947,7 +966,15 @@ fn accounts(before: &str, after: &str) -> Vec<String> {
         out.push(format!("account {} removed", shown(name)));
     }
     if out.is_empty() {
-        out.push("no account changed (only the order of the lines)".into());
+        let sorted = |t: &'_ str| {
+            let mut l: Vec<String> = t.lines().map(str::to_string).collect();
+            l.sort_unstable();
+            l
+        };
+        out.push(match sorted(before) == sorted(after) {
+            true => "no account changed (only the order of the lines)".into(),
+            false => "no account changed that counts (only lines the system does not use)".into(),
+        });
     }
     out
 }
@@ -1093,6 +1120,16 @@ mod tests {
         c.explain(&mut fs);
         assert!(fs[0].evidence[LINES].ends_with("+ Port 24"));
         assert!(fs[0].evidence[WHAT].contains("more than once"));
+        // Put back before it could be read.
+        c.learn(&st);
+        let mut f = [finding("fim.sshd_config", &f, &old)];
+        f[0].evidence
+            .insert("old_sha256".into(), sha256_hex(b"Port 24\n"));
+        f[0].evidence
+            .insert("new_sha256".into(), sha256_hex(b"Port 666\n"));
+        c.explain(&mut f);
+        assert!(f[0].evidence[NOT_SHOWN].contains("put back at once"));
+        let f = d.join("sshd_config");
         // Gone: what was in it.
         c.learn(&st);
         std::fs::remove_file(&f).unwrap();
@@ -1410,6 +1447,22 @@ mod tests {
             ]
         );
         assert!(c.lines.is_empty() && c.added == 0);
+        // The system goes by the first line of an account.
+        let one = format!("root:{}:19000::::::\n", hash("a"));
+        let two = format!("root:{}:19000::::::\n{}", hash("e"), one);
+        let c =
+            |x: &str, y: &str| of(SHADOW_RULE, "x", &without_hashes(x), &without_hashes(y)).what;
+        assert_eq!(
+            c(&one, &two),
+            [
+                "account root is in the file 2 times now, and the first line counts",
+                "the password of root changed"
+            ]
+        );
+        let behind = format!("{}root:{}:19000::::::\n", one, hash("e"));
+        assert_eq!(c(&one, &behind).len(), 1);
+        assert!(c(&behind, &one)[0].contains("does not use"));
+        assert!(c("a:x:1:\nb:y:1:\n", "b:y:1:\na:x:1:\n")[0].contains("only the order"));
     }
 
     /// Whatever rule watches them.

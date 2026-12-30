@@ -236,12 +236,23 @@ fn judged_path(f: &Finding) -> Option<String> {
 }
 
 /// Has the kernel reported a write for each of these findings whose file it
-/// watches?
+/// watches, and not only one from before?
 pub fn all_named(findings: &[Finding], writes: &[Write], host: &dyn Host) -> bool {
     findings.iter().filter_map(judged_path).all(|p| {
         let p = host.canonical(&p);
-        !host.watched(&p) || writes.iter().any(|w| w.paths.contains(&p))
+        let last = writes.iter().filter(|w| w.paths.contains(&p));
+        !host.watched(&p)
+            || last
+                .max_by_key(|w| w.ms)
+                .is_some_and(|w| changed_since(w, &p, host).is_none())
     })
+}
+
+/// By how many seconds the file changed after this write, if that was too
+/// late to be its doing.
+fn changed_since(w: &Write, path: &str, host: &dyn Host) -> Option<u64> {
+    let late = host.changed_ms(path)?.saturating_sub(w.ms);
+    (late > LATE_MS).then_some(late / 1000)
 }
 
 /// Judge the integrity and account findings of one pass against the writes the kernel
@@ -276,7 +287,21 @@ pub fn judge(
         let path = host.canonical(&path);
         let ws: &[&Write] = by_path.get(path.as_str()).map_or(&[], |v| v.as_slice());
         if let Some(last) = ws.iter().max_by_key(|w| w.ms) {
-            add_writer(f, last, ws);
+            let gone = f.evidence.get("change").map(String::as_str) == Some("deleted");
+            match changed_since(last, &path, host).filter(|_| !gone) {
+                // Somebody else's doing, perhaps: nobody is blamed for it.
+                Some(late) => {
+                    f.evidence.insert(
+                        "writer".into(),
+                        format!(
+                            "not known: it changed {} seconds after the last write that the kernel reported, by {}",
+                            late,
+                            who(&last.proc)
+                        ),
+                    );
+                }
+                None => add_writer(f, last, ws),
+            }
         }
         if entries.is_empty() {
             continue;
@@ -338,8 +363,37 @@ pub fn judge(
     }
 }
 
+/// What a login uid stands for. cron sets one too, and it stays with a
+/// program that outlives its session.
+enum Login {
+    Session,
+    Cron,
+    Unclear,
+}
+
+fn kind_of_login(ancestors: &[ProcInfo]) -> Login {
+    let kind = |p: &ProcInfo| {
+        let program = if p.exe.is_empty() {
+            &p.name
+        } else {
+            base(&p.exe)
+        };
+        match program.trim_end_matches(" (deleted)") {
+            "cron" | "crond" | "atd" | "anacron" | "fcron" => Some(Login::Cron),
+            "sshd" | "sshd-session" | "login" | "gdm-session-worker" | "sddm-helper"
+            | "lightdm" | "xrdp-sesman" => Some(Login::Session),
+            _ => None,
+        }
+    };
+    ancestors.iter().find_map(kind).unwrap_or(Login::Unclear)
+}
+
 fn add_writer(f: &mut Finding, last: &Write, all: &[&Write]) {
     let p = &last.proc;
+    let kind = match last.from {
+        Some(_) => Login::Session,
+        None => kind_of_login(&last.ancestors),
+    };
     f.evidence.insert("writer".into(), who(p));
     if !p.exe.is_empty() {
         f.evidence.insert("writer_exe".into(), p.exe.clone());
@@ -351,9 +405,11 @@ fn add_writer(f: &mut Finding, last: &Write, all: &[&Write]) {
     }
     f.evidence.insert(
         "writer_login".into(),
-        last.login
-            .clone()
-            .unwrap_or_else(|| "none (a service)".into()),
+        match (&last.login, &kind) {
+            (None, _) => "none (a service)".into(),
+            (Some(l), Login::Cron) => format!("{} (a cron job)", l),
+            (Some(l), _) => l.clone(),
+        },
     );
     if !last.ancestors.is_empty() {
         let chain: Vec<String> = last.ancestors.iter().take(4).map(who).collect();
@@ -379,7 +435,11 @@ fn add_writer(f: &mut Finding, last: &Write, all: &[&Write]) {
         who(p),
         match (&last.login, last.from) {
             (Some(l), Some(ip)) => format!("in a login session of {} from {}", l, ip),
-            (Some(l), None) => format!("in a login session of {}", l),
+            (Some(l), None) => match kind {
+                Login::Session => format!("in a login session of {}", l),
+                Login::Cron => format!("in a cron job of {}", l),
+                Login::Unclear => format!("started under the login of {}", l),
+            },
             (None, _) => "which was not started from a login".into(),
         }
     );
@@ -857,6 +917,68 @@ mod tests {
             assert!(found.iter().all(|f| f.severity == Severity::High));
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn told(w: Write) -> Finding {
+        let mut f = [Finding::new("fim.sudoers", Severity::Critical, "x")
+            .detail("It changed.")
+            .ev("path", "/etc/sudoers")];
+        judge(&[], &mut f, &[w], true, &HOST);
+        let [f] = f;
+        f
+    }
+
+    /// Nobody is blamed for a change that came after their own.
+    #[test]
+    fn an_earlier_writer_is_not_named_for_a_later_change() {
+        let visudo = |ms| {
+            let p = proc(2000, "/usr/sbin/visudo", "visudo");
+            write(&["/etc/sudoers"], ms, p, vec![], Some("mike"))
+        };
+        let f = [Finding::new("fim.sudoers", Severity::Critical, "x").ev("path", "/etc/sudoers")];
+        // The file changed at 10,000.
+        assert!(all_named(&f, &[visudo(1_000), visudo(9_990)], &HOST));
+        assert!(!all_named(&f, &[visudo(1_000)], &HOST));
+        assert!(told(visudo(9_990)).detail.contains("by visudo (pid 2000)"));
+        let f = told(visudo(1_000));
+        assert_eq!(
+            f.evidence["writer"],
+            "not known: it changed 9 seconds after the last write that the kernel reported, by visudo (pid 2000)"
+        );
+        assert_eq!(f.detail, "It changed.");
+        assert!(!f.evidence.contains_key("writer_login"));
+    }
+
+    /// cron sets a login uid as well: nobody logged in for that.
+    #[test]
+    fn a_cron_job_is_not_called_a_session() {
+        let by = |ancestors: &[&str]| {
+            let above = ancestors.iter().map(|e| proc(9, e, e)).collect();
+            let sh = proc(10, "/usr/bin/dash", "sh -c x");
+            let f = told(write(&["/etc/sudoers"], 9_990, sh, above, Some("root")));
+            (f.detail, f.evidence["writer_login"].clone())
+        };
+        let (said, login) = by(&["/bin/sh", "/usr/sbin/cron", "/usr/sbin/cron"]);
+        assert!(
+            said.ends_with("Changed by dash (pid 10), in a cron job of root."),
+            "{}",
+            said
+        );
+        assert_eq!(login, "root (a cron job)");
+        let (said, login) = by(&[
+            "/usr/bin/sudo",
+            "/bin/bash",
+            "/usr/sbin/sshd",
+            "/usr/sbin/sshd",
+        ]);
+        assert!(said.ends_with("in a login session of root."), "{}", said);
+        assert_eq!(login, "root");
+        let (said, _) = by(&["/usr/bin/tmux"]);
+        assert!(
+            said.ends_with("started under the login of root."),
+            "{}",
+            said
+        );
     }
 
     /// A Puppet run adding accounts (useradd writes /etc/passwd and, with

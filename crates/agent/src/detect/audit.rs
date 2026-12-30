@@ -339,6 +339,28 @@ fn arch_by_id(id: u32) -> Option<Arch> {
     [X86_64, I386, AARCH64].into_iter().find(|a| a.id == id)
 }
 
+/// The calls that create, write, replace or delete a file, or change its
+/// owner or mode.
+fn changes_files(arch: u32) -> &'static [u32] {
+    if arch == X86_64.id {
+        &[
+            2, 76, 77, 82, 85, 86, 87, 88, 90, 91, 92, 93, 94, 188, 189, 190, 257, 260, 263, 264,
+            265, 266, 268, 316, 437, 452,
+        ]
+    } else if arch == I386.id {
+        &[
+            5, 8, 9, 10, 15, 16, 38, 83, 92, 93, 94, 95, 182, 193, 194, 198, 207, 212, 226, 227,
+            228, 295, 298, 301, 302, 303, 304, 306, 353, 437, 452,
+        ]
+    } else if arch == AARCH64.id {
+        &[
+            5, 6, 7, 35, 36, 37, 38, 45, 46, 52, 53, 54, 55, 56, 276, 437, 452,
+        ]
+    } else {
+        &[]
+    }
+}
+
 const SYS_BIND: u64 = 2;
 const SYS_CONNECT: u64 = 3;
 const SYS_LISTEN: u64 = 4;
@@ -360,6 +382,8 @@ const PERM_WRITE_ATTR: u32 = 2 | 8;
 const OP_EQUAL: u32 = 0x4000_0000;
 const FILTER_EXIT: u32 = 0x04;
 const ACTION_ALWAYS: u32 = 2;
+/// Set on a rule that was put in front of the others (`auditctl -A`).
+const PREPENDED: u32 = 0x10;
 
 /// One audit rule: the calls, on one architecture, that match every field.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -511,8 +535,6 @@ pub fn rule_key(data: &[u8]) -> Option<String> {
     let fields_at = 12 + 64 * 4;
     let values_at = fields_at + 64 * 4;
     let buf_at = values_at + 64 * 4 * 2 + 4;
-    // Fields whose value is the length of a string in the buffer.
-    let is_string = |f: u32| matches!(f, 13..=17 | 19..=23 | 105 | 107 | 112 | 210);
     let mut off = 0usize;
     for i in 0..count {
         let f = u(fields_at + 4 * i)?;
@@ -521,11 +543,81 @@ pub fn rule_key(data: &[u8]) -> Option<String> {
             let s = data.get(buf_at + off..buf_at + off + v)?;
             return Some(String::from_utf8_lossy(s).into_owned());
         }
-        if is_string(f) {
+        if has_string(f) {
             off += v;
         }
     }
     None
+}
+
+/// Can this rule of somebody else's report a change to one of these paths,
+/// (path, is a directory tree)? The kernel gives an event the key of the first
+/// rule that matches. Rules for hardened hosts (`-w /etc/sudoers -p wa -k
+/// scope`, or every `rename` with the key `delete`) are most often loaded
+/// before the agent's.
+fn may_name<'a>(data: &[u8], mut watched: impl Iterator<Item = &'a (String, bool)>) -> bool {
+    let u = |i: usize| -> Option<u32> {
+        Some(u32::from_ne_bytes(data.get(i..i + 4)?.try_into().ok()?))
+    };
+    let count = u(8).map_or(0, |c| c.min(64) as usize);
+    let (fields_at, buf_at) = (12 + 64 * 4, 12 + 64 * 4 * 4 + 4);
+    if u(0).map(|f| f & !PREPENDED) != Some(FILTER_EXIT) || u(4) != Some(ACTION_ALWAYS) {
+        return false;
+    }
+    let (mut path, mut arch, mut off) = (None, None, 0usize);
+    for i in 0..count {
+        let (Some(f), Some(v)) = (u(fields_at + 4 * i), u(fields_at + 4 * (64 + i))) else {
+            return false;
+        };
+        match f {
+            F_PERM if v & PERM_WRITE_ATTR == 0 => return false,
+            F_ARCH => arch = Some(v),
+            F_WATCH | F_DIR => {
+                let Some(s) = data.get(buf_at + off..buf_at + off + v as usize) else {
+                    return false;
+                };
+                path = Some((String::from_utf8_lossy(s).into_owned(), f == F_DIR));
+            }
+            _ => {}
+        }
+        if has_string(f) {
+            off += v as usize;
+        }
+    }
+    if let Some((p, tree)) = path {
+        let below = |p: &str, dir: &str| {
+            p.strip_prefix(dir.trim_end_matches('/'))
+                .is_some_and(|r| r.starts_with('/'))
+        };
+        return watched.any(|(w, all)| *w == p || (tree && below(w, &p)) || (*all && below(&p, w)));
+    }
+    let calls = |arch: u32| {
+        changes_files(arch)
+            .iter()
+            .any(|s| u(12 + 4 * (*s as usize / 32)).is_some_and(|m| m & (1 << (s % 32)) != 0))
+    };
+    match arch {
+        Some(a) => calls(a),
+        None => [X86_64.id, I386.id, AARCH64.id].into_iter().any(calls),
+    }
+}
+
+/// The text by which a record has this key. (`None`: a rule without one.)
+fn key_text(key: Option<&str>) -> String {
+    match key {
+        None => "key=(null)".into(),
+        // As the kernel does it: in hex if there is anything odd in it.
+        Some(k) if k.bytes().any(|b| b == b'"' || !(0x21..0x7f).contains(&b)) => {
+            let hex: String = k.bytes().map(|b| format!("{:02X}", b)).collect();
+            format!("key={}", hex)
+        }
+        Some(k) => format!("key=\"{}\"", k),
+    }
+}
+
+/// Fields whose value is the length of a string in the buffer.
+fn has_string(f: u32) -> bool {
+    matches!(f, 13..=17 | 19..=23 | 105 | 107 | 112 | 210)
 }
 
 /// IPv4 or IPv6 address and port from a `SOCKADDR` record's `saddr`.
@@ -708,9 +800,20 @@ fn ours(sys: &Record) -> bool {
 /// The call an event's records describe, if it is one of the agent's.
 pub fn interpret(group: &[Record]) -> Option<(Who, Call)> {
     let sys = group.iter().find(|r| r.rtype == T_SYSCALL)?;
-    if !ours(sys) {
-        return None;
-    }
+    ours(sys).then(|| described(sys, group)).flatten()
+}
+
+/// The same for an event of somebody else's rule, of which only a write
+/// counts.
+fn interpret_others(group: &[Record]) -> Option<(Who, Call)> {
+    let sys = group.iter().find(|r| r.rtype == T_SYSCALL)?;
+    let change = changes_files(sys.hex("arch")? as u32).contains(&(sys.num("syscall")? as u32));
+    (!ours(sys) && change)
+        .then(|| described(sys, group))
+        .flatten()
+}
+
+fn described(sys: &Record, group: &[Record]) -> Option<(Who, Call)> {
     let pending = sys.raw("exit") == Some("-115");
     if sys.raw("success") != Some("yes") && !pending {
         return None;
@@ -1294,7 +1397,7 @@ mod other {
     pub fn interrupted(_window: std::time::Duration) -> bool {
         false
     }
-    pub fn watch_writes(_dirs: &[(std::path::PathBuf, Option<Vec<String>>)]) {}
+    pub fn watch_writes(_dirs: &[(std::path::PathBuf, Option<Vec<String>>)], _needed: bool) {}
     pub fn watched_since(_path: &str) -> Option<std::time::Instant> {
         None
     }
@@ -1371,6 +1474,13 @@ mod linux {
         Mutex::new(std::collections::BTreeMap::new());
     /// Watch rules the kernel refused (not asked for again).
     static WATCH_REFUSED: Mutex<BTreeSet<(String, bool)>> = Mutex::new(BTreeSet::new());
+    /// By what the events of other rules are known that can name a watched
+    /// path (see [`may_name`]).
+    static OTHERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// No watch rules until then: the kernel could not keep up.
+    static WATCHES_OFF: Mutex<Option<Instant>> = Mutex::new(None);
+    static WATCHES_NEEDED: AtomicBool = AtomicBool::new(false);
+    const WATCHES_OFF_FOR: Duration = Duration::from_secs(3600);
     const MAX_WATCHES: usize = 1024;
     const MAX_WRITES: usize = 4096;
     static WRITES: Mutex<Backlog<Write>> = Mutex::new(Backlog::new());
@@ -1599,11 +1709,31 @@ mod linux {
     }
 
     /// The agent's rules as the kernel lists them.
-    fn list_ours() -> Result<Vec<Vec<u8>>, i32> {
+    fn list_ours() -> Result<Listed, i32> {
+        Ok(list_rules()?.0)
+    }
+
+    /// Rules as the kernel lists them.
+    type Listed = Vec<Vec<u8>>;
+
+    /// The agent's, and everybody else's.
+    fn list_rules() -> Result<(Listed, Listed), i32> {
         Ok(control(AUDIT_LIST_RULES, &[])?
             .into_iter()
-            .filter(|d| rule_key(d).as_deref() == Some(KEY))
-            .collect())
+            .partition(|d| rule_key(d).as_deref() == Some(KEY)))
+    }
+
+    /// Which events of other rules to look at.
+    fn note_others<'a>(
+        others: &[Vec<u8>],
+        watched: impl Iterator<Item = &'a (String, bool)> + Clone,
+    ) {
+        let keys: BTreeSet<String> = others
+            .iter()
+            .filter(|d| may_name(d, watched.clone()))
+            .map(|d| key_text(rule_key(d).as_deref()))
+            .collect();
+        *lock(&OTHERS) = keys.into_iter().collect();
     }
 
     fn delete_ours() {
@@ -1669,8 +1799,9 @@ mod linux {
         gen: u64,
         asm: Assembler,
         pairer: Pairer,
-        /// Serials of the agent's own events, whose other records count.
-        wanted: VecDeque<u64>,
+        /// Serials of the events whose other records count, and whether they
+        /// are of the agent's own rules.
+        wanted: VecDeque<(u64, bool)>,
         users: HashMap<u32, String>,
         users_at: Instant,
         /// As the audit daemon: pass everyone else's records on to syslog.
@@ -1721,23 +1852,27 @@ mod linux {
                 }
                 return;
             }
-            let keep = if typ == T_SYSCALL {
+            let wanted = if typ == T_SYSCALL {
                 // Cheap test first: auditd hosts can log thousands a second.
                 let ours = text.contains("key=\"tripvex\"") || text.contains("74726970766578");
-                if ours {
+                let keep = ours || lock(&OTHERS).iter().any(|k| text.contains(k.as_str()));
+                if keep {
                     if self.wanted.len() >= 64 {
                         self.wanted.pop_front();
                     }
-                    self.wanted.push_back(serial);
+                    self.wanted.push_back((serial, ours));
                 }
-                ours
+                keep.then_some(ours)
             } else {
-                self.wanted.contains(&serial)
+                let known = self.wanted.iter().find(|(s, _)| *s == serial);
+                known.map(|(_, ours)| *ours)
             };
-            if !keep {
+            if wanted != Some(true) {
                 if let Some(f) = self.forward.as_mut().filter(|_| typ != T_EOE) {
                     f.send(typ, text);
                 }
+            }
+            if wanted.is_none() {
                 return;
             }
             if let Some(r) = parse_body(typ, text) {
@@ -1887,11 +2022,19 @@ mod linux {
         fn event(&mut self, group: &[Record], now: Instant) {
             if let Some(i) = group
                 .first()
-                .and_then(|r| self.wanted.iter().position(|s| *s == r.serial))
+                .and_then(|r| self.wanted.iter().position(|(s, _)| *s == r.serial))
             {
                 self.wanted.remove(i);
             }
-            let Some((who, call)) = interpret(group) else {
+            let Some((who, call)) = interpret(group).or_else(|| {
+                let (who, call) = interpret_others(group)?;
+                let Call::Write { mut paths } = call else {
+                    return None;
+                };
+                // Their rules are about other files as well.
+                paths.retain(|p| watched_since(&canonical(p)).is_some());
+                (!paths.is_empty()).then_some((who, Call::Write { paths }))
+            }) else {
                 return;
             };
             if who.exe == self_exe() || (TRUSTED.load(Ordering::Relaxed) && who.pid == self.me) {
@@ -2004,7 +2147,12 @@ mod linux {
 
     fn push_write(w: Write) {
         let size = proc_size(&w.proc) + w.ancestors.iter().map(proc_size).sum::<usize>();
-        note_dropped(lock(&WRITES).push(w, size, MAX_WRITES, MAX_BYTES));
+        let dropped = lock(&WRITES).push(w, size, MAX_WRITES, MAX_BYTES);
+        if dropped > 0 {
+            // (Only these: every other event is still there.)
+            DROPPED.fetch_add(dropped, Ordering::Relaxed);
+            WRITES_MISSED.store(true, Ordering::Relaxed);
+        }
     }
 
     fn note_dropped(n: u64) {
@@ -2021,9 +2169,12 @@ mod linux {
 
     /// Keep a watch rule on each of these: a directory (no names) as a
     /// tree, else the named entries in it. Rules for paths no longer
-    /// listed are removed. Called after every integrity pass.
-    pub fn watch_writes(dirs: &[(PathBuf, Option<Vec<String>>)]) {
-        if !active() {
+    /// listed are removed. Called after every integrity pass. `needed`: they
+    /// tell configuration management from anyone else, so they stay also when
+    /// the kernel cannot keep up.
+    pub fn watch_writes(dirs: &[(PathBuf, Option<Vec<String>>)], needed: bool) {
+        WATCHES_NEEDED.store(needed, Ordering::Relaxed);
+        if !active() || lock(&WATCHES_OFF).is_some_and(|until| Instant::now() < until) {
             return;
         }
         let mut want = BTreeSet::new();
@@ -2055,6 +2206,7 @@ mod linux {
         }
         let mut refused = lock(&WATCH_REFUSED);
         let mut said: Vec<String> = Vec::new();
+        let mut added = false;
         for k in want {
             if have.contains_key(&k) || refused.contains(&k) {
                 continue;
@@ -2065,11 +2217,17 @@ mod linux {
             match add_rule(&Rule::watch(&k.0, k.1)) {
                 Ok(()) => {
                     have.insert(k, Instant::now());
+                    added = true;
                 }
                 Err(e) => {
                     said.push(format!("{} ({})", k.0, err_text(e)));
                     refused.insert(k);
                 }
+            }
+        }
+        if added {
+            if let Ok((_, others)) = list_rules() {
+                note_others(&others, have.keys());
             }
         }
         // (A kernel without file watches refuses every one of them.)
@@ -2511,6 +2669,7 @@ mod linux {
         delete_ours();
         lock(&RULES).clear();
         lock(&WATCHES).clear();
+        lock(&OTHERS).clear();
         if mode == DAEMON {
             release_daemon();
         }
@@ -2611,8 +2770,9 @@ mod linux {
             *last = Some(Instant::now());
         }
         let want = lock(&RULES).clone();
-        if let Ok(have) = list_ours() {
+        if let Ok((have, others)) = list_rules() {
             let mut watches = lock(&WATCHES);
+            note_others(&others, watches.keys());
             let total = want.len() + watches.len();
             if have.len() < total {
                 let mut back = 0;
@@ -2672,6 +2832,18 @@ mod linux {
                 lock(&RULES).retain(|r| !r.connect);
                 crate::warn!(
                     "kernel audit lost {} records in 30s: stopped recording outbound connections (detect.audit_connect)",
+                    lost
+                );
+            } else if lost > 100
+                && !lock(&WATCHES).is_empty()
+                && !WATCHES_NEEDED.load(Ordering::Relaxed)
+            {
+                for (p, dir) in std::mem::take(&mut *lock(&WATCHES)).into_keys() {
+                    let _ = control(AUDIT_DEL_RULE, &encode_rule(&Rule::watch(&p, dir)));
+                }
+                *lock(&WATCHES_OFF) = Some(Instant::now() + WATCHES_OFF_FOR);
+                crate::warn!(
+                    "kernel audit lost {} records in 30s: for an hour the agent does not ask who changes watched files (detect.file_writers)",
                     lost
                 );
             } else {
@@ -3120,6 +3292,96 @@ mod tests {
         let d = encode_rule(&Rule::watch("/etc/sudoers", false));
         assert_eq!(u32::from_ne_bytes(d[268..272].try_into().unwrap()), F_WATCH);
         assert_eq!(rule_key(&d).as_deref(), Some(KEY));
+    }
+
+    /// Hardened hosts have rules for the same files, and the first one that
+    /// matches gives the event its key.
+    #[test]
+    fn rules_of_others_that_can_name_a_watched_file() {
+        let watched = [
+            ("/etc/sudoers".to_string(), false),
+            ("/etc/sudoers.d".to_string(), true),
+        ];
+        let may = |d: &[u8]| may_name(d, watched.iter());
+        for (path, tree, is) in [
+            ("/etc/sudoers", false, true),
+            ("/etc/sudoers.d", true, true),
+            ("/etc/sudoers.d/bob", false, true),
+            ("/etc", true, true),
+            ("/", true, true),
+            ("/etc", false, false),
+            ("/etc/sudoers.dx", false, false),
+            ("/etc/passwd", false, false),
+            ("/etc/sudo", true, false),
+        ] {
+            let d = encode_rule(&Rule::watch(path, tree));
+            assert_eq!(may(&d), is, "{} {}", path, tree);
+        }
+        // `-p r`, `never`, and another list.
+        let put = |mut d: Vec<u8>, at: usize, v: u32| {
+            d[at..at + 4].copy_from_slice(&v.to_ne_bytes());
+            d
+        };
+        let d = encode_rule(&Rule::watch("/etc/sudoers", false));
+        assert!(!may(&put(d.clone(), 528, 4)));
+        assert!(!may(&put(d.clone(), 4, 0)));
+        assert!(!may(&put(d.clone(), 0, 5)));
+        assert!(may(&put(d.clone(), 0, FILTER_EXIT | PREPENDED)));
+        assert!(!may(&d[..700]) && !may(&d[..1045]) && !may(&[]));
+        // By system call: `-S rename -k delete` can, `-S execve` cannot.
+        for (arch, nr, is) in [
+            (X86_64.id, 82, true),
+            (X86_64.id, 268, true),
+            (X86_64.id, 59, false),
+            (I386.id, 38, true),
+            (AARCH64.id, 38, true),
+            (AARCH64.id, 221, false),
+        ] {
+            let r = Rule {
+                arch,
+                syscalls: vec![nr],
+                fields: vec![],
+                connect: false,
+                watch: None,
+            };
+            assert_eq!(may(&encode_rule(&r)), is, "{:x} {}", arch, nr);
+        }
+        // None of the agent's own calls is taken for a change to a file.
+        for a in [X86_64, I386, AARCH64] {
+            for r in rules(&[a], true) {
+                assert!(!may(&encode_rule(&r)), "{r:?}");
+            }
+        }
+        assert_eq!(key_text(Some("scope")), "key=\"scope\"");
+        assert_eq!(key_text(Some("a\u{1}b")), "key=610162");
+        assert_eq!(key_text(None), "key=(null)");
+        // Their event is a write; their other calls are nothing.
+        let g = |nr: u32, key: &str| {
+            [
+                rec(
+                    T_SYSCALL,
+                    &format!(
+                        r#"audit(2.5:9): arch=c000003e syscall={} success=yes exit=0 a0=1 a1=2 a2=0 a3=0 items=1 ppid=1 pid=7 auid=1000 uid=0 comm="x" exe="/usr/bin/x" key={}"#,
+                        nr, key
+                    ),
+                ),
+                rec(
+                    T_PATH,
+                    r#"audit(2.5:9): item=0 name="/etc/sudoers" inode=9 nametype=NORMAL"#,
+                ),
+            ]
+        };
+        let (_, call) = interpret_others(&g(90, "\"scope\"")).unwrap();
+        assert_eq!(
+            call,
+            Call::Write {
+                paths: vec!["/etc/sudoers".into()]
+            }
+        );
+        assert!(interpret(&g(90, "\"scope\"")).is_none());
+        assert!(interpret_others(&g(90, "\"tripvex\"")).is_none());
+        assert!(interpret_others(&g(59, "\"scope\"")).is_none());
+        assert!(interpret_others(&g(49, "(null)")).is_none());
     }
 
     #[test]
