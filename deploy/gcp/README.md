@@ -117,8 +117,9 @@ P=my-gcp-project PUBLIC_IP=203.0.113.10 ADMIN_NETWORKS='"203.0.113.7/32"' \
 ```
 
 `deploy.sh` renders `server.toml` and runs `install-server.sh` on the VM. On an
-upgrade that first copies the database to `/var/backups/tripvex` (owner-only,
-the last three are kept) and stops if it cannot. Then it installs the config, certificate, secrets service, binary (keeping the
+upgrade that first checks the new settings, then copies the database to
+`/var/backups/tripvex` (owner-only, the last three are kept). If either fails it
+stops, and the server keeps running as it was. Then it installs the config, certificate, secrets service, binary (keeping the
 previous one as `tripvex-server.prev`), backup timer and Ops Agent config,
 restarts the server (which migrates the schema) and waits for `/readyz`.
 Agents spool their calls for the few seconds it is down.

@@ -11,6 +11,17 @@ set -eu
 S=/tmp/tvx
 cd "$S"
 
+# An upgrade: are the new settings valid? The notifiers in them are written by
+# hand, and a mistake there must not stop a server that works. Its secrets can
+# only be read while it runs, so a server that is down is not checked.
+if systemctl is-active -q tripvex-server; then
+  chmod 0755 ./tripvex-server
+  ./tripvex-server check-config --config ./server.toml || {
+    echo "The new settings are not valid, so nothing was upgraded. Notifiers come from your notifiers.toml." >&2
+    exit 1
+  }
+fi
+
 # An upgrade: a copy of the database first, while nothing has changed yet. The
 # new binary takes it (`backup` changes nothing in the database, and the
 # running server does not mind). Without it, no upgrade.
