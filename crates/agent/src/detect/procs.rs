@@ -3674,14 +3674,15 @@ mod tests {
         let boot = Some(u32::MAX);
         let unit = "0::/system.slice/nginx.service\n";
         // Accounts of the system, however they came to run it.
-        for uid in [0, 33, 999, 61_190, 65_534, u32::MAX - 1] {
+        let system = [0, 33, 999, 61_190, 65_534, u32::MAX - 1];
+        for (n, uid) in system.into_iter().enumerate() {
             let by = who_started(&[uid; 4], 1000, Some(1000), "0::/\n", || false);
-            assert_eq!(by, System, "{uid}");
+            assert_eq!(by, System, "account {n} of the list");
         }
         // People whose number is none of an ordinary account here.
-        for uid in [501, 62_000] {
+        for (n, uid) in [501, 62_000].into_iter().enumerate() {
             let by = who_started(&[uid; 4], 1000, Some(uid), "0::/\n", || true);
-            assert_eq!(by, Person, "{uid}");
+            assert_eq!(by, Person, "account {n} of the list");
         }
         assert_eq!(
             who_started(&[0; 4], 1000, Some(0), "0::/\n", || true),
@@ -3699,7 +3700,7 @@ mod tests {
         assert_eq!(who(&[1000; 4], 1000, false), Unsure);
         let sysv = who_started(&[500; 4], 500, boot, "0::/\n", || true);
         assert_eq!(sysv, Unsure, "CentOS 6");
-        for (uid, login, cgroup, by) in [
+        for (n, (uid, login, cgroup, by)) in [
             // From a login: over SSH, from cron, with sudo -u.
             (
                 1000,
@@ -3891,11 +3892,14 @@ mod tests {
                 "0::/lxc/101/ns/system.slice/cron.service\n",
                 ForPeople,
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(
                 who_started(&[uid; 4], 1000, login, cgroup, || true),
                 by,
-                "{uid} {login:?} {cgroup}"
+                "case {n}: {cgroup}"
             );
         }
     }
