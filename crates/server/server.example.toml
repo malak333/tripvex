@@ -256,7 +256,9 @@ enabled = false
 ##   type          required, one of: pagerduty, alertmanager, slack, discord,
 ##                 teams, opsgenie, datadog, splunk_hec, telegram, ntfy, webhook
 ##   name          label used in logs, metrics and the dashboard (default: type)
-##   min_severity  info | low | medium | high | critical   (default: "medium")
+##   min_severity  info | low | medium | high | critical   (default: "medium").
+##                 When Tripvex isolates a host or shuts it down, that is
+##                 sent whatever this says (the "action" call; no dry runs)
 ##   enabled       true | false                             (default: true)
 ##   phases        which of the agent's three calls to forward:
 ##                 "detected" (what tripped), "evidence" (host snapshot),

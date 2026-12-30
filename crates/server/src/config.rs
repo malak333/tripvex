@@ -297,8 +297,11 @@ impl NotifierCfg {
     pub fn min(&self) -> Severity {
         self.severity.unwrap_or(Severity::Medium)
     }
-    pub fn wants(&self, sev: Severity, phase: Phase) -> bool {
-        self.enabled && sev >= self.min() && self.phase_list.contains(&phase)
+    /// `cut_off`: the call says that Tripvex isolates the host or shuts it down.
+    /// That is never below `min_severity`: a false alarm must not take a
+    /// healthy host off the network without anybody being told.
+    pub fn wants(&self, sev: Severity, phase: Phase, cut_off: bool) -> bool {
+        self.enabled && (cut_off || sev >= self.min()) && self.phase_list.contains(&phase)
     }
 }
 
@@ -1497,9 +1500,9 @@ pub mod tests {
         );
         assert_eq!(c.notifiers[1].phase_list.len(), 3);
         assert_eq!(c.notifiers[2].name, "webhook-3");
-        assert!(c.notifiers[0].wants(Severity::Critical, Phase::Detected));
-        assert!(!c.notifiers[0].wants(Severity::Medium, Phase::Detected));
-        assert!(!c.notifiers[0].wants(Severity::Critical, Phase::Evidence));
+        assert!(c.notifiers[0].wants(Severity::Critical, Phase::Detected, false));
+        assert!(!c.notifiers[0].wants(Severity::Medium, Phase::Detected, false));
+        assert!(!c.notifiers[0].wants(Severity::Critical, Phase::Evidence, false));
 
         let missing = format!("{}[[notifier]]\ntype = \"slack\"\n", base());
         assert!(Config::parse(&missing)
