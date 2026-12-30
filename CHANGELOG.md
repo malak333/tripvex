@@ -8,6 +8,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `deploy/gcp/deploy.sh` adds your notifiers (`~/tvx-gcp/notifiers.toml`) to the
+  server's settings, so that an upgrade keeps them, and says when there are none.
+  An upgrade with invalid settings stops before it changes anything.
+
 ## [0.6.2] - 2026-12-30
 
 For those who run two or more servers. Nothing is urgent with one.

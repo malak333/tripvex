@@ -1,7 +1,8 @@
-# Tripvex server on Google Cloud: one VM, SQLite. No secrets in this file: each
+# Tripvex server on Google Cloud: one VM, SQLite. No secrets in here: each
 # `file:` path is a systemd credential loaded from /etc/tripvex/secrets, which
 # tripvex-secrets.service fills from Secret Manager at boot. deploy.sh
-# replaces @PUBLIC_IP@ and @ADMIN_NETWORKS@.
+# replaces @PUBLIC_IP@ and @ADMIN_NETWORKS@, and adds your notifiers.toml at the
+# end (where alerts go; see the README).
 [server]
 listen = "0.0.0.0:8443"
 # Backed up every six hours to Cloud Storage (tripvex-backup.timer) and with

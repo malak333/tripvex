@@ -117,11 +117,33 @@ P=my-gcp-project PUBLIC_IP=203.0.113.10 ADMIN_NETWORKS='"203.0.113.7/32"' \
 ```
 
 `deploy.sh` renders `server.toml` and runs `install-server.sh` on the VM. On an
-upgrade that first copies the database to `/var/backups/tripvex` (owner-only,
-the last three are kept) and stops if it cannot. Then it installs the config, certificate, secrets service, binary (keeping the
+upgrade that first checks the new settings, then copies the database to
+`/var/backups/tripvex` (owner-only, the last three are kept). If either fails it
+stops, and the server keeps running as it was. Then it installs the config, certificate, secrets service, binary (keeping the
 previous one as `tripvex-server.prev`), backup timer and Ops Agent config,
 restarts the server (which migrates the schema) and waits for `/readyz`.
 Agents spool their calls for the few seconds it is down.
+
+Where alerts go: `deploy.sh` adds `~/tvx-gcp/notifiers.toml` (or the file in
+`NOTIFIERS`) to `server.toml`, so that an upgrade keeps your notifiers. Without
+it nobody is told about an attack; `deploy.sh` says so. For example, for the
+phone app ntfy:
+
+```toml
+[[notifier]]
+type = "ntfy"
+min_severity = "high"
+url = "https://ntfy.sh/<a long random topic>"
+```
+
+Keep the file to yourself (`chmod 600`): it holds the notifiers' keys, and with
+ntfy whoever knows the topic can read the alerts. Every type is listed in
+[server.example.toml](../../crates/server/server.example.toml). After a deploy,
+check it on the VM:
+
+```bash
+sudo tripvex-server test-notify --config /etc/tripvex/server.toml
+```
 
 Which backups the bucket keeps (idempotent). Without `--run` it sets up the
 workflow and its service account and lists what it would delete, but deletes
