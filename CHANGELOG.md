@@ -8,8 +8,14 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-For those who run two or more servers. Upgrade all servers: the fix for clocks
-that differ works once each of them has it.
+## [0.6.2] - 2026-12-30
+
+For those who run two or more servers. Nothing is urgent with one.
+
+Upgrade all servers, one soon after the other, and then the agents: the fix for
+clocks that differ works once each server has it, and a host is isolated sooner
+when its agent has it. If the database's clock is more than a minute off, put it
+right before you upgrade the first server ([Upgrades](docs/OPERATIONS.md#6-upgrades)).
 
 ### Added
 
@@ -683,7 +689,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/malak333/tripvex/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/malak333/tripvex/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/malak333/tripvex/compare/v0.5.3...v0.6.0
 [0.5.3]: https://github.com/malak333/tripvex/compare/v0.5.2...v0.5.3

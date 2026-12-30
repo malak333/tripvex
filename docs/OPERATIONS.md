@@ -291,7 +291,9 @@ The server's log says when the two are 30 seconds or more apart, at once and the
 every hour, and `tripvex_clock_difference_seconds` in `/metrics` has the
 difference (negative: the database's clock is behind). It cannot tell which one
 is wrong: run `timedatectl` on both machines. While they are more than 10 minutes
-apart, no old incidents or audit entries are deleted.
+apart, no old incidents or audit entries are deleted. (If it was the database's
+clock, and it was behind by more than `retention_days`, set that to 0 before you
+put it right: what was stored meanwhile looks that old, and would be deleted.)
 
 When the database's clock jumps ahead (another machine took over, or it was
 set), the server waits for `offline_after_secs` before it reports silent hosts
@@ -395,8 +397,15 @@ what was waiting in the backup.
 2. Take a backup (above). On PostgreSQL this is the only way back, so don't
    skip it: the server only reminds you.
 3. Install the new package and restart. With several servers, restart them one
-   at a time behind the load balancer.
+   soon after the other, never two at once.
 4. Check that `/readyz` answers 200.
+
+**From 0.6.1 or older with several servers:** first compare the clocks of the
+servers and of the database's machine (`date`, and `SELECT now()`). Up to 0.6.1
+each server goes by its own clock, later ones by the database's. More than a
+minute apart, the two kinds do not go together: healthy hosts are reported as
+silent, over and over, until the last server is upgraded. Put the clocks right
+first, or stop all servers for the upgrade.
 
 The first new server that starts changes the database's layout if the release
 needs it (`tripvex-server migrate` does it ahead of time). On SQLite it first

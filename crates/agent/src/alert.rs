@@ -602,11 +602,16 @@ impl Dispatcher {
         if turn.quick {
             client = client.with_reach(REACH);
         }
+        // One that is there and does not answer in time had all the time: with
+        // its database gone, both servers do that, and to ask them again would
+        // only double the wait.
+        let reached = Arc::new(AtomicBool::new(false));
+        let client = client.note_reached(&reached);
         let start = Instant::now();
         let r = client.post_json(&format!("{}{}", turn.base, api), headers, body);
         let took = start.elapsed();
         self.note_presence(turn.base, api, r.as_ref().ok().map(|r| r.status), took);
-        if r.is_err() && turn.quick && took >= REACH {
+        if r.is_err() && turn.quick && took >= REACH && !reached.load(Ordering::Relaxed) {
             turns.push_back(Turn {
                 quick: false,
                 ..turn
@@ -620,10 +625,14 @@ impl Dispatcher {
     fn note_presence(&self, base: &str, api: &str, status: Option<u16>, took: Duration) {
         let heartbeat = api == API_HEARTBEAT;
         let mut g = self.absent();
-        let before = g.get(base).copied();
+        // (What is too old to count must not colour what happens now.)
+        let before = g
+            .get(base)
+            .copied()
+            .filter(|a| a.at.elapsed() < self.absent_for);
         if took < WAITED || status.is_some_and(|s| s < 500 && s != 408) {
             // A server that has lost its database still takes heartbeats.
-            if before.is_some_and(|a| a.heartbeat || !heartbeat) {
+            if before.is_none_or(|a| a.heartbeat || !heartbeat) {
                 g.remove(base);
             }
             return;
@@ -2091,6 +2100,61 @@ mod key_tests {
             .is_err());
         assert_eq!(asked.load(Ordering::SeqCst), 2);
         assert!(start.elapsed() >= REACH + disp.timeout);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Both are there and neither answers in time, as when their database takes
+    /// no writes for a while. Neither is slow to reach: no second turn.
+    #[test]
+    fn servers_that_are_there_and_do_not_answer_are_asked_once() {
+        let stalled = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            let count = Arc::new(AtomicU64::new(0));
+            let asked = count.clone();
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for mut s in l.incoming().flatten() {
+                    let _ = s.read(&mut [0u8; 65536]);
+                    held.push(s);
+                    asked.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            (url, count)
+        };
+        let ((a, asked_a), (b, asked_b)) = (stalled(), stalled());
+        let (mut disp, d) = agent("stalled", &a, true);
+        disp.urls.push(b);
+        disp.client = disp.client.clone().with_timeout(REACH + WAITED);
+        let start = Instant::now();
+        assert!(disp.post(API_EVENTS, b"{}").is_err());
+        assert!(start.elapsed() < (REACH + WAITED) * 3);
+        let asked = [&asked_a, &asked_b].map(|n| n.load(Ordering::SeqCst));
+        assert_eq!(asked, [1, 1]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A call that went unanswered long ago does not make more of a heartbeat
+    /// that does now.
+    #[test]
+    fn what_a_server_did_long_ago_does_not_count() {
+        let (a, b) = ("http://127.0.0.1:1", "http://127.0.0.1:2");
+        let (mut disp, d) = agent("long-ago", a, true);
+        disp.urls.push(b.to_string());
+        disp.absent_for = Duration::from_secs(1);
+        let first = |disp: &Dispatcher| disp.servers(API_EVENTS)[0].base.to_string();
+        disp.note_presence(a, API_EVENTS, None, WAITED);
+        assert_eq!(first(&disp), b);
+        // An answered heartbeat is not enough after that...
+        disp.note_presence(a, API_HEARTBEAT, Some(200), Duration::ZERO);
+        assert_eq!(first(&disp), b);
+        std::thread::sleep(disp.absent_for + Duration::from_millis(50));
+        assert_eq!(first(&disp), a);
+        // ... but it is when only a heartbeat went unanswered since.
+        disp.note_presence(a, API_HEARTBEAT, None, WAITED);
+        assert_eq!(first(&disp), b);
+        disp.note_presence(a, API_HEARTBEAT, Some(200), Duration::ZERO);
+        assert_eq!(first(&disp), a);
         let _ = std::fs::remove_dir_all(&d);
     }
 

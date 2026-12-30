@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_RESPONSE: usize = 1 << 20;
@@ -87,6 +88,8 @@ pub struct HttpClient {
     timeout: Duration,
     /// The part of `timeout` in which the server has to be there (`with_reach`).
     reach: Duration,
+    /// Set once the server is there (`note_reached`).
+    reached: Option<Arc<AtomicBool>>,
     #[cfg(feature = "tls")]
     tls: std::sync::Arc<rustls::ClientConfig>,
     proxy: Option<Proxy>,
@@ -152,6 +155,7 @@ impl HttpClient {
             Ok(HttpClient {
                 timeout,
                 reach: timeout,
+                reached: None,
                 tls: tls_config(ca_file)?,
                 proxy: None,
             })
@@ -162,6 +166,7 @@ impl HttpClient {
             Ok(HttpClient {
                 timeout,
                 reach: timeout,
+                reached: None,
                 proxy: None,
             })
         }
@@ -180,6 +185,20 @@ impl HttpClient {
     pub fn with_reach(mut self, reach: Duration) -> HttpClient {
         self.reach = reach.min(self.timeout);
         self
+    }
+
+    /// Set `flag` when a server turns out to be there, whatever becomes of the
+    /// request: one that was reached and gave no answer is not one that is slow
+    /// to reach.
+    pub fn note_reached(mut self, flag: &Arc<AtomicBool>) -> HttpClient {
+        self.reached = Some(flag.clone());
+        self
+    }
+
+    fn is_reached(&self) {
+        if let Some(f) = &self.reached {
+            f.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Send every request through an HTTP proxy ("http://[user:pass@]host:port").
@@ -272,6 +291,7 @@ impl HttpClient {
                     conn.complete_io(&mut tcp)
                         .map_err(|e| format!("tls: {}", e))?;
                 }
+                self.is_reached();
                 tcp.deadline = deadline;
                 let mut s = rustls::StreamOwned::new(conn, tcp);
                 return exchange(&mut s, &bytes, deadline).map(|r| Response { peer, ..r });
@@ -279,6 +299,7 @@ impl HttpClient {
             #[cfg(not(feature = "tls"))]
             return Err("this build has no TLS support".into());
         }
+        self.is_reached();
         tcp.deadline = deadline;
         exchange(&mut tcp, &bytes, deadline).map(|r| Response { peer, ..r })
     }
