@@ -107,6 +107,10 @@ Teams, Opsgenie, Datadog, Splunk HEC, Telegram, ntfy or a generic webhook
 (`[[notifier]]` in the server config). Check them with
 `tripvex-server test-notify` and, end to end, `tripvex-agent test-alert`.
 
+A notifier sends the alerts at or above its `min_severity`. When Tripvex
+isolates a host or shuts it down, it sends that whatever the severity, unless its
+`phases` leave out `"action"`.
+
 ## It flagged something legitimate. Now what?
 
 Mark the incident "false positive" or "benign" in the dashboard, then add an

@@ -14,6 +14,14 @@ and versions follow [Semantic Versioning](https://semver.org/).
   server's settings, so that an upgrade keeps them, and says when there are none.
   An upgrade with invalid settings stops before it changes anything.
 
+### Changed
+
+- Every notifier now says when Tripvex isolates a host or shuts it down, also
+  when the finding is below the notifier's `min_severity`. Until now a host with
+  `response.min_severity = "high"` could cut itself off without a message from a
+  notifier set to `critical`. Nothing changes for a notifier whose `phases` leave
+  out `"action"`, or for dry runs.
+
 ## [0.6.2] - 2026-12-30
 
 For those who run two or more servers. Nothing is urgent with one.

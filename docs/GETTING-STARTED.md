@@ -270,6 +270,10 @@ Restart the server (`sudo systemctl restart tripvex-server`) and check it with
 PagerDuty, Teams, Discord, Opsgenie, webhooks and more are listed in
 [server.example.toml](../crates/server/server.example.toml).
 
+Alerts below `min_severity` show only on the dashboard, with one exception: when
+Tripvex isolates a host or shuts it down, you get a message whatever the
+severity, as soon as the host's report reaches the server.
+
 ## 9. Watch for at least 14 days
 
 An armed machine **isolates** itself on a critical finding: it can reach only
