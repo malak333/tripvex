@@ -96,6 +96,8 @@ one of these:
 A unit that runs what people with an account tell it to does not count, whatever
 its account. Tripvex knows the usual ones by the name of the unit: cron, SSH, mail
 servers, job schedulers, web terminals, VNC and other remote desktops, CI runners.
+(A cron job of root's own that starts a program under an account of the system, with
+`sudo -u www-data` for example, does count.)
 **Any other unit through which people get a shell counts as the system.**
 
 The first process of the service counts, so a php-fpm pool that runs under a

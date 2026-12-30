@@ -295,13 +295,14 @@ so (`agent.isolation_undone`):
 
 If the firewall fails three times in a row, the agent takes the network interfaces down,
 as it does where there is no firewall. The Tripvex server can't reach the host then. The
-agent keeps trying, and once the firewall cuts the host off again it brings the interfaces
-back up.
+agent keeps trying, and once the firewall cuts the host off again, IPv6 included, it brings
+the interfaces back up. The log names an interface or a default route that did not come back.
 
 If nothing works, the agent raises `response.failed` (critical), and the
 dashboard shows the host as connected, not as contained, until it is isolated again.
 If the firewall tool gives no answer for a minute, it raises `response.failed` (high)
-and changes nothing: what was in force stays in force.
+and changes nothing: what was in force stays in force. If another incident is to isolate the
+host while the tool is no longer installed, the agent takes the network interfaces down.
 
 **After a restart** the rules are gone until something puts them back. On Linux
 with systemd the service `tripvex-agent-boot` does that before the network comes

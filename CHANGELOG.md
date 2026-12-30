@@ -21,7 +21,9 @@ Upgrade the agents. The server needs no upgrade for this.
 - A web application is critical for `proc.service_shell` only if the system starts it. If
   yours runs under an ordinary account, look whether it is started from a login, with
   `su`, in a container without root, or without systemd: a break-in through it would now
-  raise an alert and not isolate the host. A systemd unit with `User=` keeps the isolation
+  raise an alert and not isolate the host. The same holds under an account of the system,
+  such as `www-data` or `tomcat`, if it is started with `sudo -u` from a login, or by a job
+  scheduler or a CI runner. A systemd unit with `User=` keeps the isolation
   ([which programs count](docs/RULES.md#which-programs-count-as-a-service)).
 
 ### Security

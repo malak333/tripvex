@@ -184,6 +184,10 @@ pub struct State {
     /// Since when the firewall tool has not said whether they are there.
     #[serde(skip)]
     pub isolation_unsure: Option<std::time::Instant>,
+    /// Its interfaces were taken down: not before this is the firewall tried
+    /// again, so that they can come up.
+    #[serde(skip)]
+    pub isolation_retry: Option<std::time::Instant>,
     /// Since when, in this run, the clock has been behind `first_seen_ts`.
     #[serde(skip)]
     pub behind_since: Option<std::time::Instant>,

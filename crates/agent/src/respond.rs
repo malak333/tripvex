@@ -832,12 +832,17 @@ fn isolate_now(
         #[cfg(target_os = "linux")]
         {
             state.isolation_boot = boot_id();
+            state.isolation_retry = None;
             let parts = firewall_parts(&state.isolation, &fw_stdout);
             let now = in_force(&state.isolation, &parts, links());
             state.isolation_lapsed = now.open().is_some();
             if let Some(why) = now.open() {
                 crate::error!("the isolation is not in force: {}", why);
                 failed.push(format!("the host may still be reachable ({})", why));
+            } else if now == Force::Unknown {
+                let why = "it can't be checked whether the host is cut off: the firewall tool gives no answer";
+                crate::error!("{}", why);
+                failed.push(why.to_string());
             }
         }
     }
@@ -1781,13 +1786,28 @@ fn fw_stdout(bin: &str, args: &[String]) -> Option<String> {
     // iptables 1.4.20), so a busy firewall is not taken for a missing one.
     let mut waiting = vec!["-w", "5"];
     waiting.extend(&a);
+    let started = std::time::Instant::now();
+    // (A tool that hangs, 10 seconds each time, hangs by any name.)
+    let run = |prog: &str, args: &[&str]| {
+        let hangs = started.elapsed().as_secs() >= 9;
+        (!hangs).then(|| crate::util::cmd_stdout(prog, args))?
+    };
     let locks = bin.ends_with("tables");
     locks
-        .then(|| crate::util::cmd_stdout(bin, &waiting))
+        .then(|| run(bin, &waiting))
         .flatten()
-        .or_else(|| crate::util::cmd_stdout(bin, &a))
-        .or_else(|| crate::util::cmd_stdout(&format!("/sbin/{}", bin), &a))
-        .or_else(|| crate::util::cmd_stdout(&format!("/usr/sbin/{}", bin), &a))
+        .or_else(|| run(bin, &a))
+        .or_else(|| run(&format!("/sbin/{}", bin), &a))
+        .or_else(|| run(&format!("/usr/sbin/{}", bin), &a))
+}
+
+/// Is this firewall tool installed at all?
+#[cfg(target_os = "linux")]
+fn has_tool(bin: &str) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(["/sbin".into(), "/usr/sbin".into()])
+        .any(|dir| dir.join(bin).is_file())
 }
 
 /// Cut the host off the network. Returns the methods that were applied
@@ -1795,16 +1815,23 @@ fn fw_stdout(bin: &str, args: &[String]) -> Option<String> {
 #[cfg(target_os = "linux")]
 fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
     let mut methods = Vec::new();
-    // Another program may be loading its own rules at this moment.
+    // Another program may be loading its own rules at this moment. (Not when
+    // the tool is slow to fail: the host is online for as long as this takes.)
+    let started = std::time::Instant::now();
     for n in 0..3 {
         if n > 0 {
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
+        crate::util::alive();
         methods = firewall_isolate(allow, state_dir);
         if !methods.is_empty() {
             return methods;
         }
+        if started.elapsed().as_secs() >= 2 {
+            break;
+        }
     }
+    crate::util::alive();
     // Last resort: take every non-loopback interface down. This also cuts
     // the path to the Tripvex server; spooled alerts go out after release.
     let mut any = false;
@@ -2401,7 +2428,19 @@ fn on_this_host<R>(dir: &std::path::Path, f: impl FnOnce(&Host) -> R) -> R {
         },
         nft: &|allow| nft_isolate(allow, &dhcp_servers(), dir, &fw_stdout),
         undone: &undone,
-        connect: &|methods| links_back(methods, &mut Vec::new()),
+        has: &has_tool,
+        connect: &|methods| {
+            let mut notes = Vec::new();
+            let left = links_back(methods, &mut notes);
+            for n in notes {
+                if n.contains("could not") {
+                    crate::warn!("{}", n);
+                } else {
+                    crate::info!("{}", n);
+                }
+            }
+            left
+        },
         boot: boot_id(),
     })
 }
@@ -2417,7 +2456,10 @@ struct Host<'a> {
     nft: &'a dyn Fn(&Allow) -> bool,
     /// Is what a method did, other than firewall rules, undone by now?
     undone: &'a dyn Fn(&str) -> bool,
-    /// Bring up the interfaces that were taken down. Returns what is left.
+    /// Is this firewall tool installed?
+    has: &'a dyn Fn(&str) -> bool,
+    /// Bring up the interfaces that were taken down, and restore their
+    /// routes. Returns what did not work.
     connect: &'a dyn Fn(&[String]) -> Vec<String>,
     boot: Option<String>,
 }
@@ -2453,35 +2495,63 @@ impl Host<'_> {
     /// The firewall failed once, and the interfaces were taken down. Now that
     /// it works, it cuts the host off, and the server can reach it again.
     fn reconnect(&self, allow: &Allow, state: &mut State) {
-        let methods = (self.isolate)(allow, false);
-        if methods.is_empty() {
+        let started = std::time::Instant::now();
+        if state.isolation_retry.is_some_and(|t| started < t) {
             return;
         }
-        self.record(state, methods);
         let link = |m: &String| took_links_down(std::slice::from_ref(m)) || m.starts_with("route:");
-        let rules: Vec<String> = state
-            .isolation
-            .iter()
-            .filter(|m| !link(m))
-            .cloned()
-            .collect();
-        // (As with the interfaces up.)
-        let links = Links {
-            up: true,
-            ..(self.links)()
+        let rules = |state: &State| -> Vec<String> {
+            let all = state.isolation.iter();
+            all.filter(|m| !link(m)).cloned().collect()
         };
-        let parts = firewall_parts(&rules, self.fw);
-        if !matches!(in_force(&rules, &parts, links), Force::Full | Force::Weak) {
-            return;
+        // Would they do with the interfaces up, for IPv4 and for IPv6?
+        let hold = |rules: &[String]| {
+            let links = Links {
+                up: true,
+                ..(self.links)()
+            };
+            let has = |tool: &str| rules.iter().any(|m| m == tool);
+            let ipv4 = has("iptables") || has("nftables");
+            let ipv6 = has("ip6tables") || has("nftables") || !links.ipv6;
+            let now = || in_force(rules, &firewall_parts(rules, self.fw), links);
+            ipv4 && ipv6 && matches!(now(), Force::Full | Force::Weak)
+        };
+        let mut works = hold(&rules(state));
+        if !works {
+            let methods = (self.isolate)(allow, false);
+            if !methods.is_empty() {
+                self.record(state, methods);
+                works = hold(&rules(state));
+            }
         }
-        crate::warn!("the firewall works again and cuts this host off: bringing its network interfaces back up, so that the Tripvex server can reach it");
-        let left = (self.connect)(&state.isolation);
-        state.isolation = rules;
-        state.isolation.extend(left);
-        state.touch();
-        state.save();
+        // The host is cut off, so there is no hurry: a tool that hangs must
+        // not take up all the time there is for detection.
+        let mut wait = started.elapsed() * 10;
+        if works {
+            let down = |methods: &[String]| methods.iter().filter(|m| cuts_off(m)).count();
+            let mut now = rules(state);
+            let only_rules = down(&now);
+            let left = (self.connect)(&state.isolation);
+            now.extend(left);
+            if down(&now) < down(&state.isolation) {
+                crate::warn!("the firewall works again and cuts this host off: its network interfaces were brought back up, so that the Tripvex server can reach it");
+            }
+            if down(&now) > only_rules {
+                wait = wait.max(LINK_RETRY);
+            }
+            state.isolation = now;
+            state.touch();
+            state.save();
+        }
+        // (It comes back in 5 seconds at the earliest.)
+        let pause = wait.as_secs() >= 5;
+        state.isolation_retry = pause.then(|| std::time::Instant::now() + wait);
     }
 }
+
+/// When to try again to bring up an interface that did not come up.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const LINK_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Isolate a host, or renew that. Returns all that is then on record. Empty:
 /// it did not work.
@@ -2489,8 +2559,16 @@ impl Host<'_> {
 fn isolate_on(host: &Host, state: &State, allow: &Allow) -> Vec<String> {
     let before = host.before(state);
     // Cut off already: no reason to take its interfaces down, only because
-    // the firewall is busy.
-    let held = || before.iter().any(|m| cuts_off(m)) && host.look(&before).1.open().is_none();
+    // the firewall is busy. (A tool that is gone is not busy: nothing says
+    // then that its rules are still there.)
+    let held = || {
+        let (parts, found) = host.look(&before);
+        let gone = |tool: &str| !(host.has)(if tool == "nftables" { "nft" } else { tool });
+        let no_answer = |(m, f): &(String, Force)| *f == Force::Unknown && gone(m);
+        before.iter().any(|m| cuts_off(m))
+            && found.open().is_none()
+            && !(found == Force::Unknown && parts.iter().any(no_answer))
+    };
     let already = held();
     let mut methods = (host.isolate)(allow, !already);
     if methods.is_empty() && already {
@@ -2995,7 +3073,7 @@ fn nft_holds(fw: Fw) -> Option<bool> {
 }
 
 /// Bring up the interfaces that were taken down, and restore their routes.
-/// Returns what is still to be done.
+/// Returns what did not work.
 #[cfg(target_os = "linux")]
 fn links_back(methods: &[String], notes: &mut Vec<String>) -> Vec<String> {
     let mut left = Vec::new();
@@ -3033,7 +3111,6 @@ fn links_back(methods: &[String], notes: &mut Vec<String>) -> Vec<String> {
             format!("route '{}' could not be restored. If the host's network service does not bring one back, run: ip {}", route, args.join(" "))
         });
     }
-    forget_routes(&mut left);
     left
 }
 
@@ -3070,6 +3147,8 @@ pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bo
             }
         }
         left.extend(links_back(&methods, &mut notes));
+        // (The note says what to do about a route.)
+        forget_routes(&mut left);
         let _ = state_dir;
         // Still isolated, for whoever asks. But the agent does not put back
         // what somebody wants gone: `isolation_managed` stays off.
@@ -4158,6 +4237,10 @@ mod tests {
         watch: std::cell::Cell<bool>,
         leaked: std::cell::Cell<bool>,
         pauses: std::cell::Cell<usize>,
+        /// What can't be brought up or restored, and how often that was tried.
+        stuck: Vec<&'static str>,
+        connects: std::cell::Cell<usize>,
+        no_ipv6_off: bool,
     }
 
     impl FakeFw {
@@ -4326,6 +4409,9 @@ mod tests {
             let mut m = Vec::new();
             for (tool, v6) in [("iptables", false), ("ip6tables", true)] {
                 if !iptables_isolate(tool, &allow.family(v6), &[], run) {
+                    if v6 && self.no_ipv6_off {
+                        m.push(IPV6_OPEN.into());
+                    }
                     break;
                 }
                 m.push(tool.to_string());
@@ -4350,9 +4436,11 @@ mod tests {
                 isolate: &|a, all| self.cut_off(a, all),
                 nft: &|_| self.run("nft", &strings(&["-f", "x"])).is_some(),
                 undone: &|m| m.starts_with("link-down:") && !self.down.get(),
+                has: &|tool| !self.missing.contains(&tool),
                 connect: &|_| {
+                    self.connects.set(self.connects.get() + 1);
                     self.down.set(false);
-                    Vec::new()
+                    strings(&self.stuck)
                 },
                 boot: Some(boot.into()),
             };
@@ -4637,9 +4725,10 @@ mod tests {
         fw.isolate();
         let st = isolated_with(BOTH, true);
         let again = |fw: &FakeFw| fw.on("b1", |h| isolate_on(h, &st, &full(allow())));
-        fw.missing = vec!["iptables", "ip6tables", "nft"];
+        *fw.fails.borrow_mut() = vec![("iptables", 999), ("ip6tables", 999), ("nft", 999)];
         assert_eq!(again(&fw), BOTH, "busy");
         assert!(!fw.down.get());
+        fw.fails.borrow_mut().clear();
         fw.missing = vec!["nft"];
         assert_eq!(again(&fw), BOTH);
         // They are gone, and cannot be put back.
@@ -4647,6 +4736,63 @@ mod tests {
         fw.fails.borrow_mut().push(("iptables -I", 99));
         assert_eq!(again(&fw), ["link-down:eth0", "ip6tables"]);
         assert!(fw.down.get());
+    }
+
+    /// Somebody who has root took the rules away, and then the tools.
+    #[test]
+    fn a_second_incident_does_not_rely_on_tools_that_are_gone() {
+        let mut fw = FakeFw::new();
+        fw.isolate();
+        let st = isolated_with(BOTH, true);
+        fw.flush("iptables");
+        fw.missing = vec!["iptables", "ip6tables", "nft"];
+        let now = fw.on("b1", |h| isolate_on(h, &st, &full(allow())));
+        assert!(now.contains(&"link-down:eth0".to_string()), "{now:?}");
+        assert!(fw.down.get());
+    }
+
+    #[test]
+    fn interfaces_stay_down_as_long_as_ipv6_would_be_open() {
+        let mut fw = FakeFw::new();
+        fw.missing = vec!["ip6tables", "nft"];
+        fw.no_ipv6_off = true;
+        fw.down.set(true);
+        let mut st = isolated_with(&["link-down:eth0"], true);
+        assert_eq!(fw.maintain(&mut st, false, false, "b1"), Upkeep::Fine);
+        assert!(fw.down.get() && !st.isolation_lapsed);
+        assert_eq!(st.isolation, ["iptables", IPV6_OPEN, "link-down:eth0"]);
+        fw.missing = vec!["nft"];
+        st.isolation_retry = None;
+        assert_eq!(fw.maintain(&mut st, false, false, "b1"), Upkeep::Fine);
+        assert!(!fw.down.get() && !fw.open());
+        assert_eq!(st.isolation, BOTH);
+    }
+
+    #[test]
+    fn what_did_not_come_up_is_tried_again_later_and_stays_on_record() {
+        const ROUTE: &str = "route:-6 default via 2001:db8::1 dev eth0";
+        let mut fw = FakeFw::new();
+        fw.missing = vec!["nft"];
+        fw.down.set(true);
+        fw.stuck = vec!["link-down:eth1", ROUTE];
+        let mut st = isolated_with(&["link-down:eth0", "link-down:eth1", ROUTE], true);
+        for _ in 0..3 {
+            assert_eq!(fw.maintain(&mut st, false, false, "b1"), Upkeep::Fine);
+            assert_eq!(
+                st.isolation,
+                ["iptables", "ip6tables", "link-down:eth1", ROUTE]
+            );
+        }
+        assert_eq!(fw.connects.get(), 1);
+        // Ten minutes later. The route waits for the release.
+        st.isolation_retry = None;
+        fw.stuck = vec![ROUTE];
+        for _ in 0..3 {
+            fw.maintain(&mut st, false, false, "b1");
+            st.isolation_retry = None;
+        }
+        assert_eq!(fw.connects.get(), 2);
+        assert_eq!(st.isolation, ["iptables", "ip6tables", ROUTE]);
     }
 
     /// Rules do not outlast a restart, and a tool that is not there any more

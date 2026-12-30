@@ -664,6 +664,13 @@ fn runs_for_people(unit: &str) -> bool {
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn is_cron(unit: &str) -> bool {
+    let known = ["cron", "crond", "cronie", "anacron", "fcron"];
+    unit.strip_suffix(".service")
+        .is_some_and(|name| known.contains(&name))
+}
+
 /// Is this part of a control group's path a container that root started?
 #[cfg(any(target_os = "linux", test))]
 fn is_container(part: &str) -> bool {
@@ -726,13 +733,35 @@ fn who_started(
         return StartedBy::Person;
     }
     if for_people && !session {
-        return StartedBy::ForPeople;
+        // (`sudo -u www-data` in a job of root's own: cron gives each job the
+        // login of the account whose it is.)
+        let of_root = login == Some(0) && parts().any(is_cron);
+        return if only_the_system && of_root {
+            StartedBy::System
+        } else {
+            StartedBy::ForPeople
+        };
     }
     if only_the_system {
         // `sudo -u www-data`, by somebody who may do no more than that.
-        return match login {
-            Some(l) if session && l != 0 => StartedBy::Unsure,
-            _ => StartedBy::System,
+        // Without a login id, the slice says whose session it is.
+        let slice = || {
+            let uid = |p: &str| {
+                p.strip_prefix("user-")?
+                    .strip_suffix(".slice")?
+                    .parse()
+                    .ok()
+            };
+            parts().find_map(uid)
+        };
+        let person = match login {
+            Some(l) => l != 0,
+            None => slice().is_some_and(|l: u32| !of_the_system(&l)),
+        };
+        return if session && person {
+            StartedBy::Unsure
+        } else {
+            StartedBy::System
         };
     }
     if of_the_system(&uid) {
@@ -3797,6 +3826,30 @@ mod tests {
             ),
             (1000, Some(1000), unit, Person),
             (1000, Some(1001), unit, Unsure),
+            // The same in a cron job, of root and of somebody else.
+            (33, Some(0), "0::/system.slice/cron.service\n", System),
+            (33, Some(1000), "0::/system.slice/cron.service\n", ForPeople),
+            (33, None, "0::/system.slice/crond.service\n", ForPeople),
+            (1001, Some(0), "0::/system.slice/cron.service\n", ForPeople),
+            (
+                999,
+                Some(0),
+                "0::/system.slice/jenkins.service\n",
+                ForPeople,
+            ),
+            // On a kernel that does not keep track of logins.
+            (
+                33,
+                None,
+                "0::/user.slice/user-1000.slice/session-3.scope\n",
+                Unsure,
+            ),
+            (
+                33,
+                None,
+                "0::/user.slice/user-0.slice/session-3.scope\n",
+                System,
+            ),
             // `sudo -u www-data`, by a person and by root.
             (
                 33,
