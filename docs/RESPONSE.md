@@ -293,7 +293,12 @@ so (`agent.isolation_undone`):
 - on a host without the table in `nftables`, something put its own rules first, as
   Docker does when it starts, or removed those in `iptables`.
 
-If the rules can't be put back, the agent raises `response.failed` (critical), and the
+If the firewall fails three times in a row, the agent takes the network interfaces down,
+as it does where there is no firewall. The Tripvex server can't reach the host then. The
+agent keeps trying, and once the firewall cuts the host off again it brings the interfaces
+back up.
+
+If nothing works, the agent raises `response.failed` (critical), and the
 dashboard shows the host as connected, not as contained, until it is isolated again.
 If the firewall tool gives no answer for a minute, it raises `response.failed` (high)
 and changes nothing: what was in force stays in force.
@@ -331,9 +336,10 @@ has started:
 If you gave `tripvex-agent.service` another `--config` or `--dry-run` with a drop-in, give
 `tripvex-agent-boot.service` the same. (`dry_run = true` in `agent.toml` holds for both.)
 
-It can also be online for the last second or so of a shutdown, where the host has a
+It can also be online for the last seconds of a shutdown, where the host has a
 firewall service that removes the rules when it stops: `nftables` does, and
-`firewalld` on a host without the table in `nftables`.
+`firewalld` on a host without the table in `nftables`. (Half a second on Rocky
+Linux 9, 5 seconds on a slow machine with CentOS 7.)
 
 Whoever is root on the host can undo all of this. For a host that may be under
 someone's control, also cut the connection outside it: at the switch, in the
@@ -419,7 +425,7 @@ itself for another incident before it gets the release, the release isn't
 carried out, and the dashboard names that incident: look at it first, then
 release the host again. Hosts on the
 shared token without a key of their own, and hosts whose isolation took their
-network interfaces down, have to be released on the console. `response.remote_release
+network interfaces down (as long as they are), have to be released on the console. `response.remote_release
 = false` on a host turns the button off for it.
 
 ## Safety rails

@@ -613,14 +613,17 @@ struct Upkeep {
     /// Found before there was a way to tell the server.
     found: respond::Upkeep,
     lapses: respond::Lapses,
+    /// Looks in a row after which the host was not cut off.
+    in_vain: u32,
 }
 
 impl Upkeep {
     /// Often: another program can undo the isolation at any time. Less often
-    /// when it cannot be put back, because each try takes a while.
+    /// once it could not be put back for half a minute, because each try takes
+    /// a while.
     fn run(&mut self, cfg: &Config, disp: &Dispatcher, engine: &mut Engine, hold: respond::Hold) {
         let mut found = std::mem::take(&mut self.found);
-        let every = if engine.state.isolation_lapsed { 30 } else { 5 };
+        let every = if self.in_vain >= 6 { 30 } else { 5 };
         if self
             .last
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(every))
@@ -634,6 +637,10 @@ impl Upkeep {
                 found = respond::maintain(cfg, &mut engine.state, false, held);
                 note_isolation(&engine.state);
             }
+            self.in_vain = match engine.state.isolation_lapsed {
+                true => self.in_vain.saturating_add(1),
+                false => 0,
+            };
         }
         if let Some(f) = self.lapses.note(&found, Instant::now()) {
             report_self(cfg, disp, engine, f);

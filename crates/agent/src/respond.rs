@@ -805,7 +805,13 @@ fn isolate_now(
         allow.port_list(),
         allow.limited
     );
-    let methods = isolate(&allow, &cfg.agent.state_dir, !state.isolation.is_empty());
+    #[cfg(target_os = "linux")]
+    let methods = on_this_host(&cfg.agent.state_dir, |h| isolate_on(h, state, &allow));
+    #[cfg(not(target_os = "linux"))]
+    let methods = match isolate(&allow, &cfg.agent.state_dir, !state.isolation.is_empty()) {
+        m if m.is_empty() => m,
+        m => carry_over(&state.isolation, m),
+    };
     if methods.is_empty() {
         crate::error!(
             "network isolation FAILED: no supported firewall and interfaces could not be disabled"
@@ -821,9 +827,7 @@ fn isolate_now(
             failed.push("IPv6 could NOT be cut off (IPv4 is)".to_string());
         }
         release::note_isolated(state, cause, tripvex_common::now());
-        #[cfg(target_os = "linux")]
-        let methods = keep_held(&state.isolation, methods, &fw_stdout);
-        state.isolation = carry_over(&state.isolation, methods);
+        state.isolation = methods;
         state.isolation_managed = true;
         #[cfg(target_os = "linux")]
         {
@@ -1712,7 +1716,13 @@ fn netsh_release(
 ) -> (String, bool) {
     let backup = state_dir.join(WFW_BACKUP);
     if !backup.exists() {
-        if !recorded && !netsh_ours(netsh) {
+        if netsh_ours(netsh) {
+            return (
+                "no saved firewall policy could be restored, and Tripvex's rules are still there: this host is still cut off. Import a backup of your own, or run `netsh advfirewall reset` as Administrator (Windows defaults; your own rules are lost), then release it again".into(),
+                true,
+            );
+        }
+        if !recorded {
             return ("Windows Firewall has no isolation to undo".into(), false);
         }
         return (
@@ -1783,10 +1793,17 @@ fn fw_stdout(bin: &str, args: &[String]) -> Option<String> {
 /// Cut the host off the network. Returns the methods that were applied
 /// (empty = nothing worked).
 #[cfg(target_os = "linux")]
-fn isolate(allow: &Allow, state_dir: &std::path::Path, _already: bool) -> Vec<String> {
-    let mut methods = firewall_isolate(allow, state_dir);
-    if !methods.is_empty() {
-        return methods;
+fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
+    let mut methods = Vec::new();
+    // Another program may be loading its own rules at this moment.
+    for n in 0..3 {
+        if n > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        methods = firewall_isolate(allow, state_dir);
+        if !methods.is_empty() {
+            return methods;
+        }
     }
     // Last resort: take every non-loopback interface down. This also cuts
     // the path to the Tripvex server; spooled alerts go out after release.
@@ -2135,14 +2152,18 @@ fn firewall_parts(methods: &[String], fw: Fw) -> Vec<(String, Force)> {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn in_force(methods: &[String], parts: &[(String, Force)], links: Links) -> Force {
     let of = |tool: &str| parts.iter().find(|(m, _)| m == tool).map(|(_, f)| f);
+    if took_links_down(methods) {
+        // Every one, also one that was not up then.
+        if !links.up {
+            return Force::Full;
+        }
+        // (What is left in ip6tables does nothing about IPv4.)
+        if of("iptables").or(of("nftables")).is_none() {
+            return Force::Gone("a network interface was up again".into());
+        }
+    }
     if parts.is_empty() {
-        // Interfaces taken down: every one, also one that was not up then.
-        let down = |m: &String| m == ALL_DOWN || m.starts_with("link-down:");
-        return if links.up && methods.iter().any(down) {
-            Force::Gone("a network interface was up again".into())
-        } else {
-            Force::Full
-        };
+        return Force::Full;
     }
     let mut worst = parts.iter().map(|(_, f)| f.clone()).max();
     let nft = of("nftables");
@@ -2355,22 +2376,9 @@ const NO_ANSWER_SECS: u64 = 60;
 pub fn maintain(cfg: &Config, state: &mut State, refresh: bool, held: bool) -> Upkeep {
     #[cfg(target_os = "linux")]
     {
-        let dir = &cfg.agent.state_dir;
-        let host = Host {
-            fw: &fw_stdout,
-            links: &links,
-            isolate: &|allow, whatever_it_takes| {
-                if whatever_it_takes {
-                    isolate(allow, dir, true)
-                } else {
-                    firewall_isolate(allow, dir)
-                }
-            },
-            nft: &|allow| nft_isolate(allow, &dhcp_servers(), dir, &fw_stdout),
-            undone: &undone,
-            boot: boot_id(),
-        };
-        maintain_on(&host, cfg, state, refresh, held)
+        on_this_host(&cfg.agent.state_dir, |h| {
+            maintain_on(h, cfg, state, refresh, held)
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -2379,7 +2387,26 @@ pub fn maintain(cfg: &Config, state: &mut State, refresh: bool, held: bool) -> U
     }
 }
 
-/// What `maintain` works on: this host, or in the tests a model of one.
+#[cfg(target_os = "linux")]
+fn on_this_host<R>(dir: &std::path::Path, f: impl FnOnce(&Host) -> R) -> R {
+    f(&Host {
+        fw: &fw_stdout,
+        links: &links,
+        isolate: &|allow, whatever_it_takes| {
+            if whatever_it_takes {
+                isolate(allow, dir)
+            } else {
+                firewall_isolate(allow, dir)
+            }
+        },
+        nft: &|allow| nft_isolate(allow, &dhcp_servers(), dir, &fw_stdout),
+        undone: &undone,
+        connect: &|methods| links_back(methods, &mut Vec::new()),
+        boot: boot_id(),
+    })
+}
+
+/// What an isolation works on: this host, or in the tests a model of one.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Host<'a> {
     fw: Fw<'a>,
@@ -2390,6 +2417,8 @@ struct Host<'a> {
     nft: &'a dyn Fn(&Allow) -> bool,
     /// Is what a method did, other than firewall rules, undone by now?
     undone: &'a dyn Fn(&str) -> bool,
+    /// Bring up the interfaces that were taken down. Returns what is left.
+    connect: &'a dyn Fn(&[String]) -> Vec<String>,
     boot: Option<String>,
 }
 
@@ -2401,14 +2430,80 @@ impl Host<'_> {
         (parts, found)
     }
 
+    /// What is on record and can still be so. A restart undoes it all:
+    /// firewall rules, interfaces taken down, IPv6 switched off (unless that
+    /// has been done since, see `isolate_at_boot`).
+    fn before(&self, state: &State) -> Vec<String> {
+        let mut before = state.isolation.clone();
+        if restarted(state, &self.boot) {
+            before.retain(|m| m == "ipv6-disabled" && !(self.undone)(m));
+        }
+        before
+    }
+
     /// Note what was applied. (`methods`: not empty.)
     fn record(&self, state: &mut State, methods: Vec<String>) {
-        let methods = keep_held(&state.isolation, methods, self.fw);
-        state.isolation = carry_over(&state.isolation, methods);
+        let before = self.before(state);
+        state.isolation = carry_over(&before, keep_held(&before, methods, self.fw));
         state.isolation_boot = self.boot.clone();
         state.touch();
         state.save();
     }
+
+    /// The firewall failed once, and the interfaces were taken down. Now that
+    /// it works, it cuts the host off, and the server can reach it again.
+    fn reconnect(&self, allow: &Allow, state: &mut State) {
+        let methods = (self.isolate)(allow, false);
+        if methods.is_empty() {
+            return;
+        }
+        self.record(state, methods);
+        let link = |m: &String| took_links_down(std::slice::from_ref(m)) || m.starts_with("route:");
+        let rules: Vec<String> = state
+            .isolation
+            .iter()
+            .filter(|m| !link(m))
+            .cloned()
+            .collect();
+        // (As with the interfaces up.)
+        let links = Links {
+            up: true,
+            ..(self.links)()
+        };
+        let parts = firewall_parts(&rules, self.fw);
+        if !matches!(in_force(&rules, &parts, links), Force::Full | Force::Weak) {
+            return;
+        }
+        crate::warn!("the firewall works again and cuts this host off: bringing its network interfaces back up, so that the Tripvex server can reach it");
+        let left = (self.connect)(&state.isolation);
+        state.isolation = rules;
+        state.isolation.extend(left);
+        state.touch();
+        state.save();
+    }
+}
+
+/// Isolate a host, or renew that. Returns all that is then on record. Empty:
+/// it did not work.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn isolate_on(host: &Host, state: &State, allow: &Allow) -> Vec<String> {
+    let before = host.before(state);
+    // Cut off already: no reason to take its interfaces down, only because
+    // the firewall is busy.
+    let held = || before.iter().any(|m| cuts_off(m)) && host.look(&before).1.open().is_none();
+    let already = held();
+    let mut methods = (host.isolate)(allow, !already);
+    if methods.is_empty() && already {
+        // Halfway through, that may have taken it apart.
+        if held() {
+            return before;
+        }
+        methods = (host.isolate)(allow, true);
+    }
+    if methods.is_empty() {
+        return methods;
+    }
+    carry_over(&before, keep_held(&before, methods, host.fw))
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -2419,6 +2514,9 @@ fn maintain_on(host: &Host, cfg: &Config, state: &mut State, refresh: bool, held
     }
     let gone = |f: &Force| matches!(f, Force::Gone(_));
     let restarted = restarted(state, &host.boot);
+    if !held && should_maintain(cfg, state) && !restarted && took_links_down(&state.isolation) {
+        host.reconnect(&Allow::new(state.server_ips.clone(), cfg), state);
+    }
     let (mut parts, mut found) = host.look(&state.isolation);
     if found == Force::Unknown && restarted {
         found = Force::Gone(
@@ -2529,7 +2627,11 @@ fn maintain_on(host: &Host, cfg: &Config, state: &mut State, refresh: bool, held
             Upkeep::Failed(why.to_string())
         }
         (None, Some(why)) => Upkeep::PutBack {
-            why: why.to_string(),
+            why: if took_links_down(&state.isolation) {
+                format!("{} (its network interfaces were taken down then, because the firewall tool failed)", why)
+            } else {
+                why.to_string()
+            },
             gone: gone(&found),
         },
         (None, None) => Upkeep::Fine,
@@ -2538,10 +2640,16 @@ fn maintain_on(host: &Host, cfg: &Config, state: &mut State, refresh: bool, held
 
 /// Does this method keep the host off the network? (Not a route that is to
 /// be restored, nor IPv6 that is to be switched on again.)
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn cuts_off(method: &str) -> bool {
-    matches!(method, "iptables" | "ip6tables" | "nftables" | ALL_DOWN)
-        || method.starts_with("link-down:")
+    !(matches!(method, "ipv6-disabled" | IPV6_OPEN) || method.starts_with("route:"))
+}
+
+/// Were the interfaces taken down, because there was no other way?
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn took_links_down(methods: &[String]) -> bool {
+    methods
+        .iter()
+        .any(|m| m == ALL_DOWN || m.starts_with("link-down:"))
 }
 
 /// A route is only tried again together with the interface it needs.
@@ -2595,7 +2703,7 @@ pub fn isolate_at_boot(cfg: &Config) -> Result<(), String> {
         if lock.as_ref().is_ok_and(|l| l.try_lock().is_err()) {
             return Ok(());
         }
-        let mut state = State::load(&cfg.agent.state_dir);
+        let state = State::load(&cfg.agent.state_dir);
         if !should_maintain(cfg, &state) {
             return Ok(());
         }
@@ -2612,14 +2720,32 @@ pub fn isolate_at_boot(cfg: &Config) -> Result<(), String> {
             let _ =
                 cmd_ok("modprobe", &["-q", "ipv6"]) || cmd_ok("/sbin/modprobe", &["-q", "ipv6"]);
         }
+        // Noted at once: this may be stopped before it is done.
+        let state = std::cell::RefCell::new(state);
         let ipv6_off = std::cell::Cell::new(false);
-        let apply = || {
-            // What an earlier try switched off, this one may do without.
+        let note = |off: bool| {
+            let mut st = state.borrow_mut();
+            st.isolation.retain(|m| m != "ipv6-disabled");
+            if off {
+                st.isolation.push("ipv6-disabled".into());
+            }
+            st.touch();
+            st.save();
+        };
+        let ipv6_on = || {
             if ipv6_off.take() {
                 let _ = std::fs::write(IPV6_OFF, "0");
+                note(false);
             }
+        };
+        let apply = || {
+            // What an earlier try switched off, this one may do without.
+            ipv6_on();
             let methods = firewall_isolate(&allow, &cfg.agent.state_dir);
-            ipv6_off.set(methods.iter().any(|m| m == "ipv6-disabled"));
+            if methods.iter().any(|m| m == "ipv6-disabled") {
+                ipv6_off.set(true);
+                note(true);
+            }
             methods
         };
         let hold = || {
@@ -2641,18 +2767,19 @@ pub fn isolate_at_boot(cfg: &Config) -> Result<(), String> {
         if !methods.as_ref().is_some_and(nft) && firewalld_was_starting() {
             methods = hold();
         }
-        let methods = methods.ok_or("this host was isolated before it was restarted, and its firewall rules could not be put back: it is on the network until the agent starts")?;
+        let Some(methods) = methods else {
+            ipv6_on();
+            return Err("this host was isolated before it was restarted, and its firewall rules could not be put back: it is on the network until the agent starts".into());
+        };
         crate::warn!(
             "this host was isolated before it was restarted: isolated again via {}, before the network comes up",
             methods.join(", ")
         );
-        // For a release that comes before the agent has looked.
-        if ipv6_off.get() && !state.isolation.iter().any(|m| m == "ipv6-disabled") {
-            state.isolation.push("ipv6-disabled".into());
-        }
-        state.isolation_boot = boot_id();
-        state.touch();
-        state.save();
+        // For a release that comes before the agent has looked, and for the
+        // agent: this is what holds now.
+        on_this_host(&cfg.agent.state_dir, |h| {
+            h.record(&mut state.borrow_mut(), methods)
+        });
     }
     #[cfg(not(target_os = "linux"))]
     let _ = cfg;
@@ -2867,6 +2994,49 @@ fn nft_holds(fw: Fw) -> Option<bool> {
     Some(names.any(|n| n == Some(NFT_TABLE)))
 }
 
+/// Bring up the interfaces that were taken down, and restore their routes.
+/// Returns what is still to be done.
+#[cfg(target_os = "linux")]
+fn links_back(methods: &[String], notes: &mut Vec<String>) -> Vec<String> {
+    let mut left = Vec::new();
+    // (An interface that no longer exists needs no second try.)
+    for dev in downed_interfaces(methods) {
+        let up =
+            cmd_ok("ip", &["link", "set", "dev", dev, "up"]) || cmd_ok("ifconfig", &[dev, "up"]);
+        notes.push(if up {
+            format!("interface {} brought up", dev)
+        } else if has_interface(dev) {
+            left.push(format!("link-down:{}", dev));
+            format!("interface {} could not be brought up", dev)
+        } else {
+            format!("interface {} no longer exists", dev)
+        });
+    }
+    for m in methods {
+        let Some(args) = route_args(m) else {
+            continue;
+        };
+        let route = args[3..].join(" ");
+        let dev = args.iter().skip_while(|a| *a != "dev").nth(1);
+        let another = || {
+            let now = crate::util::cmd_stdout("ip", &[&args[0], "route", "show", "default"]);
+            now.is_some_and(|r| !r.trim().is_empty())
+        };
+        notes.push(if run_args("ip", &args) {
+            format!("route '{}' restored", route)
+        } else if dev.is_some_and(|d| !has_interface(d)) {
+            format!("route '{}' went with its interface", route)
+        } else if another() {
+            format!("route '{}' is not needed: there is a default route", route)
+        } else {
+            left.push(m.clone());
+            format!("route '{}' could not be restored. If the host's network service does not bring one back, run: ip {}", route, args.join(" "))
+        });
+    }
+    forget_routes(&mut left);
+    left
+}
+
 /// Undo isolation (`tripvex-agent release`). Returns human-readable notes.
 /// `keep_accounts`: reconnect the host, but leave locked accounts locked.
 pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bool) -> Vec<String> {
@@ -2899,41 +3069,7 @@ pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bo
                 left.push("ipv6-disabled".to_string());
             }
         }
-        // (An interface that no longer exists needs no second try.)
-        for dev in downed_interfaces(&methods) {
-            let up = cmd_ok("ip", &["link", "set", "dev", dev, "up"])
-                || cmd_ok("ifconfig", &[dev, "up"]);
-            notes.push(if up {
-                format!("interface {} brought up", dev)
-            } else if has_interface(dev) {
-                left.push(format!("link-down:{}", dev));
-                format!("interface {} could not be brought up", dev)
-            } else {
-                format!("interface {} no longer exists", dev)
-            });
-        }
-        for m in &methods {
-            let Some(args) = route_args(m) else {
-                continue;
-            };
-            let route = args[3..].join(" ");
-            let dev = args.iter().skip_while(|a| *a != "dev").nth(1);
-            let another = || {
-                let now = crate::util::cmd_stdout("ip", &[&args[0], "route", "show", "default"]);
-                now.is_some_and(|r| !r.trim().is_empty())
-            };
-            notes.push(if run_args("ip", &args) {
-                format!("route '{}' restored", route)
-            } else if dev.is_some_and(|d| !has_interface(d)) {
-                format!("route '{}' went with its interface", route)
-            } else if another() {
-                format!("route '{}' is not needed: there is a default route", route)
-            } else {
-                left.push(m.clone());
-                format!("route '{}' could not be restored. If the host's network service does not bring one back, run: ip {}", route, args.join(" "))
-            });
-        }
-        forget_routes(&mut left);
+        left.extend(links_back(&methods, &mut notes));
         let _ = state_dir;
         // Still isolated, for whoever asks. But the agent does not put back
         // what somebody wants gone: `isolation_managed` stays off.
@@ -4189,9 +4325,10 @@ mod tests {
             let run: Fw = &|b, a| self.run(b, a);
             let mut m = Vec::new();
             for (tool, v6) in [("iptables", false), ("ip6tables", true)] {
-                if iptables_isolate(tool, &allow.family(v6), &[], run) {
-                    m.push(tool.to_string());
+                if !iptables_isolate(tool, &allow.family(v6), &[], run) {
+                    break;
                 }
+                m.push(tool.to_string());
             }
             if self.run("nft", &strings(&["-f", "x"])).is_some() {
                 m.push("nftables".into());
@@ -4203,7 +4340,7 @@ mod tests {
             m
         }
 
-        fn maintain(&self, state: &mut State, refresh: bool, held: bool, boot: &str) -> Upkeep {
+        fn on<R>(&self, boot: &str, f: impl FnOnce(&Host) -> R) -> R {
             let host = Host {
                 fw: &|b, a| self.run(b, a),
                 links: &|| Links {
@@ -4213,9 +4350,30 @@ mod tests {
                 isolate: &|a, all| self.cut_off(a, all),
                 nft: &|_| self.run("nft", &strings(&["-f", "x"])).is_some(),
                 undone: &|m| m.starts_with("link-down:") && !self.down.get(),
+                connect: &|_| {
+                    self.down.set(false);
+                    Vec::new()
+                },
                 boot: Some(boot.into()),
             };
-            maintain_on(&host, &cfg(ResponseKind::Isolate), state, refresh, held)
+            f(&host)
+        }
+
+        fn maintain(&self, state: &mut State, refresh: bool, held: bool, boot: &str) -> Upkeep {
+            self.on(boot, |h| {
+                maintain_on(h, &cfg(ResponseKind::Isolate), state, refresh, held)
+            })
+        }
+
+        /// `iptables -F`
+        fn flush(&self, tool: &str) {
+            for h in IPT_HOOKS.iter().chain([&IPT_CHAIN]) {
+                self.rules(tool, h, &[]);
+            }
+        }
+
+        fn missing_nft(&self) {
+            self.fails.borrow_mut().push(("nft", 999));
         }
 
         fn release(&self, methods: &[&str]) -> (Vec<String>, Vec<String>) {
@@ -4439,6 +4597,75 @@ mod tests {
         let mut st = isolated_with(BOTH, false);
         fw.maintain(&mut st, false, false, "b1");
         assert_eq!((st.isolation.len(), st.isolation_lapsed), (2, false));
+    }
+
+    #[test]
+    fn interfaces_taken_down_in_need_come_up_once_the_firewall_works() {
+        let fw = FakeFw::new();
+        fw.isolate();
+        let mut st = isolated_with(BOTH, true);
+        // A reload removes the rules of iptables, and what the agent adds.
+        fw.flush("iptables");
+        *fw.fails.borrow_mut() = vec![("iptables -N", 9), ("iptables -I", 9), ("nft", 99)];
+        let Upkeep::PutBack { why, gone: true } = fw.maintain(&mut st, false, false, "b1") else {
+            panic!()
+        };
+        assert!(why.contains("interfaces were taken down"), "{why}");
+        assert!(fw.down.get());
+        assert_eq!(st.isolation, ["link-down:eth0", "ip6tables"]);
+        assert!(!st.isolation_lapsed);
+        // IPv6 is cut off, and nothing else, once somebody brings one up.
+        fw.down.set(false);
+        assert!(matches!(
+            fw.on("b1", |h| h.look(&st.isolation).1),
+            Force::Gone(_)
+        ));
+        fw.down.set(true);
+        // It still fails, and then works.
+        assert_eq!(fw.maintain(&mut st, false, false, "b1"), Upkeep::Fine);
+        assert!(fw.down.get() && !st.isolation_lapsed);
+        fw.fails.borrow_mut().clear();
+        fw.missing_nft();
+        assert_eq!(fw.maintain(&mut st, false, false, "b1"), Upkeep::Fine);
+        assert!(!fw.down.get() && !fw.open());
+        assert_eq!(st.isolation, BOTH);
+    }
+
+    #[test]
+    fn a_second_incident_leaves_the_interfaces_alone_while_the_rules_hold() {
+        let mut fw = FakeFw::new();
+        fw.isolate();
+        let st = isolated_with(BOTH, true);
+        let again = |fw: &FakeFw| fw.on("b1", |h| isolate_on(h, &st, &full(allow())));
+        fw.missing = vec!["iptables", "ip6tables", "nft"];
+        assert_eq!(again(&fw), BOTH, "busy");
+        assert!(!fw.down.get());
+        fw.missing = vec!["nft"];
+        assert_eq!(again(&fw), BOTH);
+        // They are gone, and cannot be put back.
+        fw.flush("iptables");
+        fw.fails.borrow_mut().push(("iptables -I", 99));
+        assert_eq!(again(&fw), ["link-down:eth0", "ip6tables"]);
+        assert!(fw.down.get());
+    }
+
+    /// Rules do not outlast a restart, and a tool that is not there any more
+    /// must not count for them: that could never be released.
+    #[test]
+    fn a_restart_ends_what_was_on_record() {
+        let mut fw = FakeFw::new();
+        fw.missing = vec!["iptables", "ip6tables"];
+        let old = ["iptables", "ip6tables", "nftables", "link-down:eth0"];
+        let mut st = isolated_with(&old, true);
+        fw.maintain(&mut st, true, false, "b2");
+        assert_eq!(st.isolation, ["nftables"]);
+        assert_eq!(st.isolation_boot.as_deref(), Some("b2"));
+        let (_, left) = fw.release(&["nftables"]);
+        assert!(left.is_empty(), "{left:?}");
+        // The same for an incident before the agent has looked.
+        let st = isolated_with(&old, true);
+        let now = fw.on("b2", |h| isolate_on(h, &st, &full(allow())));
+        assert_eq!(now, ["nftables"]);
     }
 
     #[test]
@@ -4907,6 +5134,20 @@ mod tests {
             assert!(!d.join(WFW_BACKUP).exists());
             std::fs::remove_dir_all(&d).unwrap();
         }
+    }
+
+    #[test]
+    fn windows_without_its_saved_policy_stays_isolated_until_the_rules_are_gone() {
+        let (d, allow, mut fw) = wfw("no-backup");
+        assert!(!netsh_isolate(&allow, &d, false, &mut |a| fw.run(a)).is_empty());
+        std::fs::remove_file(d.join(WFW_BACKUP)).unwrap();
+        let (note, still) = netsh_release(&d, true, &mut |a| fw.run(a));
+        assert!(still && note.contains("netsh advfirewall reset"));
+        assert!(release_incomplete(&[note]));
+        fw.policy = "Windows defaults".into();
+        let (note, still) = netsh_release(&d, true, &mut |a| fw.run(a));
+        assert!(!still && note.contains("review Windows Firewall"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

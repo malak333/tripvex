@@ -20,8 +20,8 @@ Upgrade the agents. The server needs no upgrade for this.
   Puppet examples do.)
 - A web application is critical for `proc.service_shell` only if the system starts it. If
   yours runs under an ordinary account, look whether it is started from a login, with
-  `su` or without systemd: a break-in through it would now raise an alert and not
-  isolate the host. A systemd unit with `User=` keeps the isolation
+  `su`, in a container without root, or without systemd: a break-in through it would now
+  raise an alert and not isolate the host. A systemd unit with `User=` keeps the isolation
   ([which programs count](docs/RULES.md#which-programs-count-as-a-service)).
 
 ### Security
@@ -46,7 +46,11 @@ Upgrade the agents. The server needs no upgrade for this.
   The same holds for a release from the dashboard.
 - An isolated host keeps its network interfaces when the firewall tool gives no answer for
   a while: its rules still hold, and the server can still release it. The agent raises
-  `response.failed` (high) if it can't check them for a minute.
+  `response.failed` (high) if it can't check them for a minute. Where the interfaces had to
+  be taken down because the firewall failed, they come up again once it works and cuts the
+  host off.
+- Windows: a release without the saved firewall policy keeps the host on record as isolated
+  while Tripvex's rules are still there, and says how to remove them.
 - An alert about the agent itself no longer says that it was found during the start-up scan.
 - Server: failed containments on two hosts at the same time are no longer announced as one
   attack that spreads.

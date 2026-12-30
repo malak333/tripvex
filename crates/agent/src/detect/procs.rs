@@ -226,6 +226,9 @@ pub enum StartedBy {
     NotAsked,
     System,
     Person,
+    /// What runs jobs, terminals or mail filters for people did.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ForPeople,
     Unsure,
 }
 
@@ -278,6 +281,7 @@ fn service(a: &ProcInfo, by: StartedBy, cfg: &Config) -> Option<Service> {
     let doubt = doubt.or_else(|| match by {
         StartedBy::System => None,
         StartedBy::Person => Some("Somebody with an account on this host started it, not the system".into()),
+        StartedBy::ForPeople => Some("It runs under a systemd unit that Tripvex knows for running what people with an account tell it to: jobs, terminals, builds or mail filters (`systemctl status` with its process id names the unit)".into()),
         StartedBy::NotAsked | StartedBy::Unsure => Some("Nothing shows that the system started it, and not somebody with an account on this host".into()),
     });
     Some(Service { web, doubt })
@@ -305,7 +309,12 @@ fn started_by(a: &ProcInfo) -> StartedBy {
         (pid, start, up) = (up, started, above);
     }
     let uids = accounts::uids(&read(pid, "status").unwrap_or_default());
+    let terminal = |pid: u32| read(pid, "stat").is_some_and(|s| has_terminal(&s));
     let led = || {
+        // A service has none; what people start in one usually does.
+        if terminal(pid) {
+            return false;
+        }
         let mut up = up;
         for _ in 0..16 {
             if up <= 1 {
@@ -315,7 +324,8 @@ fn started_by(a: &ProcInfo) -> StartedBy {
                 return false;
             };
             let own = accounts::uids(&read(up, "status").unwrap_or_default());
-            if own.first() != uids.first() && !starts_services(&name, &exe(up)) {
+            let same = own.first() == uids.first();
+            if (same && terminal(up)) || (!same && !starts_services(&name, &exe(up))) {
                 return false;
             }
             up = above;
@@ -533,11 +543,151 @@ fn starts_services(name: &str, exe: &str) -> bool {
         })
 }
 
+/// systemd units that run what people with an account tell them to. `*`:
+/// whatever follows. (An application may well be called `courier-api`.)
+#[cfg(any(target_os = "linux", test))]
+fn runs_for_people(unit: &str) -> bool {
+    const UNITS: &[&str] = &[
+        // Logins, terminals and desktops
+        "ssh",
+        "sshd",
+        "sshd-*",
+        "dropbear*",
+        "getty",
+        "serial-getty",
+        "console-getty",
+        "container-getty",
+        "tailscaled",
+        "teleport",
+        "amazon-ssm*",
+        "snap.amazon-ssm*",
+        "cockpit",
+        "cockpit-session*",
+        "cockpit-ws*",
+        "webmin*",
+        "usermin*",
+        "ttyd*",
+        "wetty*",
+        "gotty*",
+        "shellinabox*",
+        "code-server*",
+        "openvscode-server*",
+        "code-tunnel*",
+        "coder",
+        "coder-agent*",
+        "rstudio*",
+        "jupyter*",
+        "xrdp*",
+        "vnc*",
+        "x11vnc*",
+        "x0vncserver*",
+        "tigervnc*",
+        "tightvnc*",
+        "turbovnc*",
+        "kasmvnc*",
+        "novnc*",
+        "xpra*",
+        "nxserver*",
+        "x2go*",
+        // Jobs
+        "cron",
+        "crond",
+        "cron-*",
+        "cronie*",
+        "anacron*",
+        "fcron*",
+        "incron*",
+        "atd",
+        "slurm*",
+        "pbs",
+        "pbs_*",
+        "torque*",
+        "condor",
+        "condor_*",
+        "htcondor*",
+        "sge_*",
+        "sgeexecd*",
+        "gridengine*",
+        "lsf",
+        "lsfd",
+        "nomad",
+        "rundeck*",
+        // Builds
+        "jenkins*",
+        "gitlab-runner*",
+        "actions.runner*",
+        "actions-runner*",
+        "github-runner*",
+        "act_runner*",
+        "act-runner*",
+        "gitea-runner*",
+        "gitea-act*",
+        "forgejo-runner*",
+        "buildkite*",
+        "buildbot*",
+        "vsts.agent*",
+        "vsts-agent*",
+        "drone-runner*",
+        "drone-agent*",
+        "woodpecker-agent*",
+        "teamcity-agent*",
+        "teamcityagent*",
+        "bamboo-agent*",
+        "concourse-worker*",
+        "circleci*",
+        "go-agent*",
+        // Mail: a filter in ~/.forward
+        "postfix",
+        "exim",
+        "exim4",
+        "sendmail",
+        "opensmtpd",
+        "smtpd",
+        "dovecot*",
+        "courier",
+        "courier-auth*",
+        "courier-imap*",
+        "courier-mta*",
+        "courier-msa*",
+        "courier-pop*",
+        "courier-filter*",
+        "fetchmail",
+        "qmail*",
+    ];
+    let Some(name) = unit.strip_suffix(".service") else {
+        return false;
+    };
+    let name = name.split('@').next().unwrap_or(name);
+    UNITS.iter().any(|u| match u.strip_suffix('*') {
+        Some(start) => name.starts_with(start),
+        None => name == *u,
+    })
+}
+
+/// Is this part of a control group's path a container that root started?
+#[cfg(any(target_os = "linux", test))]
+fn is_container(part: &str) -> bool {
+    const OF: &[&str] = &[
+        "docker",
+        "kubepods",
+        "lxc",
+        "machine.slice",
+        "libpod",
+        "nerdctl",
+        "cri-",
+        "ecs",
+    ];
+    // containerd's own have nothing but their id.
+    let id = part.len() == 64 && part.bytes().all(|b| b.is_ascii_hexdigit());
+    id || (!part.ends_with(".service") && OF.iter().any(|c| part.starts_with(c)))
+}
+
 /// `uids`: its accounts (real, effective, saved, for files). `login`: the
-/// account that logged in, for all that comes of a login; the kernel lets
-/// nobody change it. `cgroup`: as in /proc/<pid>/cgroup; only root can move a
-/// process out of what systemd put it in. `led`: whether nothing but what
-/// starts services is above it.
+/// account that logged in, for all that comes of a login. Nobody can change
+/// it then; what the system started has none, and can still give itself one.
+/// `cgroup`: as in /proc/<pid>/cgroup; only root can move a process out of
+/// what systemd put it in. `led`: whether nothing but what starts services is
+/// above it, and no terminal.
 #[cfg(any(target_os = "linux", test))]
 fn who_started(
     uids: &[u32],
@@ -554,99 +704,56 @@ fn who_started(
     // systemd makes up accounts for services from 61184 on (DynamicUser).
     let of_the_system =
         |u: &u32| *u < first_account || (61184..=65519).contains(u) || NOBODY.contains(u);
-    if uid != 0 && login == Some(uid) {
-        // Whatever its number: people from an older system keep theirs, and a
-        // directory may give out any.
-        return StartedBy::Person;
-    }
-    if uids.iter().all(of_the_system) {
+    let only_the_system = uids.iter().all(of_the_system);
+    if uid == 0 && only_the_system {
         return StartedBy::System;
     }
-    if of_the_system(&uid) {
-        // A setuid program that somebody started, `at` for example.
-        return StartedBy::Unsure;
-    }
-    // An application often has an ordinary account of its own.
     let parts = || {
         cgroup
             .lines()
             .filter_map(|l| l.splitn(3, ':').nth(2))
             .flat_map(|path| path.split('/'))
     };
-    if parts().any(|p| p == "user.slice") {
-        // `su - app` in a unit or an init script opens a session as well, and
-        // systemd numbers one without a login differently: "session-c1".
-        let unit = || parts().any(|p| p.starts_with("session-c"));
+    let session = parts().any(|p| p == "user.slice");
+    let for_people = parts().any(runs_for_people);
+    let container = !session && parts().any(is_container);
+    let unit = !session && !for_people && parts().any(|p| p.ends_with(".service"));
+    let login = login.filter(|l| *l != NO_LOGIN);
+    // Whatever its number: people from an older system keep theirs, and a
+    // directory may give out any. (No login leads to a container of root's,
+    // nor to an account of the system in a unit.)
+    if uid != 0 && login == Some(uid) && !container && !(unit && only_the_system) {
+        return StartedBy::Person;
+    }
+    if for_people && !session {
+        return StartedBy::ForPeople;
+    }
+    if only_the_system {
+        // `sudo -u www-data`, by somebody who may do no more than that.
         return match login {
-            Some(NO_LOGIN) if unit() => StartedBy::Unsure,
-            Some(l) if l != NO_LOGIN && l != uid => StartedBy::Unsure,
+            Some(l) if session && l != 0 => StartedBy::Unsure,
+            _ => StartedBy::System,
+        };
+    }
+    if of_the_system(&uid) {
+        // A setuid program that somebody started, `at` for example.
+        return StartedBy::Unsure;
+    }
+    // An application often has an ordinary account of its own.
+    if session {
+        // `su app` in a unit or an init script opens a session as well, and
+        // systemd numbers one without a login differently: "session-c1".
+        return match login {
+            None if parts().any(|p| p.starts_with("session-c")) => StartedBy::Unsure,
+            Some(l) if l != uid => StartedBy::Unsure,
             _ => StartedBy::Person,
         };
     }
-    // Only root can start one here, also `sudo podman run` after a login.
-    let container = |p: &str| {
-        const OF: &[&str] = &[
-            "docker",
-            "kubepods",
-            "lxc",
-            "machine.slice",
-            "libpod",
-            "cri-",
-            "ecs",
-        ];
-        !p.ends_with(".service") && OF.iter().any(|c| p.starts_with(c))
-    };
-    if parts().any(container) {
+    if container {
+        // Only root can start one here, also `sudo podman run` after a login.
         return StartedBy::System;
     }
-    if login.is_some_and(|l| l != NO_LOGIN) {
-        return StartedBy::Unsure;
-    }
-    // These run what people with an account tell them to.
-    let for_people = |p: &str| {
-        const UNITS: &[&str] = &[
-            // Jobs and logins
-            "cron",
-            "anacron",
-            "fcron",
-            "incron",
-            "atd.",
-            "ssh",
-            "dropbear",
-            "getty@",
-            "serial-getty@",
-            "console-getty",
-            "container-getty",
-            "user@",
-            "tailscaled",
-            "teleport",
-            "amazon-ssm",
-            "snap.amazon-ssm",
-            "xrdp",
-            "ttyd",
-            "shellinabox",
-            "cockpit",
-            "rstudio",
-            "jupyter",
-            "slurm",
-            "pbs",
-            "condor",
-            "gitlab-runner",
-            "actions.runner",
-            "buildkite",
-            // Mail: a filter in ~/.forward
-            "postfix",
-            "exim",
-            "sendmail",
-            "opensmtpd",
-            "smtpd",
-            "dovecot",
-            "courier",
-            "fetchmail",
-        ];
-        p.ends_with(".service") && UNITS.iter().any(|u| p.starts_with(u))
-    };
-    if parts().any(for_people) || !parts().any(|p| p.ends_with(".service")) || !led() {
+    if login.is_some() || !unit || !led() {
         return StartedBy::Unsure;
     }
     StartedBy::System
@@ -3178,6 +3285,13 @@ pub fn parse_stat(stat: &str) -> Option<(String, u32, u64)> {
     Some((name, ppid, start))
 }
 
+/// `/proc/<pid>/stat`: does it have a terminal (tty_nr)?
+#[cfg(any(target_os = "linux", test))]
+fn has_terminal(stat: &str) -> bool {
+    let fields = stat.rfind(')').and_then(|i| stat.get(i + 1..));
+    fields.is_some_and(|f| f.split_whitespace().nth(4).is_some_and(|t| t != "0"))
+}
+
 #[cfg(target_os = "macos")]
 pub fn list() -> Vec<ProcInfo> {
     let mut out = Vec::new();
@@ -3578,12 +3692,12 @@ mod tests {
                 "0::/user.slice/user-1000.slice/session-3.scope\n",
                 Person,
             ),
-            (1000, None, "0::/system.slice/cron.service\n", Unsure),
+            (1000, None, "0::/system.slice/cron.service\n", ForPeople),
             (
                 1000,
                 None,
                 "0::/system.slice/ssh@7-192.0.2.1:22-192.0.2.2:999.service\n",
-                Unsure,
+                ForPeople,
             ),
             (
                 1000,
@@ -3598,18 +3712,18 @@ mod tests {
             (1000, None, unit, System),
             (1000, boot, "0::/web.slice/user-api.service\n", System),
             // What people with an account have these run.
-            (1000, boot, "0::/system.slice/postfix.service\n", Unsure),
+            (1000, boot, "0::/system.slice/postfix.service\n", ForPeople),
             (
                 1000,
                 boot,
                 "0::/system.slice/cron-bob-bob-0.service\n",
-                Unsure,
+                ForPeople,
             ),
             (
                 1000,
                 boot,
                 "0::/system.slice/rstudio-server.service\n",
-                Unsure,
+                ForPeople,
             ),
             // `su - tomcat -c startup.sh` in a unit.
             (
@@ -3664,6 +3778,66 @@ mod tests {
                 "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-1.scope\n",
                 Person,
             ),
+            (1000, boot, "0::/system.slice/nerdctl-0a1b.scope\n", System),
+            (
+                1000,
+                boot,
+                "0::/default/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+                System,
+            ),
+            (1000, boot, "0::/default/0123\n", Unsure),
+            // It says itself who logged in: nobody did, in a unit.
+            (33, Some(33), unit, System),
+            (33, Some(1000), unit, System),
+            (
+                1000,
+                Some(1000),
+                "0::/system.slice/docker-3f0c.scope\n",
+                System,
+            ),
+            (1000, Some(1000), unit, Person),
+            (1000, Some(1001), unit, Unsure),
+            // `sudo -u www-data`, by a person and by root.
+            (
+                33,
+                Some(1000),
+                "0::/user.slice/user-1000.slice/session-3.scope\n",
+                Unsure,
+            ),
+            (
+                33,
+                Some(0),
+                "0::/user.slice/user-0.slice/session-3.scope\n",
+                System,
+            ),
+            // `su - tomcat` in a unit.
+            (
+                91,
+                boot,
+                "0::/user.slice/user-91.slice/session-c1.scope\n",
+                System,
+            ),
+            // A build, a mail filter, a terminal: whatever the number.
+            (
+                999,
+                boot,
+                "0::/system.slice/gitlab-runner.service\n",
+                ForPeople,
+            ),
+            (501, boot, "0::/system.slice/postfix.service\n", ForPeople),
+            (0, boot, "0::/system.slice/cron.service\n", System),
+            (
+                1000,
+                boot,
+                "0::/system.slice/system-code\\x2dserver.slice/code-server@alice.service\n",
+                ForPeople,
+            ),
+            (
+                101_000,
+                boot,
+                "0::/lxc/101/ns/system.slice/cron.service\n",
+                ForPeople,
+            ),
         ] {
             assert_eq!(
                 who_started(&[uid; 4], 1000, login, cgroup, || true),
@@ -3671,6 +3845,53 @@ mod tests {
                 "{uid} {login:?} {cgroup}"
             );
         }
+    }
+
+    #[test]
+    fn units_that_run_what_people_tell_them_to() {
+        for unit in [
+            "ssh",
+            "sshd",
+            "sshd@3-192.0.2.1:22-192.0.2.2:999",
+            "sshd-vsock@1",
+            "crond",
+            "cron-bob-bob-0",
+            "atd",
+            "vncserver@:1",
+            "vncserver-x11-serviced",
+            "vsts.agent.example.pool.host1",
+            "actions.runner.example-app.host1",
+            "snap.amazon-ssm-agent.amazon-ssm-agent",
+            "jupyter-bob",
+            "exim4",
+            "courier-imap-ssl",
+            "condor_master",
+        ] {
+            assert!(runs_for_people(&format!("{unit}.service")), "{unit}");
+        }
+        for unit in [
+            "nginx",
+            "php8.2-fpm",
+            "user-api",
+            "courier-api",
+            "crontab-ui",
+            "condor-web",
+            "teleport-portal",
+            "sshwifty",
+            "pbs-api",
+            "atdata",
+            "app@cron",
+        ] {
+            assert!(!runs_for_people(&format!("{unit}.service")), "{unit}");
+        }
+        assert!(!runs_for_people("cron.scope") && !runs_for_people("ssh"));
+    }
+
+    #[test]
+    fn a_terminal_is_seen_in_the_process_status() {
+        assert!(has_terminal("7 (a) b) S 1 7 7 34816 7 4194560 1"));
+        assert!(!has_terminal("7 (python3) S 1 7 7 0 -1 4194560 1"));
+        assert!(!has_terminal("7 (x"));
     }
 
     #[test]

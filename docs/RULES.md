@@ -74,7 +74,7 @@ that is running, and at who started it:
 | The process | Rated |
 |---|---|
 | The program of a web service (`nginx`, `php-fpm`, gunicorn in Python, Tomcat in Java, ...), started by the system | critical |
-| The same, started by somebody with an account: from a login, `cron`, `at`, `systemd --user`, or a desktop session on Windows | high |
+| The same, started by somebody with an account: from a login (also with `sudo -u www-data`), `cron`, `at`, `systemd --user`, or a desktop session on Windows | high |
 | The same, and it can't be told who started it | high |
 | Another program that only has the name of a service, run by the system, or it can't be told by whom | high |
 | The same, run by somebody with an account | not reported |
@@ -88,11 +88,15 @@ one of these:
 
 - its account is one of the system's: below `UID_MIN` in `/etc/login.defs`,
   usually 1000;
-- it belongs to a container;
-- it belongs to a systemd unit, and nothing but systemd, `su`, `sudo` and the like,
-  or a process of the same account is above it. Units that run what people with an
-  account tell them to don't count: cron, SSH, mail servers, job schedulers, web
-  terminals, CI runners.
+- it belongs to a container that root started: Docker, Kubernetes, containerd,
+  podman as root, LXC;
+- it belongs to a systemd unit, has no terminal, and nothing but systemd, `su`,
+  `sudo` and the like, or a process of the same account is above it.
+
+A unit that runs what people with an account tell it to does not count, whatever
+its account. Tripvex knows the usual ones by the name of the unit: cron, SSH, mail
+servers, job schedulers, web terminals, VNC and other remote desktops, CI runners.
+**Any other unit through which people get a shell counts as the system.**
 
 The first process of the service counts, so a php-fpm pool that runs under a
 customer's account is the system's. On Windows it means one of the accounts of
@@ -106,13 +110,25 @@ What follows from that:
   and does not cut the host off. Run it as a service: a systemd unit with
   `User=` is enough, if its interpreter is not under `/home` (as with pyenv, uv,
   rbenv or nvm). If it is, name the service in `detect.service_names` as well.
-- A unit or init script that changes to an ordinary account with `su - app` or
-  `runuser -l app` opens a login session for it, and is rated high. Use `User=`.
+- A unit or init script that changes to an ordinary account with `su` (with or
+  without the dash) or `runuser -l` opens a login session for it, and is rated high.
+  So is one that runs the application in `screen` or `tmux`. Use `User=`. To check:
+  `systemctl status` of the unit must list the application's processes.
+- A container without root (rootless podman or Docker, Quadlet under
+  `~/.config/containers`) is rated high, because anybody with an account can start
+  one. Run it as root's container, or as a systemd unit with `User=`.
 - Without systemd (CentOS 6, Alpine), a service that runs under an ordinary
-  account is rated high. Under an account of the system it is critical.
+  account is rated high. Under an account of the system it is critical, also when
+  somebody starts it with `sudo -u`.
 - A service of your own that runs commands for people with an account, under their
   accounts, is not known to this rule. What they start through it can count as
-  started by the system if it puts itself in the background.
+  started by the system.
+- Whoever can put a script into a web site can have the web server start a shell, and
+  so bring about a critical finding on purpose: a customer on shared hosting with a
+  php-fpm pool, or somebody with CGI scripts in their home directory. On such hosts
+  set `[rules."proc.service_shell"]` to `severity = "high"` and leave
+  `min_severity` at `critical`, or switch off the functions that start commands in
+  those pools (`disable_functions` in PHP).
 - With `response.min_severity = "high"` the ratings above decide nothing: whoever
   has an account can bring about a finding that isolates the host. Keep it at
   `critical` on hosts with accounts you don't trust, or set
