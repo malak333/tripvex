@@ -318,13 +318,13 @@ An alert about a watched file says more than that it changed:
 | Evidence | What it says |
 |---|---|
 | `lines_added`, `lines_removed` | How many lines |
-| `changed_lines` | The lines, `+` added and `-` removed: up to 20, of 200 characters each. If there are more, comments and empty lines are left out first |
+| `changed_lines` | The lines, `+` added and `-` removed: up to 20, of 200 characters each. If there are more, comments and empty lines are left out first, and in sudoers `Defaults` |
 | `what_changed` | In words. For `authorized_keys` which keys came or went, by type, fingerprint (as `ssh-keygen -l` prints it) and comment, with their options. For `/etc/shadow` whose password changed, or was set, emptied or locked |
 | `not_shown` | Why there are no lines: not a text file, larger than 256 KB, or no copy from before |
 | `changed_at` | When, by the file system |
 | `old_mode`, `new_mode`, `old_owner`, `new_owner` | Permissions, and the owner if that changed |
 | `writer`, `writer_exe`, `writer_cmdline`, `writer_parents` | The program that made the last change (Linux with kernel audit) |
-| `writer_login` | The user who logged in to start it, whatever `sudo` made of them since, or that it was a service |
+| `writer_login` | The user whose login or cron job started it, whatever `sudo` made of them since, or that it was a service |
 | `writer_from` | The address they were connected from over SSH |
 
 To compare, the agent keeps a copy of each file as it was at the last check: small
@@ -356,11 +356,17 @@ their number unless it has `file_lines = true`, and so does the AI review unless
 read them.
 
 **Who changed it** comes from watch rules in the kernel's audit subsystem (the same
-as `auditctl -w <path> -p wa`, key `tripvex`), so no program can hide by its name.
-Without kernel audit (in most containers and WSL, on macOS and Windows) only the
-file's owner and the time are known. On Linux, `writer` then says why. A file on a network
-file system that was changed on another machine has no writer here. The address in
-`writer_from` is never banned: it is most often your own.
+as `auditctl -w <path> -p wa`, key `tripvex`), so no program can hide by its name. If
+you have rules of your own for the same files, the kernel reports a change under your
+key, and the agent reads those reports as well. Without kernel audit (in most
+containers and WSL) only the file's owner and the time are known, and `writer` says
+why. On macOS and Windows, and with `file_writers = false`, there is no `writer`. A file
+on a network file system that was changed on another machine has no writer here.
+
+A directory you list in `watch.files` is not watched for this, only files you list by
+name: there can be any amount of writing in a directory tree. If the kernel loses audit
+records all the same, the agent takes these rules out for an hour and says so in its
+log. The address in `writer_from` is never banned: it is most often your own.
 
 ### Directories with very many entries
 
@@ -447,7 +453,8 @@ config_management = ["puppet"]
 
 The agent has kernel audit watch rules on the watched paths
 (`auditctl -w <path> -p wa`, key `tripvex`): directories as trees, files on
-their own. (Without this setting, only on those whose rules are on.) The kernel reports every write and attribute change there with the
+their own. (Without this setting, only on those whose rules are on, and not on
+directories you list yourself.) The kernel reports every write and attribute change there with the
 process that made it, its login uid and, from `/proc`, its parents. A change
 found by the next integrity pass is **expected** when all of these hold:
 

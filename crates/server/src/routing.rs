@@ -128,7 +128,7 @@ impl NotifierCfg {
             s.push_str(&format!(", but not {}", self.except_rules.join(", ")));
         }
         if self.phase_list.contains(&Phase::Action) {
-            s.push_str(", and whenever a host is cut off");
+            s.push_str(", and whenever a host is cut off or could not be");
         }
         if let Some(p) = &self.only_hosts {
             s.push_str(&format!("; only for the hosts {}", p.join(", ")));
@@ -395,7 +395,7 @@ mod tests {
                 "min_severity = \"critical\"\nalso_rules = [\"auth.guessed_login\", \"auth.gessed_login\"]\nonly_hosts = [\"db-*\"]",
             ) + &hook("x", "min_severity = \"high\"\nonly_rules = [\"fim.*\"]\nexcept_rules = [\"fim.cron\"]\nphases = [\"detected\"]\nexcept_hosts = [\"lab\"]")),
         );
-        assert_eq!(all[0].told_of(), "critical alerts, and auth.guessed_login, auth.gessed_login whatever the severity, and whenever a host is cut off; only for the hosts db-*");
+        assert_eq!(all[0].told_of(), "critical alerts, and auth.guessed_login, auth.gessed_login whatever the severity, and whenever a host is cut off or could not be; only for the hosts db-*");
         assert_eq!(
             all[1].told_of(),
             "alerts of severity high or higher of fim.*, but not fim.cron; not for the hosts lab"
@@ -406,6 +406,23 @@ mod tests {
         assert!(d[1].contains("phone: this version has no rule auth.gessed_login"));
         assert!(doubts(&notifiers(&hook("a", "min_severity = \"critical\""))).is_empty());
         assert!(doubts(&[]).is_empty());
+        // Those that are raised outside the agent's rule modules.
+        for rule in [
+            "agent.quiet",
+            "agent.offline",
+            "agent.armed",
+            "agent.disarmed",
+            "agent.flooding",
+            "response.failed",
+            "directory.lockout_failed",
+            "crowdsec.ban_failed",
+            "fleet.containment_held",
+            "correlation.multi_host",
+            "honeytoken.used_elsewhere",
+            "canary.tripped",
+        ] {
+            assert!(known_rules().contains(&rule), "{}", rule);
+        }
     }
 
     #[test]

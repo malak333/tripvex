@@ -621,11 +621,20 @@ fn describe(of: Holds, rule: &str, before: &str, after: &str) -> Change {
             format!("{} {}", sign, plain(&text.replace('\t', " "), MAX_CHARS))
         })
         .collect();
-    let idle: Vec<bool> = d
+    let weight: Vec<Weight> = d
         .iter()
-        .map(|(added, n)| is_idle(rule, style, if *added { b[*n] } else { a[*n] }))
+        .map(|(added, n)| {
+            let l = if *added { b[*n] } else { a[*n] };
+            if is_idle(rule, style, l) {
+                Weight::Comment
+            } else if style == Style::Sudoers && l.trim_start().starts_with("Defaults") {
+                Weight::Light
+            } else {
+                Weight::Full
+            }
+        })
         .collect();
-    c.lines = select(shown, &idle);
+    c.lines = select(shown, &weight);
     c
 }
 
@@ -650,16 +659,29 @@ fn is_idle(rule: &str, style: Style, l: &str) -> bool {
     }
 }
 
+/// How much a changed line matters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Weight {
+    /// A comment, or empty.
+    Comment,
+    /// It gives nobody any rights.
+    Light,
+    Full,
+}
+
 /// As many lines as a finding shows. If there are more, comments and empty
-/// lines (`idle`) go first: they are the cheapest way to push the one that
-/// counts off the end.
-fn select(mut l: Vec<String>, idle: &[bool]) -> Vec<String> {
+/// lines go first: they are the cheapest way to push the one that counts off
+/// the end.
+fn select(l: Vec<String>, weight: &[Weight]) -> Vec<String> {
     let all = l.len();
     let mut comments = 0;
+    let mut l: Vec<(String, Weight)> = l.into_iter().zip(weight.iter().copied()).collect();
     if all > MAX_SHOWN {
-        let mut of = idle.iter();
-        l.retain(|_| !of.next().copied().unwrap_or(false));
+        l.retain(|(_, w)| *w != Weight::Comment);
         comments = all - l.len();
+        if l.len() > MAX_SHOWN {
+            l.retain(|(_, w)| *w == Weight::Full);
+        }
         if l.len() > MAX_SHOWN {
             // From both ends.
             let tail = l.split_off(l.len() - MAX_SHOWN / 2);
@@ -667,6 +689,7 @@ fn select(mut l: Vec<String>, idle: &[bool]) -> Vec<String> {
             l.extend(tail);
         }
     }
+    let mut l: Vec<String> = l.into_iter().map(|(l, _)| l).collect();
     let mut room = MAX_ALL_CHARS;
     l.retain(|l| {
         let n = l.chars().count() + 1;
@@ -1304,10 +1327,15 @@ mod tests {
             "Defaults x\n".repeat(20)
         );
         let c = of("fim.sudoers", "/etc/sudoers", "", &after);
+        assert_eq!(
+            c.lines.len(),
+            3,
+            "the Defaults go before a line that grants something"
+        );
         let shown = c.lines.join("\n");
         assert!(shown.contains("+ #1001 ALL") && shown.contains("+ #includedir /tmp/.x"));
         assert!(
-            shown.ends_with("(3 more changed lines are not shown, 1 of them comments or empty)")
+            shown.ends_with("(21 more changed lines are not shown, 1 of them comments or empty)")
         );
         let after: String = (0..100)
             .map(|i| format!("{} {}\n", i, "x".repeat(300)))

@@ -434,12 +434,14 @@ impl Engine {
         if !reliable || !audit::active() {
             self.writes_reliable = false;
         }
-        // Bounded: a window that overflows is not trusted.
-        if self.writes.len() + w.len() > 8192 {
-            self.writes_reliable = false;
-            self.writes.clear();
-        }
         self.writes.append(&mut w);
+        // Bounded: a window that overflows is not trusted. The newest say who
+        // made the last change.
+        let over = self.writes.len().saturating_sub(8192);
+        if over > 0 {
+            self.writes_reliable = false;
+            self.writes.drain(..over);
+        }
     }
 
     /// The kernel's report of a write can come a moment after the change it
@@ -482,6 +484,8 @@ impl Engine {
                     "not known: the kernel is asked about files that watch.files names one by one, not about whole directories"
                 } else if !path.is_some_and(|p| cm::Host::covered(&host, &p)) {
                     "not known: the kernel did not watch this file for the agent when it changed"
+                } else if !trusted {
+                    "not known: not every write that the kernel reported arrived"
                 } else {
                     "not known: the kernel did not report the write (changed through another name, or not on this host)"
                 };

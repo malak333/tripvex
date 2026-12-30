@@ -424,7 +424,11 @@ pub fn allow_quiet(
 ) -> Result<Option<String>, String> {
     let (until, says) = quiet_allowance(allow, now)?;
     let n = tx.exec(
-        "UPDATE agents SET quiet_ok_until = $2, quiet_seen = 0 WHERE id = $1",
+        // (Told of again if it is still silent, but not for saying the same
+        // once more.)
+        "UPDATE agents SET quiet_ok_until = $2,
+           quiet_seen = CASE WHEN $2 = 0 AND quiet_ok_until = 0 THEN quiet_seen ELSE 0 END
+         WHERE id = $1",
         p![id, until],
     )?;
     Ok((n > 0).then_some(says))

@@ -405,11 +405,9 @@ fn add_writer(f: &mut Finding, last: &Write, all: &[&Write]) {
     }
     f.evidence.insert(
         "writer_login".into(),
-        match (&last.login, &kind) {
-            (None, _) => "none (a service)".into(),
-            (Some(l), Login::Cron) => format!("{} (a cron job)", l),
-            (Some(l), _) => l.clone(),
-        },
+        last.login
+            .clone()
+            .unwrap_or_else(|| "none (a service)".into()),
     );
     if !last.ancestors.is_empty() {
         let chain: Vec<String> = last.ancestors.iter().take(4).map(who).collect();
@@ -956,24 +954,23 @@ mod tests {
             let above = ancestors.iter().map(|e| proc(9, e, e)).collect();
             let sh = proc(10, "/usr/bin/dash", "sh -c x");
             let f = told(write(&["/etc/sudoers"], 9_990, sh, above, Some("root")));
-            (f.detail, f.evidence["writer_login"].clone())
+            assert_eq!(f.evidence["writer_login"], "root");
+            f.detail
         };
-        let (said, login) = by(&["/bin/sh", "/usr/sbin/cron", "/usr/sbin/cron"]);
+        let said = by(&["/bin/sh", "/usr/sbin/cron", "/usr/sbin/cron"]);
         assert!(
             said.ends_with("Changed by dash (pid 10), in a cron job of root."),
             "{}",
             said
         );
-        assert_eq!(login, "root (a cron job)");
-        let (said, login) = by(&[
+        let said = by(&[
             "/usr/bin/sudo",
             "/bin/bash",
             "/usr/sbin/sshd",
             "/usr/sbin/sshd",
         ]);
         assert!(said.ends_with("in a login session of root."), "{}", said);
-        assert_eq!(login, "root");
-        let (said, _) = by(&["/usr/bin/tmux"]);
+        let said = by(&["/usr/bin/tmux"]);
         assert!(
             said.ends_with("started under the login of root."),
             "{}",
