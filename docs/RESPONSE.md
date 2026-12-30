@@ -277,6 +277,68 @@ what became of the first call:
 | Refused, because this host is over its hourly limit | Contains without asking: the server stored nothing it could review. This also holds with `review_unreachable = "hold"`, so that a host cannot escape containment by reporting too much. The fleet brake is not asked either. The action call and the log say so |
 | Not delivered (also when a proxy in front answers 503) | Follows `review_unreachable`: `proceed` (default) contains, `hold` only alerts |
 
+## An isolated host stays isolated
+
+On Linux the agent blocks traffic with `iptables` and `ip6tables`, and on kernels
+from 4.18 on with a table of its own in `nftables` as well, where that is
+installed. What the table blocks stays blocked, whatever other firewall rules
+allow.
+
+Every 5 seconds the agent looks whether the isolation still holds, and puts it back
+if not. When the host can have been reachable meanwhile, for a few seconds, it says
+so (`agent.isolation_undone`):
+
+- something removed all rules, such as `nft flush ruleset` or a restart of the
+  host's `nftables` service;
+- on a host without the table in `nftables`, something put its own rules first, as
+  Docker does when it starts, or removed those in `iptables`.
+
+If the rules can't be put back, the agent raises `response.failed` (critical), and the
+dashboard shows the host as connected, not as contained, until it is isolated again.
+If the firewall tool gives no answer for a minute, it raises `response.failed` (high)
+and changes nothing: what was in force stays in force.
+
+**After a restart** the rules are gone until something puts them back. On Linux
+with systemd the service `tripvex-agent-boot` does that before the network comes
+up; on CentOS and RHEL 6 and older an init script of that name does. The agent's
+own service starts it, so there is nothing to enable. It does nothing on a host
+that is not isolated.
+
+While the host starts, it can reach its Tripvex server, DHCP and, on a machine with
+cloud-init, the metadata service of the cloud (`169.254.169.254`, TCP port 80), until the
+agent closes that when it runs. Without an answer from there cloud-init waits for
+minutes, then takes the host for a new machine and gives it new SSH host keys. That can
+still happen to an isolated host that is restarted where cloud-init looks up the service
+by name (Google Cloud, if `metadata.google.internal` is not in `/etc/hosts`) or at another
+address (Alibaba Cloud). There, set `manual_cache_clean: true` in a file in
+`/etc/cloud/cloud.cfg.d` before you arm the host.
+
+An isolated host is still online for a moment after a restart, until the agent
+has started:
+
+- on macOS (where isolation is not restored at all), and on Linux without systemd
+  other than CentOS and RHEL, such as Ubuntu 14.04 or Alpine;
+- where only the `tripvex-agent` program was replaced by hand, and not its
+  services: run `tripvex-agent install` again, or install the package;
+- where neither `iptables` nor `nft` is installed, so that the agent took the
+  network interfaces down;
+- when the network is up before systemd starts its services: a machine whose
+  root disk is on the network, whose initial RAM disk sets the network up, or where
+  `cloud-init-local` brings it up for a moment to ask who it is;
+- where the agent has to decide first: the Tripvex server runs on this machine, or did in
+  the last 7 days, it is a Proxmox VE node, or its release was asked for. The log says so.
+
+If you gave `tripvex-agent.service` another `--config` or `--dry-run` with a drop-in, give
+`tripvex-agent-boot.service` the same. (`dry_run = true` in `agent.toml` holds for both.)
+
+It can also be online for the last second or so of a shutdown, where the host has a
+firewall service that removes the rules when it stops: `nftables` does, and
+`firewalld` on a host without the table in `nftables`.
+
+Whoever is root on the host can undo all of this. For a host that may be under
+someone's control, also cut the connection outside it: at the switch, in the
+hypervisor or in the cloud's firewall.
+
 ## Installing again
 
 `tripvex-agent install` (and the one-line installer) keeps an `agent.toml`
@@ -327,6 +389,11 @@ This will be released:
   The lock on account 'deploy': incident 4be1c07f2a9d5e6b8c3f1a20
 Look into each incident first. Release all of this? [y/N]
 ```
+
+If something could not be undone, the command says what, gives the commands to do
+it by hand, and exits with an error. Run it again, or use those commands. The host
+shows as contained in the dashboard until the rules are gone; on Linux the agent sees
+that by itself.
 
 If the host isolates itself again before you answer, nothing is released: the
 command lists what there is now and asks again. Without a terminal, in a script

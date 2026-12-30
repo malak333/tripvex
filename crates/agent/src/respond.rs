@@ -18,7 +18,7 @@ use crate::serverhost::{self, Sign};
 use crate::state::{Arming, ArmingReport, State};
 use crate::util::cmd_ok;
 use std::net::IpAddr;
-use tripvex_common::{Action, ResponseKind, Severity};
+use tripvex_common::{Action, Finding, ResponseKind, Severity};
 
 /// Facts `decide` needs besides the configuration.
 #[derive(Clone, Copy, Debug, Default)]
@@ -32,6 +32,8 @@ pub struct Situation {
     pub startup: bool,
     /// `tripvex-agent test-alert`.
     pub test: bool,
+    /// The agent says something about itself, or its own isolation.
+    pub own: bool,
 }
 
 /// What keeps a host that is set to isolate or shut down from doing it.
@@ -275,7 +277,9 @@ pub fn isolation_method() -> String {
         let tables = fw_stdout("iptables", &strings(&["-S"]))
             .or_else(|| fw_stdout("iptables", &iptables_list_args("INPUT")))
             .is_some();
-        linux_method(tables, || cmd_ok("nft", &["list", "tables"]))
+        let release = crate::util::read_lossy("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let nft = || cmd_ok("nft", &["list", "tables"]);
+        linux_method(tables, nft_as_well(&release), nft)
     }
     #[cfg(target_os = "macos")]
     {
@@ -303,8 +307,10 @@ pub fn isolation_method() -> String {
 const INTERFACES_DOWN: &str = "interfaces down: remote release will not work, and the server hears nothing until someone releases this host on its console (install iptables or nftables to avoid that)";
 
 #[cfg(any(target_os = "linux", test))]
-fn linux_method(iptables: bool, nft: impl Fn() -> bool) -> String {
-    if iptables {
+fn linux_method(iptables: bool, nft_as_well: bool, nft: impl Fn() -> bool) -> String {
+    if iptables && nft_as_well && nft() {
+        "iptables and nftables".into()
+    } else if iptables {
         "iptables".into()
     } else if nft() {
         "nftables".into()
@@ -334,6 +340,11 @@ pub fn decide(cfg: &Config, s: Situation, max: Severity) -> Action {
     };
     if s.test {
         return alert("test alert: no response is taken".into());
+    }
+    if s.own {
+        return alert(
+            "about the agent itself: reported, never a reason to contain the host".into(),
+        );
     }
     if r.action == ResponseKind::Alert {
         return alert("response.action is 'alert': alerting only".into());
@@ -810,8 +821,21 @@ fn isolate_now(
             failed.push("IPv6 could NOT be cut off (IPv4 is)".to_string());
         }
         release::note_isolated(state, cause, tripvex_common::now());
+        #[cfg(target_os = "linux")]
+        let methods = keep_held(&state.isolation, methods, &fw_stdout);
         state.isolation = carry_over(&state.isolation, methods);
         state.isolation_managed = true;
+        #[cfg(target_os = "linux")]
+        {
+            state.isolation_boot = boot_id();
+            let parts = firewall_parts(&state.isolation, &fw_stdout);
+            let now = in_force(&state.isolation, &parts, links());
+            state.isolation_lapsed = now.open().is_some();
+            if let Some(why) = now.open() {
+                crate::error!("the isolation is not in force: {}", why);
+                failed.push(format!("the host may still be reachable ({})", why));
+            }
+        }
     }
     state.touch();
     state.save();
@@ -928,7 +952,15 @@ struct Allow {
     limited: Vec<String>,
     /// Local TCP ports open to `limited` (`response.isolate_allow_ports`).
     ports: Vec<u16>,
+    /// Also the metadata service of a cloud (see `METADATA`).
+    metadata: bool,
 }
+
+/// Where a machine in a cloud asks who it is. cloud-init does so each time the
+/// machine starts: without an answer it takes it for a new machine, and gives
+/// it new SSH host keys. The addresses never leave the cloud's own host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const METADATA: [&str; 2] = ["169.254.169.254", "fd00:ec2::254"];
 
 impl Allow {
     fn new(full: Vec<String>, cfg: &Config) -> Self {
@@ -936,6 +968,7 @@ impl Allow {
             full,
             limited: cfg.response.isolate_allow.clone(),
             ports: cfg.response.isolate_allow_ports.clone(),
+            metadata: false,
         }
     }
 
@@ -946,6 +979,7 @@ impl Allow {
             full: family(&self.full, v6),
             limited: family(&self.limited, v6),
             ports: self.ports.clone(),
+            metadata: self.metadata,
         }
     }
 
@@ -1086,6 +1120,18 @@ fn iptables_family_rules(allow: &Allow, v6: bool) -> Vec<Vec<String>> {
     let mut v = iptables_chain_rules(&allow.full);
     let drop = v.pop();
     v.extend(iptables_port_rules(allow));
+    if allow.metadata {
+        let web = |way: &str, port: &str, own: &str| {
+            let to = METADATA[usize::from(v6)];
+            let rule = format!(
+                "-A {} {} {} -p tcp {} 80 -m addrtype {} LOCAL -j ACCEPT",
+                IPT_CHAIN, way, to, port, own
+            );
+            rule.split(' ').map(str::to_string).collect::<Vec<_>>()
+        };
+        v.push(web("-d", "--dport", "--src-type"));
+        v.push(web("-s", "--sport", "--dst-type"));
+    }
     v.extend(drop);
     if v6 {
         let drop = v.pop();
@@ -1231,21 +1277,69 @@ fn iptables_hook_cmds() -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Commands that remove the jumps to `IPT_CHAIN` in `hook` after the first,
-/// read from `iptables -S <hook>`. Isolating a host that is already isolated
-/// inserts a fresh jump at the top; this drops the older copies below it.
-/// Highest rule number first, so each deletion leaves the others in place.
+/// A rule of a built-in chain that packets meet before the isolation.
+#[derive(Debug, Clone, PartialEq)]
+struct Ahead {
+    /// Where it sends the packet. Empty: nowhere, it only counts them.
+    target: String,
+    /// The rule as listed.
+    rule: String,
+}
+
+impl Ahead {
+    /// It lets nothing through that the isolation would have stopped.
+    fn harmless(&self) -> bool {
+        ["", "DROP", "REJECT", "LOG", "NFLOG", "ULOG"].contains(&self.target.as_str())
+    }
+}
+
+/// The isolation as one built-in chain has it.
+#[derive(Debug, Default, PartialEq)]
+struct Hook {
+    /// Rule numbers of the jumps to `IPT_CHAIN`, ascending.
+    jumps: Vec<usize>,
+    /// The rules before the first of them.
+    ahead: Vec<Ahead>,
+}
+
+/// Read a built-in chain from `iptables -S <hook>`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn iptables_dup_hook_cmds(hook: &str, listing: &str) -> Vec<Vec<String>> {
+fn hook_in(hook: &str, listing: &str) -> Hook {
     let jump = format!("-A {} -j {}", hook, IPT_CHAIN);
-    let nums: Vec<usize> = listing
-        .lines()
-        .filter(|l| l.starts_with("-A "))
-        .enumerate()
-        .filter(|(_, l)| l.trim_end() == jump)
-        .map(|(i, _)| i + 1)
-        .collect();
-    dup_jump_deletes(hook, nums)
+    let mut h = Hook::default();
+    let rules = listing.lines().map(str::trim_end);
+    for (i, l) in rules.filter(|l| l.starts_with("-A ")).enumerate() {
+        if l == jump {
+            h.jumps.push(i + 1);
+        } else if h.jumps.is_empty() {
+            let mut words = l.split_whitespace();
+            let to = words.any(|w| matches!(w, "-j" | "-g" | "--jump" | "--goto"));
+            h.ahead.push(Ahead {
+                target: words.next().filter(|_| to).unwrap_or_default().into(),
+                rule: l.into(),
+            });
+        }
+    }
+    h
+}
+
+/// The same from an `iptables_list_args` listing.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn hook_in_old(listing: &str) -> Hook {
+    let jumps = iptables_listed_rules(listing, IPT_CHAIN);
+    let first = jumps.first().copied().unwrap_or(usize::MAX);
+    let ahead = listing.lines().filter_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let num: usize = f.first()?.parse().ok()?;
+        // num pkts bytes target, then the rest. (A rule without a target has
+        // its protocol there.)
+        (num < first && f.len() > 3).then(|| Ahead {
+            target: f[3].into(),
+            rule: f[3..].join(" "),
+        })
+    });
+    let ahead = ahead.collect();
+    Hook { jumps, ahead }
 }
 
 /// `-D` commands for every jump in `nums` (rule numbers, ascending) but
@@ -1401,6 +1495,12 @@ fn nft_script(allow: &Allow, dhcp: &[String]) -> String {
             rules_out.push_str(&format!(
                 "{ip} daddr {{ {set} }} tcp sport {{ {ports} }} accept; "
             ));
+        }
+    }
+    if allow.metadata {
+        for (ip, to) in ["ip", "ip6"].into_iter().zip(METADATA) {
+            rules_in.push_str(&format!("{ip} saddr {to} tcp sport 80 accept; "));
+            rules_out.push_str(&format!("{ip} daddr {to} tcp dport 80 accept; "));
         }
     }
     format!(
@@ -1602,14 +1702,19 @@ fn netsh_isolate(
 }
 
 /// Undo `netsh_isolate`. Returns a note, and whether the host is still
-/// isolated (so that the release can be tried again).
+/// isolated (so that the release can be tried again). `recorded`: the state
+/// says that it was isolated.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn netsh_release(
     state_dir: &std::path::Path,
+    recorded: bool,
     netsh: &mut dyn FnMut(&[String]) -> bool,
 ) -> (String, bool) {
     let backup = state_dir.join(WFW_BACKUP);
     if !backup.exists() {
+        if !recorded && !netsh_ours(netsh) {
+            return ("Windows Firewall has no isolation to undo".into(), false);
+        }
         return (
             "no saved firewall policy could be restored; review Windows Firewall manually".into(),
             false,
@@ -1651,51 +1756,36 @@ fn run_args(prog: &str, args: &[String]) -> bool {
     cmd_ok(prog, &a)
 }
 
+/// Runs a firewall tool, and returns what it printed if it succeeded:
+/// `fw_stdout`, or in the tests a firewall made of lists.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+type Fw<'a> = &'a dyn Fn(&str, &[String]) -> Option<String>;
+
 /// Run a firewall tool, also trying the sbin directories in case PATH lacks
 /// them. Isolation and release both use this so release can always undo
 /// what isolation did.
 #[cfg(target_os = "linux")]
-fn fw_run(bin: &str, args: &[String]) -> bool {
+fn fw_stdout(bin: &str, args: &[String]) -> Option<String> {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
     // Wait for the firewall lock where that is supported (not before
     // iptables 1.4.20), so a busy firewall is not taken for a missing one.
-    let mut waiting = strings(&["-w", "5"]);
-    waiting.extend(args.iter().cloned());
-    run_args(bin, &waiting)
-        || run_args(bin, args)
-        || run_args(&format!("/sbin/{}", bin), args)
-        || run_args(&format!("/usr/sbin/{}", bin), args)
+    let mut waiting = vec!["-w", "5"];
+    waiting.extend(&a);
+    let locks = bin.ends_with("tables");
+    locks
+        .then(|| crate::util::cmd_stdout(bin, &waiting))
+        .flatten()
+        .or_else(|| crate::util::cmd_stdout(bin, &a))
+        .or_else(|| crate::util::cmd_stdout(&format!("/sbin/{}", bin), &a))
+        .or_else(|| crate::util::cmd_stdout(&format!("/usr/sbin/{}", bin), &a))
 }
 
 /// Cut the host off the network. Returns the methods that were applied
 /// (empty = nothing worked).
 #[cfg(target_os = "linux")]
 fn isolate(allow: &Allow, state_dir: &std::path::Path, _already: bool) -> Vec<String> {
-    let mut methods = Vec::new();
-    let dhcp = dhcp_servers();
-    if iptables_isolate("iptables", &allow.family(false), &dhcp) {
-        methods.push("iptables".to_string());
-        if std::path::Path::new("/proc/net/if_inet6").exists() {
-            const OFF: &str = "/proc/sys/net/ipv6/conf/all/disable_ipv6";
-            let already = crate::util::read_lossy(OFF).is_some_and(|v| v.trim() == "1");
-            if iptables_isolate("ip6tables", &allow.family(true), &dhcp) {
-                methods.push("ip6tables".to_string());
-            } else if already {
-                // Off before us: nothing to cut, and nothing to turn on later.
-            } else if std::fs::write(OFF, "1").is_ok() {
-                methods.push("ipv6-disabled".to_string());
-            } else {
-                methods.push(IPV6_OPEN.to_string());
-            }
-        }
-        return methods;
-    }
-    // nftables-only hosts.
-    let script = nft_script(allow, &dhcp);
-    let file = state_dir.join("isolate.nft");
-    if crate::util::write_private(&file, script.as_bytes()).is_ok()
-        && cmd_ok("nft", &["-f", &file.to_string_lossy()])
-    {
-        methods.push("nftables".to_string());
+    let mut methods = firewall_isolate(allow, state_dir);
+    if !methods.is_empty() {
         return methods;
     }
     // Last resort: take every non-loopback interface down. This also cuts
@@ -1727,12 +1817,77 @@ fn isolate(allow: &Allow, state_dir: &std::path::Path, _already: bool) -> Vec<St
     methods
 }
 
+/// The same with the firewall only: nothing is applied if there is none.
 #[cfg(target_os = "linux")]
-fn iptables_isolate(bin: &str, allow: &Allow, dhcp: &[String]) -> bool {
-    let run = |args: &[String]| fw_run(bin, args);
-    let _ = run(&strings(&["-N", IPT_CHAIN]));
-    if !run(&strings(&["-F", IPT_CHAIN])) {
-        return false;
+fn firewall_isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
+    let mut methods = Vec::new();
+    let dhcp = dhcp_servers();
+    let fw: Fw = &fw_stdout;
+    let nft = || nft_isolate(allow, &dhcp, state_dir, fw);
+    if iptables_isolate("iptables", &allow.family(false), &dhcp, fw) {
+        methods.push("iptables".to_string());
+        if has_ipv6() {
+            let already = crate::util::read_lossy(IPV6_OFF).is_some_and(|v| v.trim() == "1");
+            if iptables_isolate("ip6tables", &allow.family(true), &dhcp, fw) {
+                methods.push("ip6tables".to_string());
+            } else if already {
+                // Off before us: nothing to cut, and nothing to turn on later.
+            } else if std::fs::write(IPV6_OFF, "1").is_ok() {
+                methods.push("ipv6-disabled".to_string());
+            } else {
+                methods.push(IPV6_OPEN.to_string());
+            }
+        }
+        let release = crate::util::read_lossy("/proc/sys/kernel/osrelease").unwrap_or_default();
+        if nft_as_well(&release) && nft() {
+            // (Which covers IPv6 too.)
+            methods.retain(|m| m != IPV6_OPEN);
+            methods.push("nftables".to_string());
+        }
+    } else if nft() {
+        methods.push("nftables".to_string());
+    }
+    methods
+}
+
+#[cfg(target_os = "linux")]
+const IPV6_OFF: &str = "/proc/sys/net/ipv6/conf/all/disable_ipv6";
+
+#[cfg(target_os = "linux")]
+fn has_ipv6() -> bool {
+    std::path::Path::new("/proc/net/if_inet6").exists()
+}
+
+/// Whether to load the nftables table next to the iptables rules. What
+/// iptables rejects or accepts depends on which rule comes first, and other
+/// programs put theirs first (Docker does whenever it starts). What a table
+/// of its own drops stays dropped, whatever is accepted elsewhere. Not on
+/// older kernels, where nftables lacks too much.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn nft_as_well(release: &str) -> bool {
+    let mut n = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|n| n.parse::<u32>().unwrap_or(0));
+    (n.next(), n.next()) >= (Some(4), Some(18))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn nft_isolate(allow: &Allow, dhcp: &[String], state_dir: &std::path::Path, fw: Fw) -> bool {
+    let file = state_dir.join("isolate.nft");
+    crate::util::write_private(&file, nft_script(allow, dhcp).as_bytes()).is_ok()
+        && fw("nft", &strings(&["-f", &file.to_string_lossy()])).is_some()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn iptables_isolate(bin: &str, allow: &Allow, dhcp: &[String], fw: Fw) -> bool {
+    let run = |args: &[String]| fw(bin, args).is_some();
+    // Isolated already: while its rules are replaced, nothing gets through.
+    let again = !run(&strings(&["-N", IPT_CHAIN]));
+    if again {
+        if !run(&strings(&["-I", IPT_CHAIN, "1", "-j", "DROP"])) {
+            return false;
+        }
+        repeat(|| run(&strings(&["-D", IPT_CHAIN, "2"])));
     }
     let v6 = bin.ends_with("ip6tables");
     let mut rules = iptables_family_rules(allow, v6);
@@ -1757,43 +1912,72 @@ fn iptables_isolate(bin: &str, allow: &Allow, dhcp: &[String]) -> bool {
         let _ = run(&r);
     }
     ok &= drop.is_some_and(|d| run(&d));
+    if again {
+        ok &= run(&strings(&["-D", IPT_CHAIN, "1"]));
+    }
     if !ok {
-        for c in iptables_teardown_cmds() {
-            let _ = run(&c);
-        }
+        iptables_remove(bin, fw);
         return false;
     }
     for c in iptables_hook_cmds() {
         ok &= run(&c);
     }
-    // A host isolated again keeps one jump per hook, not one per time.
-    // Old iptables has no -S: its -L listing gives the rule numbers.
     if ok {
         for h in IPT_HOOKS {
-            let dups = match fw_stdout(bin, &strings(&["-S", h])) {
-                Some(listing) => iptables_dup_hook_cmds(h, &listing),
-                None => fw_stdout(bin, &iptables_list_args(h))
-                    .map(|l| dup_jump_deletes(h, iptables_listed_rules(&l, IPT_CHAIN)))
-                    .unwrap_or_default(),
-            };
-            for c in dups {
-                let _ = run(&c);
-            }
+            iptables_one_jump(bin, h, fw);
         }
     }
     ok
 }
 
-/// Output of a firewall tool, found the way `fw_run` finds it.
-#[cfg(target_os = "linux")]
-fn fw_stdout(bin: &str, args: &[String]) -> Option<String> {
-    let a: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut waiting = vec!["-w", "5"];
-    waiting.extend(&a);
-    crate::util::cmd_stdout(bin, &waiting)
-        .or_else(|| crate::util::cmd_stdout(bin, &a))
-        .or_else(|| crate::util::cmd_stdout(&format!("/sbin/{}", bin), &a))
-        .or_else(|| crate::util::cmd_stdout(&format!("/usr/sbin/{}", bin), &a))
+/// Do something until it fails. (Not for ever.)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn repeat(mut f: impl FnMut() -> bool) {
+    for _ in 0..10_000 {
+        if !f() {
+            return;
+        }
+    }
+}
+
+/// How `hook` has the isolation. `None`: the tool gives no answer.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn iptables_hook(bin: &str, hook: &str, fw: Fw) -> Option<Hook> {
+    fw(bin, &strings(&["-S", hook]))
+        .map(|l| hook_in(hook, &l))
+        // Old iptables has no -S: its -L listing has the rule numbers.
+        .or_else(|| fw(bin, &iptables_list_args(hook)).map(|l| hook_in_old(&l)))
+}
+
+/// A host isolated again keeps one jump per hook, the first, not one per time.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn iptables_one_jump(bin: &str, hook: &str, fw: Fw) {
+    let jumps = iptables_hook(bin, hook, fw).unwrap_or_default().jumps;
+    for c in dup_jump_deletes(hook, jumps) {
+        let _ = fw(bin, &c);
+    }
+}
+
+/// Have packets meet the isolation first again, without taking it apart.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn iptables_put_first(bin: &str, fw: Fw) {
+    for (h, cmd) in IPT_HOOKS.iter().zip(iptables_hook_cmds()) {
+        let now = iptables_hook(bin, h, fw).unwrap_or_default();
+        if now.jumps.first() != Some(&1) && fw(bin, &cmd).is_some() {
+            iptables_one_jump(bin, h, fw);
+        }
+    }
+}
+
+/// Take the isolation out. Whether that included its chain.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn iptables_remove(bin: &str, fw: Fw) -> bool {
+    let run = |args: &[String]| fw(bin, args).is_some();
+    for c in iptables_unhook_cmds() {
+        repeat(|| run(&c));
+    }
+    // (Both, also if the first fails.)
+    iptables_teardown_cmds().iter().filter(|c| run(c)).count() == 2
 }
 
 #[cfg(target_os = "macos")]
@@ -1830,32 +2014,160 @@ fn isolate(_allow: &Allow, _state_dir: &std::path::Path, _already: bool) -> Vec<
     Vec::new()
 }
 
-/// Is every isolation method that was applied still in force?
-#[cfg(target_os = "linux")]
-fn isolation_intact(methods: &[String]) -> bool {
-    methods.iter().all(|m| match m.as_str() {
-        "iptables" | "ip6tables" => {
-            IPT_HOOKS.iter().all(|h| iptables_has_rule(m, h, IPT_CHAIN))
-                && iptables_has_rule(m, IPT_CHAIN, "DROP")
-        }
-        "nftables" => run_args("nft", &strings(&["list", "table", "inet", NFT_TABLE])),
-        "ipv6-disabled" => crate::util::read_lossy("/proc/sys/net/ipv6/conf/all/disable_ipv6")
-            .is_some_and(|v| v.trim() == "1"),
-        // Every interface, also one that was not up at the time.
-        m if m == ALL_DOWN || m.starts_with("link-down:") => up_interfaces().is_empty(),
-        _ => true,
-    })
+/// Whether an isolation holds, the worst last.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Force {
+    Full,
+    /// The firewall tool gives no answer. (The rules may well be there.)
+    Unknown,
+    /// Yes, but part of it has to be put right.
+    Weak,
+    /// Other rules come first, and may let traffic through. Which.
+    Behind(String),
+    /// What is missing.
+    Gone(String),
 }
 
-/// Does `chain` hold a rule that sends every packet to `target`? Old
-/// iptables has no -C (before 1.4.11) and fails it as an unknown option,
-/// which must not read as isolation gone: that re-isolated such a host
-/// every pass and stacked up jumps. Its listing is read instead.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Force {
+    /// Why the host may be reachable, if it may.
+    fn open(&self) -> Option<&str> {
+        match self {
+            Force::Behind(why) | Force::Gone(why) => Some(why),
+            _ => None,
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn iptables_force(bin: &str, fw: Fw) -> Force {
+    let mut worst = Force::Full;
+    for h in IPT_HOOKS {
+        let Some(hook) = iptables_hook(bin, h, fw) else {
+            return Force::Unknown;
+        };
+        let found = match hook.jumps.first() {
+            None => Force::Gone(format!("Tripvex's {} rule was gone from {}", bin, h)),
+            Some(1) => Force::Full,
+            Some(_) => match hook.ahead.iter().find(|r| !r.harmless()) {
+                Some(r) => Force::Behind(format!(
+                    "in {} {}, this rule came before Tripvex's: {}",
+                    bin,
+                    h,
+                    crate::state::plain(&r.rule, 200)
+                )),
+                None => Force::Weak,
+            },
+        };
+        worst = worst.max(found);
+    }
+    // (The jumps are there, so the chain is, and can be listed.) Its last rule
+    // drops everything, and none before it lets everything through.
+    let drops = fw(bin, &strings(&["-S", IPT_CHAIN]))
+        .map(|l| {
+            let is = |l: &str, to: &str| l.trim_end() == format!("-A {} -j {}", IPT_CHAIN, to);
+            l.lines().last().is_some_and(|l| is(l, "DROP"))
+                && !l.lines().any(|l| is(l, "ACCEPT") || is(l, "RETURN"))
+        })
+        .or_else(|| {
+            fw(bin, &iptables_list_args(IPT_CHAIN))
+                .map(|l| !iptables_listed_rules(&l, "DROP").is_empty())
+        });
+    match drops {
+        Some(true) => worst,
+        Some(false) => Force::Gone(format!("Tripvex's {} chain no longer drops anything", bin)),
+        None => worst.max(Force::Unknown),
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn nft_force(fw: Fw) -> Force {
+    if let Some(l) = fw("nft", &strings(&["list", "table", "inet", NFT_TABLE])) {
+        // (One policy for each of its three chains.)
+        return if l.matches("policy drop").count() == IPT_HOOKS.len()
+            && !l.lines().any(|l| l.trim() == "accept")
+        {
+            Force::Full
+        } else {
+            Force::Gone("Tripvex's nftables table no longer drops everything".into())
+        };
+    }
+    match fw("nft", &strings(&["list", "tables"])) {
+        Some(_) => Force::Gone("Tripvex's nftables table was gone".into()),
+        None => Force::Unknown,
+    }
+}
+
+/// What isolation did besides the firewall, as it is now.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct Links {
+    /// The host has IPv6, and it is not switched off.
+    ipv6: bool,
+    /// An interface other than loopback is up.
+    up: bool,
+}
+
 #[cfg(target_os = "linux")]
-fn iptables_has_rule(bin: &str, chain: &str, target: &str) -> bool {
-    fw_run(bin, &strings(&["-C", chain, "-j", target]))
-        || fw_stdout(bin, &iptables_list_args(chain))
-            .is_some_and(|l| !iptables_listed_rules(&l, target).is_empty())
+fn links() -> Links {
+    let off = crate::util::read_lossy(IPV6_OFF);
+    Links {
+        ipv6: has_ipv6() && off.is_none_or(|v| v.trim() != "1"),
+        up: !up_interfaces().is_empty(),
+    }
+}
+
+/// Each firewall tool in use, and whether its part holds.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn firewall_parts(methods: &[String], fw: Fw) -> Vec<(String, Force)> {
+    methods
+        .iter()
+        .filter_map(|m| match m.as_str() {
+            "iptables" | "ip6tables" => Some((m.clone(), iptables_force(m, fw))),
+            "nftables" => Some((m.clone(), nft_force(fw))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Is the host still cut off? (`parts`: see `firewall_parts`.)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn in_force(methods: &[String], parts: &[(String, Force)], links: Links) -> Force {
+    let of = |tool: &str| parts.iter().find(|(m, _)| m == tool).map(|(_, f)| f);
+    if parts.is_empty() {
+        // Interfaces taken down: every one, also one that was not up then.
+        let down = |m: &String| m == ALL_DOWN || m.starts_with("link-down:");
+        return if links.up && methods.iter().any(down) {
+            Force::Gone("a network interface was up again".into())
+        } else {
+            Force::Full
+        };
+    }
+    let mut worst = parts.iter().map(|(_, f)| f.clone()).max();
+    let nft = of("nftables");
+    let holds = |tool: &str| of(tool).is_some_and(|f| f.open().is_none());
+    let without_nft = holds("iptables") && (holds("ip6tables") || !links.ipv6);
+    match nft {
+        // Whatever the others let through, or don't tell, is dropped here.
+        Some(Force::Full) => {
+            worst = worst.map(|w| match w {
+                Force::Unknown => Force::Full,
+                w => w.min(Force::Weak),
+            });
+        }
+        Some(Force::Unknown) if without_nft => {
+            let others = parts.iter().filter(|(m, _)| m != "nftables");
+            worst = others.map(|(_, f)| f.clone()).max();
+        }
+        Some(_) if without_nft => worst = Some(Force::Weak),
+        _ => {}
+    }
+    let ours = methods.iter().any(|m| m == "ipv6-disabled");
+    if ours && links.ipv6 && of("ip6tables").is_none() && nft != Some(&Force::Full) {
+        worst = worst.max(Some(Force::Gone("IPv6 was switched on again".into())));
+    }
+    worst.unwrap_or(Force::Full)
 }
 
 /// Interfaces, other than loopback, that are up.
@@ -1973,6 +2285,35 @@ fn carry_over_with(
     now
 }
 
+/// A firewall tool that failed now can still have the rules it was given
+/// before: `release` must know. (`now`: the methods that worked.)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_held(before: &[String], mut now: Vec<String>, fw: Fw) -> Vec<String> {
+    for m in before {
+        if !now.contains(m) && tool_holds(m, fw).is_some_and(|h| h != Some(false)) {
+            now.push(m.clone());
+        }
+    }
+    now
+}
+
+/// Does this firewall tool still hold the host? `Some(None)`: it gives no
+/// answer. `None`: this method is no firewall tool.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn tool_holds(method: &str, fw: Fw) -> Option<Option<bool>> {
+    match method {
+        "iptables" | "ip6tables" => Some(iptables_holds(method, fw)),
+        "nftables" => Some(nft_holds(fw)),
+        _ => None,
+    }
+}
+
+/// Firewall rules do not outlast a restart, and this changes with each.
+#[cfg(target_os = "linux")]
+fn boot_id() -> Option<String> {
+    crate::util::read_lossy("/proc/sys/kernel/random/boot_id").map(|b| b.trim().to_string())
+}
+
 /// Should isolation that went missing be put back?
 fn should_maintain(cfg: &Config, state: &State) -> bool {
     state.isolation_managed
@@ -1983,30 +2324,459 @@ fn should_maintain(cfg: &Config, state: &State) -> bool {
         && !state.server_ips.is_empty()
 }
 
+/// What `maintain` found.
+#[derive(Debug, Default, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum Upkeep {
+    /// Nothing that anyone has to hear of.
+    #[default]
+    Fine,
+    /// The host may have been reachable, and is not any more.
+    PutBack {
+        why: String,
+        /// The rules were gone. (Not: others came before them.)
+        gone: bool,
+    },
+    /// The host may be reachable.
+    Failed(String),
+    /// The firewall tool has given no answer for a while. (It held before.)
+    Unsure,
+}
+
+/// A firewall tool that gives no answer for this long is reported. (Another
+/// program can hold the firewall lock for a while.)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const NO_ANSWER_SECS: u64 = 60;
+
 /// Keep an isolated host isolated: a reboot, a firewall reload or another
-/// tool may have removed the rules. Returns true when they were put back.
-pub fn maintain(cfg: &Config, state: &mut State) -> bool {
+/// tool may have removed the rules, or put others before them. `refresh`:
+/// apply it again anyway, for addresses that have changed. `held`: only look,
+/// because this machine is not to be cut off.
+pub fn maintain(cfg: &Config, state: &mut State, refresh: bool, held: bool) -> Upkeep {
     #[cfg(target_os = "linux")]
     {
-        if !should_maintain(cfg, state) || isolation_intact(&state.isolation) {
-            return false;
-        }
-        let allow = Allow::new(state.server_ips.clone(), cfg);
-        crate::warn!("isolation is no longer in force: applying it again");
-        let methods = isolate(&allow, &cfg.agent.state_dir, true);
-        if methods.is_empty() {
-            crate::error!("isolation could NOT be re-applied");
-            return false;
-        }
-        state.isolation = carry_over(&state.isolation, methods);
-        state.touch();
-        state.save();
-        true
+        let dir = &cfg.agent.state_dir;
+        let host = Host {
+            fw: &fw_stdout,
+            links: &links,
+            isolate: &|allow, whatever_it_takes| {
+                if whatever_it_takes {
+                    isolate(allow, dir, true)
+                } else {
+                    firewall_isolate(allow, dir)
+                }
+            },
+            nft: &|allow| nft_isolate(allow, &dhcp_servers(), dir, &fw_stdout),
+            undone: &undone,
+            boot: boot_id(),
+        };
+        maintain_on(&host, cfg, state, refresh, held)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = should_maintain(cfg, state);
-        false
+        let _ = (should_maintain(cfg, state), refresh, held);
+        Upkeep::Fine
+    }
+}
+
+/// What `maintain` works on: this host, or in the tests a model of one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Host<'a> {
+    fw: Fw<'a>,
+    links: &'a dyn Fn() -> Links,
+    /// Isolate it. `true`: take its interfaces down if the firewall fails.
+    isolate: &'a dyn Fn(&Allow, bool) -> Vec<String>,
+    /// Only the part in nftables.
+    nft: &'a dyn Fn(&Allow) -> bool,
+    /// Is what a method did, other than firewall rules, undone by now?
+    undone: &'a dyn Fn(&str) -> bool,
+    boot: Option<String>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Host<'_> {
+    fn look(&self, methods: &[String]) -> (Vec<(String, Force)>, Force) {
+        let parts = firewall_parts(methods, self.fw);
+        let found = in_force(methods, &parts, (self.links)());
+        (parts, found)
+    }
+
+    /// Note what was applied. (`methods`: not empty.)
+    fn record(&self, state: &mut State, methods: Vec<String>) {
+        let methods = keep_held(&state.isolation, methods, self.fw);
+        state.isolation = carry_over(&state.isolation, methods);
+        state.isolation_boot = self.boot.clone();
+        state.touch();
+        state.save();
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn maintain_on(host: &Host, cfg: &Config, state: &mut State, refresh: bool, held: bool) -> Upkeep {
+    if state.isolation.is_empty() {
+        state.isolation_lapsed = false;
+        return Upkeep::Fine;
+    }
+    let gone = |f: &Force| matches!(f, Force::Gone(_));
+    let restarted = restarted(state, &host.boot);
+    let (mut parts, mut found) = host.look(&state.isolation);
+    if found == Force::Unknown && restarted {
+        found = Force::Gone(
+            "this host was restarted, and the firewall tool does not say whether it is there"
+                .into(),
+        );
+    }
+    if held || !should_maintain(cfg, state) {
+        state.isolation_lapsed = found.open().is_some();
+        // (Not managed: from an old version, or a release that did not work.
+        // Somebody wants it gone: once it is, nothing is left to release.)
+        if !state.isolation_managed {
+            let before = state.isolation.len();
+            state.isolation.retain(|m| match tool_holds(m, host.fw) {
+                Some(Some(false)) => false,
+                Some(None) => !restarted,
+                Some(_) => true,
+                None => !(host.undone)(m),
+            });
+            forget_routes(&mut state.isolation);
+            // As long as part of it is in the way, it can be released again.
+            state.isolation_lapsed = !state.isolation.iter().any(|m| cuts_off(m));
+            if state.isolation.len() != before {
+                release::forget_released(state, !state.isolation.is_empty());
+                state.touch();
+                state.save();
+            }
+        }
+        return Upkeep::Fine;
+    }
+    let allow = Allow::new(state.server_ips.clone(), cfg);
+    if refresh && found.open().is_none() {
+        // (It is cut off: no reason to take the interfaces down.)
+        let methods = (host.isolate)(&allow, false);
+        if !methods.is_empty() {
+            host.record(state, methods);
+            state.isolation_unsure = None;
+            state.isolation_lapsed = false;
+            return Upkeep::Fine;
+        }
+        crate::warn!("the isolation could not be applied again: the firewall tool failed");
+        // Halfway through, that may have taken it apart.
+        (parts, found) = host.look(&state.isolation);
+    }
+    if found == Force::Unknown {
+        let since = *state
+            .isolation_unsure
+            .get_or_insert_with(std::time::Instant::now);
+        if since.elapsed().as_secs() < NO_ANSWER_SECS {
+            return Upkeep::Fine;
+        }
+        state.isolation_unsure = None;
+        return Upkeep::Unsure;
+    }
+    state.isolation_unsure = None;
+    if found == Force::Full {
+        if state.isolation_boot != host.boot {
+            state.isolation_boot = host.boot.clone();
+            state.touch();
+        }
+        state.isolation_lapsed = false;
+        return Upkeep::Fine;
+    }
+    if let Some(why) = found.open() {
+        crate::warn!("isolation is not in force ({}): applying it again", why);
+    }
+    let iptables_gone = parts.iter().any(|(m, f)| m != "nftables" && gone(f));
+    if iptables_gone || gone(&found) {
+        let open = found.open().is_some();
+        if !open {
+            crate::info!("the isolation's rules in iptables are gone (nftables still holds): putting them back");
+        }
+        let methods = (host.isolate)(&allow, open);
+        if !methods.is_empty() {
+            host.record(state, methods);
+        } else if open {
+            crate::error!("isolation could NOT be re-applied");
+            state.isolation_lapsed = true;
+            let why = found.open().unwrap_or("the firewall tool failed");
+            return Upkeep::Failed(why.to_string());
+        }
+    } else {
+        for (m, f) in &parts {
+            match f {
+                Force::Full | Force::Unknown => {}
+                _ if m != "nftables" => {
+                    crate::info!("{}: putting the isolation before the other rules again", m);
+                    iptables_put_first(m, host.fw);
+                }
+                // Here iptables cuts the host off without it.
+                _ if !(host.nft)(&allow) => {
+                    crate::warn!("the nftables part of the isolation could not be put back");
+                    if nft_holds(host.fw) == Some(false) {
+                        state.isolation.retain(|m| m != "nftables");
+                    }
+                }
+                _ => {}
+            }
+        }
+        state.touch();
+        state.save();
+    }
+    let (_, now) = host.look(&state.isolation);
+    state.isolation_lapsed = now.open().is_some();
+    match (now.open(), found.open()) {
+        (Some(why), _) => {
+            crate::error!("isolation could NOT be put back: {}", why);
+            Upkeep::Failed(why.to_string())
+        }
+        (None, Some(why)) => Upkeep::PutBack {
+            why: why.to_string(),
+            gone: gone(&found),
+        },
+        (None, None) => Upkeep::Fine,
+    }
+}
+
+/// Does this method keep the host off the network? (Not a route that is to
+/// be restored, nor IPv6 that is to be switched on again.)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn cuts_off(method: &str) -> bool {
+    matches!(method, "iptables" | "ip6tables" | "nftables" | ALL_DOWN)
+        || method.starts_with("link-down:")
+}
+
+/// A route is only tried again together with the interface it needs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn forget_routes(left: &mut Vec<String>) {
+    let down: Vec<String> = downed_interfaces(left)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    left.retain(|m| match route_args(m) {
+        Some(a) => a.windows(2).any(|w| w[0] == "dev" && down.contains(&w[1])),
+        None => true,
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn undone(method: &str) -> bool {
+    match (method, method.strip_prefix("link-down:")) {
+        ("ipv6-disabled", _) => crate::util::read_lossy(IPV6_OFF).is_none_or(|v| v.trim() != "1"),
+        (IPV6_OPEN, _) => true,
+        (ALL_DOWN, _) => !up_interfaces().is_empty(),
+        (_, Some(dev)) => !has_interface(dev) || up_interfaces().iter().any(|u| u == dev),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn has_interface(dev: &str) -> bool {
+    std::path::Path::new(&format!("/sys/class/net/{}", dev)).exists()
+}
+
+/// Has this host been restarted since its rules were last known to be there?
+/// (Not known for an isolation by a version up to 0.6.4.)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn restarted(state: &State, boot: &Option<String>) -> bool {
+    state.isolation_boot.is_some() && boot.is_some() && state.isolation_boot != *boot
+}
+
+/// `tripvex-agent isolate-at-boot`: the service manager runs this before it
+/// brings the network up, so that a host that was isolated when it went down
+/// is so from the start. The agent itself starts later, once there is a
+/// network to reach its server over, and takes it from there.
+pub fn isolate_at_boot(cfg: &Config) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if !cfg.agent.state_dir.exists() {
+            return Ok(());
+        }
+        // (Held to the end: a release must not come in between.)
+        let lock = crate::open_lock(cfg);
+        if lock.as_ref().is_ok_and(|l| l.try_lock().is_err()) {
+            return Ok(());
+        }
+        let mut state = State::load(&cfg.agent.state_dir);
+        if !should_maintain(cfg, &state) {
+            return Ok(());
+        }
+        let node = hypervisor_hold(cfg, hypervisor::is_node) != Hold::None;
+        if let Some(not) = left_to_the_agent(cfg, &state, node, release::requested(cfg)) {
+            crate::warn!("this host was isolated before it was restarted, and is on the network until the agent decides about that: {}", not);
+            return Ok(());
+        }
+        let mut allow = Allow::new(state.server_ips.clone(), cfg);
+        // Until the agent applies the isolation again.
+        allow.metadata = std::path::Path::new("/etc/cloud").is_dir();
+        if !has_ipv6() {
+            // It may be a module that comes with the network.
+            let _ =
+                cmd_ok("modprobe", &["-q", "ipv6"]) || cmd_ok("/sbin/modprobe", &["-q", "ipv6"]);
+        }
+        let ipv6_off = std::cell::Cell::new(false);
+        let apply = || {
+            // What an earlier try switched off, this one may do without.
+            if ipv6_off.take() {
+                let _ = std::fs::write(IPV6_OFF, "0");
+            }
+            let methods = firewall_isolate(&allow, &cfg.agent.state_dir);
+            ipv6_off.set(methods.iter().any(|m| m == "ipv6-disabled"));
+            methods
+        };
+        let hold = || {
+            until_it_holds(
+                apply,
+                // (A tool that can't list what others added does not say.)
+                |m| {
+                    in_force(m, &firewall_parts(m, &fw_stdout), links())
+                        .open()
+                        .is_none()
+                },
+                || std::thread::sleep(std::time::Duration::from_millis(500)),
+            )
+        };
+        let mut methods = hold();
+        // firewalld says that it has started before it has: then it removes
+        // the rules of others in iptables.
+        let nft = |m: &Vec<String>| m.iter().any(|m| m == "nftables");
+        if !methods.as_ref().is_some_and(nft) && firewalld_was_starting() {
+            methods = hold();
+        }
+        let methods = methods.ok_or("this host was isolated before it was restarted, and its firewall rules could not be put back: it is on the network until the agent starts")?;
+        crate::warn!(
+            "this host was isolated before it was restarted: isolated again via {}, before the network comes up",
+            methods.join(", ")
+        );
+        // For a release that comes before the agent has looked.
+        if ipv6_off.get() && !state.isolation.iter().any(|m| m == "ipv6-disabled") {
+            state.isolation.push("ipv6-disabled".into());
+        }
+        state.isolation_boot = boot_id();
+        state.touch();
+        state.save();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cfg;
+    Ok(())
+}
+
+/// Why an isolated host is not cut off before its agent runs. What is not
+/// certain is left to the agent: whether this is the server's machine, and a
+/// release that it has not seen yet.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn left_to_the_agent(
+    cfg: &Config,
+    state: &State,
+    node: bool,
+    release_asked: bool,
+) -> Option<&'static str> {
+    if state.server_seen_ts != 0 && !cfg.response.contain_server_host {
+        Some("the Tripvex server runs here, or did in the last days")
+    } else if node {
+        Some("it is a Proxmox VE node")
+    } else if release_asked {
+        Some("its release has been asked for")
+    } else {
+        None
+    }
+}
+
+/// Wait for firewalld to be ready, if it is there. Whether it was.
+#[cfg(target_os = "linux")]
+fn firewalld_was_starting() -> bool {
+    if !cmd_ok("systemctl", &["is-active", "--quiet", "firewalld"]) {
+        return false;
+    }
+    for _ in 0..10 {
+        if cmd_ok("firewall-cmd", &["--state"]) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    true
+}
+
+/// Isolate, and look for a moment whether that lasts. While the host starts, a
+/// firewall service (firewalld) may still be loading its own rules: iptables
+/// can fail meanwhile, or lose the rules again.
+#[cfg(any(target_os = "linux", test))]
+fn until_it_holds(
+    mut isolate: impl FnMut() -> Vec<String>,
+    mut holds: impl FnMut(&[String]) -> bool,
+    mut pause: impl FnMut(),
+) -> Option<Vec<String>> {
+    // (About 10 seconds. The start of the host waits for this.)
+    for _ in 0..10 {
+        let methods = isolate();
+        pause();
+        if !methods.is_empty() && holds(&methods) {
+            pause();
+            if holds(&methods) {
+                return Some(methods);
+            }
+        }
+    }
+    None
+}
+
+/// Tells the server when an isolation did not hold: at once, and then once an
+/// hour while it goes on.
+#[derive(Default)]
+pub struct Lapses {
+    /// When it was last told, and how often it happened since: put back after
+    /// it was gone, or after others came first; not put back; no answer.
+    gone: (Option<std::time::Instant>, u64),
+    behind: (Option<std::time::Instant>, u64),
+    failed: (Option<std::time::Instant>, u64),
+    unsure: (Option<std::time::Instant>, u64),
+}
+
+impl Lapses {
+    pub fn note(&mut self, u: &Upkeep, now: std::time::Instant) -> Option<Finding> {
+        let (last, times) = match u {
+            Upkeep::Fine => return None,
+            Upkeep::PutBack { gone: true, .. } => &mut self.gone,
+            Upkeep::PutBack { .. } => &mut self.behind,
+            Upkeep::Failed(_) => &mut self.failed,
+            Upkeep::Unsure => &mut self.unsure,
+        };
+        *times += 1;
+        if last.is_some_and(|t| now.duration_since(t).as_secs() < 3600) {
+            return None;
+        }
+        *last = Some(now);
+        let n = std::mem::take(times);
+        let f = match u {
+            Upkeep::Fine => return None,
+            Upkeep::PutBack { why, gone: true } => Finding::new(
+                "agent.isolation_undone",
+                Severity::High,
+                "This host's isolation was gone, and has been put back",
+            )
+            .detail("The firewall rules that cut this host off were missing, so it was on the network until the agent put them back. Restarting or reloading the firewall removes them, and so can anyone who is root here. If the host has just been restarted, its service tripvex-agent-boot, which puts them back before the network comes up, is missing or failed.")
+            .ev("found", why),
+            Upkeep::PutBack { why, .. } => Finding::new(
+                "agent.isolation_undone",
+                Severity::Medium,
+                "Another firewall rule came before this host's isolation",
+            )
+            .detail("A program put its own firewall rules before the isolation of this host, as Docker does when it starts, and they may have let traffic through, to and from containers for example. The agent has put the isolation first again.")
+            .ev("found", why),
+            Upkeep::Failed(why) => Finding::new(
+                "response.failed",
+                Severity::Critical,
+                "This host is no longer isolated, and its isolation could not be put back",
+            )
+            .detail("Tripvex had cut this host off the network. Its firewall rules no longer do that, and applying them again did not work. The agent keeps trying. Until then the host may be reachable: act by hand.")
+            .ev("found", why),
+            Upkeep::Unsure => Finding::new(
+                "response.failed",
+                Severity::High,
+                "Whether this host is still isolated cannot be checked",
+            )
+            .detail("Tripvex has cut this host off the network, but for a minute the firewall tool has not told whether its rules are still there. Another program may hold the firewall's lock, or the tool was removed. The rules were in force when they could last be read, and the agent keeps looking."),
+        };
+        // (Once is what the title says.)
+        Some(if n > 1 { f.ev("times", n) } else { f })
     }
 }
 
@@ -2015,6 +2785,86 @@ pub fn release_incomplete(notes: &[String]) -> bool {
     notes
         .iter()
         .any(|n| n.contains("could not") || n.starts_with("no saved firewall policy"))
+}
+
+/// Take Tripvex's firewall rules out, and look whether they are gone. Returns
+/// what to tell, and the methods that still hold the host. A busy firewall
+/// gets three tries, with a `pause` between them.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn firewall_release(methods: &[String], fw: Fw, pause: &dyn Fn()) -> (Vec<String>, Vec<String>) {
+    let (mut notes, mut left) = (Vec::new(), Vec::new());
+    for tool in ["iptables", "ip6tables", "nftables"] {
+        let used = methods.iter().any(|m| m == tool);
+        let mut gone = false;
+        for n in 0..3 {
+            if n > 0 {
+                pause();
+            }
+            let (removed, still) = if tool == "nftables" {
+                nft_remove(fw)
+            } else {
+                let chain = iptables_remove(tool, fw);
+                (chain, iptables_holds(tool, fw))
+            };
+            // The chain, or the table, can only be removed once nothing uses
+            // it. (No answer: not installed, unless it was used to isolate.)
+            gone = removed || !still.unwrap_or(used);
+            if gone {
+                if removed {
+                    notes.push(match tool {
+                        "nftables" => "removed nftables isolation table".to_string(),
+                        t => format!("removed {} isolation chain", t),
+                    });
+                }
+                break;
+            }
+        }
+        if !gone {
+            left.push(tool.to_string());
+            notes.push(format!(
+                "the {} isolation rules could not be removed: this host is still cut off, and counts as isolated until they are gone. Release it again (if {} was uninstalled meanwhile, install it first). If that does not work either, run on its console: {}",
+                tool,
+                tool,
+                match tool {
+                    "nftables" => format!("nft {}", nft_release_args().join(" ")),
+                    t => iptables_unhook_cmds()
+                        .iter()
+                        .map(|c| format!("{} {}", t, c.join(" ")))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                }
+            ));
+        }
+    }
+    (notes, left)
+}
+
+/// Do packets still go through the isolation? `None`: the tool gives no
+/// answer.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn iptables_holds(bin: &str, fw: Fw) -> Option<bool> {
+    let mut any = false;
+    for h in IPT_HOOKS {
+        any |= !iptables_hook(bin, h, fw)?.jumps.is_empty();
+    }
+    Some(any)
+}
+
+/// Delete the table. Whether that worked, and whether it is still there.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn nft_remove(fw: Fw) -> (bool, Option<bool>) {
+    if fw("nft", &nft_release_args()).is_some() {
+        return (true, Some(false));
+    }
+    (false, nft_holds(fw))
+}
+
+/// Is the table there? `None`: the tool gives no answer.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn nft_holds(fw: Fw) -> Option<bool> {
+    let tables = fw("nft", &strings(&["list", "tables"]))?;
+    let mut names = tables.lines().map(|l| l.split_whitespace().nth(2));
+    Some(names.any(|n| n == Some(NFT_TABLE)))
 }
 
 /// Undo isolation (`tripvex-agent release`). Returns human-readable notes.
@@ -2028,55 +2878,77 @@ pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bo
     }
     #[cfg(target_os = "linux")]
     {
-        for bin in ["iptables", "ip6tables"] {
-            for c in iptables_unhook_cmds() {
-                while fw_run(bin, &c) {}
+        let pause = || {
+            crate::util::alive();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        };
+        // Rules from before a restart are gone, whether or not the tool says.
+        let old = restarted(state, &boot_id());
+        let used: Vec<String> = methods
+            .iter()
+            .filter(|m| !(old && tool_holds(m, &fw_stdout) == Some(None)))
+            .cloned()
+            .collect();
+        let (told, mut left) = firewall_release(&used, &fw_stdout, &pause);
+        notes.extend(told);
+        if methods.iter().any(|m| m == "ipv6-disabled") {
+            if std::fs::write(IPV6_OFF, "0").is_ok() {
+                notes.push("re-enabled IPv6".to_string());
+            } else if std::path::Path::new(IPV6_OFF).exists() {
+                notes.push("IPv6 could not be re-enabled: release the host again".to_string());
+                left.push("ipv6-disabled".to_string());
             }
-            if iptables_teardown_cmds().iter().all(|c| fw_run(bin, c)) {
-                notes.push(format!("removed {} isolation chain", bin));
-            }
         }
-        if run_args("nft", &nft_release_args()) {
-            notes.push("removed nftables isolation table".to_string());
-        }
-        if methods.iter().any(|m| m == "ipv6-disabled")
-            && std::fs::write("/proc/sys/net/ipv6/conf/all/disable_ipv6", "0").is_ok()
-        {
-            notes.push("re-enabled IPv6".to_string());
-        }
+        // (An interface that no longer exists needs no second try.)
         for dev in downed_interfaces(&methods) {
             let up = cmd_ok("ip", &["link", "set", "dev", dev, "up"])
                 || cmd_ok("ifconfig", &[dev, "up"]);
-            notes.push(format!(
-                "interface {} {}",
-                dev,
-                if up {
-                    "brought up"
-                } else {
-                    "could not be brought up"
-                }
-            ));
+            notes.push(if up {
+                format!("interface {} brought up", dev)
+            } else if has_interface(dev) {
+                left.push(format!("link-down:{}", dev));
+                format!("interface {} could not be brought up", dev)
+            } else {
+                format!("interface {} no longer exists", dev)
+            });
         }
-        for args in methods.iter().filter_map(|m| route_args(m)) {
-            let ok = run_args("ip", &args);
-            notes.push(format!(
-                "route '{}' {}",
-                args[3..].join(" "),
-                if ok {
-                    "restored"
-                } else {
-                    "could not be restored"
-                }
-            ));
+        for m in &methods {
+            let Some(args) = route_args(m) else {
+                continue;
+            };
+            let route = args[3..].join(" ");
+            let dev = args.iter().skip_while(|a| *a != "dev").nth(1);
+            let another = || {
+                let now = crate::util::cmd_stdout("ip", &[&args[0], "route", "show", "default"]);
+                now.is_some_and(|r| !r.trim().is_empty())
+            };
+            notes.push(if run_args("ip", &args) {
+                format!("route '{}' restored", route)
+            } else if dev.is_some_and(|d| !has_interface(d)) {
+                format!("route '{}' went with its interface", route)
+            } else if another() {
+                format!("route '{}' is not needed: there is a default route", route)
+            } else {
+                left.push(m.clone());
+                format!("route '{}' could not be restored. If the host's network service does not bring one back, run: ip {}", route, args.join(" "))
+            });
         }
+        forget_routes(&mut left);
         let _ = state_dir;
+        // Still isolated, for whoever asks. But the agent does not put back
+        // what somebody wants gone: `isolation_managed` stays off.
+        state.isolation = left;
     }
     #[cfg(target_os = "macos")]
     {
-        if (methods.iter().any(|m| m == "pf") || methods.is_empty())
-            && cmd_ok("/sbin/pfctl", &["-f", "/etc/pf.conf"])
-        {
-            notes.push("restored /etc/pf.conf packet filter rules".to_string());
+        let ours = methods.iter().any(|m| m == "pf");
+        if ours || methods.is_empty() {
+            if cmd_ok("/sbin/pfctl", &["-f", "/etc/pf.conf"]) {
+                notes.push("restored /etc/pf.conf packet filter rules".to_string());
+            } else if ours {
+                notes.push("the packet filter rules could not be restored: this host is still cut off. Release it again, or run `pfctl -f /etc/pf.conf` as root".to_string());
+                state.isolation.push("pf".to_string());
+            }
         }
         for dev in downed_interfaces(&methods) {
             let up = cmd_ok("/sbin/ifconfig", &[dev, "up"]);
@@ -2094,7 +2966,8 @@ pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bo
     }
     #[cfg(windows)]
     {
-        let (note, still) = netsh_release(state_dir, &mut |a| run_args("netsh", a));
+        let recorded = !methods.is_empty();
+        let (note, still) = netsh_release(state_dir, recorded, &mut |a| run_args("netsh", a));
         notes.push(note);
         if still && !methods.is_empty() {
             state.isolation = methods;
@@ -2519,9 +3392,11 @@ mod tests {
 
     #[test]
     fn the_isolation_method_is_named_before_it_is_needed() {
-        assert_eq!(linux_method(true, || false), "iptables");
-        assert_eq!(linux_method(false, || true), "nftables");
-        assert!(linux_method(false, || false).contains("remote release will not work"));
+        assert_eq!(linux_method(true, true, || false), "iptables");
+        assert_eq!(linux_method(true, false, || true), "iptables");
+        assert_eq!(linux_method(true, true, || true), "iptables and nftables");
+        assert_eq!(linux_method(false, false, || true), "nftables");
+        assert!(linux_method(false, true, || false).contains("remote release will not work"));
     }
 
     #[test]
@@ -2625,6 +3500,21 @@ mod tests {
             "{}",
             a.reason
         );
+    }
+
+    /// It must not read as if the agent had chosen not to isolate the host.
+    #[test]
+    fn what_the_agent_says_about_itself_is_no_start_up_finding() {
+        let s = Situation {
+            startup: true,
+            own: true,
+            ..sit(1_800_000_000)
+        };
+        for kind in [ResponseKind::Isolate, ResponseKind::Alert] {
+            let a = decide(&cfg(kind), s, Severity::Critical);
+            assert_eq!(a.response, ResponseKind::Alert);
+            assert!(a.reason.contains("about the agent itself"), "{}", a.reason);
+        }
     }
 
     #[test]
@@ -2915,6 +3805,7 @@ mod tests {
             full: vec!["198.51.100.10".to_string(), "2001:db8::10".to_string()],
             limited: vec!["10.77.0.1".to_string(), "fd00:1::/64".to_string()],
             ports: vec![22, 2222],
+            metadata: false,
         };
         let v4 = joined(&iptables_family_rules(&a.family(false), false));
         assert_eq!(
@@ -3099,18 +3990,692 @@ mod tests {
             -A INPUT -j TRIPVEX_ISOLATE\n\
             -A INPUT -s 10.0.0.0/8 -j TRIPVEX_ISOLATE\n\
             -A INPUT -j TRIPVEX_ISOLATE\n";
+        let dups = |hook: &str, l: &str| dup_jump_deletes(hook, hook_in(hook, l).jumps);
         assert_eq!(
-            joined(&iptables_dup_hook_cmds("INPUT", listing)),
+            joined(&dups("INPUT", listing)),
             vec!["-D INPUT 5", "-D INPUT 3"]
         );
         // One jump (or none): nothing to remove.
-        assert!(
-            iptables_dup_hook_cmds("INPUT", "-P INPUT ACCEPT\n-A INPUT -j TRIPVEX_ISOLATE\n")
-                .is_empty()
-        );
-        assert!(iptables_dup_hook_cmds("OUTPUT", "-P OUTPUT ACCEPT\n").is_empty());
+        assert!(dups("INPUT", "-P INPUT ACCEPT\n-A INPUT -j TRIPVEX_ISOLATE\n").is_empty());
+        assert!(dups("OUTPUT", "-P OUTPUT ACCEPT\n").is_empty());
         // Another hook's jumps are not this hook's.
-        assert!(iptables_dup_hook_cmds("OUTPUT", listing).is_empty());
+        assert!(dups("OUTPUT", listing).is_empty());
+    }
+
+    /// A host's firewall, made of lists. It answers as the tools do.
+    #[derive(Default)]
+    struct FakeFw {
+        /// (tool, chain) -> its rules as `-S` lists them, without the "-A ".
+        chains: std::cell::RefCell<std::collections::BTreeMap<(String, String), Vec<String>>>,
+        nft: std::cell::Cell<bool>,
+        /// What somebody added to Tripvex's own table.
+        nft_more: std::cell::RefCell<String>,
+        /// The interfaces were taken down.
+        down: std::cell::Cell<bool>,
+        /// Not installed.
+        missing: Vec<&'static str>,
+        /// iptables 1.3.5: no -S.
+        old: bool,
+        /// Commands that fail, by how they start, and how often.
+        fails: std::cell::RefCell<Vec<(&'static str, usize)>>,
+        /// Once set: was there a moment when a packet got through?
+        watch: std::cell::Cell<bool>,
+        leaked: std::cell::Cell<bool>,
+        pauses: std::cell::Cell<usize>,
+    }
+
+    impl FakeFw {
+        fn new() -> FakeFw {
+            let fw = FakeFw::default();
+            for tool in ["iptables", "ip6tables"] {
+                for h in IPT_HOOKS {
+                    fw.rules(tool, h, &[]);
+                }
+            }
+            fw
+        }
+
+        fn rules(&self, tool: &str, chain: &str, rules: &[&str]) {
+            let rules = rules.iter().map(|r| r.to_string()).collect();
+            let mut c = self.chains.borrow_mut();
+            c.insert((tool.into(), chain.into()), rules);
+        }
+
+        fn listed(&self, tool: &str, chain: &str) -> Vec<String> {
+            let c = self.chains.borrow();
+            c.get(&(tool.into(), chain.into()))
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        /// Another program puts a rule at the top.
+        fn on_top(&self, tool: &str, chain: &str, rule: &str) {
+            let mut c = self.chains.borrow_mut();
+            let rules = c.get_mut(&(tool.into(), chain.into())).unwrap();
+            rules.insert(0, rule.into());
+        }
+
+        /// Does a packet from anywhere get through `hook`? (Only rules without
+        /// a match apply to it.)
+        fn passes(&self, tool: &str, hook: &str) -> bool {
+            if self.nft.get() {
+                return false;
+            }
+            for r in self.listed(tool, hook) {
+                if r == format!("-j {}", IPT_CHAIN) {
+                    let ours = self.listed(tool, IPT_CHAIN);
+                    if ours.iter().any(|r| r == "-j DROP") {
+                        return false;
+                    }
+                } else if r.starts_with("-j ") && r != "-j DROP" && r != "-j LOG" {
+                    return true;
+                }
+            }
+            true
+        }
+
+        fn open(&self) -> bool {
+            ["iptables", "ip6tables"]
+                .iter()
+                .any(|t| IPT_HOOKS.iter().any(|h| self.passes(t, h)))
+        }
+
+        fn run(&self, tool: &str, args: &[String]) -> Option<String> {
+            let line = args.join(" ");
+            if self.missing.contains(&tool) {
+                return None;
+            }
+            for (start, times) in self.fails.borrow_mut().iter_mut() {
+                if *times > 0 && format!("{} {}", tool, line).starts_with(*start) {
+                    *times -= 1;
+                    return None;
+                }
+            }
+            let out = if tool == "nft" {
+                self.nft_run(args)
+            } else {
+                self.ipt_run(tool, args)
+            };
+            if self.watch.get() && self.open() {
+                self.leaked.set(true);
+            }
+            out
+        }
+
+        fn nft_run(&self, args: &[String]) -> Option<String> {
+            match args[0].as_str() {
+                "-f" => self.nft.set(true),
+                "delete" if self.nft.get() => self.nft.set(false),
+                "list" if args[1] == "tables" => {
+                    let ours = format!("table inet {}\n", NFT_TABLE);
+                    let ours = if self.nft.get() { ours } else { String::new() };
+                    return Some(format!("table ip filter\n{}", ours));
+                }
+                "list" if self.nft.get() => {
+                    let policy = " type filter hook input priority raw; policy drop;\n";
+                    return Some(policy.repeat(3) + &self.nft_more.borrow());
+                }
+                _ => return None,
+            }
+            Some(String::new())
+        }
+
+        fn ipt_run(&self, tool: &str, args: &[String]) -> Option<String> {
+            let key = |c: &str| (tool.to_string(), c.to_string());
+            let mut all = self.chains.borrow_mut();
+            let chain = args[1].as_str();
+            if args[0] == "-N" {
+                let new = !all.contains_key(&key(chain));
+                all.entry(key(chain)).or_default();
+                return new.then(String::new);
+            }
+            let used = all
+                .iter()
+                .any(|((t, _), r)| t == tool && r.contains(&format!("-j {}", chain)));
+            let rules = all.get_mut(&key(chain))?;
+            match args[0].as_str() {
+                "-S" if self.old => return None,
+                "-S" => {
+                    let head = format!("-P {} ACCEPT\n", chain);
+                    let of = |r: &String| format!("-A {} {}\n", chain, r);
+                    return Some(head + &rules.iter().map(of).collect::<String>());
+                }
+                "-L" => {
+                    let mut l = format!("Chain {} (policy ACCEPT 0 packets, 0 bytes)\nnum   pkts bytes target     prot opt in     out     source               destination\n", chain);
+                    for (i, r) in rules.iter().enumerate() {
+                        let (more, to) = r.rsplit_once("-j ").unwrap();
+                        l += &format!(
+                            "{}  0  0 {}  all  --  *  *  0.0.0.0/0  0.0.0.0/0 {}\n",
+                            i + 1,
+                            to,
+                            more
+                        );
+                    }
+                    return Some(l);
+                }
+                "-F" => rules.clear(),
+                "-X" if rules.is_empty() && !used => {
+                    all.remove(&key(chain));
+                }
+                "-A" => rules.push(args[2..].join(" ")),
+                "-I" => rules.insert(args[2].parse::<usize>().unwrap() - 1, args[3..].join(" ")),
+                "-D" => {
+                    let at = match args[2].parse::<usize>() {
+                        Ok(n) => Some(n - 1).filter(|n| *n < rules.len()),
+                        Err(_) => rules.iter().position(|r| *r == args[2..].join(" ")),
+                    };
+                    rules.remove(at?);
+                }
+                _ => return None,
+            }
+            Some(String::new())
+        }
+
+        fn isolate(&self) {
+            for t in ["iptables", "ip6tables"] {
+                let ok = iptables_isolate(t, &full(allow()), &[], &|b, a| self.run(b, a));
+                assert!(ok, "{}", t);
+            }
+        }
+
+        fn found(&self, methods: &[&str]) -> Force {
+            let methods = strings(methods);
+            let parts = firewall_parts(&methods, &|b, a| self.run(b, a));
+            in_force(&methods, &parts, LINKS)
+        }
+
+        /// What `isolate` and `firewall_isolate` do on a real host.
+        fn cut_off(&self, allow: &Allow, whatever_it_takes: bool) -> Vec<String> {
+            let run: Fw = &|b, a| self.run(b, a);
+            let mut m = Vec::new();
+            for (tool, v6) in [("iptables", false), ("ip6tables", true)] {
+                if iptables_isolate(tool, &allow.family(v6), &[], run) {
+                    m.push(tool.to_string());
+                }
+            }
+            if self.run("nft", &strings(&["-f", "x"])).is_some() {
+                m.push("nftables".into());
+            }
+            if m.is_empty() && whatever_it_takes {
+                self.down.set(true);
+                m.push("link-down:eth0".into());
+            }
+            m
+        }
+
+        fn maintain(&self, state: &mut State, refresh: bool, held: bool, boot: &str) -> Upkeep {
+            let host = Host {
+                fw: &|b, a| self.run(b, a),
+                links: &|| Links {
+                    up: !self.down.get(),
+                    ..LINKS
+                },
+                isolate: &|a, all| self.cut_off(a, all),
+                nft: &|_| self.run("nft", &strings(&["-f", "x"])).is_some(),
+                undone: &|m| m.starts_with("link-down:") && !self.down.get(),
+                boot: Some(boot.into()),
+            };
+            maintain_on(&host, &cfg(ResponseKind::Isolate), state, refresh, held)
+        }
+
+        fn release(&self, methods: &[&str]) -> (Vec<String>, Vec<String>) {
+            let pause = || self.pauses.set(self.pauses.get() + 1);
+            firewall_release(&strings(methods), &|b, a| self.run(b, a), &pause)
+        }
+    }
+
+    const BOTH: &[&str] = &["iptables", "ip6tables"];
+    const ALL: &[&str] = &["iptables", "ip6tables", "nftables"];
+    const LINKS: Links = Links {
+        ipv6: true,
+        up: true,
+    };
+
+    #[test]
+    fn a_rule_put_before_the_isolation_is_noticed_and_goes_behind_it() {
+        for old in [false, true] {
+            let mut fw = FakeFw::new();
+            fw.old = old;
+            fw.rules("iptables", "FORWARD", &["-j DOCKER-USER"]);
+            assert!(matches!(fw.found(BOTH), Force::Gone(_)), "not isolated yet");
+            fw.isolate();
+            assert_eq!(fw.found(BOTH), Force::Full);
+            assert!(!fw.open());
+
+            // Docker starts. The jump to the isolation is still there.
+            fw.on_top("iptables", "FORWARD", "-j DOCKER-FORWARD");
+            assert!(fw.open());
+            let Force::Behind(why) = fw.found(BOTH) else {
+                panic!("{:?}", fw.found(BOTH));
+            };
+            assert!(why.contains("FORWARD") && why.contains("DOCKER-FORWARD"));
+
+            iptables_put_first("iptables", &|b, a| fw.run(b, a));
+            assert!(!fw.open());
+            assert_eq!(fw.found(BOTH), Force::Full);
+            assert_eq!(
+                fw.listed("iptables", "FORWARD"),
+                ["-j TRIPVEX_ISOLATE", "-j DOCKER-FORWARD", "-j DOCKER-USER"],
+                "one jump, and the other rules are left alone"
+            );
+        }
+    }
+
+    #[test]
+    fn rules_that_only_block_or_count_do_not_undo_the_isolation() {
+        let fw = FakeFw::new();
+        fw.isolate();
+        for r in ["-s 192.0.2.66/32 -j DROP", "-j LOG", "-p tcp -j REJECT"] {
+            fw.on_top("iptables", "INPUT", r);
+        }
+        assert_eq!(fw.found(BOTH), Force::Weak, "not a lapse, but put right");
+        fw.on_top("iptables", "INPUT", "-p tcp --dport 22 -j f2b-sshd");
+        assert!(matches!(fw.found(BOTH), Force::Behind(_)), "who knows");
+        // Without a target; and one that goes to a chain.
+        let h = hook_in("INPUT", "-A INPUT -p tcp\n-A INPUT -g other\n");
+        let to: Vec<&str> = h.ahead.iter().map(|r| r.target.as_str()).collect();
+        assert_eq!(to, ["", "other"]);
+        assert!(h.ahead[0].harmless() && !h.ahead[1].harmless());
+    }
+
+    /// With the table as well, nothing that comes first elsewhere matters.
+    #[test]
+    fn the_nftables_table_holds_whatever_comes_first_elsewhere() {
+        let fw = FakeFw::new();
+        fw.isolate();
+        fw.nft.set(true);
+        assert_eq!(fw.found(ALL), Force::Full);
+        fw.on_top("iptables", "FORWARD", "-j DOCKER-FORWARD");
+        assert!(!fw.open());
+        assert_eq!(fw.found(ALL), Force::Weak, "put right, without an alarm");
+        // The table alone is gone, and iptables holds; then both let through.
+        iptables_put_first("iptables", &|b, a| fw.run(b, a));
+        fw.nft.set(false);
+        assert_eq!(fw.found(ALL), Force::Weak);
+        fw.on_top("iptables", "FORWARD", "-j ACCEPT");
+        assert!(matches!(fw.found(ALL), Force::Gone(_)));
+        // IPv6 was only cut off by the table.
+        assert!(matches!(
+            fw.found(&["iptables", "nftables"]),
+            Force::Gone(_)
+        ));
+
+        for (release, yes) in [
+            ("4.18.0-553.el8.x86_64", true),
+            ("6.8.0-51-generic", true),
+            ("5.4", true),
+            ("4.15.0-20-generic", false),
+            ("3.10.0-957.el7.x86_64", false),
+            ("2.6.18-398.el5", false),
+            ("", false),
+        ] {
+            assert_eq!(nft_as_well(release), yes, "{}", release);
+        }
+    }
+
+    #[test]
+    fn nothing_gets_through_while_the_isolation_is_applied_again() {
+        let fw = FakeFw::new();
+        fw.isolate();
+        fw.watch.set(true);
+        fw.isolate();
+        assert!(!fw.leaked.get());
+        let chain = fw.listed("iptables", IPT_CHAIN);
+        let drops = chain.iter().filter(|r| *r == "-j DROP").count();
+        assert_eq!((drops, chain.last().unwrap().as_str()), (1, "-j DROP"));
+        assert_eq!(fw.listed("iptables", "INPUT"), ["-j TRIPVEX_ISOLATE"]);
+        assert_eq!(fw.found(BOTH), Force::Full);
+    }
+
+    #[test]
+    fn a_firewall_that_does_not_answer_is_not_one_without_the_isolation() {
+        let mut fw = FakeFw::new();
+        fw.isolate();
+        fw.missing = vec!["iptables"];
+        assert_eq!(fw.found(BOTH), Force::Unknown);
+        fw.missing.clear();
+        // Emptied by a reload, or only its last rule.
+        fw.rules("iptables", IPT_CHAIN, &["-i lo -j ACCEPT"]);
+        assert!(matches!(fw.found(BOTH), Force::Gone(_)));
+    }
+
+    /// Isolated with these tools, in the boot "b1".
+    fn isolated_with(methods: &[&str], managed: bool) -> State {
+        let mut st = State::default();
+        st.isolation = strings(methods);
+        st.isolation_managed = managed;
+        st.isolation_boot = Some("b1".into());
+        st.server_ips = vec!["198.51.100.10".into()];
+        st
+    }
+
+    #[test]
+    fn a_firewall_tool_that_fails_is_not_forgotten() {
+        let fw = FakeFw::new();
+        let mut st = isolated_with(ALL, true);
+        fw.cut_off(&full(allow()), false);
+        assert_eq!(fw.maintain(&mut st, false, false, "b1"), Upkeep::Fine);
+        // iptables is emptied while nft gives no answer: its table stays.
+        *fw.fails.borrow_mut() = vec![("nft", 1000)];
+        fw.rules("iptables", "INPUT", &[]);
+        let found = fw.maintain(&mut st, false, false, "b1");
+        assert!(matches!(found, Upkeep::PutBack { gone: true, .. }));
+        assert_eq!(st.isolation, ALL, "the release has to know of all three");
+        // With iptables in order, that nft does not answer is no reason to act.
+        assert_eq!(fw.maintain(&mut st, false, false, "b1"), Upkeep::Fine);
+        assert!(st.isolation_unsure.is_none());
+        // Rules that are seen to be gone need no release.
+        fw.fails.borrow_mut().clear();
+        fw.nft.set(false);
+        *fw.fails.borrow_mut() = vec![("nft -f", 1000)];
+        assert_eq!(fw.maintain(&mut st, false, false, "b1"), Upkeep::Fine);
+        assert_eq!(st.isolation, BOTH);
+    }
+
+    /// Another program holds the lock: the rules are there, and the way to
+    /// the server must not be cut because of that.
+    #[test]
+    fn a_busy_firewall_is_no_reason_to_take_the_interfaces_down() {
+        let mut fw = FakeFw::new();
+        fw.isolate();
+        fw.missing = vec!["iptables", "ip6tables", "nft"];
+        let mut st = isolated_with(BOTH, true);
+        for refresh in [true, false] {
+            assert_eq!(fw.maintain(&mut st, refresh, false, "b1"), Upkeep::Fine);
+        }
+        let long_ago =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(NO_ANSWER_SECS));
+        st.isolation_unsure = Some(long_ago.expect("this machine has run for a minute"));
+        assert_eq!(fw.maintain(&mut st, false, false, "b1"), Upkeep::Unsure);
+        assert_eq!(st.isolation, BOTH);
+        assert!(!st.isolation_lapsed && !fw.down.get());
+        // After a restart the rules are gone, whether or not the tool says.
+        let found = fw.maintain(&mut st, false, false, "b2");
+        assert!(matches!(found, Upkeep::PutBack { gone: true, .. }));
+        assert!(fw.down.get() && st.isolation.contains(&"link-down:eth0".into()));
+    }
+
+    #[test]
+    fn a_refresh_that_fails_halfway_does_not_leave_the_host_open() {
+        let fw = FakeFw::new();
+        fw.isolate();
+        let mut st = isolated_with(BOTH, true);
+        // The new rules are not accepted, so the old ones are taken out.
+        *fw.fails.borrow_mut() = vec![
+            ("nft", 1000),
+            ("iptables -A TRIPVEX_ISOLATE -s", 2),
+            ("ip6tables -I", 1),
+        ];
+        let found = fw.maintain(&mut st, true, false, "b1");
+        assert!(matches!(found, Upkeep::PutBack { .. }) || !fw.open());
+        assert!(!fw.open() && !st.isolation_lapsed);
+    }
+
+    /// What a failed release left is not put back; and once it is gone, by hand
+    /// or with a restart, the host is not called isolated any more.
+    #[test]
+    fn what_was_to_be_released_ends_when_it_is_gone() {
+        let mut fw = FakeFw::new();
+        fw.isolate();
+        let mut st = isolated_with(BOTH, false);
+        assert_eq!(fw.maintain(&mut st, false, false, "b1"), Upkeep::Fine);
+        assert_eq!((st.isolation.len(), st.isolation_lapsed), (2, false));
+        // No answer is not yet a reason to forget it.
+        fw.missing = vec!["ip6tables"];
+        fw.maintain(&mut st, false, false, "b1");
+        assert_eq!(st.isolation, BOTH);
+        fw.release(&["iptables"]);
+        fw.maintain(&mut st, false, false, "b1");
+        assert_eq!(st.isolation, ["ip6tables"]);
+        fw.maintain(&mut st, true, false, "b2");
+        assert!(st.isolation.is_empty() && !fw.down.get(), "restarted");
+        fw.maintain(&mut st, false, false, "b2");
+        assert!(!st.isolation_lapsed);
+
+        // Half of it is in the way: still to be released.
+        fw.missing.clear();
+        fw.isolate();
+        fw.rules("iptables", "INPUT", &[]);
+        let mut st = isolated_with(BOTH, false);
+        fw.maintain(&mut st, false, false, "b1");
+        assert_eq!((st.isolation.len(), st.isolation_lapsed), (2, false));
+    }
+
+    #[test]
+    fn an_interface_that_is_up_again_ends_what_was_to_be_released() {
+        let fw = FakeFw::new();
+        let route = "route:-4 default via 192.0.2.1 dev eth0";
+        let other = "route:-6 default via 2001:db8::1 dev eth1";
+        let mut st = isolated_with(&["link-down:eth0", route, other, "ipv6-disabled"], false);
+        fw.down.set(true);
+        fw.maintain(&mut st, false, false, "b1");
+        assert_eq!(st.isolation, ["link-down:eth0", route, "ipv6-disabled"]);
+        assert!(!st.isolation_lapsed);
+        // A route or IPv6 that is still to be restored is no isolation.
+        fw.down.set(false);
+        fw.maintain(&mut st, false, false, "b1");
+        assert_eq!(st.isolation, ["ipv6-disabled"]);
+        assert!(st.isolation_lapsed);
+    }
+
+    /// The server's own machine, or a hypervisor, isolated by an old version.
+    #[test]
+    fn a_machine_that_must_not_be_cut_off_is_only_looked_at() {
+        let fw = FakeFw::new();
+        let mut st = isolated_with(BOTH, true);
+        assert_eq!(fw.maintain(&mut st, true, true, "b1"), Upkeep::Fine);
+        assert!(fw.open() && st.isolation_lapsed);
+        assert_eq!(st.isolation, BOTH);
+    }
+
+    #[test]
+    fn a_way_through_its_own_rules_is_noticed() {
+        let fw = FakeFw::new();
+        fw.isolate();
+        fw.on_top("iptables", IPT_CHAIN, "-j ACCEPT");
+        assert!(matches!(fw.found(BOTH), Force::Gone(_)));
+        let mut st = isolated_with(BOTH, true);
+        let found = fw.maintain(&mut st, false, false, "b1");
+        assert!(matches!(found, Upkeep::PutBack { gone: true, .. }));
+        assert!(!fw
+            .listed("iptables", IPT_CHAIN)
+            .contains(&"-j ACCEPT".into()));
+        fw.nft.set(true);
+        assert_eq!(nft_force(&|b, a| fw.run(b, a)), Force::Full);
+        *fw.nft_more.borrow_mut() = "\t\taccept\n".into();
+        assert!(matches!(nft_force(&|b, a| fw.run(b, a)), Force::Gone(_)));
+    }
+
+    #[test]
+    fn some_hosts_wait_for_the_agent_after_a_restart() {
+        let mut cfg = cfg(ResponseKind::Isolate);
+        let mut st = State::default();
+        let why = |cfg: &Config, st: &State, node, asked| {
+            left_to_the_agent(cfg, st, node, asked).unwrap_or_default()
+        };
+        assert_eq!(why(&cfg, &st, false, false), "");
+        assert!(why(&cfg, &st, true, false).contains("Proxmox"));
+        assert!(why(&cfg, &st, false, true).contains("release"));
+        st.server_seen_ts = 1;
+        assert!(why(&cfg, &st, false, false).contains("server"));
+        cfg.response.contain_server_host = true;
+        assert_eq!(why(&cfg, &st, false, false), "");
+    }
+
+    #[test]
+    fn a_cloud_machine_can_ask_who_it_is_while_it_starts() {
+        let mut a = full(allow());
+        let web = |a: &Allow| {
+            let v4 = iptables_family_rules(&a.family(false), false);
+            let v6 = iptables_family_rules(&a.family(true), true);
+            let all = [v4, v6].concat();
+            let of = |r: &&Vec<String>| r.contains(&"80".to_string());
+            assert_eq!(all.last().unwrap()[2..], ["-j", "DROP"]);
+            all.iter()
+                .filter(of)
+                .map(|r| r.join(" "))
+                .collect::<Vec<_>>()
+        };
+        assert!(web(&a).is_empty() && !nft_script(&a, &[]).contains("169.254"));
+        a.metadata = true;
+        assert_eq!(
+            web(&a)[..2],
+            [
+                "-A TRIPVEX_ISOLATE -d 169.254.169.254 -p tcp --dport 80 -m addrtype --src-type LOCAL -j ACCEPT",
+                "-A TRIPVEX_ISOLATE -s 169.254.169.254 -p tcp --sport 80 -m addrtype --dst-type LOCAL -j ACCEPT",
+            ]
+        );
+        assert!(web(&a)[2].contains("-d fd00:ec2::254 -p tcp"));
+        let nft = nft_script(&a, &[]);
+        assert!(nft.contains("ip daddr 169.254.169.254 tcp dport 80 accept;"));
+        assert!(nft.contains("ip6 saddr fd00:ec2::254 tcp sport 80 accept;"));
+    }
+
+    #[test]
+    fn interfaces_count_only_where_no_firewall_was_used() {
+        let f = |m: &[&str], up| in_force(&strings(m), &[], Links { up, ipv6: true });
+        assert_eq!(f(&["link-down:eth0"], false), Force::Full);
+        assert!(matches!(f(&["link-down:eth0"], true), Force::Gone(_)));
+        let fw = FakeFw::new();
+        fw.isolate();
+        // Kept for the release, from before there was a firewall.
+        let mixed = [BOTH, &["link-down:eth0", "ipv6-disabled"]].concat();
+        assert_eq!(fw.found(&mixed), Force::Full);
+        assert!(matches!(
+            fw.found(&["iptables", "ipv6-disabled"]),
+            Force::Gone(_)
+        ));
+    }
+
+    #[test]
+    fn a_release_looks_whether_the_rules_are_gone() {
+        let isolated = || {
+            let fw = FakeFw::new();
+            fw.rules("iptables", "FORWARD", &["-j DOCKER-USER"]);
+            fw.isolate();
+            fw.nft.set(true);
+            fw
+        };
+        let fw = isolated();
+        let (notes, left) = fw.release(ALL);
+        assert!(left.is_empty() && !release_incomplete(&notes), "{notes:?}");
+        assert_eq!(notes.len(), 3);
+        assert!(fw.open() && fw.pauses.get() == 0);
+        assert_eq!(fw.listed("iptables", "FORWARD"), ["-j DOCKER-USER"]);
+
+        // The firewall is busy for a moment.
+        let fw = isolated();
+        *fw.fails.borrow_mut() = vec![("iptables -D INPUT", 1), ("nft delete", 2)];
+        let (notes, left) = fw.release(ALL);
+        assert!(left.is_empty() && !release_incomplete(&notes), "{notes:?}");
+
+        // It can remove the rules, but not list them: they are gone.
+        let fw = isolated();
+        *fw.fails.borrow_mut() = vec![("iptables -S", 1000), ("iptables -L", 1000)];
+        let (notes, left) = fw.release(ALL);
+        assert!(left.is_empty() && !release_incomplete(&notes), "{notes:?}");
+        assert!(fw.open());
+
+        // It does not let go.
+        for (fails, tool) in [
+            ("iptables -D OUTPUT", "iptables"),
+            ("ip6tables ", "ip6tables"),
+            ("nft ", "nftables"),
+        ] {
+            let fw = isolated();
+            *fw.fails.borrow_mut() = vec![(fails, 1000)];
+            let (notes, left) = fw.release(ALL);
+            assert_eq!(left, [tool]);
+            assert!(release_incomplete(&notes), "{notes:?}");
+            let note = notes.iter().find(|n| n.contains("still cut off")).unwrap();
+            let by_hand = match tool {
+                "nftables" => "nft delete table inet tripvex_isolate".to_string(),
+                t => format!("{t} -D OUTPUT -j TRIPVEX_ISOLATE"),
+            };
+            assert!(note.contains(&by_hand), "{note}");
+            // Tried again later, it works.
+            fw.fails.borrow_mut().clear();
+            assert!(fw.release(&[tool]).1.is_empty() && fw.open());
+        }
+
+        // Nothing on record, and no such tools: nothing to complain about.
+        let mut fw = FakeFw::new();
+        assert_eq!(fw.release(&[]), (vec![], vec![]));
+        fw.missing = vec!["iptables", "ip6tables", "nft"];
+        assert_eq!(fw.release(&[]), (vec![], vec![]));
+        // Nothing on record, but there it is.
+        let fw = isolated();
+        *fw.fails.borrow_mut() = vec![("iptables -D INPUT", 1000)];
+        assert_eq!(fw.release(&[]).1, ["iptables"]);
+    }
+
+    #[test]
+    fn at_boot_the_isolation_has_to_last() {
+        use std::cell::Cell;
+        // (What becomes of each try, what was found when looking.)
+        let run = |tries: &[bool], looks: &[bool]| {
+            let (t, l, pauses) = (Cell::new(0), Cell::new(0), Cell::new(0));
+            let next = |c: &Cell<usize>, of: &[bool]| {
+                c.set(c.get() + 1);
+                of.get(c.get() - 1).copied().unwrap_or(*of.last().unwrap())
+            };
+            let done = until_it_holds(
+                || strings(if next(&t, tries) { &["iptables"] } else { &[] }),
+                |_| next(&l, looks),
+                || pauses.set(pauses.get() + 1),
+            );
+            (done.is_some(), t.get(), pauses.get())
+        };
+        assert_eq!(run(&[true], &[true]), (true, 1, 2));
+        // iptables was busy; another service took the rules away, late.
+        assert_eq!(run(&[false, false, true], &[true]), (true, 3, 4));
+        assert_eq!(run(&[true], &[true, false, true]), (true, 2, 4));
+        // It must not keep the host from starting.
+        assert_eq!(run(&[false], &[true]), (false, 10, 10));
+        assert_eq!(run(&[true], &[true, false].repeat(10)), (false, 10, 20));
+    }
+
+    #[test]
+    fn an_isolation_that_did_not_hold_is_reported_once_an_hour() {
+        let mut l = Lapses::default();
+        let t = std::time::Instant::now();
+        let at = |s: u64| t + std::time::Duration::from_secs(s);
+        let back = |gone| Upkeep::PutBack {
+            why: "x".into(),
+            gone,
+        };
+        assert!(l.note(&Upkeep::Fine, t).is_none());
+        let f = l.note(&back(false), t).unwrap();
+        assert_eq!(
+            (f.rule.as_str(), f.severity),
+            ("agent.isolation_undone", Severity::Medium)
+        );
+        assert!(l.note(&back(false), at(5)).is_none());
+        // That it was gone is worse, and has not been told yet.
+        let f = l.note(&back(true), at(6)).unwrap();
+        assert_eq!(f.severity, Severity::High);
+        assert!(l.note(&back(true), at(7)).is_none());
+        // One that could not be put back is another matter.
+        let f = l.note(&Upkeep::Failed("y".into()), at(10)).unwrap();
+        assert_eq!(
+            (f.rule.as_str(), f.severity),
+            ("response.failed", Severity::Critical)
+        );
+        assert!(!f.evidence.contains_key("times"));
+        let f = l.note(&Upkeep::Unsure, at(11)).unwrap();
+        assert_eq!(
+            (f.rule.as_str(), f.severity),
+            ("response.failed", Severity::High)
+        );
+        let f = l.note(&back(true), at(3607)).unwrap();
+        assert_eq!(
+            (f.severity, f.evidence["times"].as_str()),
+            (Severity::High, "2")
+        );
+        // Both are reported with the default profile.
+        for rule in ["agent.isolation_undone", "response.failed"] {
+            assert!(crate::detect::HIGH_CERTAINTY.contains(&rule));
+        }
     }
 
     #[test]
@@ -3336,7 +4901,7 @@ mod tests {
             assert!(!netsh_isolate(&allow, &d, false, &mut |a| fw.run(a)).is_empty());
             assert!(fw.policy.contains("blockoutbound"));
             assert!(!netsh_isolate(&allow, &d, already, &mut |a| fw.run(a)).is_empty());
-            let (note, still) = netsh_release(&d, &mut |a| fw.run(a));
+            let (note, still) = netsh_release(&d, true, &mut |a| fw.run(a));
             assert_eq!(fw.policy, "the user's own rules");
             assert!(!still && !release_incomplete(&[note]));
             assert!(!d.join(WFW_BACKUP).exists());
@@ -3361,7 +4926,7 @@ mod tests {
         assert!(netsh_isolate(&allow, &d, true, &mut |a| fw.run(a)).is_empty());
         assert!(fw.policy.contains("blockoutbound"));
         fw.fail = "";
-        netsh_release(&d, &mut |a| fw.run(a));
+        netsh_release(&d, true, &mut |a| fw.run(a));
         assert_eq!(fw.policy, "the user's own rules");
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -3371,16 +4936,16 @@ mod tests {
         let (d, allow, mut fw) = wfw("retry");
         netsh_isolate(&allow, &d, false, &mut |a| fw.run(a));
         fw.fail = "import";
-        let (note, still) = netsh_release(&d, &mut |a| fw.run(a));
+        let (note, still) = netsh_release(&d, true, &mut |a| fw.run(a));
         assert!(still && release_incomplete(&[note]));
         fw.fail = "";
-        let (_, still) = netsh_release(&d, &mut |a| fw.run(a));
+        let (_, still) = netsh_release(&d, true, &mut |a| fw.run(a));
         assert!(!still);
         assert_eq!(fw.policy, "the user's own rules");
         // A backup that an older version overwrote is not called a success.
         netsh_isolate(&allow, &d, false, &mut |a| fw.run(a));
         std::fs::write(d.join(WFW_BACKUP), &fw.policy).unwrap();
-        let (note, still) = netsh_release(&d, &mut |a| fw.run(a));
+        let (note, still) = netsh_release(&d, true, &mut |a| fw.run(a));
         assert!(still && note.contains("advfirewall reset"));
         assert!(release_incomplete(&[note]));
         std::fs::remove_dir_all(&d).unwrap();
@@ -3715,6 +5280,7 @@ mod tests {
                 hold: Hold::None,
                 startup: false,
                 test: false,
+                own: false,
             };
             decide(&cfg, s, Severity::Critical).response
         };

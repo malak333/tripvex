@@ -139,6 +139,11 @@ fn remembered(live: Option<Sign>, state: &mut State, now: u64, long: u64) -> Opt
         }
         return live;
     }
+    if state.server_seen_ts != 0 && now >= state.server_seen_ts + REMEMBER_UNHEARD_SECS {
+        // (For what runs before the agent, see `respond::isolate_at_boot`.)
+        state.server_seen_ts = 0;
+        state.touch();
+    }
     (state.server_seen_ts != 0 && age < long).then_some(Sign::Recent)
 }
 
@@ -240,10 +245,8 @@ fn server_process_runs() -> bool {
     let started_by_root = |pid: &str| {
         let read = |f: &str| crate::util::read_lossy(format!("/proc/{}/{}", pid, f));
         let account = || crate::detect::accounts::current()?.get("tripvex").copied();
-        // (The owner of /proc/<pid> does not say it: a process can have that
-        // shown as root.)
         read("status")
-            .and_then(|s| real_uid(&s))
+            .and_then(|s| crate::detect::accounts::real_uid(&s))
             .is_some_and(|uid| is_service(uid, account(), &read("cgroup").unwrap_or_default()))
     };
     rd.flatten().any(|e| {
@@ -276,12 +279,6 @@ fn server_process_runs() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn server_process_runs() -> bool {
     false
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn real_uid(status: &str) -> Option<u32> {
-    let ids = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
-    ids.split_whitespace().next()?.parse().ok()
 }
 
 /// Is a server that runs as `uid` one that root started: as root, as the
@@ -574,8 +571,8 @@ mod tests {
     #[test]
     fn a_server_that_a_user_started_does_not_count() {
         let status = "Name:\ttripvex-server\nUid:\t1000\t0\t0\t0\nGid:\t0\t0\t0\t0\n";
-        assert_eq!(real_uid(status), Some(1000));
-        assert_eq!(real_uid("Name:\tx\n"), None);
+        assert_eq!(crate::detect::accounts::real_uid(status), Some(1000));
+        assert_eq!(crate::detect::accounts::real_uid("Name:\tx\n"), None);
         let unit = |p: &str| format!("1:name=systemd:{}\n0::{}\n", p, p);
         let own = unit("/system.slice/tripvex-server.service");
         assert!(is_service(0, None, ""));
@@ -615,6 +612,11 @@ mod tests {
             remembered(None, &mut st, now - 365 * 86_400, REMEMBER_SECS),
             None
         );
+        // (Nor does it end it: many machines start with a wrong clock.)
+        assert_eq!(st.server_seen_ts, now);
+        // One that has moved away for good is forgotten.
+        remembered(None, &mut st, now + REMEMBER_UNHEARD_SECS, REMEMBER_SECS);
+        assert_eq!(st.server_seen_ts, 0);
     }
 
     #[test]

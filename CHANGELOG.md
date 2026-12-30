@@ -8,6 +8,49 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Upgrade the agents. The server needs no upgrade for this.
+
+**When you upgrade**
+
+- On Linux with systemd, `systemctl status tripvex-agent-boot` should then say
+  `active (exited)`. If the unit is not there, or did not run, the host has an agent
+  unit that does not start it: run `tripvex-agent install` again where only the program
+  was replaced, and if you keep a `tripvex-agent.service` of your own, add what the new
+  one says about `tripvex-agent-boot` and deploy that unit as well. (The Ansible and
+  Puppet examples do.)
+- A web application is critical for `proc.service_shell` only if the system starts it. If
+  yours runs under an ordinary account, look whether it is started from a login, with
+  `su` or without systemd: a break-in through it would now raise an alert and not
+  isolate the host. A systemd unit with `User=` keeps the isolation
+  ([which programs count](docs/RULES.md#which-programs-count-as-a-service)).
+
+### Security
+
+- `proc.service_shell` is stricter about what counts as a service: it looks at the program
+  that runs and at who started it. Upgrade soon where people have accounts on a host that
+  is set to isolate. With `response.min_severity = "high"`, read
+  [what remains](docs/RULES.md#which-programs-count-as-a-service).
+- Linux: an isolation stays in force when other programs change the firewall. Where
+  `nftables` is available (kernel 4.18 or newer) the agent blocks traffic there as well,
+  and it looks every 5 seconds whether the isolation still holds. If not, it puts it back
+  and raises `agent.isolation_undone`, or `response.failed` if it can't. The dashboard
+  shows a host as contained only while it is
+  ([details](docs/RESPONSE.md#an-isolated-host-stays-isolated)).
+- Linux: an isolated host that is restarted is cut off again before its network comes up,
+  by the new service `tripvex-agent-boot`.
+
+### Fixed
+
+- `tripvex-agent release` names a firewall rule that it could not remove, and how to remove
+  it by hand, and exits with an error. The host counts as isolated until the rule is gone.
+  The same holds for a release from the dashboard.
+- An isolated host keeps its network interfaces when the firewall tool gives no answer for
+  a while: its rules still hold, and the server can still release it. The agent raises
+  `response.failed` (high) if it can't check them for a minute.
+- An alert about the agent itself no longer says that it was found during the start-up scan.
+- Server: failed containments on two hosts at the same time are no longer announced as one
+  attack that spreads.
+
 ## [0.6.4] - 2026-12-30
 
 Only the agent changes. The server needs no upgrade.

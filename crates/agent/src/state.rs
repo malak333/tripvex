@@ -115,6 +115,9 @@ pub struct State {
     /// This agent applied the isolation itself and keeps it in force. False
     /// in state written by versions that never did (it may be stale).
     pub isolation_managed: bool,
+    /// The start of the host (its boot id) in which that was last known to be
+    /// in force: firewall rules do not outlast a restart.
+    pub isolation_boot: Option<String>,
     /// What isolated this host or locked accounts on it and has not been
     /// released, the oldest first (shown before `release` undoes it).
     pub containments: Vec<Containment>,
@@ -174,6 +177,13 @@ pub struct State {
     /// including whether the host was armed, is lost. Kept until that has
     /// been reported.
     pub lost: bool,
+    /// The host is meant to be isolated, and is not: its firewall rules are
+    /// gone and could not be put back.
+    #[serde(skip)]
+    pub isolation_lapsed: bool,
+    /// Since when the firewall tool has not said whether they are there.
+    #[serde(skip)]
+    pub isolation_unsure: Option<std::time::Instant>,
     /// Since when, in this run, the clock has been behind `first_seen_ts`.
     #[serde(skip)]
     pub behind_since: Option<std::time::Instant>,

@@ -315,7 +315,7 @@ jobs:
             test "$(stat -c %a /etc/tripvex/agent.toml)" = 600
             test "$(stat -c %a:%G /etc/tripvex/server.toml)" = 640:tripvex
             getent passwd tripvex
-            systemd-analyze verify /usr/lib/systemd/system/tripvex-agent.service /usr/lib/systemd/system/tripvex-server.service
+            systemd-analyze verify /usr/lib/systemd/system/tripvex-agent.service /usr/lib/systemd/system/tripvex-agent-boot.service /usr/lib/systemd/system/tripvex-server.service
             # As shipped the example tokens are public and must be refused.
             if tripvex-server check-config --config /etc/tripvex/server.toml; then exit 1; fi
             sed -i s/REPLACE-WITH/my-own-secret/ /etc/tripvex/server.toml

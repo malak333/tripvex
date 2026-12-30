@@ -803,6 +803,7 @@ mod tests {
                 hold: crate::respond::Hold::None,
                 startup: false,
                 test: false,
+                own: false,
             };
             let a = crate::respond::decide(&cfg, sit, crate::respond::containing_severity(&found));
             (found, a)

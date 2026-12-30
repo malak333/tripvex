@@ -89,6 +89,16 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "Confirm someone on your team stopped or upgraded the agent.",
             "If nobody did, treat the host as compromised: review recent logins and restart the agent.",
         ],
+        "agent.isolation_undone" => &[
+            "Check on the host that it is cut off now: `iptables -S FORWARD`, `INPUT` and `OUTPUT` each start with the jump to TRIPVEX_ISOLATE, or `nft list tables` shows tripvex_isolate.",
+            "Look at what the host did while it was reachable: new connections, logins and downloads since the time in this alert.",
+            "Find out what changed the firewall: a restart of the host, of Docker or of the firewall service explains it. If nothing does, someone who is root on the host may have done it.",
+        ],
+        "response.failed" => &[
+            "Treat the host as still on the network: cut it off by hand now, at the switch, in the hypervisor or by pulling the cable.",
+            "On its console, `journalctl -u tripvex-agent` (or agent.log) says which step failed and why.",
+            "Then go on with the incident that the containment was for.",
+        ],
         _ => &[
             "Review the evidence above and the host snapshot in the evidence call.",
             "Confirm with the host's owner whether the change was planned.",
@@ -121,6 +131,8 @@ mod tests {
             "proc.suid_crash",
             "proc.kills_rivals",
             "proc.hidden_exe",
+            "agent.isolation_undone",
+            "response.failed",
             "something.unknown",
         ] {
             let mut f = Finding::new(rule, Severity::High, "x");

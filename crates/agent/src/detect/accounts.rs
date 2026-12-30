@@ -43,6 +43,39 @@ pub fn uid_names() -> HashMap<u32, String> {
     m
 }
 
+/// The account a process runs under, from `/proc/<pid>/status`. (The owner of
+/// `/proc/<pid>` does not say it: a process can have that shown as root.)
+#[cfg(any(target_os = "linux", test))]
+pub fn real_uid(status: &str) -> Option<u32> {
+    uids(status).first().copied()
+}
+
+/// All of them: real, effective, saved, for files. They differ in a setuid
+/// program. Empty if the line can't be read.
+#[cfg(any(target_os = "linux", test))]
+pub fn uids(status: &str) -> Vec<u32> {
+    let ids = status.lines().find_map(|l| l.strip_prefix("Uid:"));
+    let ids = ids.unwrap_or("").split_whitespace().map(str::parse);
+    ids.collect::<Result<_, _>>().unwrap_or_default()
+}
+
+/// Accounts from here on are people's; those below belong to the system.
+#[cfg(target_os = "linux")]
+pub fn first_uid() -> u32 {
+    first_uid_in(&crate::util::read_lossy("/etc/login.defs").unwrap_or_default())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn first_uid_in(login_defs: &str) -> u32 {
+    login_defs
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("UID_MIN"))
+        .find_map(|v| v.trim().parse().ok())
+        // CentOS 6 and older start at 500.
+        .filter(|n| (100..=1000).contains(n))
+        .unwrap_or(1000)
+}
+
 /// May this local account ever be locked? Only people's accounts: locking a
 /// service account (www-data, postgres) takes the service down, on every
 /// host when a fleet lockout is involved.
@@ -362,6 +395,24 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(!lockable_uid(33) && !lockable_uid(999));
         }
+    }
+
+    #[test]
+    fn peoples_accounts_start_where_the_system_says() {
+        let real = "# comment\nUID_MIN\t\t\t 1000\nUID_MAX 60000\nSYS_UID_MIN 201\n";
+        assert_eq!(first_uid_in(real), 1000);
+        assert_eq!(first_uid_in("UID_MIN                   500\n"), 500);
+        for odd in [
+            "",
+            "#UID_MIN 500\n",
+            "UID_MIN x\n",
+            "UID_MIN 60000\n",
+            "UID_MIN 0\n",
+        ] {
+            assert_eq!(first_uid_in(odd), 1000, "{}", odd);
+        }
+        assert_eq!(real_uid("Name:\tx\nUid:\t1000\t0\t0\t0\n"), Some(1000));
+        assert_eq!(real_uid("Name:\tx\n"), None);
     }
 
     /// The C library reads all of these as uid 0.

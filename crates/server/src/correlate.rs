@@ -76,6 +76,7 @@ pub fn assign(
         || f.rule.starts_with("honeytoken.")
         || f.rule.starts_with("directory.")
         || f.rule.starts_with("crowdsec.")
+        || f.rule.starts_with("response.")
     {
         return Ok(None);
     }
@@ -399,6 +400,15 @@ mod tests {
             .tx(|tx| assign(tx, &off, &incident("x", "h", "y"), 1))
             .unwrap()
             .is_none());
+        // About one host each: two at once are no attack that spreads.
+        for rule in ["agent.isolation_undone", "response.failed"] {
+            let mut e = incident("r", "web-01", "x");
+            e.findings[0].rule = rule.into();
+            assert!(s
+                .tx(|tx| assign(tx, &CorrelationCfg::default(), &e, 1))
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[test]
