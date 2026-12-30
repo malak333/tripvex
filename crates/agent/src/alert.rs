@@ -2052,10 +2052,10 @@ mod key_tests {
         }
         disp.urls = vec![gone.clone(), picky.clone()];
         disp.deliver_first(&["one".into(), "two".into()]);
-        assert_eq!(
-            taken(&seen),
-            ["one1", "one2", "one3", "two1", "two2", "two3"]
-        );
+        // (Which incident comes first is not settled.)
+        let mut seen = taken(&seen);
+        seen.sort_by_key(|c| c.starts_with("two"));
+        assert_eq!(seen, ["one1", "one2", "one3", "two1", "two2", "two3"]);
         assert!(disp.untold_containments().is_empty());
         assert_eq!(spooled(&d), 2);
         // Nobody is left who may take them.
