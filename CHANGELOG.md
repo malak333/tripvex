@@ -8,11 +8,24 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-30
+
+Only the server changes. Upgrade it if a notifier's `min_severity` is above what
+your hosts isolate themselves for. The agents need no upgrade.
+
 ### Added
 
 - `deploy/gcp/deploy.sh` adds your notifiers (`~/tvx-gcp/notifiers.toml`) to the
   server's settings, so that an upgrade keeps them, and says when there are none.
   An upgrade with invalid settings stops before it changes anything.
+
+### Changed
+
+- Every notifier now says when Tripvex isolates a host or shuts it down, also
+  when the finding is below the notifier's `min_severity`. Until now a host with
+  `response.min_severity = "high"` could cut itself off without a message from a
+  notifier set to `critical`. Nothing changes for a notifier whose `phases` leave
+  out `"action"`, or for dry runs.
 
 ## [0.6.2] - 2026-12-30
 
@@ -695,7 +708,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/malak333/tripvex/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/malak333/tripvex/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/malak333/tripvex/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/malak333/tripvex/compare/v0.5.3...v0.6.0

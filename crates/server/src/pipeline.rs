@@ -4,8 +4,9 @@
 //! 2. on the incident's first call, group it with matching incidents on
 //!    other hosts,
 //! 3. queue notifications: for the incident itself, as configured per
-//!    notifier, whether or not it joined a group; plus a group summary when
-//!    the group reaches a host-count threshold,
+//!    notifier (`min_severity` does not count when the host is cut off),
+//!    whether or not it joined a group; plus a group summary when the group
+//!    reaches a host-count threshold,
 //! 4. queue directory lockouts for accounts the agent locked,
 //! 5. queue bans of the attacker's address in CrowdSec.
 //!
@@ -19,7 +20,7 @@ use crate::outbox::{self, Lane};
 use crate::store::Tx;
 use crate::{crowdsec, db, directory, intake};
 use std::sync::Arc;
-use tripvex_common::Envelope;
+use tripvex_common::{Envelope, Phase};
 
 #[derive(Debug, Default, Clone)]
 pub struct Outcome {
@@ -68,6 +69,18 @@ pub fn notify(
     queue(tx, cfg, lane, env, env.phase.as_str(), raw)
 }
 
+/// Whether this call says that Tripvex isolates the host or shuts it down. The
+/// first two calls only announce it: the AI review or the fleet brake may
+/// still hold it.
+fn cut_off(env: &Envelope) -> bool {
+    env.phase == Phase::Action
+        && !env.test
+        && env
+            .action
+            .as_ref()
+            .is_some_and(crate::ai::wants_containment)
+}
+
 /// `label` is the phase shown for the delivery.
 fn queue(
     tx: &mut dyn Tx,
@@ -82,7 +95,7 @@ fn queue(
     for n in cfg
         .notifiers
         .iter()
-        .filter(|n| n.wants(env.severity, env.phase))
+        .filter(|n| n.wants(env.severity, env.phase, cut_off(env)))
     {
         let new = outbox::New {
             notifier: &n.name,
@@ -295,6 +308,60 @@ mod tests {
         assert_eq!(o.queued, 2);
         let o = run(&on_host(&sample(Phase::Action), "real", "web-01"));
         assert_eq!(o.queued, 2);
+    }
+
+    /// Notifiers for critical alerts only: that a host was cut off for less
+    /// is still told, once per incident, and nothing else about it is.
+    #[test]
+    fn a_host_that_is_cut_off_is_always_told_of() {
+        let s = Store::memory();
+        let c = Config::parse(&format!(
+            "{}[[notifier]]\ntype = \"pagerduty\"\nrouting_key = \"k\"\nmin_severity = \"critical\"\n\
+             [[notifier]]\ntype = \"webhook\"\nurl = \"http://127.0.0.1:1/x\"\nmin_severity = \"critical\"\n\
+             [[notifier]]\ntype = \"ntfy\"\nurl = \"http://127.0.0.1:1/z\"\nmin_severity = \"critical\"\nphases = [\"detected\"]\n\
+             [[notifier]]\ntype = \"slack\"\nurl = \"http://127.0.0.1:1/y\"\nenabled = false\n",
+            base()
+        ))
+        .unwrap();
+        let run = |id: &str, phase, response, dry_run| {
+            let mut e = on_host(&sample(phase), id, id);
+            e.test = id == "test";
+            e.severity = tripvex_common::Severity::High;
+            e.findings[0].severity = tripvex_common::Severity::High;
+            e.action = Some(Action {
+                response,
+                dry_run,
+                ..Default::default()
+            });
+            s.tx(|tx| ingest(tx, &c, &e, "{}", 1000, true)).unwrap();
+        };
+        for (id, response, dry_run) in [
+            ("isolated", ResponseKind::Isolate, false),
+            ("off", ResponseKind::Shutdown, false),
+            ("dry", ResponseKind::Isolate, true),
+            ("alert", ResponseKind::Alert, false),
+            ("test", ResponseKind::Isolate, false),
+        ] {
+            // The first two calls say what is about to happen, and may be wrong.
+            run(id, Phase::Detected, response, dry_run);
+            run(id, Phase::Evidence, response, dry_run);
+            run(id, Phase::Action, response, dry_run);
+        }
+        // The webhook takes all three calls, ntfy here only the first.
+        let q = queued(&s);
+        let q: Vec<_> = q
+            .iter()
+            .map(|(n, id, phase)| (n.as_str(), id.as_str(), phase.as_str()))
+            .collect();
+        assert_eq!(
+            q,
+            [
+                ("pagerduty", "isolated", "action"),
+                ("webhook", "isolated", "action"),
+                ("pagerduty", "off", "action"),
+                ("webhook", "off", "action"),
+            ]
+        );
     }
 
     #[test]
