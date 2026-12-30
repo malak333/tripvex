@@ -209,12 +209,19 @@ const EXPIRE_AT_ONCE: u32 = 200;
 
 /// The clock was set back: no pause can be told from a longer one any more.
 /// Each notifier that is paused is asked again, with one notification at first.
-pub fn end_pauses(tx: &mut dyn Tx, now_ms: u64) -> Result<(), String> {
+/// With `only_wrong`, only those whose pause is not of this clock: it began in
+/// the future, or is longer than any.
+pub fn end_pauses(tx: &mut dyn Tx, now_ms: u64, only_wrong: bool) -> Result<(), String> {
+    // (Two servers' times may be a second apart.)
+    let (began, ends) = match only_wrong {
+        true => (now_ms + 5_000, now_ms + MAX_PAUSE_MS + 5_000),
+        false => (0, 0),
+    };
     tx.exec(
         "UPDATE notifier_pauses SET until_ms = $1, careful_ms = $2,
            since_ms = CASE WHEN since_ms > $1 THEN $1 ELSE since_ms END
-         WHERE until_ms > $1 OR careful_ms > $2",
-        p![now_ms, now_ms + CAREFUL_MS],
+         WHERE (until_ms > $1 OR careful_ms > $2) AND (since_ms > $3 OR until_ms > $4)",
+        p![now_ms, now_ms + CAREFUL_MS, began, ends],
     )?;
     Ok(())
 }

@@ -124,7 +124,8 @@ way; then the changelog says why.
 | Upgrading from the last release and going back, on SQLite and on PostgreSQL | On every change (`scripts/upgrade-e2e.sh`, now from 0.5.3): the server first, then the agents by running the installer again, then both back to the old version with the database copy from before the upgrade. Incidents, verdicts, users and the audit log are compared; hosts that were armed stay armed. On Linux with the plain binaries and an init script |
 | Two servers of the **same** version on one PostgreSQL database | On every change |
 | Losing one of two servers, and losing the PostgreSQL primary with a synchronous standby | On every change (`scripts/ha-e2e.sh`): no acknowledged alert is lost, every notification is sent at least once, and the servers recover without a restart |
-| Two servers whose clocks are four minutes apart, and a database whose clock jumps by as much, ahead and back | On every change (`scripts/clock-e2e.sh`): no false report of a silent host, no notification sent twice or held back, and a killed agent is reported |
+| Two servers whose clocks are four minutes apart | On every change (`scripts/clock-e2e.sh`): no false report of a silent host, no notification sent twice, and a killed agent is reported |
+| A database whose clock jumps by four minutes, ahead and back | In the same test: no false report of a silent host, no notification held back, and a killed agent is reported |
 | The database's disk is full, on SQLite and PostgreSQL | On every change (`scripts/full-disk-e2e.sh`): `/readyz` answers 503 and the log says why; with room again the server is ready without a restart |
 | Old and new servers side by side during a rolling upgrade | Not automated |
 | An upgrade or return with the `.deb` and `.rpm` packages, under systemd, on Windows or macOS, or with a large database | Not automated. Rehearse it on a copy first |

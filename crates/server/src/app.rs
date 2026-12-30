@@ -114,6 +114,8 @@ pub struct AppState {
     /// each with a database connection: a change that reaches a thousand hosts
     /// at once would leave none for their incidents.
     brake_turn: tokio::sync::Mutex<()>,
+    /// The database's clock as last read (see `worker::ask_clock`).
+    pub clock_read: Mutex<Option<crate::worker::Clock>>,
     /// Client connections of this process, and their limits.
     pub connections: Arc<crate::listener::Connections>,
     /// Enrollments refused by this process, by reason.
@@ -195,6 +197,7 @@ impl AppState {
             denied_enroll: Mutex::new(HashMap::new()),
             metrics_page: Mutex::new(None),
             ready: Default::default(),
+            clock_read: Mutex::new(None),
             slots,
             uploads: Mutex::new(Uploads {
                 budget: UPLOAD_BUDGET,

@@ -679,6 +679,8 @@ pub async fn heartbeat_flusher(state: Arc<AppState>) {
 pub struct Clock {
     time: u64,
     asked: Instant,
+    /// When this server last noticed that it was set ahead, and by how much.
+    set_ahead: Option<(Instant, u64)>,
 }
 
 /// The database's clock may gain this much from one question to the next
@@ -686,13 +688,38 @@ pub struct Clock {
 const CLOCK_JUMP: u64 = 10;
 
 impl Clock {
+    fn new(time: u64, asked: Instant) -> Clock {
+        Clock {
+            time,
+            asked,
+            set_ahead: None,
+        }
+    }
+
+    /// Whoever asked for `last`: what it knew, and what has happened since.
+    fn after(mut self, last: Option<Clock>) -> Clock {
+        if let Some(last) = last {
+            self.set_ahead = match self.jumped(&last) {
+                Some(by) if self.asked > last.asked => Some((self.asked, by)),
+                _ => last.set_ahead,
+            };
+        }
+        self
+    }
+
     /// By how many seconds the clock was set ahead since `last`, if it was: by
     /// hand or by a time server, or because another database server took over
     /// whose clock is ahead of the old one's; or this server was suspended.
+    /// Also if it was set back before that, and is now where it would have been:
+    /// what was stored in between is as old as it was wrong.
     fn jumped(&self, last: &Clock) -> Option<u64> {
         let passed = self.asked.saturating_duration_since(last.asked).as_secs();
         let gained = self.time.saturating_sub(last.time.saturating_add(passed));
-        (gained > CLOCK_JUMP).then_some(gained)
+        if gained > CLOCK_JUMP {
+            return Some(gained);
+        }
+        let (when, by) = self.set_ahead?;
+        (when > last.asked).then_some(by)
     }
 
     /// By how many seconds it was set back.
@@ -705,15 +732,19 @@ impl Clock {
 
 /// Ask the database for its time.
 async fn ask_clock(state: &Arc<AppState>) -> Result<Clock, String> {
-    state
+    let clock = state
         .tx(|tx| {
             tx.set_clock()?;
-            Ok(Clock {
-                time: clock::now(),
-                asked: Instant::now(),
-            })
+            Ok(Clock::new(clock::now(), Instant::now()))
         })
-        .await
+        .await?;
+    let mut read = state.clock_read.lock().unwrap_or_else(|p| p.into_inner());
+    let clock = clock.after(*read);
+    // (Two may ask at once.)
+    if read.is_none_or(|r| r.asked <= clock.asked) {
+        *read = Some(clock);
+    }
+    Ok(clock)
 }
 
 /// One pass of the dead-man switch: alert on agents that went silent
@@ -759,9 +790,10 @@ pub async fn deadman_check(
     if let Some(by) = last.and_then(|l| clock.jumped(&l)) {
         return Ok(Looked::ClockSet(by));
     }
+    let steady = last.is_none_or(|l| clock.fell(&l).is_none());
     *last = Some(clock);
     state
-        .tx(move |tx| db::not_seen_yet(tx, clock.time, true))
+        .tx(move |tx| db::not_seen_yet(tx, clock.time, steady))
         .await?;
     // `now` is from before this look: should another database server take over
     // in between, nobody looks silent by the new one's time. But this server's
@@ -941,14 +973,17 @@ async fn give_up_waiting(s: &Arc<AppState>, now: u64) -> Result<(), String> {
 /// behind the old one's. What was to be done at some time by the old clock
 /// would wait until the new one gets there: nothing may be further ahead than
 /// it can be when it is written now. (More than one server may do this.)
-async fn mend_times(state: &Arc<AppState>) -> Result<(), String> {
+///
+/// At the `start` nobody knows whether that has happened. Usually not, and then
+/// this changes nothing.
+async fn mend_times(state: &Arc<AppState>, start: bool) -> Result<(), String> {
     // How long a job that was tried once, twice... waits at most.
     let waits: Vec<u64> = (1..=13).map(|n| backoff(state, n).max(5_000)).collect();
     state
         .tx(move |tx| {
             let now = now_ms();
             db::not_seen_yet(tx, now / 1000, false)?;
-            outbox::end_pauses(tx, now)?;
+            outbox::end_pauses(tx, now, start)?;
             // One not tried yet is due at once; to undo a lockout or a ban may
             // have to wait for the end of one that is running.
             for (table, untried) in [
@@ -978,7 +1013,9 @@ async fn mend_times(state: &Arc<AppState>) -> Result<(), String> {
 }
 
 /// Follow the database's clock (see `clock`), and say so when it and this
-/// machine's are apart: at once, every hour, and when it is over.
+/// machine's are apart: at once, every hour, and when it is over. With SQLite
+/// there is nothing to follow, but its times may be from before the clock was
+/// set back.
 async fn keep_clock(state: Arc<AppState>) {
     let mut told: Option<Instant> = None;
     let mut last: Option<Clock> = None;
@@ -986,9 +1023,9 @@ async fn keep_clock(state: Arc<AppState>) {
         // (Not reported here: whoever needs the database says that it fails.)
         if let Ok(clock) = ask_clock(&state).await {
             let fell = last.and_then(|l| clock.fell(&l));
-            let mended = match fell {
-                Some(_) => mend_times(&state).await,
-                None => Ok(()),
+            let mended = match last.is_none() || fell.is_some() {
+                true => mend_times(&state, last.is_none()).await,
+                false => Ok(()),
             };
             if let (Some(by), Ok(())) = (fell, &mended) {
                 crate::warn!(
@@ -999,6 +1036,9 @@ async fn keep_clock(state: Arc<AppState>) {
             // (Else again at the next look.)
             if mended.is_ok() {
                 last = Some(clock);
+                if state.store.dialect() == crate::store::Dialect::Sqlite {
+                    return;
+                }
             }
         }
         match clock::trouble() {
@@ -1017,9 +1057,7 @@ async fn keep_clock(state: Arc<AppState>) {
 
 /// Spawn every background loop.
 pub fn spawn_all(state: Arc<AppState>) {
-    if state.store.dialect() == crate::store::Dialect::Postgres {
-        tokio::spawn(keep_clock(state.clone()));
-    }
+    tokio::spawn(keep_clock(state.clone()));
     tokio::spawn(deliveries(state.clone()));
     tokio::spawn(directory_jobs(state.clone()));
     if state.cfg.crowdsec.enabled {
@@ -1152,10 +1190,7 @@ mod tests {
             let (takes, ahead) = answer(began.elapsed().as_secs());
             async move {
                 tokio::time::sleep(secs(takes)).await;
-                ahead.map(|a| Clock {
-                    time: 1_000_000 + began.elapsed().as_secs() + a,
-                    asked: Instant::now(),
-                })
+                ahead.map(|a| Clock::new(1_000_000 + began.elapsed().as_secs() + a, Instant::now()))
             }
         };
         let wait = works_for(secs(180), secs(30), asked);
@@ -1205,10 +1240,7 @@ mod tests {
     async fn a_clock_that_is_set_ahead_makes_nobody_silent() {
         let state = with_a_silent_agent(180).await;
         let now = clock::now();
-        let clock = |time| Clock {
-            time,
-            asked: Instant::now(),
-        };
+        let clock = |time| Clock::new(time, Instant::now());
         let mut last = Some(clock(now - 240));
         for _ in 0..2 {
             let looked = deadman_check(&state, now, &mut last).await.unwrap();
@@ -1230,16 +1262,126 @@ mod tests {
     #[test]
     fn a_clock_that_is_set_back_is_noticed() {
         let start = Instant::now();
-        let at = |time, secs| Clock {
-            time,
-            asked: start + Duration::from_secs(secs),
-        };
+        let at = |time, secs| Clock::new(time, start + Duration::from_secs(secs));
         let first = at(1000, 0);
         assert_eq!(at(765, 5).fell(&first), Some(240));
         // Kept right, or set ahead.
         for time in [1000, 1005, 1300] {
             assert_eq!(at(time, 5).fell(&first), None);
         }
+    }
+
+    /// Set back, and right again before the next look for silent agents: what
+    /// was put right by the wrong clock in between looks too old by now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clock_that_was_wrong_between_two_looks_makes_nobody_silent() {
+        let start = Instant::now();
+        let at = |time, secs| Clock::new(time, start + Duration::from_secs(secs));
+        let look = at(1000, 0).after(None);
+        let wrong = at(765, 5).after(Some(look));
+        assert_eq!(wrong.jumped(&look), None);
+        let right = at(1015, 15).after(Some(wrong));
+        let next = at(1030, 30).after(Some(right));
+        assert_eq!(next.jumped(&look), Some(240));
+        // It is known by then, and over.
+        assert_eq!(at(1060, 60).after(Some(next)).jumped(&next), None);
+        // An answer that comes late says nothing about what was before.
+        assert_eq!(at(1004, 4).after(Some(wrong)).set_ahead, None);
+
+        // The same with a server: its last look was 30 s ago.
+        let state = with_a_silent_agent(180).await;
+        let now = clock::now();
+        let ago = |secs| Instant::now() - Duration::from_secs(secs);
+        let read = |c| *state.clock_read.lock().unwrap() = Some(c);
+        let look = Clock::new(now - 30, ago(30));
+        read(Clock::new(now - 20 - 240, ago(20)).after(Some(look)));
+        let mut last = Some(look);
+        let looked = deadman_check(&state, now, &mut last).await.unwrap();
+        assert!(matches!(looked, Looked::ClockSet(239..=250)), "{looked:?}");
+        assert!(!noticed(&state).await);
+        // Without that, the agent is reported.
+        read(Clock::new(now - 20, ago(20)).after(Some(look)));
+        let looked = deadman_check(&state, now, &mut last).await.unwrap();
+        assert_eq!(looked, Looked::Found(1));
+    }
+
+    /// Set back by far a moment ago, perhaps by mistake: when an agent was last
+    /// seen is put right only once the clock has stayed there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clock_far_behind_is_believed_at_the_second_look() {
+        let state = with_a_silent_agent(180).await;
+        let now = clock::now();
+        let seen = || async {
+            let seen = "SELECT last_seen FROM agents";
+            let r = state.tx(move |tx| tx.one(seen, crate::p![])).await;
+            r.unwrap().unwrap().uint(0)
+        };
+        let far = now + 1_000_000;
+        state
+            .tx(move |tx| tx.exec("UPDATE agents SET last_seen = $1", crate::p![far]))
+            .await
+            .unwrap();
+        let mut last = Some(Clock::new(far, Instant::now()));
+        for believed in [false, true] {
+            let looked = deadman_check(&state, now, &mut last).await;
+            assert_eq!(looked, Ok(Looked::Found(0)));
+            assert_eq!(seen().await < far, believed);
+        }
+    }
+
+    /// Nobody saw the clock being set back: the servers were restarted for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_puts_right_what_a_clock_that_was_ahead_has_left() {
+        let state = with_a_silent_agent(180).await;
+        let now = now_ms();
+        let then = now + 3_600_000;
+        state
+            .tx(move |tx| {
+                tx.exec(
+                    "UPDATE agents SET last_seen = $1",
+                    crate::p![now / 1000 + 240],
+                )?;
+                tx.exec(
+                    "INSERT INTO outbox(notifier, incident_id, phase, payload, next_ms, created_ts)
+                     VALUES('n', 'i', 'detected', '{}', $1, 1)",
+                    crate::p![then],
+                )?;
+                // The first began by the wrong clock. The others say what the
+                // notifier asked for, or cannot be right.
+                for (name, since, until) in [
+                    ("ahead", then, then),
+                    ("busy", now - 5_000, now + 600_000),
+                    ("odd", now - 5_000, then),
+                ] {
+                    tx.exec(
+                        "INSERT INTO notifier_pauses(notifier, until_ms, careful_ms, since_ms, strikes) VALUES($1, $2, $2, $3, 3)",
+                        crate::p![name, until, since],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // (With SQLite that is all it does.)
+        let done = tokio::time::timeout(Duration::from_secs(20), keep_clock(state.clone()));
+        done.await.expect("it ends");
+        let (seen, next, paused) = state
+            .tx(|tx| {
+                let mut n = |sql: &str| Ok::<_, String>(tx.one(sql, crate::p![])?.unwrap().uint(0));
+                let seen = n("SELECT last_seen FROM agents")?;
+                let next = n("SELECT next_ms FROM outbox")?;
+                let paused = tx.query(
+                    "SELECT notifier FROM notifier_pauses WHERE until_ms > $1",
+                    crate::p![now_ms()],
+                )?;
+                let paused: Vec<String> = paused.iter().map(|r| r.text(0)).collect();
+                Ok((seen, next, paused))
+            })
+            .await
+            .unwrap();
+        assert!(seen <= clock::now(), "{seen}");
+        assert!(next <= now_ms(), "{next}");
+        assert_eq!(paused, ["busy"]);
     }
 
     /// Another database server took over, whose clock is an hour behind.
@@ -1280,8 +1422,8 @@ mod tests {
             .await
             .unwrap();
         // (Two servers notice it.)
-        mend_times(&state).await.unwrap();
-        mend_times(&state).await.unwrap();
+        mend_times(&state, false).await.unwrap();
+        mend_times(&state, false).await.unwrap();
         // Seconds from now, at the latest.
         let rows = |sql: &'static str| {
             let state = state.clone();

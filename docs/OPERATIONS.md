@@ -296,7 +296,8 @@ apart, no old incidents or audit entries are deleted.
 When the database's clock jumps ahead (another machine took over, or it was
 set), the server waits for `offline_after_secs` before it reports silent hosts
 again, so that they can report first. When it jumps back, notifications and
-account lockouts that are waiting go out by the new time. The log names both.
+account lockouts that are waiting go out by the new time. The log names both. A
+notification that is being sent just when the clock jumps may arrive twice.
 
 The log lines themselves, and the timestamps in signed webhooks, are by the
 server's own clock.
