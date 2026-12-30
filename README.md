@@ -117,7 +117,9 @@ almost never benign, so there is nothing to tune and an alert means "look now".
 - **Changes to `sudoers` or `authorized_keys`.** (Root's keys can contain the
   host; other users change their own, so theirs only alert.)
 - **The agent going quiet**: the server raises an alert when an agent stops
-  reporting without a clean shutdown.
+  reporting without a clean shutdown, and a critical one when nothing was heard from
+  a host for 15 minutes, however its agent ended
+  ([Hosts that go quiet](docs/OPERATIONS.md#hosts-that-go-quiet)).
 - **A decoy used somewhere else**: canary hostnames and real, permissionless
   AWS keys catch stolen decoys being tried from outside
   ([decoy credentials](docs/HONEYTOKENS.md)).

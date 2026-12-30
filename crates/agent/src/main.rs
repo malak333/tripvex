@@ -986,7 +986,10 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             }
         }
         engine.handled();
-        if work::finish(&cfg, &mut engine.state, tripvex_common::now()) {
+        let now = tripvex_common::now();
+        if work::finish(&cfg, &mut engine.state, now, |state| {
+            respond::machine_hold(&cfg, &disp.heard(), state, now)
+        }) {
             hold = note_hold(&cfg, &disp, &mut engine.state);
         }
         serve_commands(&mut engine.state);

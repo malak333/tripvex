@@ -330,7 +330,9 @@ An alert about a watched file says more than that it changed:
 To compare, the agent keeps a copy of each file as it was at the last check: small
 text files of the built-in watch list, for the rules that are on, in `copies` in its
 state directory (`/var/lib/tripvex`). Only root can read them. Of the password
-hashes in `/etc/shadow` it keeps none, only enough to tell that one changed.
+hashes in `/etc/shadow` it keeps none, only enough to tell that one changed. Other
+files with password hashes (`/etc/gshadow`, `master.passwd`, `opasswd`) are neither
+copied nor shown. When a file is no longer watched, its copy goes.
 
 ```toml
 [watch]
@@ -344,7 +346,9 @@ file_writers = true         # false: don't ask the kernel who changes them
 `[hidden]` before it sends anything: values of settings with such names,
 passwords in addresses and on command lines, private keys, password hashes, and
 long random strings. It goes by names and shapes, so a password that nothing marks
-as one can get through, and now and then something harmless is hidden. That is why
+as one can get through, and now and then something harmless is hidden. A command, a
+path or an address in such a place is shown, because an intruder could hide one there
+(`TOKEN=$(curl ... | sh)`). The agent's own log has the numbers but not the lines. That is why
 your own files (`watch.files`) are shown only with `show_changes = "all"`, and why
 the lines go no further than the server and its dashboard: a notifier gets only
 their number unless it has `file_lines = true`, and so does the AI review unless
@@ -354,7 +358,7 @@ read them.
 **Who changed it** comes from watch rules in the kernel's audit subsystem (the same
 as `auditctl -w <path> -p wa`, key `tripvex`), so no program can hide by its name.
 Without kernel audit (in most containers and WSL, on macOS and Windows) only the
-file's owner and the time are known. `writer` then says why. A file on a network
+file's owner and the time are known. On Linux, `writer` then says why. A file on a network
 file system that was changed on another machine has no writer here. The address in
 `writer_from` is never banned: it is most often your own.
 
@@ -512,14 +516,16 @@ rename is then seen once, finished. Canaries are never excused.
 | `kernel.module_hidden` | critical; medium while audit was interrupted | Linux, with kernel audit: the kernel reported a module load, but `/proc/modules` or `/sys/module` never listed it, or a module left one of those lists without being unloaded. A module that takes itself off the list is how kernel rootkits hide (Diamorphine and its many copies). Loads followed by unloads, parallel loads and audit losses are accounted for: the books are reset, not judged, after any loss. If auditd was stopped or restarted, or the agent's audit rules were missing, at about that time, an ordinary unload would not have been recorded either (a CentOS 6 shutdown stops auditd, then unloads the firewall's modules): that is reported at medium. Not in the high-certainty profile yet |
 | `kernel.module_loaded` | low | A kernel module is loaded after the agent started (Linux). With kernel audit it is reported as it happens, names the process that loaded it (and its parent and login uid), and is reported even if the module was unloaded again before the list was read (on kernels before 4.x, which do not name the module in the audit record, as loaded and unloaded by its loader) |
 | `agent.stopped` **HC** | medium | The agent received a termination signal (sent by the agent on its way out). If it does not come back, `agent.quiet` follows |
+| `response.failed` **HC** | critical | The agent announced that it would isolate the host, shut it down or lock an account, and could not, or not completely. **The host is not contained**: act by hand. The alert says what failed and names the incident (`incident`). Notifiers are told of it like of a cut-off, whatever their `min_severity` |
 | `agent.alerts_dropped` **HC** | high | More than 500 calls were waiting for a server that was unreachable or refused them, and the agent gave some up, the least severe first. Sent once a server takes calls again, at most once an hour. It never contains the host |
 | `agent.armed` **HC** | low | An administrator ran `tripvex-agent arm` on the host: from now on a finding that reaches `response.min_severity` contains it. Names who asked and when. The server keeps it on record; notifiers get it only if they ask for low. Also sent when planned work (`disarm --for`) is over and the host has armed itself again: medium, with a list, if something during the work would have contained the host (`would_have_contained`), so that somebody checks that it was the work |
 | `agent.disarmed` **HC** | medium | An administrator ran `tripvex-agent disarm`, so the host only alerts until someone runs `tripvex-agent arm` on it, or until the time in `until` with `disarm --for`. Also sent when the agent's saved state cannot be read: whether the host was armed is then not known, and it only alerts (with `alert_only_days = 0` it is armed again: the alert says so, disarm it if it should not be). If nobody on your team did this, someone else is root on the host: treat it as compromised |
 | `agent.flooding` | high | Raised by the **server** when one agent, or all new hosts at one address together, went over an hourly limit in the server's `[limits]`. Further calls are refused until the next full hour; agents keep them and send them again. At most one alarm per host (or address) and hour. Either something harmless sets off a rule again and again, or someone is burying real alerts: look at the host's newest incidents |
 | `fleet.containment_held` | critical | Raised by the **server** when a routine kind of administrative change (`fleet_brake.rules`: new administrators, sudoers, authorized keys) has cut off `fleet_brake.max_hosts` hosts within `fleet_brake.window_minutes`, and another host reports one. The hosts it lists as held are **not contained**. If nobody made this change on purpose, it is an attack spreading over the fleet: cut them off yourself. Sent again as the number of held hosts grows |
+| `directory.lockout_failed` | high | Raised by the **server** when an account that an incident asked to lock in a directory was not locked, or not completely. It may still be in use: lock it by hand and end its sessions. See [DIRECTORY.md](DIRECTORY.md) |
 | `crowdsec.ban_failed` | high | Raised by the **server** when an attacker's address could not be banned in CrowdSec, a limit kept it from being banned, or a ban could not be taken back. Do it by hand. See [CROWDSEC.md](CROWDSEC.md) |
 | `agent.offline` | high | Raised by the **server** when an agent stops sending heartbeats without a clean stop or an announced containment |
-| `agent.quiet` | critical | Raised by the **server** when nothing was heard from a host for `server.quiet_after_secs` (15 minutes), however its agent ended: also after a clean stop. Hosts that go quiet at about the same time share one alarm. Not raised for a host that Tripvex shut down or that isolation cut off from the server, nor for hosts you allow to be silent ([Hosts that go quiet](OPERATIONS.md#hosts-that-go-quiet)). It cannot contain anything: the host does not listen |
+| `agent.quiet` | critical | Raised by the **server** when nothing was heard from a host for `server.quiet_after_secs` (15 minutes), however its agent ended: also after a clean stop. Hosts that go quiet at about the same time share one alarm (up to 1,000). Not raised for a host that Tripvex shut down or that isolation cut off from the server, nor for hosts you allow to be silent ([Hosts that go quiet](OPERATIONS.md#hosts-that-go-quiet)). It cannot contain anything: the host does not listen |
 | `honeytoken.used_elsewhere` | critical | Raised by the **server** when a canary decoy planted on a host is used from anywhere (DNS lookup, HTTPS request, or a CloudTrail call with a decoy AWS key). See [HONEYTOKENS.md](HONEYTOKENS.md) |
 | `correlation.multi_host` | as the group | Raised by the **server** as a summary when the same rule and indicator have fired on 2, 5, 10, ... hosts within `correlation.window_secs`. It is sent in addition to each host's own alert, never instead of it |
 

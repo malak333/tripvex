@@ -90,12 +90,16 @@ sudo tripvex-agent disarm --for 2h     # also 30m, 1h30m, 1d; 1 minute to 7 days
 ```
 
 The host only alerts until then and is armed again afterwards, by itself. Ten minutes
-before the end the agent tells whoever is logged in (`wall`), so that they can run the
-same command again for more time. `arm` ends it early. When the time is up, the agent
+before the end the agent tells root and whoever ran the command, on the terminals where
+they are logged in, so that they can run it again for more time. (For work of less than
+20 minutes it is two minutes before, and below 5 minutes nobody is told. On Windows the
+message is only in the agent's log.) Other users are not told: they could be the
+intruder. `arm` ends it early. When the time is up, the agent
 first looks at everything once more: what changed during the work still only alerts,
 and what changes after it contains the host. The report at the end (`agent.armed`)
 lists what would have contained the host in between. If there was anything, it comes
-as medium, so that somebody checks that it was the work. On a host that is not
+as medium, so that somebody checks that it was the work: an intruder's program that
+was found during the work and still runs is not judged again. On a host that is not
 armed the command changes nothing, and says so.
 
 Both take effect within seconds and need no restart. Both are reported to the

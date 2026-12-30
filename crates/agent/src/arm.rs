@@ -139,11 +139,12 @@ fn over(r: &crate::state::ArmingReport) -> Finding {
         return f.detail("It was disarmed with `tripvex-agent disarm --for`. Nothing happened in that time that would have contained it.");
     }
     f = f
-        .detail("It was disarmed with `tripvex-agent disarm --for`. In that time there were findings that would have contained it, had it been armed. What still goes on from them can contain it now.")
+        .detail("It was disarmed with `tripvex-agent disarm --for`. In that time there were findings that would have contained it, had it been armed. They are not judged again: a program from then that still runs, or a file that stays changed, does not contain the host by itself. Only something new does.")
         .ev("would_have_contained", plain(&r.found.join("; "), 2000));
     f.next_steps = vec![
         "Compare these findings with the work that was planned: anything that does not belong to it needs a closer look.".into(),
-        "Is something from the work still running that Tripvex objects to? Stop it, or allow it (docs/RULES.md).".into(),
+        "Does something still run that does not belong to the work? Then somebody is on the host: take it off the network by hand.".into(),
+        "Does something from the work go on that Tripvex objects to? Stop it, or allow it (docs/RULES.md).".into(),
     ];
     f
 }
@@ -331,6 +332,7 @@ pub fn command(cfg_path: &Path, arm: bool, yes: bool, secs: Option<u64>) -> Resu
             name
         ));
     }
+    let mut unread = false;
     let cfg = match Config::load_for_undo(cfg_path) {
         (c, None) => c,
         (_, Some(e)) if arm => return Err(e),
@@ -341,6 +343,7 @@ pub fn command(cfg_path: &Path, arm: bool, yes: bool, secs: Option<u64>) -> Resu
                 e,
                 c.agent.state_dir.display()
             );
+            unread = true;
             c
         }
     };
@@ -365,12 +368,21 @@ pub fn command(cfg_path: &Path, arm: bool, yes: bool, secs: Option<u64>) -> Resu
         {
             return Err("not armed: nothing changed".into());
         }
+    } else if secs.is_some() && !unread {
+        let mut state = look(&cfg, now);
+        hold = respond::machine_hold(&cfg, &Default::default(), &mut state, now);
+        if hold != Hold::None {
+            println!("Note: {}.", hold.reason());
+        }
     }
     let lock = crate::open_lock(&cfg)?;
     let said = if lock.try_lock().is_ok() {
         let mut state = State::load(&cfg.agent.state_dir);
         respond::settle_arming(&cfg, &mut state, now);
         let said = match secs {
+            // Whether it is armed depends on its config, and so does what it
+            // goes back to.
+            Some(_) if unread => return Err("nothing changed: the config cannot be read, so it is not known whether this host is armed. Repair it first, or run `tripvex-agent disarm` now and `tripvex-agent arm` when the work is done".into()),
             Some(secs) => work::start(&cfg, &mut state, secs, &who(), now)?,
             None => respond::set_arming(&cfg, &mut state, arm, &who(), now)?,
         };

@@ -15,8 +15,6 @@ use tripvex_common::{span, ResponseKind};
 
 const SHORTEST: u64 = 60;
 const LONGEST: u64 = 7 * 86_400;
-/// How long before the end whoever is logged in is told.
-const NOTICE: u64 = 600;
 /// How long the end waits for the package manager to say what it changed.
 const PATIENCE: Duration = Duration::from_secs(600);
 
@@ -29,6 +27,8 @@ pub struct Work {
     pub secs: u64,
     /// What `State::arming` was, and will be again.
     pub before: Option<Arming>,
+    /// Who asked for it, and for more time: the ones to tell when it ends.
+    pub by: Vec<String>,
 }
 
 /// What this run of the agent knows about it.
@@ -39,6 +39,16 @@ pub struct Run {
     ends: Option<Instant>,
     noticed: bool,
     closing: Option<Instant>,
+}
+
+/// How long before the end whoever is logged in is told. None for work so
+/// short that they have only just started it.
+fn notice(secs: u64) -> Option<u64> {
+    match secs {
+        1200.. => Some(600),
+        300.. => Some(120),
+        _ => None,
+    }
 }
 
 /// The length given with `--for`.
@@ -71,8 +81,12 @@ pub fn start(
         );
     }
     let until = now.saturating_add(secs);
+    let mut running = None;
     let before = match respond::arming_hold(cfg, state, now) {
-        Hold::Work(_) => state.work.take().and_then(|w| w.before),
+        Hold::Work(_) => {
+            running = state.work.take();
+            running.as_ref().and_then(|w| w.before)
+        }
         Hold::Disarmed => {
             return Err("nothing changed: this host is disarmed already, without an end. To have it arm itself after the work, run `tripvex-agent arm` and then this again".into())
         }
@@ -88,11 +102,24 @@ pub fn start(
         _ => state.arming,
     };
     state.arming = Some(Arming::Disarmed);
+    // More time for the same work: what was found so far is part of it.
+    let (began, mut names) = match running {
+        Some(w) => (w.began, w.by),
+        None => {
+            state.would_have.iter_mut().for_each(|f| f.in_work = false);
+            (now, Vec::new())
+        }
+    };
+    let name = plain(by, 64);
+    if !name.is_empty() && !names.contains(&name) && names.len() < 10 {
+        names.push(name);
+    }
     state.work = Some(Work {
-        began: now,
+        began,
         until,
         secs,
         before,
+        by: names,
     });
     state.work_run = Run::default();
     respond::note_arming(
@@ -129,17 +156,30 @@ fn left(w: &Work, run: &mut Run, now: u64) -> u64 {
 /// Before each pass. True when the time is up: this pass has to look at
 /// everything.
 pub fn time_is_up(state: &mut State, now: u64) -> bool {
-    let Some(w) = &state.work else {
+    let Some(w) = &mut state.work else {
         return false;
     };
     let left = left(w, &mut state.work_run, now);
+    // The clock was put back. Kept, so that a restart does not start over.
+    let until = now.saturating_add(left);
+    let moved = w.until > until.saturating_add(60);
+    if moved {
+        w.until = until;
+    }
+    let (secs, by) = (w.secs, w.by.clone());
+    if moved {
+        state.touch();
+    }
     if left > 0 {
-        if left <= NOTICE && w.secs >= 2 * NOTICE && !state.work_run.noticed {
+        if notice(secs).is_some_and(|n| left <= n) && !state.work_run.noticed {
             state.work_run.noticed = true;
-            tell(&format!(
-                "Tripvex: the planned work on this host ends in {}. After that a breach isolates it or shuts it down again. Need more time? Run: tripvex-agent disarm --for 1h",
-                span::words(left.next_multiple_of(60))
-            ));
+            tell(
+                &by,
+                &format!(
+                    "Tripvex: the planned work on this host ends in {}. After that it reacts to a breach as it did before the work. Need more time? Run: tripvex-agent disarm --for 1h",
+                    span::words(left.next_multiple_of(60))
+                ),
+            );
         }
         return false;
     }
@@ -151,8 +191,14 @@ pub fn time_is_up(state: &mut State, now: u64) -> bool {
 }
 
 /// After each pass, once its findings have been dealt with. True when the
-/// work is over and the host is as it was before.
-pub fn finish(cfg: &Config, state: &mut State, now: u64) -> bool {
+/// work is over and the host is as it was before. `machine`: what holds this
+/// machine whether it is armed or not (`respond::machine_hold`).
+pub fn finish(
+    cfg: &Config,
+    state: &mut State,
+    now: u64,
+    machine: impl FnOnce(&mut State) -> Hold,
+) -> bool {
     let Some(since) = state.work_run.closing else {
         return false;
     };
@@ -165,12 +211,15 @@ pub fn finish(cfg: &Config, state: &mut State, now: u64) -> bool {
         return false;
     };
     state.arming = w.before;
-    let hold = respond::arming_hold(cfg, state, now);
+    let hold = match machine(state) {
+        Hold::None => respond::arming_hold(cfg, state, now),
+        hold => hold,
+    };
     let armed = respond::would_act(cfg, hold);
     let found: Vec<String> = state
         .would_have
         .iter()
-        .filter(|f| f.last_ts >= w.began)
+        .filter(|f| f.in_work)
         .map(|f| format!("{}: {}", f.rule, f.title))
         .collect();
     if armed {
@@ -186,10 +235,10 @@ pub fn finish(cfg: &Config, state: &mut State, now: u64) -> bool {
             ", but this host only logs what it would do (dry_run or action = \"alert\")".into()
         }
     };
-    tell(&format!(
-        "Tripvex: the planned work on this host is over{}.",
-        what
-    ));
+    tell(
+        &w.by,
+        &format!("Tripvex: the planned work on this host is over{}.", what),
+    );
     respond::note_arming(
         state,
         ArmingReport {
@@ -204,30 +253,56 @@ pub fn finish(cfg: &Config, state: &mut State, now: u64) -> bool {
     true
 }
 
-/// In the log, and on the terminals of whoever is logged in: they are most
-/// likely the ones at work.
-fn tell(text: &str) {
+/// In the log, and on the terminals of root and of whoever asked for the
+/// work. Nobody else's: an intruder must not learn when nothing stops them.
+fn tell(by: &[String], text: &str) {
     crate::warn!("{}", text);
     #[cfg(all(unix, not(test)))]
     {
-        let text = format!("{}\n", text);
+        use std::io::Write;
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        let (by, text) = (by.to_vec(), format!("\r\n{}\r\n", text));
         std::thread::spawn(move || {
-            use std::io::Write;
-            use std::process::{Command, Stdio};
-            let child = Command::new("wall")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            // (No `wall` here: it is in the log.)
-            if let Ok(mut c) = child {
-                if let Some(mut i) = c.stdin.take() {
-                    let _ = i.write_all(text.as_bytes());
+            // (No `who` here: it is in the log.)
+            let Ok(o) = std::process::Command::new("who").output() else {
+                return;
+            };
+            for t in terminals(&String::from_utf8_lossy(&o.stdout), &by) {
+                // A terminal that takes nothing must not hold this up.
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                    .open(t);
+                if let Ok(mut f) = f {
+                    if f.metadata().is_ok_and(|m| m.file_type().is_char_device()) {
+                        let _ = f.write_all(text.as_bytes());
+                    }
                 }
-                let _ = c.wait();
             }
         });
     }
+    #[cfg(not(all(unix, not(test))))]
+    let _ = by;
+}
+
+/// The terminals of root and of these users, from what `who` prints.
+#[cfg_attr(not(all(unix, not(test))), allow(dead_code))]
+fn terminals(who: &str, by: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in who.lines() {
+        let mut w = l.split_whitespace();
+        let (Some(name), Some(tty)) = (w.next(), w.next()) else {
+            continue;
+        };
+        // (Not `:0`, the display of a graphical login.)
+        let plain = tty
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_'));
+        if (name == "root" || by.iter().any(|b| b == name)) && plain && !tty.starts_with('/') {
+            out.push(format!("/dev/{}", tty));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -249,6 +324,11 @@ mod tests {
         let mut cfg = Config::default();
         cfg.response.action = ResponseKind::Isolate;
         (cfg, host(Arming::Armed))
+    }
+
+    /// Nothing about the machine itself holds it.
+    fn finish(cfg: &Config, st: &mut State, now: u64) -> bool {
+        super::finish(cfg, st, now, |_| Hold::None)
     }
 
     #[test]
@@ -314,6 +394,54 @@ mod tests {
             r[1].evidence["would_have_contained"],
             "fim.sudoers: sudoers changed"
         );
+    }
+
+    /// Neither more time nor a clock that is corrected takes a finding out of
+    /// the report.
+    #[test]
+    fn what_was_found_before_an_extension_is_in_the_report() {
+        let (cfg, mut st) = armed();
+        let f = |k: &str| Finding::new("a.b", Severity::Critical, k).key(k);
+        st.note_would_have([&f("before")].into_iter(), NOW - 10);
+        start(&cfg, &mut st, HOUR, "alice", NOW).unwrap();
+        st.note_would_have([&f("during")].into_iter(), NOW - 900);
+        start(&cfg, &mut st, HOUR, "bob", NOW + 60).unwrap();
+        start(&cfg, &mut st, HOUR, "bob", NOW + 90).unwrap();
+        let w = st.work.clone().unwrap();
+        assert_eq!((w.began, w.by), (NOW, vec!["alice".into(), "bob".into()]));
+        let end = NOW + 90 + HOUR;
+        assert!(time_is_up(&mut st, end) && finish(&cfg, &mut st, end));
+        let r = crate::arm::reports(&st).pop().unwrap();
+        assert_eq!(r.severity, Severity::Medium);
+        assert_eq!(r.evidence["would_have_contained"], "a.b: during");
+        // The next work starts with an empty list.
+        st.note_would_have([&f("during")].into_iter(), end + 1);
+        start(&cfg, &mut st, HOUR, "", end + 2).unwrap();
+        assert!(st.would_have.iter().all(|f| !f.in_work));
+    }
+
+    /// The server's own machine only alerts after the work as well.
+    #[test]
+    fn the_end_does_not_say_armed_on_a_machine_that_is_never_contained() {
+        let (cfg, mut st) = armed();
+        start(&cfg, &mut st, HOUR, "a", NOW).unwrap();
+        assert!(time_is_up(&mut st, NOW + HOUR));
+        assert!(super::finish(&cfg, &mut st, NOW + HOUR, |_| {
+            Hold::Hypervisor
+        }));
+        assert_eq!(st.arming, Some(Arming::Armed));
+        let r = crate::arm::reports(&st).pop().unwrap();
+        assert!(r.title.contains("still only alerts"), "{}", r.title);
+    }
+
+    #[test]
+    fn only_those_at_work_are_told() {
+        let who = "root     tty1         2026-12-30 20:51\nalice    pts/0        2026-12-30 20:51 (192.0.2.7)\nmallory  pts/1        2026-12-30 20:51 (198.51.100.9)\nalice    :0           2026-12-30 20:51 (:0)\nalice    ../etc/x  x\nalice /etc/x x\n\nbob\n";
+        assert_eq!(
+            terminals(who, &["alice".into()]),
+            ["/dev/tty1", "/dev/pts/0"]
+        );
+        assert_eq!(terminals(who, &[]), ["/dev/tty1"]);
     }
 
     #[test]
@@ -412,15 +540,29 @@ mod tests {
         let mut again: State = serde_json::from_str(&text).unwrap();
         assert_eq!(again.work, Some(w));
         assert!(time_is_up(&mut again, NOW + 5 * HOUR));
+        // Set far ahead when the work began, and corrected since: restarts do
+        // not start it over each time.
+        start(&cfg, &mut st, HOUR, "a", NOW + 9000 * HOUR).unwrap();
+        for minutes in [0, 20, 40] {
+            assert!(!time_is_up(&mut st, NOW + minutes * 60));
+            assert!(st.work.as_ref().unwrap().until <= NOW + HOUR + 1);
+            st = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        }
+        assert!(time_is_up(&mut st, NOW + HOUR + 1));
         // A version that does not know it stays disarmed.
         assert!(text.contains("\"arming\":\"disarmed\""));
     }
 
     #[test]
     fn whoever_is_at_work_is_told_ahead_once() {
+        for (secs, before) in [(HOUR, 600), (1200, 600), (1199, 120), (300, 120)] {
+            let (cfg, mut st) = armed();
+            start(&cfg, &mut st, secs, "a", NOW).unwrap();
+            assert!(!time_is_up(&mut st, NOW + secs - before - 60) && !st.work_run.noticed);
+            assert!(!time_is_up(&mut st, NOW + secs - before + 1) && st.work_run.noticed);
+        }
         let (cfg, mut st) = armed();
-        start(&cfg, &mut st, HOUR, "a", NOW).unwrap();
-        assert!(!time_is_up(&mut st, NOW + HOUR - NOTICE - 60) && !st.work_run.noticed);
-        assert!(!time_is_up(&mut st, NOW + HOUR - NOTICE + 1) && st.work_run.noticed);
+        start(&cfg, &mut st, 299, "a", NOW).unwrap();
+        assert!(!time_is_up(&mut st, NOW + 298) && !st.work_run.noticed);
     }
 }

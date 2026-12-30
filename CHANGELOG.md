@@ -27,8 +27,8 @@ Upgrade the server first, then the agents.
   they have reported once more. The next time one of your machines that are not
   always on is off for 15 minutes, you do get one: name them after the upgrade.
 - **Planned work that ends by itself.** `tripvex-agent disarm --for 2h`: the host only
-  alerts for so long and then arms itself again. Whoever is logged in is told ten
-  minutes before, and what changed until the end still counts as part of the work.
+  alerts for so long and then arms itself again. Whoever asked for it is told
+  before it ends, and what changed until the end still counts as part of the work.
   See [Arming](docs/RESPONSE.md#arming).
 - **What changed in a file, and who changed it.** An alert about a watched file says
   which lines were added and removed, or for `authorized_keys` which key came or
@@ -50,7 +50,8 @@ Upgrade the server first, then the agents.
   host: `also_rules`, `only_rules`, `except_rules`, `only_hosts` and `except_hosts`.
   For example `min_severity = "critical"` with `also_rules = ["auth.guessed_login"]`
   sends a guessed SSH password to your phone without every other high alert. Without
-  these settings nothing changes, and that a host was cut off is always told.
+  these settings nothing changes. That a host was cut off, or that cutting it off
+  failed, is always told.
   `tripvex-server check-config` now prints who is told of what. See
   [Which alerts go where](docs/OPERATIONS.md#which-alerts-go-where).
 
