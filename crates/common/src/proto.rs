@@ -65,6 +65,10 @@ impl FromStr for Severity {
     }
 }
 
+/// The evidence that holds lines of a changed file. The server keeps it to
+/// itself: a chat or an AI provider gets it only where that is asked for.
+pub const CHANGED_LINES: &str = "changed_lines";
+
 /// One thing a detector noticed.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Finding {

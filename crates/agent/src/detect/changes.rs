@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use tripvex_common::proto::CHANGED_LINES as LINES;
 use tripvex_common::{sha256_hex, Finding};
 
 /// Larger files are not copied. (sshd_config has 3 KB.)
@@ -42,11 +43,8 @@ const SHADOW_RULE: &str = "fim.shadow";
 /// The files the operator lists under `[watch]`.
 const OWN_RULE: &str = "fim.watched";
 
-/// Evidence that only the server and its dashboard get, unless a notifier
-/// asks for it: the server knows it by this name.
-pub const LINES: &str = "changed_lines";
 /// In words, without the text of the file.
-pub const WHAT: &str = "what_changed";
+const WHAT: &str = "what_changed";
 const NOT_SHOWN: &str = "not_shown";
 
 /// First line of a copy; the text follows.
@@ -945,7 +943,7 @@ mod tests {
         let w = || vec![watch(&d, "fim.cron")];
         let mut st = State::default();
         let mut c = copies(&d, w());
-        let mut why = |c: &Copies, st: &mut State| {
+        let why = |c: &Copies, st: &mut State| {
             let old = see(st, &f);
             let mut fs = [finding("fim.cron", &f, &old)];
             c.explain(&mut fs);

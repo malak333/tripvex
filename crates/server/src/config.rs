@@ -291,6 +291,9 @@ pub struct NotifierCfg {
     pub only_hosts: Option<Vec<String>>,
     #[serde(default)]
     pub except_hosts: Vec<String>,
+    /// Also send it the lines that changed in a file, not only how many.
+    #[serde(default)]
+    pub file_lines: bool,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -463,6 +466,8 @@ pub struct AiCfg {
     pub base_url: String,
     /// HTTP(S) proxy for outbound calls, e.g. "http://proxy.internal:3128".
     pub proxy: String,
+    /// Also send it the lines that changed in a file, not only how many.
+    pub send_file_lines: bool,
     /// Review every incident at or above `min_severity` (advisory).
     pub review_incidents: bool,
     pub min_severity: String,
@@ -490,6 +495,7 @@ impl Default for AiCfg {
             model: String::new(),
             base_url: String::new(),
             proxy: String::new(),
+            send_file_lines: false,
             review_incidents: true,
             min_severity: "high".into(),
             gate: "advise".into(),

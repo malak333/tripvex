@@ -618,7 +618,12 @@ impl AppState {
                     return;
                 }
             };
-            let doc = crate::ai::incident_document(&events, None, group.as_ref());
+            let doc = crate::ai::incident_document(
+                &events,
+                None,
+                group.as_ref(),
+                st.cfg.ai.send_file_lines,
+            );
             let r2 = r.clone();
             let Ok((out, ms)) = tokio::task::spawn_blocking(move || r2.assess(&doc, false)).await
             else {
@@ -1342,7 +1347,12 @@ async fn review(
         ));
     }
     let rules: Vec<String> = events[0].findings.iter().map(|f| f.rule.clone()).collect();
-    let doc = crate::ai::incident_document(&events, Some(&req.action), None);
+    let doc = crate::ai::incident_document(
+        &events,
+        Some(&req.action),
+        None,
+        state.cfg.ai.send_file_lines,
+    );
     let r2 = r.clone();
     // The client's own timeout does not cover name resolution; this does.
     let limit = Duration::from_secs(r.cfg.gate_timeout_secs);
