@@ -30,6 +30,14 @@ fn time_to_claim(tx: &mut dyn Tx) -> Result<u64, String> {
     Ok(now_ms())
 }
 
+/// The time to judge by what is old enough to be deleted for good, or None while
+/// the clocks are too far apart to tell. Asked anew as well: this machine's clock
+/// may just have been set months ahead.
+fn time_to_delete(tx: &mut dyn Tx) -> Result<Option<u64>, String> {
+    tx.set_clock()?;
+    Ok(clock::may_delete().then(clock::now))
+}
+
 /// Deliver queued notifications until the process exits.
 pub async fn deliveries(state: Arc<AppState>) {
     let slots = Arc::new(Semaphore::new(state.cfg.server.delivery_concurrency));
@@ -1084,10 +1092,13 @@ pub fn spawn_all(state: Arc<AppState>) {
     tokio::spawn(async move {
         loop {
             let now = clock::now();
-            let may_delete = clock::may_delete();
-            if s.cfg.server.retention_days > 0 && may_delete {
-                let cutoff = now.saturating_sub(s.cfg.server.retention_days * 86_400);
-                match s.tx(move |tx| db::prune(tx, cutoff)).await {
+            if s.cfg.server.retention_days > 0 {
+                let keep = s.cfg.server.retention_days * 86_400;
+                let pruned = s.tx(move |tx| match time_to_delete(tx)? {
+                    Some(now) => db::prune(tx, now.saturating_sub(keep)),
+                    None => Ok(0),
+                });
+                match pruned.await {
                     Ok(0) => {}
                     Ok(n) => crate::info!("retention: pruned {} incident(s)", n),
                     Err(e) => crate::error!("retention pruning failed: {}", e),
@@ -1097,18 +1108,25 @@ pub fn spawn_all(state: Arc<AppState>) {
                 crate::error!("cannot clean up the hourly limits: {}", e);
             }
             // (These are the addresses that are never banned.)
-            if may_delete {
-                if let Err(e) = s.tx(move |tx| crowdsec::forget_old(tx, now)).await {
-                    crate::error!("cannot clean up the known addresses: {}", e);
-                }
+            let forgotten = s.tx(|tx| match time_to_delete(tx)? {
+                Some(now) => crowdsec::forget_old(tx, now),
+                None => Ok(0),
+            });
+            if let Err(e) = forgotten.await {
+                crate::error!("cannot clean up the known addresses: {}", e);
             }
-            if s.cfg.server.audit_retention_days > 0 && may_delete {
-                let cutoff = now.saturating_sub(s.cfg.server.audit_retention_days * 86_400);
+            if s.cfg.server.audit_retention_days > 0 {
+                let keep = s.cfg.server.audit_retention_days * 86_400;
                 let mut total = 0;
                 loop {
                     let akey = s.audit_key.clone();
                     match s
-                        .tx(move |tx| audit::prune(tx, akey.as_deref(), cutoff))
+                        .tx(move |tx| match time_to_delete(tx)? {
+                            Some(now) => {
+                                audit::prune(tx, akey.as_deref(), now.saturating_sub(keep))
+                            }
+                            None => Ok(0),
+                        })
                         .await
                     {
                         Ok(0) => break,
