@@ -15,6 +15,7 @@ mod respond;
 mod serverhost;
 mod state;
 mod util;
+mod work;
 
 use alert::Dispatcher;
 use config::Config;
@@ -49,6 +50,8 @@ static CONTAINED: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex
 /// yet, 1 no, 2 yes.
 static ARMED: AtomicU8 = AtomicU8::new(0);
 static ALERT_ONLY_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// When planned work ends, for heartbeats (0: there is none).
+static WORK_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 /// The paths that are watched only in part, for heartbeats: not known before
 /// the first pass.
@@ -78,6 +81,13 @@ fn note_hold(cfg: &Config, disp: &Dispatcher, state: &mut State) -> respond::Hol
     let hold = current_hold(cfg, disp, state, now);
     ALERT_ONLY_UNTIL.store(
         respond::alert_only_until(cfg, state, hold, now),
+        Ordering::Relaxed,
+    );
+    WORK_UNTIL.store(
+        match hold {
+            respond::Hold::Work(t) => t,
+            _ => 0,
+        },
         Ordering::Relaxed,
     );
     ARMED.store(
@@ -113,7 +123,8 @@ COMMANDS:
                     First lists what would have done so already; asks before
                     it goes on (--yes: does not ask)
     disarm          Only alert from now on, whatever the config says, until
-                    the next `arm`
+                    the next `arm`. For planned work, better with an end:
+                    disarm --for 2h   (then the host arms itself again)
     install         Install or upgrade the binary and the boot service.
                     A new host:  install --server <url> --token <token>
                     (token may also come from the TRIPVEX_TOKEN environment
@@ -127,6 +138,8 @@ OPTIONS:
     -c, --config <path>   Configuration file
         --dry-run         With `run`: never isolate or shut down, only log it
         --keep-accounts   With `release`: reconnect, but unlock nobody
+        --for <time>      With `disarm`: only for so long (30m, 2h, 1h30m, 1d;
+                          at most 7d)
         --yes             With `arm`: the listed findings were reviewed.
                           With `release`: undo everything, without asking
         --server <url>    With `install`: the Tripvex server URL
@@ -146,6 +159,7 @@ struct Args {
     dry_run: bool,
     keep_accounts: bool,
     yes: bool,
+    work_secs: Option<u64>,
     server: Option<String>,
     token: Option<String>,
     ca_file: Option<PathBuf>,
@@ -161,6 +175,7 @@ fn parse_args() -> Result<Args, String> {
         dry_run: false,
         keep_accounts: false,
         yes: false,
+        work_secs: None,
         ca_file: None,
         allow_http: false,
         replace_config: false,
@@ -177,6 +192,10 @@ fn parse_args() -> Result<Args, String> {
             "--keep-accounts" => a.keep_accounts = true,
             "--dry-run" => a.dry_run = true,
             "--yes" => a.yes = true,
+            "--for" => {
+                let s = it.next().ok_or("--for needs a time, such as 2h")?;
+                a.work_secs = Some(work::length(&s)?)
+            }
             "--ca-file" => {
                 a.ca_file = Some(PathBuf::from(it.next().ok_or("--ca-file needs a path")?))
             }
@@ -190,6 +209,9 @@ fn parse_args() -> Result<Args, String> {
             s if a.command.is_empty() => a.command = s.to_string(),
             s => return Err(format!("unexpected argument '{}'", s)),
         }
+    }
+    if a.work_secs.is_some() && a.command != "disarm" {
+        return Err("--for only goes with `disarm`".into());
     }
     Ok(a)
 }
@@ -212,8 +234,8 @@ fn main() -> ExitCode {
         "baseline" => cmd_baseline(&cfg_path),
         "test-alert" => cmd_test_alert(&cfg_path),
         "release" => release::command(&cfg_path, args.keep_accounts, args.yes),
-        "arm" => arm::command(&cfg_path, true, args.yes),
-        "disarm" => arm::command(&cfg_path, false, args.yes),
+        "arm" => arm::command(&cfg_path, true, args.yes, None),
+        "disarm" => arm::command(&cfg_path, false, args.yes, args.work_secs),
         "install" => install::install(&install::Options {
             config: args.config.as_deref(),
             server: args.server.as_deref(),
@@ -739,6 +761,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
+            work_until: Some(WORK_UNTIL.load(Ordering::Relaxed)).filter(|t| *t > 0),
         };
     // Commands from heartbeat answers are carried out by the main loop,
     // which owns the agent's state.
@@ -927,6 +950,9 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
                 crate::warn!("{}", why);
             }
         }
+        if work::time_is_up(&mut engine.state, tripvex_common::now()) {
+            engine.look_at_everything();
+        }
         let findings = engine.tick();
         *PARTLY_WATCHED.lock().unwrap_or_else(|p| p.into_inner()) = Some(engine.partly_watched());
         let now = tripvex_common::now();
@@ -954,6 +980,9 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             }
         }
         engine.handled();
+        if work::finish(&cfg, &mut engine.state, tripvex_common::now()) {
+            hold = note_hold(&cfg, &disp, &mut engine.state);
+        }
         serve_commands(&mut engine.state);
         note_isolation(&engine.state);
         startup = false;

@@ -547,7 +547,12 @@ mod tests {
         assert_eq!(d.unwrap()["address_bans"], serde_json::json!([]));
         // Hosts that were off already raise no alarm because of the upgrade.
         let quiet = s
-            .tx(|tx| tx.query("SELECT quiet_seen, quiet_ok_until FROM agents ORDER BY id", p![]))
+            .tx(|tx| {
+                tx.query(
+                    "SELECT quiet_seen, quiet_ok_until FROM agents ORDER BY id",
+                    p![],
+                )
+            })
             .unwrap();
         let quiet: Vec<_> = quiet.iter().map(|r| (r.int(0), r.int(1))).collect();
         assert_eq!(quiet, [(77, 0), (0, 0)]);

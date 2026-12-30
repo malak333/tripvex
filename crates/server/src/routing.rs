@@ -9,8 +9,8 @@
 //!   host, and to all of them when none does.
 //! - An alarm about several hosts goes to whoever covers one of them.
 
-use crate::config::NotifierCfg;
 use crate::ai::wants_containment;
+use crate::config::NotifierCfg;
 use tripvex_common::{Envelope, Finding, Phase, Severity};
 
 /// `*` in a pattern stands for any text. Upper and lower case are the same.
@@ -57,8 +57,9 @@ impl NotifierCfg {
         };
         hosts.is_empty()
             || hosts.iter().any(|h| {
-            self.only_hosts.as_ref().is_none_or(|p| named(p, *h)) && !named(&self.except_hosts, *h)
-        })
+                self.only_hosts.as_ref().is_none_or(|p| named(p, *h))
+                    && !named(&self.except_hosts, *h)
+            })
     }
 
     pub fn covers_host(&self, id: &str, name: &str) -> bool {
@@ -122,7 +123,10 @@ impl NotifierCfg {
             s.push_str(&format!("; only for the hosts {}", p.join(", ")));
         }
         if !self.except_hosts.is_empty() {
-            s.push_str(&format!("; not for the hosts {}", self.except_hosts.join(", ")));
+            s.push_str(&format!(
+                "; not for the hosts {}",
+                self.except_hosts.join(", ")
+            ));
         }
         s
     }
@@ -145,7 +149,10 @@ pub fn recipients<'a>(
     hosts: &[(String, String)],
 ) -> Vec<&'a NotifierCfg> {
     let own = [(env.agent.id.as_str(), env.agent.hostname.as_str())];
-    let several: Vec<(&str, &str)> = hosts.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let several: Vec<(&str, &str)> = hosts
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
     let hosts = match (several.is_empty(), env.agent.id.as_str()) {
         (false, _) => &several[..],
         // (An alarm of the server's own.)
@@ -174,7 +181,10 @@ pub fn doubts(all: &[NotifierCfg]) -> Vec<String> {
     let known = known_rules();
     for n in all {
         let named = [&n.also_rules, &n.except_rules];
-        let named = named.into_iter().flatten().chain(n.only_rules.iter().flatten());
+        let named = named
+            .into_iter()
+            .flatten()
+            .chain(n.only_rules.iter().flatten());
         for p in named.filter(|p| !known.iter().any(|r| matches(p, r))) {
             out.push(format!(
                 "{}: this version has no rule {} (docs/RULES.md lists them)",
@@ -261,7 +271,10 @@ mod tests {
                 "phone",
                 "min_severity = \"critical\"\nalso_rules = [\"auth.guessed_login\"]",
             ) + &hook("chat", "min_severity = \"critical\"")
-                + &hook("ssh", "only_rules = [\"auth.*\"]\nexcept_rules = [\"auth.login\"]")),
+                + &hook(
+                    "ssh",
+                    "only_rules = [\"auth.*\"]\nexcept_rules = [\"auth.login\"]",
+                )),
         );
         let to = |rule, sev| told(&all, &alert(rule, sev), &[]);
         assert_eq!(to("auth.guessed_login", Severity::High), "phone ssh");
@@ -273,9 +286,11 @@ mod tests {
         assert_eq!(to("auth.unknown_user", Severity::Low), "");
         // One finding among several is enough, but its own severity counts.
         let mut e = alert("fim.sudoers", Severity::Critical);
-        e.findings.push(alert("auth.bruteforce", Severity::Low).findings.remove(0));
+        e.findings
+            .push(alert("auth.bruteforce", Severity::Low).findings.remove(0));
         assert_eq!(told(&all, &e, &[]), "phone chat");
-        e.findings.push(alert("auth.bruteforce", Severity::High).findings.remove(0));
+        e.findings
+            .push(alert("auth.bruteforce", Severity::High).findings.remove(0));
         assert_eq!(told(&all, &e, &[]), "phone chat ssh");
         // A test alert is not held back by its rule.
         let mut e = alert("test.alert", Severity::High);

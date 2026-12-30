@@ -918,8 +918,7 @@ pub async fn quiet_hosts(state: &Arc<AppState>, now: u64, ask: bool) -> Result<u
                 let mut together: std::collections::BTreeMap<_, Vec<_>> = Default::default();
                 for a in gone {
                     let made_up = !crate::intake::vouched(tx, &st.cfg, &a.info.id, now)?;
-                    let covers =
-                        |n: &NotifierCfg| n.covers_host(&a.info.id, &a.info.hostname);
+                    let covers = |n: &NotifierCfg| n.covers_host(&a.info.id, &a.info.hostname);
                     let told: Vec<bool> = st.cfg.notifiers.iter().map(covers).collect();
                     together.entry((made_up, told)).or_default().push(a);
                 }
@@ -972,7 +971,12 @@ fn quiet_alarm(hosts: &[db::QuietAgent], now: u64) -> Envelope {
         n => format!(
             "Nobody is watching {} hosts: {}{}",
             n,
-            hosts.iter().take(5).map(name).collect::<Vec<_>>().join(", "),
+            hosts
+                .iter()
+                .take(5)
+                .map(name)
+                .collect::<Vec<_>>()
+                .join(", "),
             if n > 5 { ", ..." } else { "" }
         ),
     };
@@ -999,7 +1003,9 @@ fn quiet_alarm(hosts: &[db::QuietAgent], now: u64) -> Envelope {
             .iter()
             .map(|a| format!("{} ({})", name(a), a.status))
             .collect();
-        finding = finding.ev("host_count", hosts.len()).ev("hosts", list.join(", "));
+        finding = finding
+            .ev("host_count", hosts.len())
+            .ev("hosts", list.join(", "));
     }
     if first.work_until > 0 {
         finding = finding.ev("planned_work_until", rfc3339(first.work_until));

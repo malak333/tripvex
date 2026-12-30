@@ -1,4 +1,4 @@
-//! `tripvex-agent arm` and `disarm`.
+//! `tripvex-agent arm` and `disarm` (for planned work, see `work.rs` too).
 //!
 //! The running agent owns the state, so the command asks it through a file in
 //! the state directory (root only), as `release` does. With no agent running
@@ -8,6 +8,7 @@ use crate::config::Config;
 use crate::respond::{self, Hold};
 use crate::state::{plain, State};
 use crate::util;
+use crate::work;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -15,6 +16,10 @@ use tripvex_common::{Finding, ResponseKind, Severity};
 
 /// How long a request is good for. The command waits a little over a minute.
 const REQUEST_SECS: u64 = 300;
+
+/// Planned work. A word of its own: an agent from before it must not take it
+/// for a plain `disarm`, which has no end.
+const FOR_A_WHILE: &str = "disarm-for-a-while";
 
 fn request_file(cfg: &Config) -> PathBuf {
     cfg.agent.state_dir.join("arm.request")
@@ -50,12 +55,14 @@ pub fn serve(cfg: &Config, state: &mut State) -> bool {
         .next()
         .and_then(|t| t.parse::<u64>().ok())
         .is_some_and(|t| now.abs_diff(t) > REQUEST_SECS);
+    let secs = lines.next().and_then(|t| t.parse::<u64>().ok());
     let done = match what {
         _ if old => {
             Err("nothing changed: the request was an old one. Run the command again".into())
         }
         "arm" => respond::set_arming(cfg, state, true, by, now),
         "disarm" => respond::set_arming(cfg, state, false, by, now),
+        FOR_A_WHILE => work::start(cfg, state, secs.unwrap_or(0), by, now),
         _ => Err("nothing changed: the request could not be read".into()),
     };
     let (word, said) = match &done {
@@ -78,7 +85,19 @@ pub fn reports(state: &State) -> Vec<Finding> {
         .arming_reports
         .iter()
         .map(|r| {
-            let f = if r.armed {
+            if r.over {
+                return over(r);
+            }
+            let f = if r.until > 0 {
+                let until = util::timestamp(r.until);
+                let mut f = disarmed(
+                    &format!("Containment is off on this host until {} for planned work", until),
+                    "An administrator ran `tripvex-agent disarm --for`: until then this host only alerts, and then it arms itself again.",
+                );
+                f.next_steps[2] =
+                    "To end it now, run `tripvex-agent arm` on its console.".into();
+                f.ev("until", until)
+            } else if r.armed {
                 Finding::new(
                     "agent.armed",
                     Severity::Low,
@@ -92,6 +111,41 @@ pub fn reports(state: &State) -> Vec<Finding> {
                 .ev("at", util::timestamp(r.ts))
         })
         .collect()
+}
+
+/// Planned work has ended.
+fn over(r: &crate::state::ArmingReport) -> Finding {
+    let sev = if r.found.is_empty() {
+        Severity::Low
+    } else {
+        Severity::Medium
+    };
+    let mut f = if r.armed {
+        Finding::new(
+            "agent.armed",
+            sev,
+            "The planned work is over: this host is armed again",
+        )
+    } else {
+        Finding::new(
+            "agent.armed",
+            sev,
+            "The planned work is over, but this host still only alerts",
+        )
+    }
+    .ev("planned_until", util::timestamp(r.until))
+    .ev("at", util::timestamp(r.ts));
+    if r.found.is_empty() {
+        return f.detail("It was disarmed with `tripvex-agent disarm --for`. Nothing happened in that time that would have contained it.");
+    }
+    f = f
+        .detail("It was disarmed with `tripvex-agent disarm --for`. In that time there were findings that would have contained it, had it been armed. What still goes on from them can contain it now.")
+        .ev("would_have_contained", plain(&r.found.join("; "), 2000));
+    f.next_steps = vec![
+        "Compare these findings with the work that was planned: anything that does not belong to it needs a closer look.".into(),
+        "Is something from the work still running that Tripvex objects to? Stop it, or allow it (docs/RULES.md).".into(),
+    ];
+    f
 }
 
 /// The state file was unreadable or gone, and with it whether the host was
@@ -268,8 +322,8 @@ fn who() -> String {
         .unwrap_or_default()
 }
 
-/// `tripvex-agent arm [--yes]` and `tripvex-agent disarm`.
-pub fn command(cfg_path: &Path, arm: bool, yes: bool) -> Result<(), String> {
+/// `tripvex-agent arm [--yes]` and `tripvex-agent disarm [--for <time>]`.
+pub fn command(cfg_path: &Path, arm: bool, yes: bool, secs: Option<u64>) -> Result<(), String> {
     let name = if arm { "arm" } else { "disarm" };
     if !util::is_admin() {
         return Err(format!(
@@ -316,7 +370,10 @@ pub fn command(cfg_path: &Path, arm: bool, yes: bool) -> Result<(), String> {
     let said = if lock.try_lock().is_ok() {
         let mut state = State::load(&cfg.agent.state_dir);
         respond::settle_arming(&cfg, &mut state, now);
-        let said = respond::set_arming(&cfg, &mut state, arm, &who(), now)?;
+        let said = match secs {
+            Some(secs) => work::start(&cfg, &mut state, secs, &who(), now)?,
+            None => respond::set_arming(&cfg, &mut state, arm, &who(), now)?,
+        };
         if state.unsaved() {
             return Err(format!(
                 "nothing changed: the state in {} could not be saved (is the disk full or read-only?)",
@@ -328,7 +385,11 @@ pub fn command(cfg_path: &Path, arm: bool, yes: bool) -> Result<(), String> {
             said
         )
     } else {
-        ask_running_agent(&cfg, name, Duration::from_secs(60))?
+        let what = match secs {
+            Some(_) => FOR_A_WHILE,
+            None => name,
+        };
+        ask_running_agent(&cfg, what, secs, Duration::from_secs(60))?
     };
     println!("{}", with_hold(said, hold));
     Ok(())
@@ -345,10 +406,18 @@ fn with_hold(said: String, hold: Hold) -> String {
 }
 
 /// Have the running agent do it, and wait for its answer.
-fn ask_running_agent(cfg: &Config, what: &str, limit: Duration) -> Result<String, String> {
+fn ask_running_agent(
+    cfg: &Config,
+    what: &str,
+    secs: Option<u64>,
+    limit: Duration,
+) -> Result<String, String> {
     let (req, done) = (request_file(cfg), answer_file(cfg));
     let _ = std::fs::remove_file(&done);
-    let text = format!("{}\n{}\n{}\n", what, who(), tripvex_common::now());
+    let mut text = format!("{}\n{}\n{}\n", what, who(), tripvex_common::now());
+    if let Some(secs) = secs {
+        text.push_str(&format!("{}\n", secs));
+    }
     util::write_private(&req, text.as_bytes())
         .map_err(|e| format!("cannot write {}: {}", req.display(), e))?;
     let wait = |limit: Duration| {
@@ -459,6 +528,32 @@ mod tests {
     }
 
     #[test]
+    fn planned_work_is_asked_for_on_the_console_too() {
+        let (cfg, mut st) = setup("work");
+        st.arming = Some(Arming::Armed);
+        let now = tripvex_common::now();
+        let ask = |secs: &str| {
+            let text = format!("{}\nalice\n{}\n{}", FOR_A_WHILE, now, secs);
+            std::fs::write(request_file(&cfg), text).unwrap();
+        };
+        for junk in ["", "soon", "5", "99999999999"] {
+            ask(junk);
+            assert!(serve(&cfg, &mut st));
+            assert_eq!(st.arming, Some(Arming::Armed), "{:?}", junk);
+        }
+        ask("7200");
+        assert!(serve(&cfg, &mut st));
+        assert_eq!(st.work.as_ref().unwrap().secs, 7200);
+        let said = std::fs::read_to_string(answer_file(&cfg)).unwrap();
+        assert!(said.starts_with("ok\ndisarmed for 2 hours"), "{}", said);
+        // Kept over a restart, and not overdue.
+        let hold = respond::arming_hold(&cfg, &look(&cfg, now), now);
+        assert!(matches!(hold, Hold::Work(_)), "{:?}", hold);
+        assert!(overdue(&cfg, &st, hold, u64::MAX).is_none());
+        std::fs::remove_dir_all(&cfg.agent.state_dir).unwrap();
+    }
+
+    #[test]
     fn the_command_and_the_running_agent_talk() {
         let (cfg, mut st) = setup("talk");
         let agent = {
@@ -471,12 +566,12 @@ mod tests {
                 st.arming
             })
         };
-        let said = ask_running_agent(&cfg, "arm", Duration::from_secs(20)).unwrap();
+        let said = ask_running_agent(&cfg, "arm", None, Duration::from_secs(20)).unwrap();
         assert!(said.starts_with("armed"), "{}", said);
         assert_eq!(agent.join().unwrap(), Some(Arming::Armed));
         assert!(!answer_file(&cfg).exists() && !requested(&cfg));
         // Nobody answers: the request is taken back.
-        let e = ask_running_agent(&cfg, "arm", Duration::from_millis(50)).unwrap_err();
+        let e = ask_running_agent(&cfg, "arm", None, Duration::from_millis(50)).unwrap_err();
         assert!(e.contains("did not answer"), "{}", e);
         assert!(!requested(&cfg));
         std::fs::remove_dir_all(&cfg.agent.state_dir).unwrap();
@@ -496,7 +591,7 @@ mod tests {
                 respond::set_arming(&cfg, &mut st, true, "alice", NOW).unwrap();
             })
         };
-        let said = ask_running_agent(&cfg, "arm", Duration::from_secs(1));
+        let said = ask_running_agent(&cfg, "arm", None, Duration::from_secs(1));
         agent.join().unwrap();
         assert_eq!(look(&cfg, NOW).arming, Some(Arming::Armed));
         let said = said.unwrap_or_else(|e| e);

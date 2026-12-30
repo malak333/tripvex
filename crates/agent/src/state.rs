@@ -63,6 +63,12 @@ pub struct ArmingReport {
     pub armed: bool,
     pub by: String,
     pub ts: u64,
+    /// When the planned work ends that it was disarmed for (0: no end).
+    pub until: u64,
+    /// That work is over.
+    pub over: bool,
+    /// What would have contained the host during it.
+    pub found: Vec<String>,
 }
 
 /// The keys in an `authorized_keys` file, to tell a rewrite that only removes
@@ -157,6 +163,8 @@ pub struct State {
     /// Whether this host may act (since 0.5). `None`: written by an earlier
     /// version, and not judged yet (see `respond::settle_arming`).
     pub arming: Option<Arming>,
+    /// `arming` is `Disarmed` only until this is over (see `work.rs`).
+    pub work: Option<crate::work::Work>,
     /// Changes of `arming` still to be reported.
     pub arming_reports: Vec<ArmingReport>,
     /// What would have contained this host while it only alerted.
@@ -174,6 +182,9 @@ pub struct State {
     /// including whether the host was armed, is lost. Kept until that has
     /// been reported.
     pub lost: bool,
+    /// See `work.rs`.
+    #[serde(skip)]
+    pub work_run: crate::work::Run,
     /// Since when, in this run, the clock has been behind `first_seen_ts`.
     #[serde(skip)]
     pub behind_since: Option<std::time::Instant>,

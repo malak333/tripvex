@@ -1218,10 +1218,7 @@ impl Config {
                 }
                 None => vec![Phase::Detected, Phase::Action],
             };
-            for (field, list) in [
-                ("only_rules", &n.only_rules),
-                ("only_hosts", &n.only_hosts),
-            ] {
+            for (field, list) in [("only_rules", &n.only_rules), ("only_hosts", &n.only_hosts)] {
                 if list.as_ref().is_some_and(Vec::is_empty) {
                     return Err(format!("{}: {} must name at least one", at, field));
                 }

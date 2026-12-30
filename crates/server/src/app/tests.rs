@@ -574,8 +574,8 @@ async fn silent_agent_raises_offline_incident_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quiet_host_raises_one_critical_alarm() {
     let (hook_url, got) = spawn_receiver().await;
-    let more = format!("quiet_after_secs = 900\n{}", hook(&hook_url))
-        .replace("\"low\"", "\"critical\"");
+    let more =
+        format!("quiet_after_secs = 900\n{}", hook(&hook_url)).replace("\"low\"", "\"critical\"");
     let (base, state) = spawn_server(&more).await;
     let beat = |id: &str, stopping: bool| {
         let mut agent = sample(Phase::Detected).agent;
@@ -619,7 +619,10 @@ async fn a_quiet_host_raises_one_critical_alarm() {
     assert!(f["title"].as_str().unwrap().contains("web-01.example.com"));
     assert!(f["title"].as_str().unwrap().contains("was stopped"));
     assert_eq!(f["evidence"]["planned_work_until"], "2096-10-02T07:06:40Z");
-    assert!(f["next_steps"][2].as_str().unwrap().contains("agent quiet web-01 --allow always"));
+    assert!(f["next_steps"][2]
+        .as_str()
+        .unwrap()
+        .contains("agent quiet web-01 --allow always"));
 
     // The one that went silent counts as offline first, then as quiet.
     assert_eq!(worker::deadman_pass(&state, now + 5000).await.unwrap(), 1);
@@ -629,7 +632,12 @@ async fn a_quiet_host_raises_one_critical_alarm() {
     beat("web-01", false).await;
     beat("web-01", true).await;
     state
-        .tx(|tx| tx.exec("UPDATE agents SET last_seen = last_seen + 10000", crate::p![]))
+        .tx(|tx| {
+            tx.exec(
+                "UPDATE agents SET last_seen = last_seen + 10000",
+                crate::p![],
+            )
+        })
         .await
         .unwrap();
     // (Both web hosts: one alarm.)
