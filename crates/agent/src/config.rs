@@ -200,6 +200,21 @@ pub struct WatchCfg {
     pub canaries: Vec<String>,
     /// Skip the built-in per-OS watch list.
     pub disable_defaults: bool,
+    /// Whose changed lines are shown in an alert.
+    pub show_changes: ShowChanges,
+}
+
+/// The files of which the agent keeps a copy, to say what changed in them.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowChanges {
+    /// Those of the built-in watch list (default).
+    #[default]
+    Defaults,
+    /// Also those listed in `files`.
+    All,
+    /// None.
+    Off,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -254,6 +269,9 @@ pub struct DetectCfg {
     /// Linux: listeners, module loads and ptrace from the kernel's audit
     /// subsystem as they happen.
     pub kernel_audit: AuditMode,
+    /// Linux, with `kernel_audit`: name the process that changed a watched
+    /// file, and who had logged in to start it.
+    pub file_writers: bool,
     /// Linux, with `kernel_audit`: also record outbound connections as
     /// evidence for findings about the processes that made them.
     pub audit_connect: bool,
@@ -343,6 +361,7 @@ impl Default for DetectCfg {
             bad_process_names: Vec::new(),
             include_loopback: false,
             kernel_audit: AuditMode::Auto,
+            file_writers: true,
             audit_connect: false,
         }
     }

@@ -695,6 +695,8 @@ pub struct Write {
     /// name, or the uid without one); None for a service nobody logged in
     /// to start. From the kernel's login uid.
     pub login: Option<String>,
+    /// The address of the SSH client in whose session it ran.
+    pub from: Option<std::net::IpAddr>,
 }
 
 /// Is this event one of the agent's own rules?
@@ -1921,13 +1923,19 @@ mod linux {
                     let login = who
                         .auid
                         .map(|a| self.users.get(&a).cloned().unwrap_or_else(|| a.to_string()));
+                    let ancestors = self.ancestors(who.ppid);
+                    // Now, while the session is there. A service has none.
+                    let from = login
+                        .as_ref()
+                        .and_then(|_| crate::detect::origin::client(&proc, &ancestors));
                     push_write(Write {
                         paths: paths.iter().map(|p| canonical(p)).collect(),
                         ms: group.first().map_or(0, |r| r.ms),
                         seen: now,
                         proc,
-                        ancestors: self.ancestors(who.ppid),
+                        ancestors,
                         login,
+                        from,
                     });
                     return;
                 }
@@ -2046,6 +2054,7 @@ mod linux {
             have.remove(&k);
         }
         let mut refused = lock(&WATCH_REFUSED);
+        let mut said: Vec<String> = Vec::new();
         for k in want {
             if have.contains_key(&k) || refused.contains(&k) {
                 continue;
@@ -2058,10 +2067,21 @@ mod linux {
                     have.insert(k, Instant::now());
                 }
                 Err(e) => {
-                    crate::info!("kernel audit: no watch on {}: {}", k.0, err_text(e));
+                    said.push(format!("{} ({})", k.0, err_text(e)));
                     refused.insert(k);
                 }
             }
+        }
+        // (A kernel without file watches refuses every one of them.)
+        if let Some(first) = said.first() {
+            crate::info!(
+                "kernel audit: no watch on {}{}: who changes it will not be known",
+                first,
+                match said.len() {
+                    1 => String::new(),
+                    n => format!(" and {} more paths", n - 1),
+                }
+            );
         }
     }
 
@@ -2372,16 +2392,18 @@ mod linux {
         const WHAT: &str = "listeners, module loads, ptrace";
         let cm = &cfg.allow.config_management;
         let writers = |ok: bool| {
-            (!cm.is_empty()).then(|| {
-                if ok {
-                    format!(
-                        "writers of watched files: kernel audit watch rules (allow.config_management = {})",
-                        cm.join(", ")
-                    )
-                } else {
-                    "writers of watched files: unknown without kernel audit, so no change is excused as configuration management".to_string()
-                }
-            })
+            match (ok, cm.is_empty()) {
+            (true, false) => Some(format!(
+                "writers of watched files: kernel audit watch rules (allow.config_management = {})",
+                cm.join(", ")
+            )),
+            (false, false) => Some("writers of watched files: unknown without kernel audit, so no change is excused as configuration management".to_string()),
+            (true, true) => cfg
+                .detect
+                .file_writers
+                .then(|| "writers of watched files: kernel audit watch rules".to_string()),
+            (false, true) => None,
+        }
         };
         if cfg.detect.kernel_audit == AuditMode::Off {
             let mut v = vec![format!("{}: polling (detect.kernel_audit = \"off\")", WHAT)];

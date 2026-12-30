@@ -235,6 +235,15 @@ fn judged_path(f: &Finding) -> Option<String> {
     Some(file.to_string())
 }
 
+/// Has the kernel reported a write for each of these findings whose file it
+/// watches?
+pub fn all_named(findings: &[Finding], writes: &[Write], host: &dyn Host) -> bool {
+    findings.iter().filter_map(judged_path).all(|p| {
+        let p = host.canonical(&p);
+        !host.watched(&p) || writes.iter().any(|w| w.paths.contains(&p))
+    })
+}
+
 /// Judge the integrity and account findings of one pass against the writes the kernel
 /// reported since the last one. `trusted`: kernel audit ran the whole
 /// window without losing events. Expected changes are capped at high and
@@ -336,8 +345,9 @@ fn add_writer(f: &mut Finding, last: &Write, all: &[&Write]) {
         f.evidence.insert("writer_exe".into(), p.exe.clone());
     }
     if !p.cmdline.is_empty() {
+        let shown = super::mask::command(&p.cmdline);
         f.evidence
-            .insert("writer_cmdline".into(), crate::util::clip(&p.cmdline, 300));
+            .insert("writer_cmdline".into(), crate::util::clip(&shown, 300));
     }
     f.evidence.insert(
         "writer_login".into(),
@@ -350,12 +360,29 @@ fn add_writer(f: &mut Finding, last: &Write, all: &[&Write]) {
         f.evidence
             .insert("writer_parents".into(), chain.join(" < "));
     }
+    // (Not under a name whose address the server may ban: this one is the
+    // operator's own more often than not.)
+    if let Some(ip) = last.from {
+        f.evidence.insert("writer_from".into(), ip.to_string());
+    }
     let mut names: Vec<String> = all.iter().map(|w| who(&w.proc)).collect();
     names.dedup();
-    if names.len() > 1 {
+    let several = names.len() > 1;
+    if several {
         names.truncate(8);
         f.evidence.insert("writers".into(), names.join(", "));
     }
+    f.detail = format!(
+        "{} {} by {}, {}.",
+        f.detail,
+        if several { "Last changed" } else { "Changed" },
+        who(p),
+        match (&last.login, last.from) {
+            (Some(l), Some(ip)) => format!("in a login session of {} from {}", l, ip),
+            (Some(l), None) => format!("in a login session of {}", l),
+            (None, _) => "which was not started from a login".into(),
+        }
+    );
 }
 
 #[cfg(test)]
@@ -399,6 +426,7 @@ mod tests {
             proc: p,
             ancestors,
             login: login.map(str::to_string),
+            from: None,
         }
     }
 

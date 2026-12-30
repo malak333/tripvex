@@ -308,6 +308,16 @@ mod linux {
         }
     }
 
+    /// The SSH client in whose session a process runs that the kernel has
+    /// just reported. It may have ended since; its parents not yet.
+    pub fn client(p: &ProcInfo, ancestors: &[ProcInfo]) -> Option<IpAddr> {
+        let mut links = Links::new();
+        let all = || std::iter::once(p).chain(ancestors);
+        all().for_each(|a| remember(&mut links, a));
+        let first = all().find(|a| a.pid != 0 && a.start != 0)?;
+        find(first.pid, first.start, &links, MAX_STEPS_AT_START)
+    }
+
     /// What is known of the processes that started since the last pass.
     pub fn links(started: &[Captured]) -> Links {
         let mut out = Links::new();

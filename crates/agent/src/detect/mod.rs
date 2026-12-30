@@ -3,12 +3,14 @@
 pub mod accounts;
 pub mod audit;
 pub mod bans;
+pub mod changes;
 pub mod cm;
 pub mod failures;
 pub mod fim;
 pub mod honeytokens;
 pub mod kevents;
 pub mod logins;
+pub mod mask;
 pub mod net;
 pub mod origin;
 pub mod playbook;
@@ -105,14 +107,18 @@ pub struct Engine {
     fim_window: Option<Instant>,
     /// Tells package updates of watched programs from tampering.
     updates: updates::Updates,
+    /// What the watched files said at the last pass.
+    copies: Option<changes::Copies>,
 }
 
 impl Engine {
     pub fn new(cfg: Config, mut state: State) -> Engine {
         fix_first_seen(&mut state, tripvex_common::now(), CLOCK_PATIENCE);
         let cm = cm::entries(&cfg.allow.config_management);
+        let fim = fim::Fim::new(&cfg);
         Engine {
-            fim: fim::Fim::new(&cfg),
+            copies: changes::Copies::open(&cfg, &fim, &state),
+            fim,
             cfg,
             state,
             procs: procs::ProcMon::default(),
@@ -163,7 +169,8 @@ impl Engine {
         let reliable = audit::events_reliable();
         let writes_complete = audit::writes_complete();
         audit::maintain();
-        if !self.cm.is_empty() {
+        let name_writers = !self.cm.is_empty() || self.cfg.detect.file_writers;
+        if name_writers {
             self.collect_writes(reliable && writes_complete);
         }
         // Parents of processes that may be gone by now, for ptrace targets:
@@ -230,6 +237,10 @@ impl Engine {
             kevents::clear_fim_dirty();
             let before = updates::fingerprints(&self.fim, &self.state);
             let mut changed = self.fim.scan(&mut self.state);
+            if let Some(c) = &mut self.copies {
+                c.explain(&mut changed);
+                c.learn(&self.state);
+            }
             // Read in the same window as the files, so that an account
             // configuration management added (useradd under a Puppet run)
             // is judged by who wrote /etc/passwd and /etc/group.
@@ -247,7 +258,8 @@ impl Engine {
             if cfg!(target_os = "linux") {
                 changed.append(&mut accts);
             }
-            if !self.cm.is_empty() {
+            if name_writers {
+                self.await_writers(&changed);
                 self.judge_writers(&mut changed, started);
             }
             // (What the start-up scan finds is never acted on, so it is not
@@ -266,6 +278,11 @@ impl Engine {
             kevents::watch_dirs(&dirs);
             if !self.cm.is_empty() {
                 audit::watch_writes(&dirs);
+            } else if name_writers {
+                // Only for what would be reported.
+                let cfg = &self.cfg;
+                let active = |rule: &str| rule_active(cfg, rule);
+                audit::watch_writes(&self.fim.dirs_of(&active));
             }
             let found = self.kernel_modules(&[]);
             if !found.is_empty() {
@@ -420,6 +437,22 @@ impl Engine {
         self.writes.append(&mut w);
     }
 
+    /// The kernel's report of a write can come a moment after the change it
+    /// made was seen. Without configuration management to tell apart, nothing
+    /// else has waited for it.
+    fn await_writers(&mut self, changed: &[Finding]) {
+        if !audit::active() {
+            return;
+        }
+        let since = Instant::now();
+        while !cm::all_named(changed, &self.writes, &LiveHost { window: None })
+            && since.elapsed() < Duration::from_millis(500)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+            self.collect_writes(true);
+        }
+    }
+
     /// Tell configuration management's changes from anyone else's, then
     /// start the next window.
     fn judge_writers(&mut self, changed: &mut [Finding], started: Instant) {
@@ -430,6 +463,23 @@ impl Engine {
         };
         let trusted = self.writes_reliable && self.fim_window.is_some() && audit::active();
         cm::judge(&self.cm, changed, &self.writes, trusted, &host);
+        // Not left open: a missing name must not look like a missing feature.
+        if cfg!(target_os = "linux") && !self.first {
+            for f in changed.iter_mut().filter(|f| f.rule.starts_with("fim.")) {
+                if f.evidence.contains_key("writer") {
+                    continue;
+                }
+                let path = f.evidence.get("path").map(|p| audit::canonical(p));
+                let why = if !audit::active() {
+                    "not known: kernel audit is not available on this host, or switched off"
+                } else if !path.is_some_and(|p| cm::Host::covered(&host, &p)) {
+                    "not known: the kernel did not watch this file for the agent when it changed"
+                } else {
+                    "not known: the kernel did not report the write (changed through another name, or not on this host)"
+                };
+                f.evidence.insert("writer".into(), why.into());
+            }
+        }
         // Kept a little longer: an event read just before this pass may
         // be for a write the next one sees.
         let keep = started

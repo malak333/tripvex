@@ -18,7 +18,7 @@ const MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DIR_ENTRIES: usize = 2000;
 /// Paths that a heartbeat names as watched only in part.
 const MAX_PARTLY_NAMED: usize = 10;
-const ABSENT: &str = "absent";
+pub(super) const ABSENT: &str = "absent";
 /// Programs that intruders replace (see `detect::updates`).
 pub const PROGRAM_RULE: &str = "fim.system_binary";
 
@@ -413,7 +413,7 @@ fn expand_listed(pattern: &str) -> (Vec<PathBuf>, Option<(String, Listed)>) {
 
 /// Content fingerprint of one file, or `absent`.
 /// The state of the path could not be determined this time.
-const UNKNOWN: &str = "unknown";
+pub(super) const UNKNOWN: &str = "unknown";
 
 /// Does this error mean the file really is not there?
 pub fn gone(e: &std::io::Error) -> bool {
@@ -596,7 +596,63 @@ fn change(old: &str, new: &str) -> String {
     "modified".into()
 }
 
+/// "root (0), group adm (4)" from a fingerprint's metadata part.
+fn owner_of(meta: &str) -> Option<String> {
+    let id = |p: &str| meta.split('|').find_map(|x| x.strip_prefix(p));
+    let named = |file: &str, id: &str| {
+        let text = crate::util::read_lossy(file).unwrap_or_default();
+        let name = text.lines().find_map(|l| {
+            let mut f = l.split(':');
+            let name = f.next()?;
+            (f.nth(1) == Some(id)).then(|| crate::state::plain(name, 64))
+        });
+        match name {
+            Some(n) => format!("{} ({})", n, id),
+            None => id.to_string(),
+        }
+    };
+    let (u, g) = (id("u=")?, id("g=")?);
+    Some(format!(
+        "{}, group {}",
+        named("/etc/passwd", u),
+        named("/etc/group", g)
+    ))
+}
+
+/// When the file at this path last changed, by the file system: when its
+/// status did where that is known, which a program cannot set.
+fn changed_at(path: &str) -> Option<u64> {
+    let m = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        u64::try_from(m.ctime()).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let t = m.modified().ok()?;
+        t.duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs())
+    }
+}
+
 fn finding(wt: &Watch, path: &str, old: &str, new: &str) -> Finding {
+    let mut f = plain_finding(wt, path, old, new);
+    if let Some(t) = changed_at(path).filter(|_| new != ABSENT) {
+        f = f.ev("changed_at", crate::util::timestamp(t));
+    }
+    let (was, is) = (owner_of(split_fp(old).1), owner_of(split_fp(new).1));
+    if is.is_some() && was != is {
+        if let Some(was) = was {
+            f = f.ev("old_owner", was);
+        }
+        f = f.ev("new_owner", is.unwrap_or_default());
+    }
+    f
+}
+
+fn plain_finding(wt: &Watch, path: &str, old: &str, new: &str) -> Finding {
     let ch = change(old, new);
     let ch = ch.as_str();
     Finding::new(wt.rule, wt.severity, format!("{} {}: {}", wt.what, ch, path))
@@ -938,6 +994,11 @@ impl Fim {
         }
     }
 
+    /// Everything watched but the canaries.
+    pub fn watches(&self) -> &[Watch] {
+        &self.watches
+    }
+
     /// The programs that `PROGRAM_RULE` watches.
     pub fn programs(&self) -> impl Iterator<Item = &str> {
         self.watches
@@ -962,8 +1023,14 @@ impl Fim {
     /// through its directory, which also sees it replaced or created; one
     /// not there yet, through the nearest directory that is.
     pub fn watch_dirs(&self) -> Vec<(PathBuf, Option<Vec<String>>)> {
+        self.dirs_of(&|_| true)
+    }
+
+    /// The same for these rules only.
+    pub fn dirs_of(&self, rule: &dyn Fn(&str) -> bool) -> Vec<(PathBuf, Option<Vec<String>>)> {
         let mut m: BTreeMap<PathBuf, Option<BTreeSet<String>>> = BTreeMap::new();
-        for wt in self.watches.iter().chain(&self.canaries) {
+        let all = self.watches.iter().chain(&self.canaries);
+        for wt in all.filter(|w| rule(w.rule)) {
             if !wt.path.starts_with('/') && !wt.path.starts_with("~*/") {
                 continue;
             }
@@ -1239,6 +1306,12 @@ const MAX_KEYS_BYTES: usize = 1024 * 1024;
 /// (options, type, key) of a line in an authorized_keys file, split up as sshd
 /// does it. None: a comment, or nothing sshd takes for a key.
 fn ssh_key(line: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    ssh_key_parts(line).map(|(options, kind, key, _)| (options, kind, key))
+}
+
+/// The same, with the comment behind the key.
+#[allow(clippy::type_complexity)]
+pub(super) fn ssh_key_parts(line: &[u8]) -> Option<(&[u8], &[u8], &[u8], &[u8])> {
     fn trim(l: &[u8]) -> &[u8] {
         let n = l.iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
         &l[n..]
@@ -1273,8 +1346,8 @@ fn ssh_key(line: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
         let (kind, rest) = field(rest);
         (first, kind, rest)
     };
-    let (key, _comment) = field(rest);
-    (is_type(kind) && !key.is_empty()).then_some((options, kind, key))
+    let (key, comment) = field(rest);
+    (is_type(kind) && !key.is_empty()).then_some((options, kind, key, comment))
 }
 
 /// The keys in `text`: a line that has the same key with the same options as
