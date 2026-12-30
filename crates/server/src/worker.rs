@@ -747,14 +747,21 @@ async fn ask_clock(state: &Arc<AppState>) -> Result<Clock, String> {
     Ok(clock)
 }
 
-/// One pass of the dead-man switch: alert on agents that went silent
-/// without announcing containment or a clean stop.
+/// `silent_agents`, as if it were `now`.
+#[cfg(test)]
 pub async fn deadman_pass(state: &Arc<AppState>, now: u64) -> Result<usize, String> {
+    silent_agents(state, now, false).await
+}
+
+/// One pass of the dead-man switch: alert on agents that went silent
+/// without announcing containment or a clean stop. With `ask`, `now` counts
+/// only as far as the database's clock has got.
+async fn silent_agents(state: &Arc<AppState>, now: u64, ask: bool) -> Result<usize, String> {
     let mut total = 0;
     // In portions: a network split can take thousands at once, and each
     // transaction holds up others that count and notify.
     loop {
-        let n = deadman_portion(state, now).await?;
+        let n = deadman_portion(state, now, ask).await?;
         total += n;
         if n < DEADMAN_PORTION as usize {
             return Ok(total);
@@ -776,7 +783,7 @@ pub enum Looked {
     ClockSet(u64),
 }
 
-/// `deadman_pass`, if its result would mean something. `last`: the clock at
+/// `silent_agents`, if its result would mean something. `last`: the clock at
 /// the look before this one.
 pub async fn deadman_check(
     state: &Arc<AppState>,
@@ -797,19 +804,25 @@ pub async fn deadman_check(
         .await?;
     // `now` is from before this look: should another database server take over
     // in between, nobody looks silent by the new one's time. But this server's
-    // own clock may just have been set ahead, and `now` with it.
-    let found = deadman_pass(state, now.min(clock.time)).await?;
+    // own clock may just have been set ahead, and `now` with it. And should the
+    // new one's clock be behind, it is asked again when the agents are judged.
+    let found = silent_agents(state, now.min(clock.time), true).await?;
     Ok(Looked::Found(found))
 }
 
 const DEADMAN_PORTION: u32 = 100;
 
-async fn deadman_portion(state: &Arc<AppState>, now: u64) -> Result<usize, String> {
-    let cutoff = now.saturating_sub(state.cfg.server.offline_after_secs);
+async fn deadman_portion(state: &Arc<AppState>, now: u64, ask: bool) -> Result<usize, String> {
     // One transaction: an agent is marked offline exactly when its alarm is
     // stored, so a failure in between cannot lose the alarm.
     let st = state.clone();
     let raised = state.tx(move |tx| {
+    let mut now = now;
+    if ask {
+        tx.set_clock()?;
+        now = now.min(clock::now());
+    }
+    let cutoff = now.saturating_sub(st.cfg.server.offline_after_secs);
     let gone = db::mark_offline(tx, cutoff, DEADMAN_PORTION)?;
     let mut raised = Vec::new();
     for agent in gone {
@@ -1462,6 +1475,21 @@ mod tests {
             let looked = deadman_check(&state, now + 240, &mut None).await;
             assert_eq!(looked, Ok(Looked::Found(usize::from(reported))));
             assert_eq!(noticed(&state).await, reported);
+        }
+    }
+
+    /// The database's clock was set back after it was asked for the time, and
+    /// another server has put right by it when the agents were last seen.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agents_are_judged_by_the_time_when_they_are_judged() {
+        let state = with_a_silent_agent(180).await;
+        let now = clock::now();
+        for (seen, reported) in [(now, 0), (now - 200, 1)] {
+            state
+                .tx(move |tx| tx.exec("UPDATE agents SET last_seen = $1", crate::p![seen]))
+                .await
+                .unwrap();
+            assert_eq!(silent_agents(&state, now + 240, true).await, Ok(reported));
         }
     }
 
