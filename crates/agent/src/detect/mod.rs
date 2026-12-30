@@ -89,6 +89,8 @@ pub struct Engine {
     ledger: audit::ModuleLedger,
     /// Recent process starts: pid -> (parent, when seen).
     parents: std::collections::HashMap<u32, (u32, Instant)>,
+    /// Finds the ports that containers have open.
+    elsewhere: net::Elsewhere,
     context: Context,
     /// The next pass is the first of this run.
     first: bool,
@@ -120,6 +122,7 @@ impl Engine {
             listed_alone: None,
             ledger: audit::ModuleLedger::default(),
             parents: std::collections::HashMap::new(),
+            elsewhere: net::Elsewhere::default(),
             context: Context::default(),
             first: true,
             cm,
@@ -177,12 +180,19 @@ impl Engine {
         out.extend(procs::scan_ptrace(&self.cfg, &heard, &parents));
         out.extend(self.procs.scan_crashes(&self.cfg, &heard));
 
-        let listeners = net::list(&plist);
+        let (listeners, all_listed) = net::list(&plist);
         // Those audit reported first: they name the process, even if the
         // listener closed again within the pass.
         let mut opened = net::heard(&heard);
         opened.extend(listeners.iter().cloned());
-        out.extend(net::scan(&self.cfg, &mut self.state, &opened));
+        let pass = net::Pass {
+            complete: all_listed,
+            elsewhere: self.elsewhere.look(&self.cfg, &self.state, &opened),
+            first: self.first,
+            now: tripvex_common::now(),
+            at: Instant::now(),
+        };
+        out.extend(net::scan(&self.cfg, &mut self.state, &opened, pass));
         if audit::active() {
             out.extend(self.audited_modules(&heard, reliable));
         }

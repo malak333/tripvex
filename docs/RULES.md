@@ -171,13 +171,37 @@ make step 3 part of the change.
 
 | Rule | Default | Fires when |
 |---|---|---|
-| `net.backdoor_port` | high | Something starts listening on a port popular with bind shells and bots (4444, 1337, 31337, 6667, ...) |
+| `net.backdoor_port` | high | Something starts listening on a port popular with bind shells and bots: 1337, 4444, 4445, 5555, 6666, 6667, 6697, 9001, 12345, 31337, 54321 |
 | `net.new_listener` | medium | Any new non-loopback TCP listener appears after the baseline. Exempt ports with `allow.listen_ports` |
 
 On Linux with kernel audit (see below), a listener is reported as it opens,
 with the process that opened it, even if it closes again within a second.
 Without it, listeners are read every pass (5 seconds) and one that comes and
-goes in between is missed.
+goes in between is missed. Listeners inside a container are reported only with
+kernel audit, when they open while the agent runs.
+
+A port is reported once while it stays open, and stays known while its service
+or container restarts. After it has been closed for 10 minutes (a backdoor port)
+or 26 hours (any other), or for `alert.dedup_secs` if that is longer, the agent
+forgets it and reports it again when it opens. A port that is open in a
+container counts as open. If the ports of the containers cannot all be read (there
+are very many, for example), no port is forgotten and the agent's log says so.
+
+Ports that were open when the baseline was learned are never forgotten. (Those
+open only inside a container are not in the baseline.) Versions up to 0.6.3 did
+not note which ports these were. After an upgrade from one of them, the ports
+that the agent already knew and that are open at the first start take their
+place, also those in containers.
+
+Put a port in `allow.listen_ports` if a service of yours uses one of the
+backdoor ports, or opens its port only now and then (a weekly job, for example).
+Otherwise it is reported each time it comes back, and with
+`response.min_severity = "high"` a backdoor port isolates an armed host. For a
+program that opens a different port each time, such as an FTP server in passive
+mode, lower the severity of `net.new_listener`.
+
+The agent knows a port by its number only: another program that takes over a
+known port is not reported.
 
 ## Logins and accounts
 

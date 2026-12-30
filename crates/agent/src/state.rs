@@ -102,6 +102,12 @@ pub struct State {
     /// Known TCP listeners ("tcp:22").
     pub listeners: BTreeSet<String>,
     pub listeners_learned: bool,
+    /// Those of `listeners` that opened after the baseline -> since when they
+    /// have been closed (0: open). See `detect::net::forget_closed`.
+    pub later_listeners: BTreeMap<String, u64>,
+    /// The ports that a version up to 0.6.3 learned have been sorted into
+    /// `later_listeners`, if they were closed.
+    pub listeners_sorted: bool,
     /// When a containment response last fired (boot-loop guard).
     pub last_response_ts: u64,
     /// How the host was isolated, if it currently is (for `release`).
@@ -171,6 +177,9 @@ pub struct State {
     /// Since when, in this run, the clock has been behind `first_seen_ts`.
     #[serde(skip)]
     pub behind_since: Option<std::time::Instant>,
+    /// Since when this run has seen the closed `later_listeners` closed.
+    #[serde(skip)]
+    pub watched_closed: BTreeMap<String, std::time::Instant>,
     #[serde(skip)]
     path: PathBuf,
     #[serde(skip)]
@@ -340,6 +349,9 @@ impl State {
         self.users_learned = false;
         self.listeners.clear();
         self.listeners_learned = false;
+        self.later_listeners.clear();
+        self.watched_closed.clear();
+        self.listeners_sorted = false;
         self.admins.clear();
         self.admins_learned = false;
         self.admins_primary = false;
