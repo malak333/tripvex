@@ -3,6 +3,8 @@
 
 use crate::config::Config;
 use crate::state::State;
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 use tripvex_common::{Finding, Listener, ProcInfo, Severity};
 
 /// Ports popular with bind shells, implants and IRC bots.
@@ -10,22 +12,72 @@ const BACKDOOR_PORTS: &[u16] = &[
     1337, 4444, 4445, 5555, 6666, 6667, 6697, 9001, 12345, 31337, 54321,
 ];
 
+/// How long a port that opened after the baseline may be closed before it is
+/// forgotten, so that it is reported again when it opens. For a backdoor port,
+/// longer than a service usually needs to restart or to be upgraded; for
+/// others, longer than the break between two runs of a nightly job.
+const FORGET_BACKDOOR_SECS: u64 = 600;
+const FORGET_SECS: u64 = 26 * 3600;
+
+/// So long, the agent must also have seen the port closed itself: at a boot, a
+/// service gets this time to come up, however long the host was off and
+/// whatever the clock said first. (One that is open by the first pass is judged
+/// by the clock alone, see `scan`: that never contains the host.)
+const WATCHED_CLOSED: Duration = Duration::from_secs(600);
+
 fn is_loopback(addr: &str) -> bool {
     addr.starts_with("127.") || addr == "::1" || addr == "localhost"
 }
 
-pub fn scan(cfg: &Config, state: &mut State, listeners: &[Listener]) -> Vec<Finding> {
+/// What a pass knows besides the listeners it found.
+pub struct Pass {
+    /// Those are all there are. When they could not be read, one that is
+    /// missing says nothing about its port.
+    pub complete: bool,
+    /// The ports open in other network namespaces (containers), if this pass
+    /// looked there: see `Elsewhere`.
+    pub elsewhere: Option<BTreeSet<String>>,
+    /// The first pass of this run, whose findings never contain the host.
+    pub first: bool,
+    pub now: u64,
+    pub at: Instant,
+}
+
+fn key_of(cfg: &Config, l: &Listener) -> Option<String> {
+    let skip = is_loopback(&l.addr) && !cfg.detect.include_loopback;
+    (!skip).then(|| format!("{}:{}", l.proto, l.port))
+}
+
+pub fn scan(cfg: &Config, state: &mut State, listeners: &[Listener], pass: Pass) -> Vec<Finding> {
     let mut out = Vec::new();
+    let open: BTreeSet<String> = listeners.iter().filter_map(|l| key_of(cfg, l)).collect();
     let learning = !state.listeners_learned;
-    for l in listeners {
-        if is_loopback(&l.addr) && !cfg.detect.include_loopback {
-            continue;
+    if pass.first {
+        // Closed when the agent last looked, long ago, and open now.
+        let back = |key: &String, closed: u64| {
+            let long = pass.now.saturating_sub(closed) >= forget_after(cfg, key);
+            closed != 0 && long && open.contains(key)
+        };
+        let later = std::mem::take(&mut state.later_listeners);
+        for (key, closed) in later {
+            if back(&key, closed) {
+                state.listeners.remove(&key);
+            } else {
+                state.later_listeners.insert(key, closed);
+            }
         }
-        let key = format!("{}:{}", l.proto, l.port);
+    }
+    for l in listeners {
+        let Some(key) = key_of(cfg, l) else {
+            continue;
+        };
         if state.listeners.contains(&key) {
             continue;
         }
         state.listeners.insert(key.clone());
+        if !learning {
+            state.later_listeners.insert(key.clone(), 0);
+        }
         state.touch();
         if learning || cfg.allow.listen_ports.contains(&l.port) {
             continue;
@@ -62,9 +114,228 @@ pub fn scan(cfg: &Config, state: &mut State, listeners: &[Listener]) -> Vec<Find
     }
     if learning {
         state.listeners_learned = true;
+        state.listeners_sorted = true;
         state.touch();
     }
+    forget_closed(cfg, state, &open, &pass);
     out
+}
+
+/// Keep track of which of the ports that opened after the baseline are closed,
+/// and forget those that have been for long enough. The ports of the baseline
+/// are never forgotten: they belong to this host.
+fn forget_closed(cfg: &Config, state: &mut State, open: &BTreeSet<String>, pass: &Pass) {
+    // The port of a container is not among this host's: only a pass that
+    // looked there too can tell that a port is closed.
+    let there = pass.elsewhere.as_ref().filter(|_| pass.complete);
+    let is_open = |key: &String| open.contains(key) || there.is_some_and(|t| t.contains(key));
+    let now = pass.now.max(1);
+    let mut changed = false;
+    if there.is_some() && !state.listeners_sorted {
+        // Written by a version that never forgot a port, nor noted which ones
+        // are the baseline's: those that are closed now may not be.
+        for key in state.listeners.iter().filter(|k| !is_open(k)) {
+            state.later_listeners.entry(key.clone()).or_insert(0);
+        }
+        state.listeners_sorted = true;
+        changed = true;
+    }
+    let mut gone = Vec::new();
+    for (key, closed) in state.later_listeners.iter_mut() {
+        if is_open(key) {
+            state.watched_closed.remove(key);
+            changed |= std::mem::take(closed) != 0;
+            continue;
+        }
+        if there.is_none() {
+            continue;
+        }
+        let watched = *state.watched_closed.entry(key.clone()).or_insert(pass.at);
+        if *closed == 0 || *closed > now {
+            // (Later than now: the clock was put back.)
+            *closed = now;
+            changed = true;
+        } else if now - *closed >= forget_after(cfg, key)
+            && pass.at.saturating_duration_since(watched) >= WATCHED_CLOSED
+        {
+            gone.push(key.clone());
+        }
+    }
+    for key in gone {
+        state.later_listeners.remove(&key);
+        state.watched_closed.remove(&key);
+        state.listeners.remove(&key);
+        changed = true;
+    }
+    if changed {
+        state.touch();
+    }
+}
+
+/// (Not before `alert.dedup_secs` is over: until then the finding would be
+/// dropped as a repeat, and the port be known again.)
+fn forget_after(cfg: &Config, key: &str) -> u64 {
+    let port = key.rsplit(':').next().and_then(|p| p.parse().ok());
+    let secs = match port {
+        Some(p) if BACKDOOR_PORTS.contains(&p) => FORGET_BACKDOOR_SECS,
+        _ => FORGET_SECS,
+    };
+    secs.max(cfg.alert.dedup_secs)
+}
+
+/// Looks for open ports in the other network namespaces. Kernel audit reports
+/// a listener in a container, but the host's own list never shows it.
+#[derive(Default)]
+pub struct Elsewhere {
+    next: Option<Instant>,
+    /// Looks in a row that could not read everything.
+    failed: u32,
+}
+
+impl Elsewhere {
+    const EVERY: Duration = Duration::from_secs(60);
+    /// No further namespace is read after this: anybody can start any number.
+    const AT_MOST: Duration = Duration::from_secs(2);
+
+    /// The ports open there, if that decides whether one is closed. `None`:
+    /// did not look this time, or could not read all of them.
+    pub fn look(
+        &mut self,
+        cfg: &Config,
+        state: &State,
+        listeners: &[Listener],
+    ) -> Option<BTreeSet<String>> {
+        let start = Instant::now();
+        if self.next.is_some_and(|t| start < t) {
+            return None;
+        }
+        // (Nobody would hear of a port that is forgotten.)
+        if !["net.backdoor_port", "net.new_listener"]
+            .iter()
+            .any(|r| super::rule_active(cfg, r))
+        {
+            return None;
+        }
+        let open: BTreeSet<String> = listeners.iter().filter_map(|l| key_of(cfg, l)).collect();
+        let to_sort = state.listeners_learned && !state.listeners_sorted;
+        if !to_sort && state.later_listeners.keys().all(|k| open.contains(k)) {
+            return None;
+        }
+        let found = elsewhere(cfg, start + Self::AT_MOST);
+        // At most a hundredth of the time goes into this.
+        self.next = Some(Instant::now() + Self::EVERY.max(start.elapsed() * 100));
+        self.failed = if found.is_some() { 0 } else { self.failed + 1 };
+        if self.failed == 5 {
+            crate::warn!(
+                "the listening ports of this host's containers could not all be read (too many of \
+                 them, or no permission): until they can be, a port that was reported before is \
+                 not reported again when it reopens. New ports are still reported"
+            );
+        }
+        found
+    }
+}
+
+/// (Containers elsewhere run in a virtual machine of their own.)
+#[cfg(not(target_os = "linux"))]
+fn elsewhere(_cfg: &Config, _deadline: Instant) -> Option<BTreeSet<String>> {
+    Some(BTreeSet::new())
+}
+
+#[cfg(target_os = "linux")]
+fn elsewhere(cfg: &Config, deadline: Instant) -> Option<BTreeSet<String>> {
+    elsewhere_in(std::path::Path::new("/proc"), cfg, deadline)
+}
+
+/// The ports open in every network namespace but the agent's own, read
+/// through one process in each.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn elsewhere_in(
+    proc: &std::path::Path,
+    cfg: &Config,
+    deadline: Instant,
+) -> Option<BTreeSet<String>> {
+    use std::os::unix::fs::MetadataExt;
+    // Each namespace has a table, and so an inode, of its own. (The links in
+    // ns/ say the same, but kernels before 3.8 have none.)
+    let namespace = |net: &std::path::Path| std::fs::metadata(net.join("tcp")).map(|m| m.ino());
+    let mut out = BTreeSet::new();
+    let own = match namespace(&proc.join("self/net")) {
+        Ok(ns) => ns,
+        // Before 2.6.25 there were no namespaces.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(out),
+        Err(_) => return None,
+    };
+    let mut read = BTreeSet::from([own]);
+    let mut failed = BTreeSet::new();
+    for e in std::fs::read_dir(proc).ok()?.flatten() {
+        let name = e.file_name();
+        if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let net = e.path().join("net");
+        // (An error: gone by now, or a zombie.)
+        let Ok(ns) = namespace(&net) else { continue };
+        if read.contains(&ns) {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let (found, complete) = tables(&net);
+        // (If the process ended meanwhile, a table may have been missing.)
+        if !complete || namespace(&net).ok() != Some(ns) {
+            failed.insert(ns);
+            continue;
+        }
+        out.extend(found.into_iter().filter_map(|(addr, port, _)| {
+            let l = Listener {
+                proto: "tcp".into(),
+                addr,
+                port,
+                pid: 0,
+                process: String::new(),
+            };
+            key_of(cfg, &l)
+        }));
+        failed.remove(&ns);
+        read.insert(ns);
+    }
+    failed.is_empty().then_some(out)
+}
+
+/// The listeners in the TCP tables of one network namespace (address, port,
+/// inode), and whether these are all there are.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn tables(net: &std::path::Path) -> (Vec<(String, u16, u64)>, bool) {
+    use std::io::BufRead;
+    let mut out = Vec::new();
+    let mut complete = true;
+    for (file, v6) in [("tcp", false), ("tcp6", true)] {
+        let table = match std::fs::File::open(net.join(file)) {
+            Ok(f) => std::io::BufReader::new(f),
+            Err(e) => {
+                // (Without IPv6 there is no tcp6.)
+                complete &= v6 && e.kind() == std::io::ErrorKind::NotFound;
+                continue;
+            }
+        };
+        // (Line by line: a busy host has very many connections in it.)
+        for line in table.lines().skip(1) {
+            match line {
+                Ok(l) => out.extend(parse_proc_net_line(&l, v6)),
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    (out, complete)
 }
 
 /// TCP listeners the kernel reported as they opened (audit).
@@ -84,27 +355,18 @@ pub fn heard(events: &[super::audit::Event]) -> Vec<Listener> {
         .collect()
 }
 
+/// The TCP listeners, and whether these are all there are (false: they could
+/// not be read, or not all of them).
 #[cfg(target_os = "linux")]
-pub fn list(procs: &[ProcInfo]) -> Vec<Listener> {
-    let mut out = Vec::new();
-    for (file, v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
-        let Ok(text) = std::fs::read_to_string(file) else {
-            continue;
-        };
-        for line in text.lines().skip(1) {
-            if let Some((addr, port, inode)) = parse_proc_net_line(line, v6) {
-                out.push((addr, port, inode));
-            }
-        }
-    }
-    out.sort();
-    out.dedup();
+pub fn list(procs: &[ProcInfo]) -> (Vec<Listener>, bool) {
+    let (out, complete) = tables(std::path::Path::new("/proc/net"));
     // One pass over /proc for all of them: a user with thousands of
     // listeners must not be able to slow every detection pass down.
     let owners = socket_owners();
     let names: std::collections::HashMap<u32, &str> =
         procs.iter().map(|p| (p.pid, p.name.as_str())).collect();
-    out.into_iter()
+    let out = out
+        .into_iter()
         .map(|(addr, port, inode)| {
             let pid = owners.get(&inode).copied().unwrap_or(0);
             let process = names
@@ -120,7 +382,8 @@ pub fn list(procs: &[ProcInfo]) -> Vec<Listener> {
                 process,
             }
         })
-        .collect()
+        .collect();
+    (out, complete)
 }
 
 /// Parse one `/proc/net/tcp{,6}` row; returns listeners only.
@@ -178,14 +441,14 @@ fn socket_owners() -> std::collections::HashMap<u64, u32> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn list(_procs: &[ProcInfo]) -> Vec<Listener> {
-    let Some(text) = crate::util::cmd_stdout(
-        "/usr/sbin/lsof",
-        &["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"],
-    ) else {
-        return Vec::new();
-    };
-    parse_lsof(&text)
+pub fn list(_procs: &[ProcInfo]) -> (Vec<Listener>, bool) {
+    let args = ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"];
+    match crate::util::run_cmd("/usr/sbin/lsof", &args, std::time::Duration::from_secs(10)) {
+        Some(o) if o.ok => (parse_lsof(&o.stdout), true),
+        // It also fails when there is nothing to list.
+        Some(o) => (Vec::new(), o.ended && o.stdout.trim().is_empty()),
+        None => (Vec::new(), false),
+    }
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -218,20 +481,21 @@ pub fn parse_lsof(text: &str) -> Vec<Listener> {
 }
 
 #[cfg(windows)]
-pub fn list(procs: &[ProcInfo]) -> Vec<Listener> {
-    let Some(text) = crate::util::cmd_stdout("netstat", &["-ano", "-p", "TCP"]) else {
-        return Vec::new();
-    };
-    let mut out = parse_netstat(&text);
-    if let Some(t6) = crate::util::cmd_stdout("netstat", &["-ano", "-p", "TCPv6"]) {
-        out.extend(parse_netstat(&t6));
+pub fn list(procs: &[ProcInfo]) -> (Vec<Listener>, bool) {
+    let mut out = Vec::new();
+    let mut complete = true;
+    for proto in ["TCP", "TCPv6"] {
+        match crate::util::cmd_stdout("netstat", &["-ano", "-p", proto]) {
+            Some(text) => out.extend(parse_netstat(&text)),
+            None => complete = false,
+        }
     }
     for l in &mut out {
         if let Some(p) = procs.iter().find(|p| p.pid == l.pid) {
             l.process = p.name.clone();
         }
     }
-    out
+    (out, complete)
 }
 
 /// Parse `netstat -ano`. The state column is localised, so listeners are
@@ -266,13 +530,42 @@ pub fn parse_netstat(text: &str) -> Vec<Listener> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub fn list(_procs: &[ProcInfo]) -> Vec<Listener> {
-    Vec::new()
+pub fn list(_procs: &[ProcInfo]) -> (Vec<Listener>, bool) {
+    (Vec::new(), false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const T: u64 = 1_800_000_000;
+
+    /// A later pass at `now` that read everything; no containers.
+    fn pass(now: u64) -> Pass {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let start = *START.get_or_init(Instant::now);
+        Pass {
+            complete: true,
+            elsewhere: Some(BTreeSet::new()),
+            first: false,
+            now,
+            at: start + Duration::from_secs(now.saturating_sub(T)),
+        }
+    }
+
+    fn scan(cfg: &Config, state: &mut State, listeners: &[Listener]) -> Vec<Finding> {
+        super::scan(cfg, state, listeners, pass(T))
+    }
+
+    /// The rules that fire in this pass.
+    fn rules(st: &mut State, ls: &[Listener], pass: Pass) -> Vec<String> {
+        let found = super::scan(&Config::default(), st, ls, pass);
+        found.into_iter().map(|f| f.rule).collect()
+    }
+
+    fn at(st: &mut State, now: u64, ls: &[Listener]) -> Vec<String> {
+        rules(st, ls, pass(now))
+    }
 
     #[test]
     fn proc_net() {
@@ -602,5 +895,389 @@ mod tests {
         .is_empty());
         assert_eq!(st.listeners.len(), 2);
         assert!(scan(&cfg, &mut st, &[l("0.0.0.0", 4444, 1, "nc")]).is_empty());
+    }
+
+    #[test]
+    fn a_closed_port_is_reported_again_when_it_opens() {
+        let ssh = l("0.0.0.0", 22, 1, "sshd");
+        for (port, rule, after) in [
+            (4444, "net.backdoor_port", FORGET_BACKDOOR_SECS),
+            (8443, "net.new_listener", FORGET_SECS),
+        ] {
+            let mut st = State::default();
+            let p = l("0.0.0.0", port, 9, "nc");
+            let both = [ssh.clone(), p.clone()];
+            assert!(at(&mut st, T, std::slice::from_ref(&ssh)).is_empty());
+            assert_eq!(at(&mut st, T + 10, &both), [rule]);
+            // Open for long: reported once.
+            assert!(at(&mut st, T + 10 + 2 * after, &both).is_empty());
+            // Closed for less than it takes: a restart, not reported, and the
+            // time starts again.
+            let t = T + 20 + 2 * after;
+            assert!(at(&mut st, t, std::slice::from_ref(&ssh)).is_empty());
+            assert!(at(&mut st, t + after - 1, &both).is_empty());
+            let t = t + after;
+            assert!(at(&mut st, t, std::slice::from_ref(&ssh)).is_empty());
+            assert!(at(&mut st, t + after - 1, std::slice::from_ref(&ssh)).is_empty());
+            assert!(st.listeners.contains(&format!("tcp:{}", port)));
+            assert!(at(&mut st, t + after, std::slice::from_ref(&ssh)).is_empty());
+            assert!(!st.listeners.contains(&format!("tcp:{}", port)));
+            assert!(st.later_listeners.is_empty());
+            assert_eq!(at(&mut st, t + after + 5, &both), [rule]);
+        }
+    }
+
+    #[test]
+    fn a_port_open_for_a_moment_is_reported_again_too() {
+        let mut st = State::default();
+        at(&mut st, T, &[]);
+        // Heard from the kernel, closed again by the next pass.
+        let p = [l("0.0.0.0", 31337, 9, "nc")];
+        assert_eq!(at(&mut st, T + 1, &p), ["net.backdoor_port"]);
+        at(&mut st, T + 2, &[]);
+        at(&mut st, T + 2 + FORGET_BACKDOOR_SECS, &[]);
+        assert_eq!(
+            at(&mut st, T + 3 + FORGET_BACKDOOR_SECS, &p),
+            ["net.backdoor_port"]
+        );
+    }
+
+    #[test]
+    fn the_ports_of_the_baseline_are_never_forgotten() {
+        let mut st = State::default();
+        let base = [l("0.0.0.0", 9001, 1, "minio"), l("::", 80, 2, "nginx")];
+        assert!(at(&mut st, T, &base).is_empty());
+        at(&mut st, T + 1, &[]);
+        at(&mut st, T + 10 * FORGET_SECS, &[]);
+        assert!(at(&mut st, T + 20 * FORGET_SECS, &base).is_empty());
+        assert!(st.later_listeners.is_empty());
+    }
+
+    #[test]
+    fn a_failed_reading_closes_no_port() {
+        let unread = |now: u64| Pass {
+            complete: false,
+            ..pass(now)
+        };
+        let mut st = State::default();
+        let p = [l("0.0.0.0", 5555, 9, "adb")];
+        at(&mut st, T, &[]);
+        assert_eq!(at(&mut st, T + 1, &p).len(), 1);
+        for n in 2..10 {
+            rules(&mut st, &[], unread(T + n * FORGET_SECS));
+        }
+        assert_eq!(st.later_listeners["tcp:5555"], 0);
+        // Nor does it end the time a closed one has been closed for.
+        let t = T + 10 * FORGET_SECS;
+        at(&mut st, t, &[]);
+        rules(&mut st, &[], unread(t + FORGET_BACKDOOR_SECS));
+        assert!(st.listeners.contains("tcp:5555"));
+        at(&mut st, t + FORGET_BACKDOOR_SECS + 1, &[]);
+        assert!(st.listeners.is_empty());
+    }
+
+    #[test]
+    fn a_port_open_in_a_container_is_not_closed() {
+        // Heard as it opens, but never among the listeners of the host.
+        let there = |now: u64, ports: &[&str]| Pass {
+            elsewhere: Some(ports.iter().map(|p| p.to_string()).collect()),
+            ..pass(now)
+        };
+        let not_looked = |now: u64| Pass {
+            elsewhere: None,
+            ..pass(now)
+        };
+        let mut st = State::default();
+        let p = [l("0.0.0.0", 9001, 9, "minio")];
+        at(&mut st, T, &[]);
+        assert_eq!(rules(&mut st, &p, not_looked(T + 1)).len(), 1);
+        for n in 1..50 {
+            let t = T + n * FORGET_BACKDOOR_SECS;
+            assert!(rules(&mut st, &[], not_looked(t)).is_empty());
+            assert!(rules(&mut st, &[], there(t + 60, &["tcp:9001"])).is_empty());
+            assert_eq!(st.later_listeners["tcp:9001"], 0, "open");
+        }
+        // Started again: known. Also by the first pass after a reboot.
+        let t = T + 50 * FORGET_BACKDOOR_SECS;
+        assert!(rules(&mut st, &p, not_looked(t)).is_empty());
+        let mut again: State = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        let boot = Pass {
+            first: true,
+            ..not_looked(t + 9 * FORGET_SECS)
+        };
+        assert!(rules(&mut again, &p, boot).is_empty());
+        // Gone for long, but nobody looked: still known, and the time starts
+        // only with the first look that does not find it.
+        rules(&mut st, &[], not_looked(t + 1));
+        rules(&mut st, &[], not_looked(t + FORGET_SECS));
+        let t = t + FORGET_SECS + 1;
+        rules(&mut st, &[], there(t, &["tcp:80"]));
+        rules(&mut st, &[], not_looked(t + FORGET_BACKDOOR_SECS));
+        assert!(st.listeners.contains("tcp:9001"));
+        rules(&mut st, &[], there(t + FORGET_BACKDOOR_SECS, &["tcp:80"]));
+        assert!(st.listeners.is_empty());
+        let t = t + FORGET_BACKDOOR_SECS + 1;
+        assert_eq!(rules(&mut st, &p, not_looked(t)), ["net.backdoor_port"]);
+    }
+
+    #[test]
+    fn a_service_has_time_to_come_up_after_a_boot() {
+        let p = [l("0.0.0.0", 9001, 9, "minio")];
+        let mut st = State::default();
+        at(&mut st, T, &[]);
+        at(&mut st, T + 1, &p);
+        // Stopped, then the host was off for a day.
+        at(&mut st, T + 2, &[]);
+        let saved = serde_json::to_string(&st).unwrap();
+        let t = T + 86_400;
+        let boot = |now: u64| Pass {
+            first: true,
+            ..pass(now)
+        };
+        let mut st: State = serde_json::from_str(&saved).unwrap();
+        assert!(rules(&mut st, &[], boot(t)).is_empty());
+        assert!(at(&mut st, t + 5, &[]).is_empty());
+        assert!(at(&mut st, t + 300, &p).is_empty(), "came up");
+        // One that stays closed is forgotten once the agent has watched it.
+        let mut st: State = serde_json::from_str(&saved).unwrap();
+        rules(&mut st, &[], boot(t));
+        at(&mut st, t + 599, &[]);
+        assert!(st.listeners.contains("tcp:9001"));
+        at(&mut st, t + 600, &[]);
+        assert_eq!(at(&mut st, t + 601, &p), ["net.backdoor_port"]);
+    }
+
+    #[test]
+    fn a_port_that_came_back_while_the_agent_was_stopped_is_reported() {
+        let p = [l("0.0.0.0", 4444, 9, "nc"), l("::", 80, 2, "nginx")];
+        for (gone_for, reports) in [(FORGET_BACKDOOR_SECS, 1), (FORGET_BACKDOOR_SECS - 1, 0)] {
+            let mut st = State::default();
+            at(&mut st, T, &p[1..]);
+            assert_eq!(at(&mut st, T + 1, &p).len(), 1);
+            at(&mut st, T + 2, &[]);
+            let start = Pass {
+                first: true,
+                ..pass(T + 2 + gone_for)
+            };
+            // (Not port 80: that one is in the baseline.)
+            assert_eq!(rules(&mut st, &p, start).len(), reports);
+            assert_eq!(st.later_listeners["tcp:4444"], 0);
+            assert!(at(&mut st, T + 3 + gone_for, &p).is_empty(), "once");
+        }
+    }
+
+    #[test]
+    fn a_clock_step_does_not_forget_or_keep_a_port() {
+        let p = [l("0.0.0.0", 6666, 9, "nc")];
+        let step = |now: u64, real: u64| Pass { now, ..pass(real) };
+        for clock in [T + 90 * 86_400, T - 90 * 86_400] {
+            let mut st = State::default();
+            at(&mut st, T, &[]);
+            at(&mut st, T + 1, &p);
+            at(&mut st, T + 2, &[]);
+            rules(&mut st, &[], step(clock, T + 3));
+            assert!(st.listeners.contains("tcp:6666"), "closed for a second");
+            rules(&mut st, &[], step(clock + 600, T + 603));
+            assert!(st.listeners.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_port_is_not_forgotten_while_its_finding_would_be_a_repeat() {
+        let mut cfg = Config::default();
+        cfg.alert.dedup_secs = 3600;
+        let mut st = State::default();
+        let p = [l("0.0.0.0", 4444, 9, "nc")];
+        super::scan(&cfg, &mut st, &[], pass(T));
+        super::scan(&cfg, &mut st, &p, pass(T + 1));
+        super::scan(&cfg, &mut st, &[], pass(T + 2));
+        super::scan(&cfg, &mut st, &[], pass(T + 3601));
+        assert!(st.listeners.contains("tcp:4444"));
+        super::scan(&cfg, &mut st, &[], pass(T + 3602));
+        assert!(st.listeners.is_empty());
+    }
+
+    #[test]
+    fn what_was_forgotten_stays_forgotten_after_a_restart() {
+        let d = std::env::temp_dir().join(format!("tripvex-ports-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = [l("0.0.0.0", 4444, 9, "nc")];
+        let mut st = State::load(&d);
+        at(&mut st, T, &[]);
+        for (t, ls, known, closed) in [
+            (T + 1, &p[..], true, Some(0)),
+            (T + 2, &[][..], true, Some(T + 2)),
+            (T + 2 + FORGET_BACKDOOR_SECS, &[][..], false, None),
+        ] {
+            at(&mut st, t, ls);
+            st.save();
+            let saved = State::load(&d);
+            assert_eq!(saved.listeners.contains("tcp:4444"), known);
+            assert_eq!(saved.later_listeners.get("tcp:4444").copied(), closed);
+        }
+        // A new baseline starts from nothing.
+        at(&mut st, T + 5000, &p);
+        at(&mut st, T + 5001, &[]);
+        assert!(!st.watched_closed.is_empty());
+        st.reset_baseline();
+        assert!(st.listeners.is_empty() && st.later_listeners.is_empty());
+        assert!(st.watched_closed.is_empty() && !st.listeners_sorted);
+        at(&mut st, T + 5002, &p);
+        at(&mut st, T + 5003, &[]);
+        at(&mut st, T + 5003 + FORGET_SECS, &[]);
+        assert!(st.listeners.contains("tcp:4444"), "in the baseline now");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_ports_of_containers_are_read_through_one_process_each() {
+        let d = std::env::temp_dir().join(format!("tripvex-netns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let row = |addr: &str| format!("  sl\n   0: {} 00000000:0000 0A {}\n", addr, TAIL);
+        let process = |pid: &str, tcp: Option<&str>, tcp6: Option<&str>| {
+            std::fs::create_dir_all(d.join(pid).join("net")).unwrap();
+            for (name, text) in [("net/tcp", tcp), ("net/tcp6", tcp6)] {
+                if let Some(t) = text {
+                    std::fs::write(d.join(pid).join(name), row(t)).unwrap();
+                }
+            }
+        };
+        // Processes in one namespace see the same table.
+        let same = |pid: &str, of: &str| {
+            std::fs::create_dir_all(d.join(pid).join("net")).unwrap();
+            std::fs::hard_link(d.join(of).join("net/tcp"), d.join(pid).join("net/tcp")).unwrap();
+        };
+        let look = |cfg: &Config, wait: u64| {
+            elsewhere_in(&d, cfg, Instant::now() + Duration::from_secs(wait))
+        };
+        let mut cfg = Config::default();
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(look(&cfg, 60), Some(BTreeSet::new()), "an old kernel");
+        process("self", Some("00000000:0016"), None);
+        same("1", "self");
+        assert_eq!(look(&cfg, 60), Some(BTreeSet::new()), "no containers");
+        let any6 = "00000000000000000000000000000000:115C";
+        process("20", Some("00000000:2329"), Some(any6));
+        same("21", "20");
+        std::fs::hard_link(d.join("20/net/tcp6"), d.join("21/net/tcp6")).unwrap();
+        process("30", Some("0100007F:1F90"), None);
+        std::fs::create_dir_all(d.join("99")).unwrap(); // just ended
+        process("net", Some("00000000:0050"), None); // not a process
+        let ports = |p: &[&str]| Some(p.iter().map(|p| p.to_string()).collect::<BTreeSet<_>>());
+        assert_eq!(look(&cfg, 60), ports(&["tcp:4444", "tcp:9001"]));
+        cfg.detect.include_loopback = true;
+        assert_eq!(look(&cfg, 60), ports(&["tcp:4444", "tcp:8080", "tcp:9001"]));
+        assert_eq!(look(&cfg, 0), None, "took too long");
+        // One whose tables cannot be read: these are not all.
+        process("40", Some("00000000:0051"), None);
+        std::fs::create_dir_all(d.join("40/net/tcp6")).unwrap();
+        assert_eq!(look(&cfg, 60), None);
+        // (Unless another process shows them.)
+        same("41", "40");
+        assert!(look(&cfg, 60).unwrap().contains("tcp:81"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn other_namespaces_are_looked_at_only_when_it_matters() {
+        let mut cfg = Config::default();
+        cfg.detect.profile = crate::config::Profile::Extended;
+        let mut st = State::default();
+        let mut e = Elsewhere::default();
+        let p = [l("0.0.0.0", 4444, 9, "nc")];
+        at(&mut st, T, &[l("::", 80, 2, "nginx")]);
+        assert!(e.look(&cfg, &st, &[]).is_none(), "nothing to forget");
+        at(&mut st, T + 1, &p);
+        assert!(e.look(&cfg, &st, &p).is_none(), "it is open here");
+        assert!(e.look(&Config::default(), &st, &[]).is_none());
+        assert!(e.next.is_none(), "with the rules off, nobody looks");
+        let _ = e.look(&cfg, &st, &[]);
+        assert!(e.next.is_some());
+        assert!(e.look(&cfg, &st, &[]).is_none(), "looked just now");
+        // The first pass after an upgrade.
+        let mut e = Elsewhere::default();
+        st.later_listeners.clear();
+        st.listeners_sorted = false;
+        let _ = e.look(&cfg, &st, &p);
+        assert!(e.next.is_some());
+    }
+
+    #[test]
+    fn ports_an_earlier_version_learned_are_sorted_once() {
+        // As 0.6.3 leaves it: 80 and 4445 are open, 4444 and 28579 are not.
+        let mut st: State = serde_json::from_str(
+            r#"{"listeners":["tcp:80","tcp:4444","tcp:4445","tcp:28579"],"listeners_learned":true}"#,
+        )
+        .unwrap();
+        let open = [l("::", 80, 2, "nginx"), l("0.0.0.0", 4445, 3, "app")];
+        // (Not while they cannot be read, here or in containers.)
+        let unread = Pass {
+            complete: false,
+            ..pass(T)
+        };
+        rules(&mut st, &[], unread);
+        let not_looked = Pass {
+            elsewhere: None,
+            ..pass(T)
+        };
+        rules(&mut st, &open, not_looked);
+        assert!(!st.listeners_sorted && st.later_listeners.is_empty());
+        assert!(at(&mut st, T, &open).is_empty(), "the upgrade is quiet");
+        assert_eq!(st.later_listeners.len(), 2);
+        at(&mut st, T + FORGET_BACKDOOR_SECS, &open);
+        let known: Vec<&str> = st.listeners.iter().map(|k| k.as_str()).collect();
+        assert_eq!(known, ["tcp:28579", "tcp:4445", "tcp:80"]);
+        at(&mut st, T + FORGET_SECS, &open);
+        assert_eq!(st.listeners.len(), 2);
+        // What was open belongs to the host from then on, like the baseline.
+        at(&mut st, T + 2 * FORGET_SECS, &[]);
+        at(&mut st, T + 9 * FORGET_SECS, &[]);
+        assert_eq!(st.listeners.len(), 2);
+        assert!(at(&mut st, T + 9 * FORGET_SECS + 1, &open).is_empty());
+    }
+
+    #[test]
+    fn a_container_that_runs_at_the_upgrade_is_the_hosts_own() {
+        let mut st: State = serde_json::from_str(
+            r#"{"listeners":["tcp:4444","tcp:9001"],"listeners_learned":true}"#,
+        )
+        .unwrap();
+        let there = Pass {
+            first: true,
+            elsewhere: Some(BTreeSet::from(["tcp:9001".to_string()])),
+            ..pass(T)
+        };
+        rules(&mut st, &[], there);
+        at(&mut st, T + FORGET_SECS, &[]);
+        at(&mut st, T + 2 * FORGET_SECS, &[]);
+        assert_eq!(st.listeners, BTreeSet::from(["tcp:9001".to_string()]));
+    }
+
+    #[test]
+    fn an_allowed_port_stays_quiet_when_it_was_forgotten() {
+        let mut cfg = Config::default();
+        cfg.allow.listen_ports = vec![4444];
+        let mut st = State::default();
+        let p = [l("0.0.0.0", 4444, 9, "grid")];
+        for (t, ls) in [
+            (0, &[][..]),
+            (1, &p[..]),
+            (2, &[][..]),
+            (2 + FORGET_BACKDOOR_SECS, &[][..]),
+            (3 + FORGET_BACKDOOR_SECS, &p[..]),
+        ] {
+            assert!(super::scan(&cfg, &mut st, ls, pass(T + t)).is_empty());
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn the_listeners_of_this_machine_are_read_completely() {
+        let here = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = here.local_addr().unwrap().port();
+        let (all, complete) = list(&[]);
+        assert!(complete);
+        assert!(all.iter().any(|x| x.port == port));
     }
 }

@@ -8,6 +8,27 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-30
+
+Only the agent changes. The server needs no upgrade.
+
+### Fixed
+
+- `net.backdoor_port` and `net.new_listener` report a port again when it opens after
+  it was closed for a while: 10 minutes for a backdoor port (4444, 31337, ...), 26
+  hours for any other. Until now the agent reported each port once and never again,
+  so a backdoor that came back on the same port raised no alert. Ports of the
+  baseline stay known, and so does the port of a service that restarts
+  ([Network](docs/RULES.md#network)).
+
+  This matters only where these rules are on: with `detect.profile = "extended"`, or
+  switched on one by one. Before you upgrade such a host, look at what is listening
+  on it and in its containers: ports that the agent already knew and that are open at
+  the first start count as the host's own from then on, and those that are closed are
+  forgotten like any other. If a service of yours uses a backdoor port, put it in
+  `allow.listen_ports`. Otherwise, with `response.min_severity = "high"`, an armed host
+  is isolated when that service comes back after more than 10 minutes.
+
 ## [0.6.3] - 2026-12-30
 
 Only the server changes. Upgrade it if a notifier's `min_severity` is above what
@@ -708,7 +729,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.6.4...HEAD
+[0.6.4]: https://github.com/malak333/tripvex/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/malak333/tripvex/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/malak333/tripvex/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/malak333/tripvex/compare/v0.6.0...v0.6.1

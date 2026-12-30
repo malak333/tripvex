@@ -9,8 +9,9 @@ TGT="${TVX_TARGET:-web1}"; ASSERT_HOST="$TGT"
 echo "[07] backdoor listener  ->  net.backdoor_port / net.new_listener  ($TGT)"
 EX="$(snapshot_incidents)"
 
-# Fresh ports each run (the agent baselines seen listeners, so a fixed port only
-# fires once per lab). A port is EITHER a backdoor port OR a plain new listener.
+# Fresh ports each run (the agent reports a port again only after it was closed for
+# 10 minutes, or 26 hours, so a fixed port would not fire in a run soon after).
+# A port is EITHER a backdoor port OR a plain new listener.
 BDP=(1337 4444 4445 5555 6666 6667 6697 9001 12345 31337 54321)
 # Only ports the agent has not learned yet; once two are left, start a new baseline.
 FREE=($(unseen_ports "$TGT" "${BDP[@]}"))
