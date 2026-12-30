@@ -6,7 +6,8 @@
 //! `mask`), and two kinds of files are never shown as text:
 //!
 //! - `/etc/shadow`: of its password hashes not even a copy is kept, only
-//!   enough to tell that one changed. The finding names the accounts.
+//!   enough to tell that one changed. The finding names the accounts. Other
+//!   files with password hashes are neither kept nor shown.
 //! - SSH keys: named by type, fingerprint and comment, as `ssh-keygen -l`
 //!   does.
 //!
@@ -96,6 +97,40 @@ fn covers(pattern: &str, path: &str) -> bool {
     is(path) || path.rfind(sep).is_some_and(|i| is(&path[..i]))
 }
 
+/// What is in a file. This goes by its name as well: the operator can list any
+/// of them under `[watch]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holds {
+    Text(Style),
+    /// SSH keys.
+    Keys,
+    /// Password hashes, laid out like /etc/shadow.
+    Shadow,
+    /// Password hashes, laid out in another way.
+    Hashes,
+}
+
+fn holds(rule: &str, path: &str) -> Holds {
+    let name = crate::util::basename(path);
+    match name {
+        "shadow" | "shadow-" => return Holds::Shadow,
+        "gshadow" | "gshadow-" | "master.passwd" | "opasswd" | "smbpasswd" => return Holds::Hashes,
+        "authorized_keys" | "authorized_keys2" => return Holds::Keys,
+        "passwd" | "passwd-" | "group" | "group-" => return Holds::Text(Style::Accounts),
+        _ => {}
+    }
+    match rule {
+        SHADOW_RULE => Holds::Shadow,
+        KEYS_RULE => Holds::Keys,
+        "fim.passwd" => Holds::Text(Style::Accounts),
+        "fim.sudoers" => Holds::Text(Style::Sudoers),
+        "fim.pam" => Holds::Text(Style::Pam),
+        _ if path.contains("/sudoers") => Holds::Text(Style::Sudoers),
+        _ if path.contains("/pam.d/") => Holds::Text(Style::Pam),
+        _ => Holds::Text(Style::Plain),
+    }
+}
+
 /// The part of a path that a pattern leaves open, usually a home directory:
 /// whoever owns it decides what is below.
 #[cfg(unix)]
@@ -115,7 +150,7 @@ fn home_of(pattern: &str, path: &str) -> Option<PathBuf> {
 /// a link to /etc/shadow where their SSH keys are, and what the link leads to
 /// would then be in an alert.
 #[cfg(unix)]
-fn belongs_there(w: &Watch, path: &str, file: &std::fs::Metadata) -> bool {
+fn belongs_there(w: &Watch, path: &str, file: &std::fs::File, meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Some(home) = home_of(&w.path, path) else {
         return true;
@@ -123,16 +158,55 @@ fn belongs_there(w: &Watch, path: &str, file: &std::fs::Metadata) -> bool {
     let Ok(of_home) = std::fs::metadata(&home) else {
         return false;
     };
-    let inside = || match (std::fs::canonicalize(path), std::fs::canonicalize(&home)) {
-        (Ok(p), Ok(h)) => p.starts_with(h),
+    // (Not so for root: /Users/Shared is root's, and anyone writes there.)
+    if meta.uid() != 0 && meta.uid() == of_home.uid() {
+        return true;
+    }
+    let inside = || match (opened_path(file, path), std::fs::canonicalize(&home)) {
+        (Some(p), Ok(h)) => p.starts_with(h),
         _ => false,
     };
-    file.uid() == of_home.uid() || (file.nlink() == 1 && inside())
+    meta.nlink() == 1 && inside()
 }
 
 #[cfg(not(unix))]
-fn belongs_there(_w: &Watch, _path: &str, _file: &std::fs::Metadata) -> bool {
+fn belongs_there(
+    _w: &Watch,
+    _path: &str,
+    _file: &std::fs::File,
+    _meta: &std::fs::Metadata,
+) -> bool {
     true
+}
+
+/// Where an open file really is. (Its path may lead elsewhere by now.)
+#[cfg(unix)]
+fn opened_path(file: &std::fs::File, path: &str) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    {
+        let _ = path;
+        std::fs::read_link(format!("/proc/self/fd/{}", fd)).ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let _ = path;
+        let mut b = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: `fd` is open for as long as `file` lives, and the buffer
+        // has the size that F_GETPATH asks for.
+        if unsafe { libc::fcntl(fd, libc::F_GETPATH, b.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let end = b.iter().position(|c| *c == 0)?;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(&b[..end])))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = fd;
+        std::fs::canonicalize(path).ok()
+    }
 }
 
 /// The text of a file, or None if it is none.
@@ -163,6 +237,10 @@ fn is_sha(s: &str) -> bool {
 fn read(w: &Watch, path: &str) -> Result<(String, String), &'static str> {
     const UNREADABLE: &str = "it could not be read again";
     const TOO_LARGE: &str = "it is larger than 256 KB";
+    let of = holds(w.rule, path);
+    if of == Holds::Hashes {
+        return Err("it holds password hashes");
+    }
     let mut f = match fim::open_regular(Path::new(path)) {
         Ok(Some(f)) => f,
         _ => return Err(UNREADABLE),
@@ -171,7 +249,7 @@ fn read(w: &Watch, path: &str) -> Result<(String, String), &'static str> {
     if meta.len() > MAX_FILE {
         return Err(TOO_LARGE);
     }
-    if !belongs_there(w, path, &meta) {
+    if !belongs_there(w, path, &f, &meta) {
         return Err("it is a link to a file that is not the user's own");
     }
     let mut b = Vec::new();
@@ -183,7 +261,7 @@ fn read(w: &Watch, path: &str) -> Result<(String, String), &'static str> {
         return Err(TOO_LARGE);
     }
     let text = text_of(&b).ok_or("it is not a text file")?;
-    let text = if w.rule == SHADOW_RULE {
+    let text = if of == Holds::Shadow {
         without_hashes(&text)
     } else {
         text
@@ -223,7 +301,19 @@ impl Copies {
             warned: Default::default(),
         };
         c.load();
+        c.forget_unwatched();
         Some(c)
+    }
+
+    /// Of what is not watched any more, or not to be shown since the last run,
+    /// no copy is kept.
+    fn forget_unwatched(&mut self) {
+        let known: Vec<String> = self.known.keys().cloned().collect();
+        for p in known {
+            if self.watch(&p).is_none() {
+                self.forget(&p);
+            }
+        }
     }
 
     fn load(&mut self) {
@@ -414,7 +504,7 @@ impl Copies {
         if was == is {
             return Err("the agent was stopped while it looked at this change");
         }
-        let mut c = describe(w.rule, &before, &after);
+        let mut c = describe(holds(w.rule, path), w.rule, &before, &after);
         if was != old || is != new {
             c.what
                 .push("it changed more than once, and this is all of it together".into());
@@ -486,8 +576,8 @@ impl Change {
     }
 }
 
-fn describe(rule: &str, before: &str, after: &str) -> Change {
-    if rule == SHADOW_RULE {
+fn describe(of: Holds, rule: &str, before: &str, after: &str) -> Change {
+    if of == Holds::Shadow {
         return Change {
             what: accounts(before, after),
             ..Change::default()
@@ -505,15 +595,12 @@ fn describe(rule: &str, before: &str, after: &str) -> Change {
             .push("only how its lines end, no line is different".into());
         return c;
     }
-    if rule == KEYS_RULE {
-        c.what = keys(&a, &b);
-        return c;
-    }
-    let style = match rule {
-        "fim.passwd" => Style::Accounts,
-        "fim.sudoers" => Style::Sudoers,
-        "fim.pam" => Style::Pam,
-        _ => Style::Plain,
+    let style = match of {
+        Holds::Text(style) => style,
+        _ => {
+            c.what = keys(&a, &b);
+            return c;
+        }
     };
     let of_a = mask::lines(a.iter().copied(), style);
     let of_b = mask::lines(b.iter().copied(), style);
@@ -528,20 +615,45 @@ fn describe(rule: &str, before: &str, after: &str) -> Change {
             format!("{} {}", sign, plain(&text.replace('\t', " "), MAX_CHARS))
         })
         .collect();
-    c.lines = select(shown);
+    let idle: Vec<bool> = d
+        .iter()
+        .map(|(added, n)| is_idle(rule, style, if *added { b[*n] } else { a[*n] }))
+        .collect();
+    c.lines = select(shown, &idle);
     c
 }
 
+/// A comment or an empty line, for the program that reads the file.
+fn is_idle(rule: &str, style: Style, l: &str) -> bool {
+    let t = l.trim();
+    if t.is_empty() {
+        return true;
+    }
+    match rule {
+        "fim.launchd" | "fim.scheduled_task" => t.starts_with("<!--") && t.ends_with("-->"),
+        "fim.systemd_unit" if t.starts_with(';') => true,
+        _ => match t.strip_prefix('#') {
+            // `#1001 ALL=(ALL) ALL` is about the user with that number, and
+            // `#includedir` is no comment either.
+            Some(rest) if style == Style::Sudoers => {
+                !rest.starts_with("include") && !rest.starts_with(|c: char| c.is_ascii_digit())
+            }
+            Some(rest) => !rest.starts_with('!'),
+            None => false,
+        },
+    }
+}
+
 /// As many lines as a finding shows. If there are more, comments and empty
-/// lines go first: they are the cheapest way to push the one that counts off
-/// the end.
-fn select(mut l: Vec<String>) -> Vec<String> {
+/// lines (`idle`) go first: they are the cheapest way to push the one that
+/// counts off the end.
+fn select(mut l: Vec<String>, idle: &[bool]) -> Vec<String> {
     let all = l.len();
+    let mut comments = 0;
     if all > MAX_SHOWN {
-        l.retain(|l| {
-            let t = l[1..].trim();
-            !t.is_empty() && !["#", ";", "//", "<!--"].iter().any(|c| t.starts_with(c))
-        });
+        let mut of = idle.iter();
+        l.retain(|_| !of.next().copied().unwrap_or(false));
+        comments = all - l.len();
         if l.len() > MAX_SHOWN {
             // From both ends.
             let tail = l.split_off(l.len() - MAX_SHOWN / 2);
@@ -556,10 +668,16 @@ fn select(mut l: Vec<String>) -> Vec<String> {
         room = if fits { room - n } else { 0 };
         fits
     });
-    if l.len() < all {
+    let left_out = all - l.len();
+    if left_out > 0 {
         l.push(format!(
-            "({} more changed lines are not shown)",
-            all - l.len()
+            "({} more changed lines are not shown{})",
+            left_out,
+            match comments {
+                0 => String::new(),
+                n if n == left_out => ": comments and empty lines".into(),
+                n => format!(", {} of them comments or empty", n),
+            }
         ));
     }
     l
@@ -629,51 +747,94 @@ fn differences(a: &[&str], b: &[&str]) -> Vec<(bool, usize)> {
     out
 }
 
-/// What the keys in an authorized_keys file did.
+/// A line of an authorized_keys file.
+struct Key<'a> {
+    /// As sshd compares it: type and key.
+    is: (&'a [u8], &'a [u8]),
+    options: &'a [u8],
+    comment: &'a [u8],
+}
+
+impl Key<'_> {
+    fn text(b: &[u8], max: usize) -> String {
+        plain(&String::from_utf8_lossy(b), max)
+    }
+
+    fn name(&self) -> String {
+        let id = match unbase64(self.is.1) {
+            Some(k) => format!("SHA256:{}", base64(&sha256(&k))),
+            None => "(damaged)".into(),
+        };
+        let comment = Self::text(self.comment, 80);
+        match comment.trim() {
+            "" => format!("{} {}", Self::text(self.is.0, 40), id),
+            c => format!("{} {} ({})", Self::text(self.is.0, 40), id, c),
+        }
+    }
+
+    /// Without their secrets.
+    fn shown_options(&self) -> String {
+        let all = mask::command(&String::from_utf8_lossy(self.options));
+        plain(&all, MAX_CHARS)
+    }
+
+    fn with(&self) -> String {
+        match self.shown_options().as_str() {
+            "" => "without options".to_string(),
+            o => format!("with the options {}", o),
+        }
+    }
+}
+
+/// What the keys in an authorized_keys file did. (Compared as they are, not
+/// as they are shown: an option can change where it is cut off or hidden.)
 fn keys(before: &[&str], after: &[&str]) -> Vec<String> {
-    type Keys = Vec<(String, String)>;
-    /// (options, key in words) of each key, and the lines that are none.
-    fn parse<'a>(l: &[&'a str]) -> (Keys, Vec<&'a str>) {
-        let (mut keys, mut rest) = (Keys::new(), Vec::new());
+    fn parse<'a>(l: &[&'a str]) -> (Vec<Key<'a>>, Vec<&'a str>) {
+        let (mut keys, mut rest) = (Vec::new(), Vec::new());
         for l in l.iter().filter(|l| !l.trim().is_empty()) {
             match fim::ssh_key_parts(l.as_bytes()) {
-                Some((options, kind, key, comment)) => {
-                    let text = |b: &[u8], max| plain(&String::from_utf8_lossy(b), max);
-                    let id = match unbase64(key) {
-                        Some(k) => format!("SHA256:{}", base64(&sha256(&k))),
-                        None => "(damaged)".into(),
-                    };
-                    let mut said = format!("{} {}", text(kind, 40), id);
-                    let comment = text(comment, 80);
-                    if !comment.trim().is_empty() {
-                        said = format!("{} ({})", said, comment.trim());
-                    }
-                    let options = mask::command(&text(options, MAX_CHARS));
-                    keys.push((options, said));
-                }
+                Some((options, kind, key, comment)) => keys.push(Key {
+                    is: (kind, key),
+                    options,
+                    comment,
+                }),
                 None => rest.push(*l),
             }
         }
         (keys, rest)
     }
     let ((a, rest_a), (b, rest_b)) = (parse(before), parse(after));
-    let with = |o: &str| match o {
-        "" => "without options".to_string(),
-        o => format!("with the options {}", o),
-    };
     let mut out = Vec::new();
-    for (options, key) in &b {
-        if a.contains(&(options.clone(), key.clone())) {
-            continue;
-        }
-        match a.iter().find(|(_, k)| k == key) {
-            Some(_) => out.push(format!("key {} is now {}", key, with(options))),
-            None if options.is_empty() => out.push(format!("key added: {}", key)),
-            None => out.push(format!("key added: {}, {}", key, with(options))),
+    for (i, k) in b.iter().enumerate() {
+        let known = |l: &[Key]| l.iter().any(|o| o.is == k.is && o.options == k.options);
+        // The first line with a key is the one that sshd goes by.
+        let first = !b[..i].iter().any(|o| o.is == k.is);
+        let was = a.iter().find(|o| o.is == k.is);
+        match was {
+            None if known(&b[..i]) => {}
+            None if k.options.is_empty() => out.push(format!("key added: {}", k.name())),
+            None => out.push(format!("key added: {}, {}", k.name(), k.with())),
+            Some(w) if first && w.options != k.options => {
+                out.push(match w.shown_options() == k.shown_options() {
+                    true => format!(
+                        "the options of key {} changed, in a part that is not shown here ({})",
+                        k.name(),
+                        k.with()
+                    ),
+                    false => format!("key {} is now {}", k.name(), k.with()),
+                })
+            }
+            Some(_) if !first && !known(&a) && !known(&b[..i]) => {
+                out.push(format!("key {} is there once more, {}", k.name(), k.with()))
+            }
+            Some(_) => {}
         }
     }
-    for (_, key) in a.iter().filter(|(_, k)| !b.iter().any(|(_, o)| o == k)) {
-        out.push(format!("key removed: {}", key));
+    for (i, k) in a.iter().enumerate() {
+        let gone = |l: &[Key]| !l.iter().any(|o| o.is == k.is);
+        if gone(&b) && gone(&a[..i]) {
+            out.push(format!("key removed: {}", k.name()));
+        }
     }
     let same_keys = out.is_empty();
     if same_keys {
@@ -843,6 +1004,10 @@ mod tests {
         std::fs::canonicalize(d).unwrap()
     }
 
+    fn of(rule: &str, path: &str, before: &str, after: &str) -> Change {
+        describe(holds(rule, path), rule, before, after)
+    }
+
     fn watch(path: &Path, rule: &'static str) -> Watch {
         Watch {
             path: path.to_string_lossy().into_owned(),
@@ -1003,6 +1168,13 @@ mod tests {
             std::fs::remove_file(&f).unwrap();
             symlink(theirs, &f).unwrap();
             assert!(read(&w, &path).unwrap_err().contains("link"));
+            // Root's "home" that anyone writes to is no better.
+            let shared = watch(Path::new("/*/hosts"), KEYS_RULE);
+            let etc = std::fs::File::open(theirs).unwrap();
+            let meta = etc.metadata().unwrap();
+            assert!(belongs_there(&shared, "/etc/hosts", &etc, &meta));
+            let shared = watch(&d.join("home/*/.ssh/authorized_keys"), KEYS_RULE);
+            assert!(!belongs_there(&shared, &path, &etc, &meta));
             // The operator's own path is taken as it is.
             assert!(read(&watch(&f, "fim.sshd_config"), &path).is_ok());
         }
@@ -1082,14 +1254,28 @@ mod tests {
     #[test]
     fn padding_does_not_hide_a_line() {
         let after = format!("{}evil\n{}", "# x\n".repeat(50), "\n".repeat(50));
-        let c = describe("fim.cron", "", &after);
+        let c = of("fim.cron", "/etc/cron.d/x", "", &after);
         assert_eq!(c.added, 101);
         assert_eq!(c.lines[0], "+ evil");
-        assert_eq!(c.lines[1], "(100 more changed lines are not shown)");
+        assert_eq!(
+            c.lines[1],
+            "(100 more changed lines are not shown: comments and empty lines)"
+        );
+        // In sudoers these are none.
+        let after = format!(
+            "{}#1001 ALL=(ALL) NOPASSWD: ALL\n#includedir /tmp/.x\n# x\n",
+            "Defaults x\n".repeat(20)
+        );
+        let c = of("fim.sudoers", "/etc/sudoers", "", &after);
+        let shown = c.lines.join("\n");
+        assert!(shown.contains("+ #1001 ALL") && shown.contains("+ #includedir /tmp/.x"));
+        assert!(
+            shown.ends_with("(3 more changed lines are not shown, 1 of them comments or empty)")
+        );
         let after: String = (0..100)
             .map(|i| format!("{} {}\n", i, "x".repeat(300)))
             .collect();
-        let c = describe("fim.cron", "", &after);
+        let c = of("fim.cron", "/etc/cron.d/x", "", &after);
         let all: usize = c.lines.iter().map(|l| l.chars().count() + 1).sum();
         assert!(all <= 4000, "{}", all);
         assert!(c.lines.len() < 25);
@@ -1107,7 +1293,7 @@ mod tests {
         assert!(blob.ends_with(&[29, 30, 31]));
         let print = format!("SHA256:{}", base64(&sha256(&blob)));
         assert_eq!(print.len(), 50);
-        let c = describe(KEYS_RULE, "", &format!("{} bob@example.com\n", A));
+        let c = of(KEYS_RULE, "x", "", &format!("{} bob@example.com\n", A));
         assert_eq!(
             c.what,
             [format!(
@@ -1118,7 +1304,7 @@ mod tests {
         assert!(c.lines.is_empty(), "the key itself is not repeated");
         let before = format!("# old\n{} bob\n{} eve\n", A, B);
         let after = format!("command=\"/bin/sh\" {} bob\nsecret words\n", A);
-        let c = describe(KEYS_RULE, &before, &after);
+        let c = of(KEYS_RULE, "x", &before, &after);
         assert_eq!(c.what.len(), 3, "{:?}", c.what);
         assert!(c.what[0].ends_with("(bob) is now with the options command=\"/bin/sh\""));
         assert!(
@@ -1126,8 +1312,66 @@ mod tests {
                 && c.what[1].ends_with("(eve)")
         );
         assert_eq!(c.what[2], "2 lines that are no keys changed");
-        let c = describe(
+        // Changes that are not to be seen are said to be there.
+        let from = |last: &str| {
+            format!(
+                "from=\"{}{}\",command=\"/bin/x\"",
+                "192.0.2.1,".repeat(30),
+                last
+            )
+        };
+        for (x, y) in [
+            (from("192.0.2.9"), from("203.0.113.9")),
+            (
+                "command=\"tool --password a1\"".to_string(),
+                "command=\"tool --password b2\"".to_string(),
+            ),
+        ] {
+            let c = of(
+                KEYS_RULE,
+                "x",
+                &format!("{} {}\n", x, A),
+                &format!("{} {}\n", y, A),
+            );
+            assert_eq!(c.what.len(), 1);
+            assert!(
+                c.what[0].starts_with("the options of key") && !c.what[0].contains("b2"),
+                "{:?}",
+                c.what
+            );
+        }
+        let c = of(
             KEYS_RULE,
+            "x",
+            &format!("command=\"TOKEN=/usr/bin/backup; exec $TOKEN\" {}\n", A),
+            &format!("command=\"TOKEN=/bin/bash; exec $TOKEN\" {}\n", A),
+        );
+        assert!(c.what[0].contains("TOKEN=/bin/bash"), "{:?}", c.what);
+        // Only the comment.
+        let c = of(
+            KEYS_RULE,
+            "x",
+            &format!("{} bob@a", A),
+            &format!("{} bob@b", A),
+        );
+        assert_eq!(c.what.len(), 1);
+        assert!(c.what[0].starts_with("the keys are the same"));
+        // The first line with a key counts.
+        let two = |a: &str, b: &str| format!("{} {}\n{} {}\n", a, A, b, A);
+        let c = of(
+            KEYS_RULE,
+            "x",
+            &two("restrict", "no-pty"),
+            &two("no-pty", "restrict"),
+        );
+        assert!(
+            c.what[0].ends_with("is now with the options no-pty"),
+            "{:?}",
+            c.what
+        );
+        let c = of(
+            KEYS_RULE,
+            "x",
             &format!("{}\n{}\n", A, B),
             &format!("{}\n{}\n", B, A),
         );
@@ -1154,7 +1398,7 @@ mod tests {
         );
         let (a, b) = (without_hashes(&old), without_hashes(&new));
         assert!(!a.contains("salt") && !a.contains("aaa"));
-        let c = describe(SHADOW_RULE, &a, &b);
+        let c = of(SHADOW_RULE, "x", &a, &b);
         assert_eq!(
             c.what,
             [
@@ -1166,6 +1410,48 @@ mod tests {
             ]
         );
         assert!(c.lines.is_empty() && c.added == 0);
+    }
+
+    /// Whatever rule watches them.
+    #[test]
+    fn files_with_password_hashes_are_not_copied() {
+        let d = tmpdir("hashes");
+        let text = "bob:abJnggxhB/yWI:19000:0:99999:7:::\n";
+        for (name, shown) in [
+            ("shadow", true),
+            ("shadow-", true),
+            ("gshadow", false),
+            ("master.passwd", false),
+        ] {
+            let f = d.join(name);
+            std::fs::write(&f, text).unwrap();
+            let r = read(&watch(&f, OWN_RULE), &f.to_string_lossy());
+            assert_eq!(r.is_ok(), shown, "{}", name);
+            assert!(!r.is_ok_and(|(t, _)| t.contains("abJ")), "{}", name);
+        }
+        assert_eq!(
+            of(
+                OWN_RULE,
+                "/etc/passwd",
+                "",
+                "bob:abJnggxhB/yWI:0:0::/:/bin/sh"
+            )
+            .lines,
+            ["+ bob:[hidden]:0:0::/:/bin/sh"]
+        );
+        // Not watched any more, or not to be shown: no copy stays.
+        let f = d.join("own");
+        std::fs::write(&f, "x\n").unwrap();
+        let mut st = State::default();
+        see(&mut st, &f);
+        let mut c = copies(&d, vec![watch(&f, OWN_RULE)]);
+        c.learn(&st);
+        assert_eq!(c.known.len(), 1);
+        let mut c = copies(&d, vec![]);
+        c.forget_unwatched();
+        assert!(c.known.is_empty());
+        assert_eq!(std::fs::read_dir(d.join("copies")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
