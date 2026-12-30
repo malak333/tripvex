@@ -180,12 +180,14 @@ pub fn finish(cfg: &Config, state: &mut State, now: u64) -> bool {
         state.would_have_since = now;
     }
     let what = match armed {
-        true => "this host is armed again".to_string(),
-        false if hold != Hold::None => format!("but {}", hold.reason()),
-        false => "but this host only logs what it would do (dry_run or action = \"alert\")".into(),
+        true => ": this host is armed again".to_string(),
+        false if hold != Hold::None => format!(", but {}", hold.reason()),
+        false => {
+            ", but this host only logs what it would do (dry_run or action = \"alert\")".into()
+        }
     };
     tell(&format!(
-        "Tripvex: the planned work on this host is over: {}.",
+        "Tripvex: the planned work on this host is over{}.",
         what
     ));
     respond::note_arming(
