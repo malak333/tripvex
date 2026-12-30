@@ -313,7 +313,8 @@ api_post() { # api_post <path> [json]
 }
 
 snapshot_incidents() { # space-separated incident ids currently known
-  api /api/v1/incidents 2>/dev/null \
+  # (of ASSERT_HOST only, when set: the same list find_inc reads, or it would find older ones)
+  api "/api/v1/incidents?limit=1000${ASSERT_HOST:+&host=$ASSERT_HOST}" 2>/dev/null \
     | python3 -c 'import json,sys; print(" ".join(i["incident_id"] for i in json.load(sys.stdin).get("incidents",[])))' 2>/dev/null
 }
 
@@ -335,7 +336,8 @@ def get(path):
                                headers={"Authorization": "Bearer " + tok})
     return json.load(urllib.request.urlopen(r, timeout=5, context=ctx))
 try:
-    incs = get("/api/v1/incidents").get("incidents", [])
+    # (the server lists 100 unless asked: many hosts at once can fill that in a minute)
+    incs = get("/api/v1/incidents?limit=1000" + (f"&host={only}" if only else "")).get("incidents", [])
 except Exception:
     incs = []
 for it in incs:
@@ -478,7 +480,8 @@ def get(p):
     r = urllib.request.Request(f"{base}{p}", headers={"Authorization": "Bearer " + tok})
     return json.load(urllib.request.urlopen(r, timeout=5, context=ctx))
 try:
-    incs = get("/api/v1/incidents").get("incidents", [])
+    # (the server lists 100 unless asked: many hosts at once can fill that in a minute)
+    incs = get("/api/v1/incidents?limit=1000" + (f"&host={only}" if only else "")).get("incidents", [])
 except Exception:
     incs = []
 for it in incs:
@@ -516,7 +519,7 @@ ctx = ssl.create_default_context(cafile=os.environ.get("TVX_API_CA") or None)
 tok = open(os.environ["TVX_ADMIN_TOKEN_FILE"]).read().strip()
 mx = 0
 try:
-    r = urllib.request.Request(f"{base}/api/v1/incidents", headers={"Authorization": "Bearer " + tok})
+    r = urllib.request.Request(f"{base}/api/v1/incidents?limit=1000&host={host}", headers={"Authorization": "Bearer " + tok})
     for it in json.load(urllib.request.urlopen(r, timeout=5, context=ctx)).get("incidents", []):
         if "stopped reporting" in str(it.get("summary", "")).lower() and (it.get("hostname") == host or it.get("agent_id") == host):
             mx = max(mx, int(it.get("last_ts") or 0))
