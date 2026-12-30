@@ -8,6 +8,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-30
+
+Only the agent changes. The server needs no upgrade.
+
 ### Fixed
 
 - `net.backdoor_port` and `net.new_listener` report a port again when it opens after
@@ -725,7 +729,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.6.4...HEAD
+[0.6.4]: https://github.com/malak333/tripvex/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/malak333/tripvex/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/malak333/tripvex/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/malak333/tripvex/compare/v0.6.0...v0.6.1
