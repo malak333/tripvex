@@ -280,7 +280,7 @@ pub fn plan(
 /// The alarm that a lockout did not happen (or only half): someone has to do
 /// it by hand. It belongs to the host whose incident asked for it.
 pub fn alarm(agent: tripvex_common::AgentInfo, id: &str, title: String, now: u64) -> Envelope {
-    let mut f = tripvex_common::Finding::new("directory.lockout_failed", tripvex_common::Severity::High, title)
+    let mut f = crate::clock::finding("directory.lockout_failed", tripvex_common::Severity::High, title)
         .detail("Tripvex was to lock an account in a directory and did not, or not completely. The account may still be in use by the intruder.")
         .key(id);
     f.next_steps = vec![

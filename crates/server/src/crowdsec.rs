@@ -399,11 +399,10 @@ pub fn alarm(
             "Remove the ban by hand: `cscli decisions delete --ip <address>` on the CrowdSec machine. (That removes other bans of the address too.)",
         )
     };
-    let mut f =
-        tripvex_common::Finding::new("crowdsec.ban_failed", tripvex_common::Severity::High, title)
-            .detail(detail)
-            .key(id)
-            .ev("incident", incident);
+    let mut f = crate::clock::finding("crowdsec.ban_failed", tripvex_common::Severity::High, title)
+        .detail(detail)
+        .key(id)
+        .ev("incident", incident);
     f.next_steps = vec![
         step.into(),
         "Open the incident to see the address and why it failed. `tripvex-server test-crowdsec` checks the connection.".into(),
@@ -833,10 +832,10 @@ impl Client {
 
     /// Ban an address from now on. Returns the alert's id and when it ends.
     fn ban(&self, ip: IpAddr, secs: u64, rule: &str) -> Result<(String, u64), Fail> {
-        // The ban ends `duration` after `stop_at`.
+        // The ban ends `duration` after `stop_at`, by CrowdSec's clock.
         let now = crate::clock::now();
         let (at, ip, scenario) = (
-            rfc3339(now),
+            rfc3339(crate::clock::own()),
             ip.to_string(),
             format!("{}/{}", ORIGIN, trunc(rule, 100)),
         );

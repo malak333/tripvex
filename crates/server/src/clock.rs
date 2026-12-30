@@ -14,6 +14,7 @@
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tripvex_common::{Finding, Severity};
 
 /// Milliseconds that the database's clock is ahead of this machine's
 /// (negative: behind). There is one database per process.
@@ -56,6 +57,12 @@ pub fn own_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// A finding that the server makes itself, at this time.
+#[allow(clippy::disallowed_methods)]
+pub fn finding(rule: &str, severity: Severity, title: impl Into<String>) -> Finding {
+    Finding::new(rule, severity, title).at(now())
 }
 
 /// How far the database's clock is ahead of this machine's.

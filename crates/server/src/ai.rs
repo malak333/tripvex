@@ -160,7 +160,7 @@ pub struct Reviewer {
     pub cfg: AiCfg,
     gate_http: HttpClient,
     http: HttpClient,
-    /// Unix time until which calls are skipped.
+    /// Calls are skipped until then, if there is a time.
     open_until: Mutex<Option<Instant>>,
 }
 

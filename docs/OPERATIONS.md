@@ -266,8 +266,9 @@ rehearsals; its guide names the main things that are missing for keeping it.
 - **List each server on its own in `server.urls`**, not one name that has the
   addresses of both: an agent turns to the next entry when a server takes
   connections but does not answer, not to the next address. A server that does
-  not answer costs a call 2 seconds and is then asked last, for ten minutes or
-  until it answers a heartbeat.
+  not answer costs a call 2 seconds and is then asked last for ten minutes, or
+  until it takes a call again. If only a heartbeat went unanswered, the next one
+  it answers ends that sooner.
 - Set `trusted_proxies` to the balancer's addresses, if it is an HTTP balancer:
   audit entries, sign-in throttling, `admin_networks` and the limits on
   enrollments then see real client addresses, and the balancer is exempt from
@@ -294,7 +295,8 @@ apart, no old incidents or audit entries are deleted.
 
 When the database's clock jumps ahead (another machine took over, or it was
 set), the server waits for `offline_after_secs` before it reports silent hosts
-again, so that they can report first.
+again, so that they can report first. When it jumps back, notifications and
+account lockouts that are waiting go out by the new time. The log names both.
 
 The log lines themselves, and the timestamps in signed webhooks, are by the
 server's own clock.

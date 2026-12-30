@@ -533,15 +533,18 @@ async fn silent_agent_raises_offline_incident_once() {
     assert_eq!(r.status, 200);
     let now = crate::clock::now();
     assert_eq!(worker::deadman_pass(&state, now).await.unwrap(), 0);
+    // A minute goes by.
+    let later = "UPDATE agents SET last_seen = last_seen - 61";
+    state.tx(|tx| tx.exec(later, crate::p![])).await.unwrap();
     // While this server is not ready, a load balancer keeps the agents away.
     *state.ready.lock().await = Some((std::time::Instant::now(), false));
     assert_eq!(
-        worker::deadman_check(&state, now + 61, &mut None).await,
+        worker::deadman_check(&state, now, &mut None).await,
         Ok(worker::Looked::NotReady)
     );
     *state.ready.lock().await = None;
     assert_eq!(
-        worker::deadman_check(&state, now + 61, &mut None).await,
+        worker::deadman_check(&state, now, &mut None).await,
         Ok(worker::Looked::Found(1))
     );
     assert_eq!(worker::deadman_pass(&state, now + 120).await.unwrap(), 0);

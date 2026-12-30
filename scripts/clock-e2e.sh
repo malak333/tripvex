@@ -14,10 +14,12 @@
 #   4. the database's clock is set ahead by 240 seconds, as when another
 #      database server takes over: again nobody is reported who reports, and
 #      who is killed then is
+#   5. it is set back again: what waits is not held back until the old time is
+#      reached, and still nobody is reported who reports
 #
 # KEEP=1 leaves the containers. The binaries must run in ubuntu:24.04 and be
 # linked to glibc (`cargo build` there): a static one takes no other clock.
-# Takes about two and a half minutes. Needs docker, curl and python3.
+# Takes about three minutes. Needs docker, curl and python3.
 set -eEuo pipefail
 
 # ubuntu:24.04, postgres:17-alpine
@@ -147,7 +149,7 @@ for s in a b; do
     docker cp -q "$BIN/tripvex-server" "$ID-$s:/usr/bin/tripvex-server"
     docker cp -q "$WORK/server.toml" "$ID-$s:/etc/server.toml"
 done
-echo "+$AHEAD" > "$WORK/clock"
+echo "+$AHEAD" > "$WORK/clock"; chmod 644 "$WORK/clock"
 docker cp -q "$WORK/clock" "$ID-b:/clock"
 docker start "$ID-a" "$ID-b" >/dev/null
 url() { echo "http://$(docker port "$ID-$1" 8443/tcp | head -n 1)"; }
@@ -161,7 +163,7 @@ start_agent() { # start_agent <id> <first server> <second server>
     docker create --name "$ID-$1" --hostname "$1" --network "$ID" "$ID-box" tripvex-agent run --config /etc/agent.toml >/dev/null
     docker cp -q "$BIN/tripvex-agent" "$ID-$1:/usr/bin/tripvex-agent"
     docker cp -q "$WORK/agent.toml" "$ID-$1:/etc/agent.toml"
-    mkdir -p "$WORK/watched"; for n in $(seq -w 1 8); do echo x > "$WORK/watched/file-$n"; done
+    mkdir -p "$WORK/watched"; for n in $(seq -w 1 9); do echo x > "$WORK/watched/file-$n"; done
     docker cp -q "$WORK/watched" "$ID-$1:/srv/watched"
     docker start "$ID-$1" >/dev/null
 }
@@ -219,10 +221,35 @@ grep -q "clock is .* behind this machine's" "$WORK/b.log" || wrong "server b's l
 step "the database's clock is set ahead by $AHEAD seconds"
 docker cp -q "$WORK/clock" "$ID-pg:/clock"
 JUMP=$SECONDS
+# (The servers ask for it every 5 seconds.)
+followed() { [ "$(diff_of a)" -ge $((AHEAD - 2)) ] && [ "$(diff_of b)" -ge -2 ]; }
+wait_for 30 "the servers follow the database's clock" followed
 while [ $((SECONDS - JUMP)) -lt $((SILENT + 10)) ]; do sleep 1; done
 [ "$(offline)" = "leaves-a " ] || wrong "reported as silent: $(offline)"
 killed leaves-b $((2 * SILENT + 20))
 [ "$(offline)" = "leaves-a leaves-b " ] || wrong "reported as silent: $(offline)"
+
+grep_log() { docker logs "$ID-$1" > "$WORK/$1.log" 2>&1; grep -q "$2" "$WORK/$1.log"; }
+grep_log a "further ahead than a moment ago" || wrong "server a did not notice that the clock was set ahead"
+
+step "the database's clock is set back"
+# (A notification waits then to be sent again at a time by the old clock.)
+docker pause "$ID-hook" >/dev/null
+docker exec "$ID-asks-a" sh -c "echo changed >> /srv/watched/file-9"
+tried() { [ "$(sql "SELECT count(*) FROM outbox WHERE attempts > 0 AND lease_ms = 0")" -ge 1 ]; }
+wait_for 40 "a notification that waits to be sent again" tried
+echo "+0" > "$WORK/clock"
+docker cp -q "$WORK/clock" "$ID-pg:/clock"
+docker unpause "$ID-hook" >/dev/null
+BACK=$SECONDS
+while [ "$(sql "SELECT count(*) FROM outbox")" != 0 ]; do
+    [ $((SECONDS - BACK)) -lt 60 ] || { wrong "a notification is held back: $(sql "SELECT next_ms / 1000 - extract(epoch FROM clock_timestamp())::bigint FROM outbox LIMIT 1") s to go"; break; }
+    sleep 1
+done
+say "the notification was sent $((SECONDS - BACK))s later"
+while [ $((SECONDS - BACK)) -lt 15 ]; do sleep 1; done
+[ "$(offline)" = "leaves-a leaves-b " ] || wrong "reported as silent: $(offline)"
+grep_log a "further back than a moment ago" || wrong "server a did not notice that the clock was set back"
 
 n=$(sql "SELECT count(*) FROM incidents WHERE incident_id LIKE 'offline-%'")
 [ "$n" = 2 ] || wrong "$n reports of silent agents, not 2"

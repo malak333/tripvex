@@ -36,7 +36,7 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
-use tripvex_common::{AgentInfo, Envelope, Finding, Phase, Severity};
+use tripvex_common::{AgentInfo, Envelope, Phase, Severity};
 
 const DEFAULT_CONFIG: &str = "/etc/tripvex/server.toml";
 
@@ -694,7 +694,7 @@ async fn test_notify(cfg: Config) -> Result<(), String> {
     let http = tripvex_common::http::HttpClient::new(None, Duration::from_secs(15))?;
     let now = clock::now();
     let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "tripvex-server".into());
-    let finding = Finding::new("test.alert", Severity::Critical, "Tripvex notifier test")
+    let finding = crate::clock::finding("test.alert", Severity::Critical, "Tripvex notifier test")
         .detail("This is a test sent by `tripvex-server test-notify`. No action is required.")
         .ev("sent_at", util::rfc3339(now));
     let env = Envelope {

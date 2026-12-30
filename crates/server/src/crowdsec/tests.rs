@@ -27,7 +27,7 @@ fn cfg(extra: &str) -> Config {
 }
 
 fn finding(rule: &str, key: &str, v: &str) -> Finding {
-    Finding::new(rule, Severity::Critical, "t").ev(key, v)
+    crate::clock::finding(rule, Severity::Critical, "t").ev(key, v)
 }
 
 /// The third call about an incident that names `ip` as a shell's peer.

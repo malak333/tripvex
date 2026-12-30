@@ -141,6 +141,9 @@ enum SendError {
     Refused(Duration, String, bool),
     /// The server understood and refused; retrying cannot help.
     Rejected(String),
+    /// The same, but another server could not be asked, or not take it now: it
+    /// may take the call later.
+    Undecided(String),
 }
 
 impl SendError {
@@ -149,7 +152,8 @@ impl SendError {
             SendError::Unreachable(s)
             | SendError::Transient(s)
             | SendError::Refused(_, s, _)
-            | SendError::Rejected(s) => s,
+            | SendError::Rejected(s)
+            | SendError::Undecided(s) => s,
         }
     }
 }
@@ -588,8 +592,12 @@ impl Dispatcher {
     ) -> Result<tripvex_common::http::Response, String> {
         let mut client = self.client.clone();
         if let Some(t) = timeout {
-            // (More than the usual timeout is for the answer alone.)
-            client = client.with_timeout(t).with_reach(self.timeout);
+            client = client.with_timeout(t);
+            // More than the usual timeout is for the answer alone, as long as
+            // there is somebody else to ask.
+            if !turns.is_empty() {
+                client = client.with_reach(self.timeout.max(REACH));
+            }
         }
         if turn.quick {
             client = client.with_reach(REACH);
@@ -818,11 +826,14 @@ impl Dispatcher {
         let mut last = SendError::Unreachable("no server urls configured".into());
         let mut refused = None;
         let mut reenrolled = false;
-        // One that could not be asked, or not take it now, may take it later.
-        let mut undecided = false;
+        let mut rejected = None;
+        // Those that could not be asked, or not take it now.
+        let mut undecided: Vec<&str> = Vec::new();
         let mut turns = self.servers(api);
         while let Some(turn) = turns.pop_front() {
             let base = turn.base;
+            undecided.retain(|b| *b != base);
+            undecided.push(base);
             let mut attempt = 0;
             loop {
                 attempt += 1;
@@ -873,7 +884,8 @@ impl Dispatcher {
                         ));
                     }
                     Ok(r) => {
-                        last = SendError::Rejected(format!(
+                        undecided.pop();
+                        rejected = Some(format!(
                             "{} rejected the call: HTTP {} {}",
                             base,
                             r.status,
@@ -889,12 +901,14 @@ impl Dispatcher {
                         };
                     }
                 }
-                undecided |= !matches!(last, SendError::Rejected(_));
                 break;
             }
         }
-        if let (SendError::Rejected(e), true) = (&last, undecided) {
-            last = SendError::Transient(format!("{} (kept for another server)", e));
+        if let Some(e) = rejected {
+            last = match undecided.is_empty() {
+                true => SendError::Rejected(e),
+                false => SendError::Undecided(format!("{} (kept for {})", e, undecided.join(", "))),
+            };
         }
         // One that is only full for now will take it later.
         Err(refused.map_or(last, |(wait, over_limit, why)| {
@@ -985,7 +999,9 @@ impl Dispatcher {
                         .refused(&env.incident_id, env.severity, wait, now);
                     return wait.sent(now);
                 }
-                Err(SendError::Transient(e) | SendError::Unreachable(e)) => {
+                Err(
+                    SendError::Transient(e) | SendError::Unreachable(e) | SendError::Undecided(e),
+                ) => {
                     crate::warn!(
                         "alert call {}/3 for incident {} failed (attempt {}): {}",
                         env.seq,
@@ -1053,8 +1069,9 @@ impl Dispatcher {
         let mut calls = self.spooled();
         calls.retain(|c| wanted.contains(&&c.incident));
         for i in by_incident(calls) {
-            if self.flush_incident(&i).is_err() {
-                return;
+            match self.flush_incident(&i) {
+                Ok(_) | Err(SendError::Undecided(_)) => {}
+                Err(_) => return,
             }
         }
     }
@@ -1112,7 +1129,7 @@ impl Dispatcher {
             match self.flush_incident(&i) {
                 Ok(true) => failures = 0,
                 Ok(false) => {}
-                Err(SendError::Transient(e)) => {
+                Err(SendError::Transient(e) | SendError::Undecided(e)) => {
                     crate::warn!("spooled incident {} not taken: {}", i.id, e);
                     let mut w = self.waits();
                     if w.server_works(Instant::now()) {
@@ -1131,6 +1148,7 @@ impl Dispatcher {
     /// Send what the spool has of one incident. Ok(true): all of it is
     /// settled. Ok(false): it has to wait.
     fn flush_incident(&self, i: &SpooledIncident) -> Result<bool, SendError> {
+        let mut undecided = None;
         for c in &i.calls {
             let first = c.seq == 1;
             if self
@@ -1170,8 +1188,15 @@ impl Dispatcher {
                     self.waits().refused(&i.id, i.severity, wait, now);
                     return Ok(false);
                 }
+                // It waits for a server that is away. The one that refused
+                // it may well take the others, above all the last: what
+                // became of the host.
+                Err(SendError::Undecided(e)) => undecided = Some(e),
                 Err(e) => return Err(e),
             }
+        }
+        if let Some(e) = undecided {
+            return Err(SendError::Undecided(e));
         }
         self.waits().faulty.remove(&i.id);
         Ok(true)
@@ -2008,6 +2033,38 @@ mod key_tests {
         }
     }
 
+    /// The server that is there refuses one call for good. It still gets the
+    /// others, above all the last: what became of the host.
+    #[test]
+    fn a_refused_call_does_not_hold_up_the_rest_of_its_incident() {
+        let (picky, seen) = judging_server(|_, seq| (if seq == 2 { 413 } else { 200 }, None));
+        let gone = "http://127.0.0.1:1".to_string();
+        let (mut disp, d) = agent("rest", &gone, true);
+        for id in ["one", "two"] {
+            for seq in 1..=3 {
+                let mut c = call(&disp, id, 1, seq, Severity::Critical);
+                c.action = Some(tripvex_common::Action {
+                    response: tripvex_common::ResponseKind::Isolate,
+                    ..Default::default()
+                });
+                assert_eq!(disp.send_envelope(&c), Sent::Failed);
+            }
+        }
+        disp.urls = vec![gone.clone(), picky.clone()];
+        disp.deliver_first(&["one".into(), "two".into()]);
+        assert_eq!(
+            taken(&seen),
+            ["one1", "one2", "one3", "two1", "two2", "two3"]
+        );
+        assert!(disp.untold_containments().is_empty());
+        assert_eq!(spooled(&d), 2);
+        // Nobody is left who may take them.
+        disp.urls = vec![picky];
+        disp.flush_spool();
+        assert_eq!(spooled(&d), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// An answer may take longer than it takes to see that somebody is there.
     #[test]
     fn a_server_that_is_slow_to_answer_is_heard_out() {
@@ -2098,12 +2155,18 @@ mod key_tests {
         let (slow, asked) = frozen_server();
         let (mut disp, d) = agent("review-slow", &slow, true);
         disp.urls.push("http://127.0.0.1:1".into());
-        let (r, took) = ask_for_review(&disp, 20);
+        // Two seconds, then all the rest: there is nobody else.
+        let nearly = |secs| Duration::from_secs(secs) - Duration::from_millis(600);
+        let (r, took) = ask_for_review(&disp, 9);
         assert!(r.is_err());
         assert_eq!(asked.load(Ordering::SeqCst), 2);
-        // Two seconds, then the usual timeout.
-        assert!(took >= REACH + disp.timeout, "gave up after {:?}", took);
-        assert!(took < Duration::from_secs(8), "gave up after {:?}", took);
+        assert!(took >= nearly(9), "gave up after {:?}", took);
+        // The only server is waited for all along.
+        disp.urls.truncate(1);
+        let (r, took) = ask_for_review(&disp, 7);
+        assert!(r.is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert!(took >= nearly(7), "gave up after {:?}", took);
 
         let (refusing, seen) = judging_server(|_, _| (403, None));
         disp.urls = vec![refusing.clone(), refusing];

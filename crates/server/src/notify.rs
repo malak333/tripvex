@@ -631,10 +631,10 @@ pub async fn deliver_once(
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use tripvex_common::{Action, AgentInfo, Context, Finding, Session};
+    use tripvex_common::{Action, AgentInfo, Context, Session};
 
     pub fn sample(phase: Phase) -> Envelope {
-        let finding = Finding::new(
+        let finding = crate::clock::finding(
             "proc.reverse_shell",
             Severity::Critical,
             "Reverse shell: bash -i",

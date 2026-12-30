@@ -194,7 +194,7 @@ pub fn summary_envelope(
         host_count,
         crate::util::trunc(&g.text(2), 160)
     );
-    let mut finding = Finding::new("correlation.multi_host", severity, title.clone())
+    let mut finding = crate::clock::finding("correlation.multi_host", severity, title.clone())
         .detail(format!(
             "Rule {} fired on {} different hosts{}. Treat this as one attack spreading across the fleet, not as unrelated alerts.",
             g.text(0),
@@ -403,7 +403,7 @@ mod tests {
 
     #[test]
     fn indicator_choice() {
-        let mut f = Finding::new("r", Severity::High, "t")
+        let mut f = crate::clock::finding("r", Severity::High, "t")
             .ev("user", "deploy")
             .ev("exe", "/tmp/x");
         assert_eq!(indicator(&f), "exe=/tmp/x");

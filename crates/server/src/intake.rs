@@ -23,7 +23,7 @@ use crate::p;
 use crate::pipeline::{self, Outcome};
 use crate::store::Tx;
 use std::net::IpAddr;
-use tripvex_common::{AgentInfo, Envelope, Finding, Phase, Severity};
+use tripvex_common::{AgentInfo, Envelope, Phase, Severity};
 
 /// Agents known for less than this may be made up (unless each enrollment is
 /// approved by an administrator).
@@ -244,7 +244,7 @@ fn flooding(
             format!("New hosts at {} together", s),
         ),
     };
-    let mut f = Finding::new(
+    let mut f = crate::clock::finding(
         "agent.flooding",
         Severity::High,
         format!("{} sent more incidents than allowed", who),

@@ -4,6 +4,7 @@
 use crate::app::AppState;
 use crate::audit::{self, Entry};
 use crate::clock::{self, now_ms};
+use crate::store::Tx;
 use crate::util::rfc3339;
 use crate::{crowdsec, db, directory, notify, outbox};
 use serde_json::json;
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
-use tripvex_common::{Envelope, Finding, Phase, Severity};
+use tripvex_common::{Envelope, Phase, Severity};
 
 /// How long a worker may hold a queue item before another may retry it.
 const LEASE_MS: u64 = 120_000;
@@ -21,14 +22,24 @@ fn backoff(state: &AppState, attempts: u32) -> u64 {
     (state.backoff_ms << shift).min(15 * 60 * 1000)
 }
 
+/// The time to judge other servers' leases by. Asked anew each time: this
+/// machine's clock may just have been put right, or the machine have slept, and
+/// then what another server is doing would look abandoned.
+fn time_to_claim(tx: &mut dyn Tx) -> Result<u64, String> {
+    tx.set_clock()?;
+    Ok(now_ms())
+}
+
 /// Deliver queued notifications until the process exits.
 pub async fn deliveries(state: Arc<AppState>) {
     let slots = Arc::new(Semaphore::new(state.cfg.server.delivery_concurrency));
     loop {
         let free = slots.available_permits().max(1) as u32;
-        let now = now_ms();
         let items = match state
-            .tx(move |tx| outbox::claim(tx, now, now + LEASE_MS, free.min(256)))
+            .tx(move |tx| {
+                let now = time_to_claim(tx)?;
+                outbox::claim(tx, now, now + LEASE_MS, free.min(256))
+            })
             .await
         {
             Ok(i) => i,
@@ -237,9 +248,11 @@ async fn busy(
 /// Carry out queued directory lockouts and restores.
 pub async fn directory_jobs(state: Arc<AppState>) {
     loop {
-        let now = now_ms();
         let jobs = match state
-            .tx(move |tx| directory::claim(tx, now, now + LEASE_MS, 1))
+            .tx(move |tx| {
+                let now = time_to_claim(tx)?;
+                directory::claim(tx, now, now + LEASE_MS, 1)
+            })
             .await
         {
             Ok(j) => j,
@@ -471,9 +484,12 @@ pub async fn crowdsec_jobs(state: Arc<AppState>) {
         }
     };
     loop {
-        let (now, claimed) = (now_ms(), Instant::now());
+        let claimed = Instant::now();
         let jobs = match state
-            .tx(move |tx| crowdsec::claim(tx, now, now + LEASE_MS, 1))
+            .tx(move |tx| {
+                let now = time_to_claim(tx)?;
+                crowdsec::claim(tx, now, now + LEASE_MS, 1)
+            })
             .await
         {
             Ok(j) => j,
@@ -678,20 +694,24 @@ impl Clock {
         let gained = self.time.saturating_sub(last.time.saturating_add(passed));
         (gained > CLOCK_JUMP).then_some(gained)
     }
+
+    /// By how many seconds it was set back.
+    fn fell(&self, last: &Clock) -> Option<u64> {
+        let passed = self.asked.saturating_duration_since(last.asked).as_secs();
+        let lost = last.time.saturating_add(passed).saturating_sub(self.time);
+        (lost > CLOCK_JUMP).then_some(lost)
+    }
 }
 
-/// Ask the database for its time, and put right what says that an agent was
-/// seen later than that.
+/// Ask the database for its time.
 async fn ask_clock(state: &Arc<AppState>) -> Result<Clock, String> {
     state
         .tx(|tx| {
             tx.set_clock()?;
-            let clock = Clock {
+            Ok(Clock {
                 time: clock::now(),
                 asked: Instant::now(),
-            };
-            db::not_seen_yet(tx, clock.time)?;
-            Ok(clock)
+            })
         })
         .await
 }
@@ -740,9 +760,13 @@ pub async fn deadman_check(
         return Ok(Looked::ClockSet(by));
     }
     *last = Some(clock);
-    // (`now` is from before this look: should another database server take over
-    // in between, nobody looks silent by the new one's time.)
-    let found = deadman_pass(state, now).await?;
+    state
+        .tx(move |tx| db::not_seen_yet(tx, clock.time, true))
+        .await?;
+    // `now` is from before this look: should another database server take over
+    // in between, nobody looks silent by the new one's time. But this server's
+    // own clock may just have been set ahead, and `now` with it.
+    let found = deadman_pass(state, now.min(clock.time)).await?;
     Ok(Looked::Found(found))
 }
 
@@ -763,7 +787,7 @@ async fn deadman_portion(state: &Arc<AppState>, now: u64) -> Result<usize, Strin
         } else {
             agent.info.hostname.clone()
         };
-        let finding = Finding::new("agent.offline", Severity::High, format!("Agent on {} stopped reporting", host))
+        let finding = crate::clock::finding("agent.offline", Severity::High, format!("Agent on {} stopped reporting", host))
             .detail(
                 "The agent stopped sending heartbeats without announcing a shutdown, network isolation or a clean stop. \
                  The host may be down, off the network, or the agent may have been killed or tampered with.",
@@ -913,13 +937,70 @@ async fn give_up_waiting(s: &Arc<AppState>, now: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// The clock was set back, or another database server took over whose clock is
+/// behind the old one's. What was to be done at some time by the old clock
+/// would wait until the new one gets there: nothing may be further ahead than
+/// it can be when it is written now. (More than one server may do this.)
+async fn mend_times(state: &Arc<AppState>) -> Result<(), String> {
+    // How long a job that was tried once, twice... waits at most.
+    let waits: Vec<u64> = (1..=13).map(|n| backoff(state, n).max(5_000)).collect();
+    state
+        .tx(move |tx| {
+            let now = now_ms();
+            db::not_seen_yet(tx, now / 1000, false)?;
+            outbox::end_pauses(tx, now)?;
+            // One not tried yet is due at once; to undo a lockout or a ban may
+            // have to wait for the end of one that is running.
+            for (table, untried) in [
+                ("outbox", 0),
+                ("directory_actions", LEASE_MS),
+                ("ip_bans", LEASE_MS),
+            ] {
+                tx.exec(
+                    &format!("UPDATE {table} SET lease_ms = $1 WHERE lease_ms > $1"),
+                    crate::p![now + LEASE_MS],
+                )?;
+                for (n, wait) in std::iter::once(&untried).chain(&waits).enumerate() {
+                    let is = if n == waits.len() { ">=" } else { "=" };
+                    tx.exec(
+                        &format!(
+                            "UPDATE {table} SET next_ms = $1 WHERE next_ms > $1 AND attempts {is} $2"
+                        ),
+                        crate::p![now + wait, n as u64],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .await?;
+    state.wake();
+    Ok(())
+}
+
 /// Follow the database's clock (see `clock`), and say so when it and this
 /// machine's are apart: at once, every hour, and when it is over.
 async fn keep_clock(state: Arc<AppState>) {
     let mut told: Option<Instant> = None;
+    let mut last: Option<Clock> = None;
     loop {
         // (Not reported here: whoever needs the database says that it fails.)
-        let _ = state.tx(|tx| tx.set_clock()).await;
+        if let Ok(clock) = ask_clock(&state).await {
+            let fell = last.and_then(|l| clock.fell(&l));
+            let mended = match fell {
+                Some(_) => mend_times(&state).await,
+                None => Ok(()),
+            };
+            if let (Some(by), Ok(())) = (fell, &mended) {
+                crate::warn!(
+                    "the database's clock is {} s further back than a moment ago (it was set, or another database server took over). Notifications and account lockouts that were waiting for a time by the old clock no longer do. Check that the servers' clocks agree",
+                    by
+                );
+            }
+            // (Else again at the next look.)
+            if mended.is_ok() {
+                last = Some(clock);
+            }
+        }
         match clock::trouble() {
             Some(why) if told.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) => {
                 crate::warn!("{}", why);
@@ -1144,6 +1225,102 @@ mod tests {
             assert!(matches!(looked, Looked::Found(_)), "{:?}", looked);
         }
         assert!(noticed(&state).await);
+    }
+
+    #[test]
+    fn a_clock_that_is_set_back_is_noticed() {
+        let start = Instant::now();
+        let at = |time, secs| Clock {
+            time,
+            asked: start + Duration::from_secs(secs),
+        };
+        let first = at(1000, 0);
+        assert_eq!(at(765, 5).fell(&first), Some(240));
+        // Kept right, or set ahead.
+        for time in [1000, 1005, 1300] {
+            assert_eq!(at(time, 5).fell(&first), None);
+        }
+    }
+
+    /// Another database server took over, whose clock is an hour behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_waits_does_not_wait_for_a_clock_that_was_set_back() {
+        let state = with_a_silent_agent(180).await;
+        let now = now_ms();
+        let then = now + 3_600_000;
+        state
+            .tx(move |tx| {
+                // Not tried yet; sent by a server that died; failed twice; not
+                // affected.
+                for (id, attempts, next, lease) in [
+                    (1, 0, then, 0),
+                    (2, 1, then, then + LEASE_MS),
+                    (3, 2, then + 20, 0),
+                    (4, 2, now + 10, now + 5),
+                ] {
+                    tx.exec(
+                        "INSERT INTO outbox(id, notifier, incident_id, phase, payload, next_ms, lease_ms, attempts, created_ts)
+                         VALUES($1, 'n', 'i', 'detected', '{}', $2, $3, $4, 1)",
+                        crate::p![id, next, lease, attempts],
+                    )?;
+                }
+                for (action, attempts) in [("disable", 1), ("enable", 0)] {
+                    tx.exec(
+                        "INSERT INTO directory_actions(incident_id, directory, account, login, action, status, next_ms, lease_ms, attempts, created_ts, updated_ts)
+                         VALUES('i', 'd', 'eve', 'eve', $1, 'pending', $2, $2, $3, 1, 1)",
+                        crate::p![action, then, attempts],
+                    )?;
+                }
+                tx.exec(
+                    "INSERT INTO notifier_pauses(notifier, until_ms, careful_ms, since_ms, strikes) VALUES('n', $1, $1, $1, 3)",
+                    crate::p![then],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // (Two servers notice it.)
+        mend_times(&state).await.unwrap();
+        mend_times(&state).await.unwrap();
+        // Seconds from now, at the latest.
+        let rows = |sql: &'static str| {
+            let state = state.clone();
+            async move {
+                let rows = state.tx(move |tx| tx.query(sql, crate::p![])).await;
+                let secs = |at: i64| (at - now as i64).max(0) / 1000;
+                let row = |r: &crate::store::Row| (secs(r.int(0)), secs(r.int(1)));
+                rows.unwrap().iter().map(row).collect::<Vec<_>>()
+            }
+        };
+        let lease = LEASE_MS as i64 / 1000;
+        assert_eq!(
+            rows("SELECT next_ms, lease_ms FROM outbox ORDER BY id").await,
+            [(0, 0), (5, lease), (5, 0), (0, 0)]
+        );
+        assert_eq!(
+            rows("SELECT next_ms, lease_ms FROM directory_actions ORDER BY id").await,
+            [(5, lease), (lease, lease)]
+        );
+        assert_eq!(
+            rows("SELECT until_ms, careful_ms FROM notifier_pauses").await,
+            [(0, 60)]
+        );
+    }
+
+    /// This server's own clock was set ahead since it last asked the database.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_whose_clock_was_just_set_ahead_reports_nobody() {
+        let state = with_a_silent_agent(180).await;
+        let now = clock::now();
+        for (seen, reported) in [(now - 5, false), (now - 200, true)] {
+            state
+                .tx(move |tx| tx.exec("UPDATE agents SET last_seen = $1", crate::p![seen]))
+                .await
+                .unwrap();
+            let looked = deadman_check(&state, now + 240, &mut None).await;
+            assert_eq!(looked, Ok(Looked::Found(usize::from(reported))));
+            assert_eq!(noticed(&state).await, reported);
+        }
     }
 
     /// A server with one agent, which has been silent for ages.

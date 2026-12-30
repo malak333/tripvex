@@ -34,8 +34,9 @@ that differ works once each of them has it.
   let a release undo a newer isolation, or have one refused because "the host
   isolated itself again" when it had not.
 - When the database moves to a machine whose clock is ahead, or a server's clock
-  is set ahead, the server gives the hosts time to report before it calls any of
-  them silent.
+  is set ahead, no healthy host is called silent: the servers wait until the
+  hosts had time to report by the new time. When its clock is behind, the
+  notifications and account lockouts that are waiting are not held back by it.
 - A server whose clock is more than 10 minutes off still takes the agents' calls
   if the database's clock is right. It refused them all, which showed only once
   the other server was gone.
@@ -47,10 +48,10 @@ that differ works once each of them has it.
   5 while it has another one, remembers it for the next calls, and leaves time to
   ask the second server for the review, which it never got to before.
 - An alert that one server refuses for good (a proxy's size limit, for example)
-  is kept while another one could not be asked. It was dropped.
-- A slow name lookup no longer uses up the time for the call itself. An isolated
-  host that knows its servers by name was heard from only now and then, so a
-  release could take minutes to reach it.
+  is kept while another one could not be asked, and the rest of its incident is
+  sent all the same. It was dropped, or held up the rest, depending on the order
+  of the servers.
+- A slow name lookup no longer uses up the time for the call itself.
 
 ## [0.6.1] - 2026-12-29
 

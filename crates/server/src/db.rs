@@ -250,13 +250,26 @@ pub fn heartbeats(tx: &mut dyn Tx, batch: &[(Heartbeat, u64)]) -> Result<(), Str
 /// clock was set back, or from another database server whose clock was ahead of
 /// this one's. Until it is reached, it would hide that the agent went silent,
 /// and what the agent reports would count as older than what is stored.
-pub fn not_seen_yet(tx: &mut dyn Tx, now: u64) -> Result<u64, String> {
+///
+/// A time that is further ahead no longer stands in the way of a report (see
+/// `ON_AGENT_CONFLICT`), and `now` may be the wrong one: a machine that starts
+/// with a clock in the last century. Such a time is only put right for an agent
+/// that is to be looked for, and only when `now` has proved `steady`.
+pub fn not_seen_yet(tx: &mut dyn Tx, now: u64, steady: bool) -> Result<u64, String> {
+    let (not_yet, far) = (now.saturating_add(NOT_YET), now.saturating_add(600));
     // (Every status there is, for the index.)
-    tx.exec(
+    let mut n = tx.exec(
         "UPDATE agents SET last_seen = $1
-         WHERE status IN ('online', 'contained', 'stopped', 'offline', 'blocked') AND last_seen > $2",
-        p![now, now.saturating_add(NOT_YET)],
-    )
+         WHERE status IN ('online', 'contained', 'stopped', 'offline', 'blocked') AND last_seen > $2 AND last_seen <= $3",
+        p![now, not_yet, far],
+    )?;
+    if steady {
+        n += tx.exec(
+            "UPDATE agents SET last_seen = $1 WHERE status = 'online' AND last_seen > $2",
+            p![now, far],
+        )?;
+    }
+    Ok(n)
 }
 
 /// Two servers' heartbeats may be this much apart without either being wrong.
@@ -1919,21 +1932,39 @@ mod tests {
         };
         let s = Store::memory();
         s.tx(|tx| {
-            for (id, at) in [("a", 1240), ("b", 1004), ("c", 900)] {
+            for (id, at) in [
+                ("a", 1240),
+                ("b", 1004),
+                ("c", 900),
+                ("d", 9000),
+                ("e", 9000),
+            ] {
                 heartbeats(tx, &[(beat(id), at)])?;
             }
             tx.exec(
-                "UPDATE agents SET status = 'contained' WHERE id = 'a'",
+                "UPDATE agents SET status = 'contained' WHERE id IN ('a', 'd')",
                 p![],
             )?;
-            assert_eq!(not_seen_yet(tx, 1000)?, 1);
-            assert_eq!(not_seen_yet(tx, 1000)?, 0);
+            assert_eq!(not_seen_yet(tx, 1000, false)?, 1);
+            assert_eq!(not_seen_yet(tx, 1000, false)?, 0);
+            // So far ahead: only who is looked for, once the clock is steady.
+            assert_eq!(not_seen_yet(tx, 1000, true)?, 1);
             // What it reports now counts again.
             heartbeats(tx, &[(beat("a"), 1010)])?;
             let r = tx.query("SELECT status, last_seen FROM agents ORDER BY id", p![])?;
             let r: Vec<_> = r.iter().map(|r| (r.text(0), r.int(1))).collect();
             let online = |t| ("online".to_string(), t);
-            assert_eq!(r, [online(1010), online(1004), online(900)]);
+            let contained = ("contained".to_string(), 9000);
+            assert_eq!(
+                r,
+                [
+                    online(1010),
+                    online(1004),
+                    online(900),
+                    contained,
+                    online(1000)
+                ]
+            );
             Ok(())
         })
         .unwrap();

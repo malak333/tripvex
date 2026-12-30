@@ -30,7 +30,7 @@ use crate::store::Tx;
 use crate::util::{rfc3339, trunc};
 use serde_json::json;
 use std::collections::BTreeSet;
-use tripvex_common::{AgentInfo, Envelope, Finding, Phase, Severity};
+use tripvex_common::{AgentInfo, Envelope, Phase, Severity};
 
 /// For [`Tx::lock`], next to those in `store::locks`.
 const LOCK: i64 = 0x7472_6970_0010;
@@ -234,7 +234,7 @@ fn report(
             t.split(", ").map(String::from).collect::<Vec<_>>()
         })
         .collect();
-    let mut f = Finding::new(
+    let mut f = crate::clock::finding(
         "fleet.containment_held",
         Severity::Critical,
         format!(
@@ -314,7 +314,7 @@ mod tests {
         let f = e.findings[0].clone();
         e.findings = found
             .iter()
-            .map(|(rule, severity, expected)| Finding {
+            .map(|(rule, severity, expected)| tripvex_common::Finding {
                 rule: rule.to_string(),
                 severity: *severity,
                 expected: *expected,
