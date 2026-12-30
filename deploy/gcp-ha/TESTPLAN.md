@@ -48,7 +48,7 @@ If 4, 7 or 8 fails, the run stops and everything is left as it is.
 | 3 | Server a killed while it delivers notifications, then kept down; the same with b | next incidents stored through the other within 30 s | yes |
 | 4 | Server a frozen | incidents through b within 40 s; systemd restarts a within 90 s | yes |
 | 5 | A new host enrolls, is approved and has its key reset while a is down | works through b; a knows about it when it is back | yes |
-| 6 | Server a swallows the agents' packets while a host is attacked | the host isolates itself within 20 s with `ai_review = false` (12 s with `timeout_secs = 2` as well), within 40 s as it is by default, can reach only the servers, and is released through b | yes |
+| 6 | Server a swallows the agents' packets while a host is attacked | the host isolates itself within 8 s with `ai_review = false`, within 12 s as it is by default, can reach only the servers, and is released through b | yes |
 | 7 | Planned switchover and back | never more than 30 s without writes, no server restarts | yes |
 | 8 | PostgreSQL killed on the primary | writes again within 90 s | yes |
 | 9 | PostgreSQL frozen on the primary | both servers say "not ready" within 20 s; writes again within 90 s without help, on either node (in the cloud the watchdog resets the machine) | yes |
@@ -65,7 +65,7 @@ If 4, 7 or 8 fails, the run stops and everything is left as it is.
 | 21 | The receiver is down while a server dies | everything arrives later, nothing is given up | yes |
 | 22 | Rolling upgrade, b then a | one server is ready all the time; the dump was made before the first new server started | yes |
 | 24 | New server certificate, new database password | one server is ready all the time | yes |
-| 26 | b's clock is 60 s, then 240 s ahead | no false alarm. **Known to fail at 240 s**: b then reports every agent as silent | cloud |
+| 26 | b's clock is 60 s, then 240 s ahead | no false alarm, and b's log says that its clock is off (until 0.6.1, b reported every agent as silent at 240 s) | cloud |
 | 27 | The standby is lost, then the primary, then only the standby returns | it does **not** take over; when the old primary returns, nothing is missing | yes |
 | 29 | All three machines off, then on, with an isolated host that restarts meanwhile | writes again within 5 minutes without help; the host is still isolated | yes |
 | 30 | Backup, and a restore next to the live database | one dump, from the primary; the audit log in the copy verifies | yes |

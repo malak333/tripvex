@@ -12,7 +12,8 @@
 interval_secs = 5
 
 [server]
-# Tripvex server base URLs, tried in order until one accepts the call.
+# Tripvex server base URLs, tried in order until one accepts the call. One that
+# did not answer the last time is tried last.
 urls = ["https://tripvex.example.com:8443"]
 # Shared secret; generate with `tripvex-server gen-token`.
 token = "CHANGE-ME"
@@ -20,6 +21,8 @@ token = "CHANGE-ME"
 # (`tripvex-agent install --ca-file <file>` copies it here and sets this).
 # ca_file = "/etc/tripvex/server-ca.pem"
 heartbeat_secs = 60
+# How long to wait for a server's answer. While there is another server to turn
+# to, one that is not there at all is given up after 2 seconds.
 timeout_secs = 5
 
 [alert]

@@ -140,8 +140,8 @@ over the last 30 days.
 ## Agent endpoints
 
 Agents sign every request: HMAC-SHA256 over `"<unix time>.<body>"` in
-`X-Tripvex-Signature`, with the time in `X-Tripvex-Timestamp` (10 minutes of
-clock skew allowed). The key is either:
+`X-Tripvex-Signature`, with the time in `X-Tripvex-Timestamp` (up to 10 minutes
+from the server's clock or the database's). The key is either:
 
 - the agent's **own key** (header `X-Tripvex-Agent: <agent id>`), or
 - a **shared token** from `agent_tokens` (header `Authorization: Bearer`),

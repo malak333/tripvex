@@ -964,8 +964,11 @@ pub fn spawn_all(state: Arc<AppState>) {
             if let Err(e) = s.tx(move |tx| crate::intake::prune(tx, now)).await {
                 crate::error!("cannot clean up the hourly limits: {}", e);
             }
-            if let Err(e) = s.tx(move |tx| crowdsec::forget_old(tx, now)).await {
-                crate::error!("cannot clean up the known addresses: {}", e);
+            // (These are the addresses that are never banned.)
+            if may_delete {
+                if let Err(e) = s.tx(move |tx| crowdsec::forget_old(tx, now)).await {
+                    crate::error!("cannot clean up the known addresses: {}", e);
+                }
             }
             if s.cfg.server.audit_retention_days > 0 && may_delete {
                 let cutoff = now.saturating_sub(s.cfg.server.audit_retention_days * 86_400);

@@ -125,7 +125,7 @@ const WAITED: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug)]
 struct Turn<'a> {
     base: &'a str,
-    /// It must be there within `REACH`: there is another to turn to.
+    /// It must be there within `REACH`: there are others to turn to first.
     quick: bool,
 }
 
@@ -549,10 +549,10 @@ impl Dispatcher {
     ///
     /// One that swallows what it is sent must not hold up a containment, which
     /// waits for four calls: whoever was waited for in vain the last time comes
-    /// last, and the others have to be quick as long as there is another to
-    /// turn to. Heartbeats keep to the order of the configuration. They have the
-    /// time, and this is how the agent learns that a server is gone before it
-    /// matters, and that it is back.
+    /// last, and everybody has to be quick at first, unless it is the only one
+    /// that may be there. Heartbeats keep to the order of the configuration.
+    /// They have the time, and this is how the agent learns that a server is
+    /// gone before it matters, and that it is back.
     fn servers(&self, api: &str) -> VecDeque<Turn<'_>> {
         let known = self.absent();
         let is_absent = |u: &&str| {
@@ -565,10 +565,10 @@ impl Dispatcher {
         if !has_time {
             urls.sort_by_key(is_absent);
         }
-        let another = |i: usize| urls[i + 1..].iter().any(|u| !is_absent(u));
+        let present = urls.iter().filter(|u| !is_absent(u)).count();
         let turn = |i: usize| Turn {
             base: urls[i],
-            quick: !has_time && another(i),
+            quick: !has_time && urls.len() > 1 && (present != 1 || is_absent(&urls[i])),
         };
         (0..urls.len()).map(turn).collect()
     }
@@ -2037,6 +2037,21 @@ mod key_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The first server may be slow to reach and the second one gone. The first
+    /// has its second turn soon enough for a call that has ten seconds.
+    #[test]
+    fn nobody_has_all_the_time_before_everybody_was_asked() {
+        let ((a, asked_a), (b, asked_b)) = (frozen_server(), frozen_server());
+        let (mut disp, d) = agent("round", &a, true);
+        disp.urls.push(b);
+        let asking = std::thread::spawn(move || disp.post(API_EVENTS, b"{}").is_err());
+        std::thread::sleep(REACH * 2 + WAITED);
+        let asked = [&asked_a, &asked_b].map(|n| n.load(Ordering::SeqCst));
+        assert_eq!(asked, [2, 1]);
+        assert!(asking.join().unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     fn ask_for_review(
         disp: &Dispatcher,
         secs: u64,
@@ -2111,22 +2126,22 @@ mod key_tests {
         };
         // (Each time after a wait.)
         let note = |u: &str, api: &str, status| disp.note_presence(u, api, status, WAITED);
-        assert_eq!(order(API_EVENTS), "a b c!");
+        assert_eq!(order(API_EVENTS), "a b c");
         note("a", API_HEARTBEAT, None);
-        assert_eq!(order(API_EVENTS), "b c! a!");
-        assert_eq!(order(API_REVIEW), "b c! a!");
+        assert_eq!(order(API_EVENTS), "b c a");
+        assert_eq!(order(API_REVIEW), "b c a");
         // Looks whether it is back, and has the time to.
         assert_eq!(order(API_HEARTBEAT), "a! b! c!");
         note("a", API_HEARTBEAT, Some(200));
-        assert_eq!(order(API_EVENTS), "a b c!");
+        assert_eq!(order(API_EVENTS), "a b c");
         // A server without its database takes a heartbeat, but no incident.
         for lost in [None, Some(500), Some(408)] {
             note("a", API_EVENTS, lost);
             note("a", API_HEARTBEAT, None);
             note("a", API_HEARTBEAT, Some(200));
-            assert_eq!(order(API_EVENTS), "b c! a!");
+            assert_eq!(order(API_EVENTS), "b c a");
             note("a", API_EVENTS, Some(200));
-            assert_eq!(order(API_EVENTS), "a b c!");
+            assert_eq!(order(API_EVENTS), "a b c");
         }
         // A refusal is an answer too.
         for s in [401, 404, 429] {
@@ -2138,18 +2153,22 @@ mod key_tests {
         for s in [None, Some(500)] {
             disp.note_presence("a", API_EVENTS, s, Duration::from_millis(10));
         }
-        assert_eq!(order(API_EVENTS), "a b c!");
-        // Nobody answers: as if nothing were known, and no hurry.
-        for u in ["c", "a", "b"] {
-            note(u, API_EVENTS, None);
-        }
-        assert_eq!(order(API_EVENTS), "a! b! c!");
+        assert_eq!(order(API_EVENTS), "a b c");
+        // Only one may be there: nobody to hurry for.
+        note("c", API_EVENTS, None);
+        note("a", API_EVENTS, None);
+        assert_eq!(order(API_EVENTS), "b! a c");
+        // Nobody answers: as if nothing were known.
+        note("b", API_EVENTS, None);
+        assert_eq!(order(API_EVENTS), "a b c");
         // Not for good: nothing else would clear it.
         if let Some(long_ago) = Instant::now().checked_sub(ABSENT_FOR) {
+            note("b", API_EVENTS, Some(200));
+            assert_eq!(order(API_EVENTS), "b! a c");
             for a in disp.absent().values_mut() {
                 a.at = long_ago;
             }
-            assert_eq!(order(API_EVENTS), "a b c!");
+            assert_eq!(order(API_EVENTS), "a b c");
         }
         let _ = std::fs::remove_dir_all(&d);
     }

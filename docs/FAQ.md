@@ -71,7 +71,8 @@ The exact formats are in [API.md](API.md#agent-endpoints).
 The agent keeps detecting and responding on its own: containment is decided
 on the host, not by the server. Incidents are written to a spool in
 `agent.state_dir` and delivered when a server answers again. An agent can
-list several servers and fails over in order. If the agent can't ask for a
+list several servers and fails over in order; one that doesn't answer holds up
+containment by about 2 seconds. If the agent can't ask for a
 second opinion, `response.review_unreachable = "proceed"` (the default)
 contains anyway, so blocking the server can't be used to stop containment.
 

@@ -386,7 +386,7 @@ def c5(c):
 def c6(c):
     fault("a", "cut-clients")
     try:
-        for label, limit, kw in (("without ai_review", 20, {"extra_agent": "ai_review = false"}), ("and timeout_secs = 2", 12, {"extra_agent": "ai_review = false", "extra_server": "timeout_secs = 2"}), ("as an agent does by default (ai_review)", 40, {})):
+        for label, limit, kw in (("without ai_review", 8, {"extra_agent": "ai_review = false"}), ("as an agent does by default (ai_review)", 12, {})):
             reconfigure("iso", "ab", True, **kw); time.sleep(20); say(f"   {label}"); isolate(c, limit)
             reach = {n: host("iso", f"curl -s -o /dev/null -m 4 -w '%{{http_code}}' --cacert /etc/tripvex/ca.pem {INSIDE[n]}/healthz; true") for n in "ab"}
             c.must(reach["b"] == "200", "isolated, it still reaches b", reach); c.must(host("iso", "curl -s -m 3 -o /dev/null http://" + ("10.93.0.2:8080" if LOCAL else "example.com") + " && echo y; true") != "y", "and nothing else")
@@ -549,6 +549,7 @@ def c26(c):
     try:
         for ahead, secs in ((60, HOLD), (240, 60)):
             on("b", f"date -s @$(($(date +%s) + {ahead})) >/dev/null"); time.sleep(secs); n = int(sql(q)); on("b", f"date -s @$(($(date +%s) - {ahead})) >/dev/null"); c.must(n == n0, f"b {ahead}s ahead: no false alarm", n - n0); n0 = n
+        c.must("behind this machine's" in on("b", "journalctl -u tripvex-server --since -30min --no-pager | grep -i clock; true"), "b's log says that its clock is off")
     finally: on("b", "systemctl start chrony 2>/dev/null || systemctl start systemd-timesyncd")
     EXPECT_OFFLINE.update(sql("SELECT incident_id FROM incidents WHERE incident_id LIKE 'offline-%'").split())
 

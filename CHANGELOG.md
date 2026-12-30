@@ -8,6 +8,50 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+For those who run two or more servers. Upgrade all servers: the fix for clocks
+that differ works once each of them has it.
+
+### Added
+
+- The server's log says when its machine's clock and the database's are 30
+  seconds or more apart, and `/metrics` has the difference
+  (`tripvex_clock_difference_seconds`). See
+  [Clocks](docs/OPERATIONS.md#clocks).
+
+### Changed
+
+- Servers on PostgreSQL go by the database's clock for everything they store:
+  incident times, the audit log, who was seen when. With SQLite nothing changes.
+- No old incident or audit entry is deleted while a server's clock and the
+  database's are more than 10 minutes apart. A server that started with a clock
+  months ahead deleted everything that looked old by it.
+
+### Fixed
+
+- Two servers whose clocks differ no longer get in each other's way. About four
+  minutes apart, one reported healthy hosts as silent, and notifications went out
+  twice. Smaller differences could hold back notifications and account lockouts,
+  let a release undo a newer isolation, or have one refused because "the host
+  isolated itself again" when it had not.
+- When the database moves to a machine whose clock is ahead, or a server's clock
+  is set ahead, the server gives the hosts time to report before it calls any of
+  them silent.
+- A server whose clock is more than 10 minutes off still takes the agents' calls
+  if the database's clock is right. It refused them all, which showed only once
+  the other server was gone.
+- After a server's clock was set back, blocking an agent or resetting its key
+  takes effect within seconds again, not when the clock has caught up.
+- A host is isolated sooner when its first server does not answer: about 3
+  seconds after detection instead of 34 with the AI review on, if the second
+  server answers. The agent gives a server that is not there 2 seconds instead of
+  5 while it has another one, remembers it for the next calls, and leaves time to
+  ask the second server for the review, which it never got to before.
+- An alert that one server refuses for good (a proxy's size limit, for example)
+  is kept while another one could not be asked. It was dropped.
+- A slow name lookup no longer uses up the time for the call itself. An isolated
+  host that knows its servers by name was heard from only now and then, so a
+  release could take minutes to reach it.
+
 ## [0.6.1] - 2026-12-29
 
 ### Fixed
