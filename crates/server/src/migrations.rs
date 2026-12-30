@@ -542,6 +542,7 @@ mod tests {
         s.tx(|tx| {
             tx.batch("DROP TABLE ip_bans; DROP TABLE known_addresses; ALTER TABLE agents DROP COLUMN partly_watched;
                       ALTER TABLE agents DROP COLUMN quiet_seen; ALTER TABLE agents DROP COLUMN quiet_ok_until; ALTER TABLE agents DROP COLUMN work_until;
+                      ALTER TABLE agents DROP COLUMN started_ts; ALTER TABLE agents DROP COLUMN cut_ts; ALTER TABLE agents DROP COLUMN cut_by;
                       INSERT INTO agents(id, first_seen, last_seen, status) VALUES('off', 1, 77, 'stopped'), ('on', 1, 77, 'online'); DELETE FROM schema_migrations WHERE version >= 10;")?;
             tx.exec("INSERT INTO incidents(incident_id, agent_id, hostname, first_ts, last_ts, severity, sev_rank, summary, test, phases, source) VALUES('i', 'a', 'h', 1, 1, 'high', 3, 's', $1, 'detected', 'agent')", p![false])
         })

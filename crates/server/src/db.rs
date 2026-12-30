@@ -2127,14 +2127,15 @@ mod tests {
             )?;
             assert_eq!(not_seen_yet(tx, 1000, false)?, 1);
             assert_eq!(not_seen_yet(tx, 1000, false)?, 0);
-            // So far ahead: only who is looked for, once the clock is steady.
-            assert_eq!(not_seen_yet(tx, 1000, true)?, 1);
+            // So far ahead: only once the clock is steady. (A host that is
+            // cut off is looked for as well.)
+            assert_eq!(not_seen_yet(tx, 1000, true)?, 2);
             // What it reports now counts again.
             heartbeats(tx, &[(beat("a"), 1010)])?;
             let r = tx.query("SELECT status, last_seen FROM agents ORDER BY id", p![])?;
             let r: Vec<_> = r.iter().map(|r| (r.text(0), r.int(1))).collect();
             let online = |t| ("online".to_string(), t);
-            let contained = ("contained".to_string(), 9000);
+            let contained = ("contained".to_string(), 1000);
             assert_eq!(
                 r,
                 [
