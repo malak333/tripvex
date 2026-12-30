@@ -5,8 +5,8 @@
 //! alert, the database hosts in a channel of their own. Two things hold
 //! whatever these settings say:
 //!
-//! - That Tripvex cuts a host off is told to every notifier that covers the
-//!   host, and to all of them when none does.
+//! - That Tripvex cuts a host off, or failed to, is told to every notifier that
+//!   covers the host, and to all of them when none does.
 //! - An alarm about several hosts goes to whoever covers one of them.
 
 use crate::ai::wants_containment;
@@ -45,6 +45,21 @@ pub fn cut_off(env: &Envelope) -> bool {
     env.phase == Phase::Action && !env.test && env.action.as_ref().is_some_and(wants_containment)
 }
 
+/// Whether this says that a host could not be cut off, which whoever was told
+/// that it is has to know.
+pub fn not_contained(env: &Envelope) -> bool {
+    !env.test && env.findings.iter().any(|f| f.rule == "response.failed")
+}
+
+/// The rule a finding is about: a summary of several hosts is about theirs.
+fn about(f: &Finding) -> [&str; 2] {
+    let of = match f.rule.as_str() {
+        crate::correlate::SUMMARY_RULE => f.evidence.get("rule"),
+        _ => None,
+    };
+    [&f.rule, of.unwrap_or(&f.rule)]
+}
+
 impl NotifierCfg {
     pub fn min(&self) -> Severity {
         self.severity.unwrap_or(Severity::Medium)
@@ -62,18 +77,14 @@ impl NotifierCfg {
             })
     }
 
-    pub fn covers_host(&self, id: &str, name: &str) -> bool {
-        self.covers(&[(id, name)])
-    }
-
     /// Whether it is told of findings of this rule and severity.
     fn takes(&self, f: &Finding) -> bool {
-        if any(&self.except_rules, &f.rule) {
+        let named = |p: &[String]| about(f).iter().any(|r| any(p, r));
+        if named(&self.except_rules) {
             return false;
         }
-        any(&self.also_rules, &f.rule)
-            || (f.severity >= self.min()
-                && self.only_rules.as_ref().is_none_or(|p| any(p, &f.rule)))
+        named(&self.also_rules)
+            || (f.severity >= self.min() && self.only_rules.as_deref().is_none_or(named))
     }
 
     fn wants(&self, env: &Envelope, hosts: &[(&str, &str)]) -> bool {
@@ -82,7 +93,7 @@ impl NotifierCfg {
         }
         // A false alarm must not take a healthy host off the network without
         // anybody being told.
-        if cut_off(env) {
+        if cut_off(env) || not_contained(env) {
             return true;
         }
         let by_rule = self.only_rules.is_some()
@@ -141,26 +152,28 @@ impl NotifierCfg {
     }
 }
 
-/// The notifiers that are told of this call. `hosts`: id and name of those it
-/// is about, if that is more than the one it names.
-pub fn recipients<'a>(
-    all: &'a [NotifierCfg],
-    env: &Envelope,
-    hosts: &[(String, String)],
-) -> Vec<&'a NotifierCfg> {
-    let own = [(env.agent.id.as_str(), env.agent.hostname.as_str())];
-    let several: Vec<(&str, &str)> = hosts
-        .iter()
-        .map(|(a, b)| (a.as_str(), b.as_str()))
-        .collect();
-    let hosts = match (several.is_empty(), env.agent.id.as_str()) {
-        (false, _) => &several[..],
+/// Whom an incident is about.
+#[derive(Clone, Copy, Debug)]
+pub enum About<'a> {
+    /// The host it names.
+    Itself,
+    /// These hosts (id and name): any of them will do.
+    Hosts(&'a [(String, String)]),
+    /// No host in particular.
+    Everyone,
+}
+
+/// The notifiers that are told of this call.
+pub fn recipients<'a>(all: &'a [NotifierCfg], env: &Envelope, whom: About) -> Vec<&'a NotifierCfg> {
+    let hosts: Vec<(&str, &str)> = match whom {
         // (An alarm of the server's own.)
-        (true, "fleet") => &[],
-        (true, _) => &own,
+        About::Itself if env.agent.id == "fleet" => Vec::new(),
+        About::Itself => vec![(&env.agent.id, &env.agent.hostname)],
+        About::Hosts(h) => h.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect(),
+        About::Everyone => Vec::new(),
     };
-    let to: Vec<_> = all.iter().filter(|n| n.wants(env, hosts)).collect();
-    if to.is_empty() && cut_off(env) {
+    let to: Vec<_> = all.iter().filter(|n| n.wants(env, &hosts)).collect();
+    if to.is_empty() && (cut_off(env) || not_contained(env)) {
         return all
             .iter()
             .filter(|n| n.enabled && n.phase_list.contains(&env.phase))
@@ -174,7 +187,7 @@ pub fn doubts(all: &[NotifierCfg]) -> Vec<String> {
     let mut out = Vec::new();
     if all.iter().any(|n| n.enabled) && !all.iter().any(|n| n.told_of_every_critical_alert()) {
         out.push(
-            "no notifier is told of every critical alert: some can go unnoticed, or are only on the dashboard"
+            "no single notifier is told of every critical alert: make sure that together they cover all hosts and rules. What none of them covers is only on the dashboard"
                 .to_string(),
         );
     }
@@ -257,7 +270,11 @@ mod tests {
     }
 
     fn told(all: &[NotifierCfg], env: &Envelope, hosts: &[(String, String)]) -> String {
-        let to: Vec<_> = recipients(all, env, hosts)
+        let whom = match hosts {
+            [] => About::Itself,
+            h => About::Hosts(h),
+        };
+        let to: Vec<_> = recipients(all, env, whom)
             .into_iter()
             .map(|n| n.name.as_str())
             .collect();
@@ -292,6 +309,16 @@ mod tests {
         e.findings
             .push(alert("auth.bruteforce", Severity::High).findings.remove(0));
         assert_eq!(told(&all, &e, &[]), "phone chat ssh");
+        // A summary of several hosts goes by the rule it is about.
+        let mut e = alert(crate::correlate::SUMMARY_RULE, Severity::High);
+        e.findings[0]
+            .evidence
+            .insert("rule".into(), "auth.x".into());
+        assert_eq!(told(&all, &e, &[]), "ssh");
+        for (rule, to) in [("auth.guessed_login", "phone ssh"), ("auth.login", "")] {
+            e.findings[0].evidence.insert("rule".into(), rule.into());
+            assert_eq!(told(&all, &e, &[]), to);
+        }
         // A test alert is not held back by its rule.
         let mut e = alert("test.alert", Severity::High);
         e.test = true;
@@ -320,6 +347,8 @@ mod tests {
         assert_eq!(told(&all, &on("web-1", ""), &some), "db rest");
         assert_eq!(told(&all, &on("fleet", "2 hosts"), &some[1..]), "db");
         assert_eq!(told(&all, &on("fleet", "fleet"), &[]), "db rest");
+        let of_nobody = recipients(&all, &on("new hosts at 192.0.2.7", ""), About::Everyone);
+        assert_eq!(of_nobody.len(), 2);
     }
 
     #[test]
@@ -345,6 +374,17 @@ mod tests {
         let mut e = cut("lab");
         e.action.as_mut().unwrap().dry_run = true;
         assert_eq!(told(&all, &e, &[]), "");
+        // Whoever was told so is told that it failed.
+        for (id, to) in [("db-1", "db ssh"), ("web-1", "ssh"), ("lab", "db ssh")] {
+            let mut e = alert("response.failed", Severity::Critical);
+            e.agent.id = id.into();
+            e.agent.hostname = id.into();
+            e.phase = Phase::Action;
+            assert_eq!(told(&all, &e, &[]), to, "{}", id);
+            e.test = true;
+            e.severity = Severity::Low;
+            assert_eq!(told(&all, &e, &[]), "", "{}", id);
+        }
     }
 
     #[test]
@@ -362,7 +402,7 @@ mod tests {
         );
         let d = doubts(&all);
         assert_eq!(d.len(), 2, "{:?}", d);
-        assert!(d[0].contains("no notifier is told of every critical alert"));
+        assert!(d[0].contains("no single notifier is told of every critical alert"));
         assert!(d[1].contains("phone: this version has no rule auth.gessed_login"));
         assert!(doubts(&notifiers(&hook("a", "min_severity = \"critical\""))).is_empty());
         assert!(doubts(&[]).is_empty());

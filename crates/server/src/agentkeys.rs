@@ -394,9 +394,12 @@ pub fn reset(tx: &mut dyn Tx, agent_id: &str, now: u64) -> Result<bool, String> 
         p![agent_id, now],
     )? > 0;
     if found {
+        // (It was kept out: it gets an hour to report again.)
         tx.exec(
-            "UPDATE agents SET status = 'offline' WHERE id = $1 AND status = 'blocked'",
-            p![agent_id],
+            "UPDATE agents SET status = 'offline', quiet_seen = 0,
+               quiet_ok_until = CASE WHEN quiet_ok_until < $2 THEN $2 ELSE quiet_ok_until END
+             WHERE id = $1 AND status = 'blocked'",
+            p![agent_id, now + 3600],
         )?;
         tx.exec(
             "INSERT INTO settings(key, value) VALUES('agent_keys_version', $1)

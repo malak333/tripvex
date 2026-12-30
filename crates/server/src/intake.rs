@@ -21,6 +21,7 @@ use crate::crowdsec;
 use crate::outbox::Lane;
 use crate::p;
 use crate::pipeline::{self, Outcome};
+use crate::routing::About;
 use crate::store::Tx;
 use std::net::IpAddr;
 use tripvex_common::{AgentInfo, Envelope, Phase, Severity};
@@ -282,7 +283,12 @@ fn flooding(
         test: false,
     };
     let raw = serde_json::to_string(&alarm).map_err(|e| e.to_string())?;
-    let out = pipeline::ingest_in_lane(tx, cfg, &alarm, &raw, now, None, false)?;
+    // (Which of the new hosts it is, is up to whoever is behind them.)
+    let whom = match source {
+        None => About::Itself,
+        Some(_) => About::Everyone,
+    };
+    let out = pipeline::ingest_about(tx, cfg, &alarm, whom, &raw, now)?;
     Ok(out.fresh.then(|| Box::new(alarm)))
 }
 

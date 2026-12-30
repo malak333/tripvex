@@ -194,7 +194,7 @@ pub fn summary_envelope(
         host_count,
         crate::util::trunc(&g.text(2), 160)
     );
-    let mut finding = crate::clock::finding("correlation.multi_host", severity, title.clone())
+    let mut finding = crate::clock::finding(SUMMARY_RULE, severity, title.clone())
         .detail(format!(
             "Rule {} fired on {} different hosts{}. Treat this as one attack spreading across the fleet, not as unrelated alerts.",
             g.text(0),
@@ -246,6 +246,9 @@ pub fn summary_envelope(
         test: false,
     }))
 }
+
+/// The rule of a summary; the one it is about is in its evidence, as `rule`.
+pub const SUMMARY_RULE: &str = "correlation.multi_host";
 
 /// Id and name of each host in the group.
 pub fn hosts_of(tx: &mut dyn Tx, group_id: &str) -> Result<Vec<(String, String)>, String> {

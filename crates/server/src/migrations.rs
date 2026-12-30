@@ -414,6 +414,12 @@ ALTER TABLE agents ADD COLUMN quiet_ok_until {int} NOT NULL DEFAULT 0;
 -- When the planned work on it ends (`tripvex-agent disarm --for`): 0 for
 -- none, -1 when not heard yet.
 ALTER TABLE agents ADD COLUMN work_until {int} NOT NULL DEFAULT 0;
+-- When its agent was started, as far as it said so.
+ALTER TABLE agents ADD COLUMN started_ts {int} NOT NULL DEFAULT 0;
+-- When Tripvex cut the host off, and how ('isolate' or 'shutdown'): 0 as soon
+-- as it is heard of again.
+ALTER TABLE agents ADD COLUMN cut_ts {int} NOT NULL DEFAULT 0;
+ALTER TABLE agents ADD COLUMN cut_by TEXT NOT NULL DEFAULT '';
 -- Those that have been quiet since before the upgrade are not told of.
 UPDATE agents SET quiet_seen = last_seen WHERE status <> 'online';
 ";

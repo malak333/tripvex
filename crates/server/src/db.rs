@@ -78,6 +78,9 @@ pub fn bump_by(tx: &mut dyn Tx, parts: &[&str], by: i64) -> Result<(), String> {
 /// More than ten minutes "older" is something else: the stored time came from
 /// a clock that was ahead, and must not hide a silent agent until it is true.
 /// Only a key reset ends "blocked".
+///
+/// A host that was cut off is back when its agent was started since, or goes on
+/// reporting for longer than a shutdown takes.
 const ON_AGENT_CONFLICT: &str =
     "ON CONFLICT(id) DO UPDATE SET hostname = excluded.hostname, os = excluded.os,
        os_version = excluded.os_version, arch = excluded.arch, version = excluded.version,
@@ -87,6 +90,10 @@ const ON_AGENT_CONFLICT: &str =
        armed = CASE WHEN excluded.armed = '?' THEN agents.armed ELSE excluded.armed END,
        partly_watched = CASE WHEN excluded.partly_watched = '?' THEN agents.partly_watched ELSE excluded.partly_watched END,
        work_until = CASE WHEN excluded.work_until < 0 THEN agents.work_until ELSE excluded.work_until END,
+       started_ts = CASE WHEN excluded.started_ts = 0 THEN agents.started_ts ELSE excluded.started_ts END,
+       cut_ts = CASE WHEN excluded.started_ts > agents.cut_ts
+                       OR (excluded.status <> 'stopped' AND excluded.last_seen > agents.cut_ts + 60)
+                     THEN 0 ELSE agents.cut_ts END,
        status = CASE WHEN agents.status = 'blocked' THEN 'blocked'
                      WHEN agents.last_seen > excluded.last_seen + 600 THEN excluded.status
                      WHEN excluded.last_seen < agents.last_seen THEN agents.status
@@ -95,11 +102,12 @@ const ON_AGENT_CONFLICT: &str =
                      ELSE excluded.status END";
 
 /// Columns of one agent row, as bound below.
-const AGENT_COLUMNS: usize = 12;
+const AGENT_COLUMNS: usize = 13;
 
 /// `armed`: "yes", "no", "" (the agent does not say) or "?" (this call says
 /// nothing about it). `partly`: JSON, "" or "?" likewise. `work_until`: 0 for
-/// none, or `NOT_SAID`.
+/// none, or `NOT_SAID`. `started`: 0 when this call does not say.
+#[allow(clippy::too_many_arguments)]
 fn agent_row(
     a: &AgentInfo,
     now: u64,
@@ -108,6 +116,7 @@ fn agent_row(
     armed: &str,
     partly: &str,
     work_until: i64,
+    started: u64,
 ) -> Vec<Val> {
     vec![
         a.id.as_str().into(),
@@ -122,6 +131,7 @@ fn agent_row(
         armed.into(),
         partly.into(),
         work_until.into(),
+        started.into(),
     ]
 }
 
@@ -136,7 +146,7 @@ fn upsert_agents(tx: &mut dyn Tx, rows: Vec<Vec<Val>>) -> Result<(), String> {
         .map(|i| {
             let c = |n: usize| i * AGENT_COLUMNS + n;
             format!(
-                "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
+                "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
                 c(1),
                 c(2),
                 c(3),
@@ -149,12 +159,13 @@ fn upsert_agents(tx: &mut dyn Tx, rows: Vec<Vec<Val>>) -> Result<(), String> {
                 c(9),
                 c(10),
                 c(11),
-                c(12)
+                c(12),
+                c(13)
             )
         })
         .collect();
     let sql = format!(
-        "INSERT INTO agents(id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status, armed, partly_watched, work_until)
+        "INSERT INTO agents(id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status, armed, partly_watched, work_until, started_ts)
          VALUES {} {}",
         values.join(", "),
         ON_AGENT_CONFLICT
@@ -180,6 +191,7 @@ pub fn upsert_agent(
             "?",
             "?",
             NOT_SAID,
+            0,
         )],
     )
 }
@@ -267,6 +279,10 @@ pub fn heartbeats(tx: &mut dyn Tx, batch: &[(Heartbeat, u64)]) -> Result<(), Str
                 armed,
                 &partly,
                 hb.work_until.unwrap_or(0).min(i64::MAX as u64) as i64,
+                match hb.uptime_secs {
+                    0 => 0,
+                    up => now.saturating_sub(up),
+                },
             )
         })
         .collect();
@@ -281,18 +297,20 @@ pub fn heartbeats(tx: &mut dyn Tx, batch: &[(Heartbeat, u64)]) -> Result<(), Str
 /// A time that is further ahead no longer stands in the way of a report (see
 /// `ON_AGENT_CONFLICT`), and `now` may be the wrong one: a machine that starts
 /// with a clock in the last century. Such a time is only put right for an agent
-/// that is to be looked for, and only when `now` has proved `steady`.
+/// that is to be looked for, and only when `now` has proved `steady`. A host
+/// that was told of as quiet stays one that was told of.
 pub fn not_seen_yet(tx: &mut dyn Tx, now: u64, steady: bool) -> Result<u64, String> {
     let (not_yet, far) = (now.saturating_add(NOT_YET), now.saturating_add(600));
     // (Every status there is, for the index.)
     let mut n = tx.exec(
-        "UPDATE agents SET last_seen = $1
+        "UPDATE agents SET quiet_seen = CASE WHEN quiet_seen = last_seen THEN $1 ELSE quiet_seen END, last_seen = $1
          WHERE status IN ('online', 'contained', 'stopped', 'offline', 'blocked') AND last_seen > $2 AND last_seen <= $3",
         p![now, not_yet, far],
     )?;
     if steady {
         n += tx.exec(
-            "UPDATE agents SET last_seen = $1 WHERE status = 'online' AND last_seen > $2",
+            "UPDATE agents SET quiet_seen = CASE WHEN quiet_seen = last_seen THEN $1 ELSE quiet_seen END, last_seen = $1
+             WHERE status IN ('online', 'contained', 'stopped', 'offline') AND last_seen > $2",
             p![now, far],
         )?;
     }
@@ -354,13 +372,11 @@ pub fn mark_quiet(
     // Everybody was told of these when they were cut off.
     tx.exec(
         &format!(
-            "UPDATE agents SET quiet_seen = last_seen WHERE {} AND EXISTS (
-               SELECT 1 FROM incidents i WHERE i.agent_id = agents.id AND i.test = FALSE AND i.dry_run = FALSE
-                 AND ((i.response = 'isolate' AND agents.last_seen <= i.last_ts + $3)
-                   OR (i.response = 'shutdown' AND agents.last_seen <= i.last_ts + $4)))",
+            "UPDATE agents SET quiet_seen = last_seen WHERE {} AND cut_ts > 0
+               AND last_seen <= cut_ts + CASE WHEN cut_by = 'shutdown' THEN $3 ELSE $4 END",
             DUE
         ),
-        p![now, soon, CUT_OFF_QUIET, SHUT_DOWN_QUIET],
+        p![now, soon, SHUT_DOWN_QUIET, CUT_OFF_QUIET],
     )?;
     let due = format!("SELECT 1 FROM agents WHERE {} LIMIT 1", DUE);
     if tx.one(&due, p![now, cutoff])?.is_none() {
@@ -399,7 +415,7 @@ const ALWAYS: i64 = i64::MAX;
 
 /// Let a host be quiet without an alarm: `allow` is "no", "always" or for how
 /// long from now ("2h"). Returns what that means, or None when there is no
-/// such host.
+/// such host. If it is quiet already, it is told of (again) after that time.
 pub fn allow_quiet(
     tx: &mut dyn Tx,
     id: &str,
@@ -408,7 +424,7 @@ pub fn allow_quiet(
 ) -> Result<Option<String>, String> {
     let (until, says) = quiet_allowance(allow, now)?;
     let n = tx.exec(
-        "UPDATE agents SET quiet_ok_until = $2 WHERE id = $1",
+        "UPDATE agents SET quiet_ok_until = $2, quiet_seen = 0 WHERE id = $1",
         p![id, until],
     )?;
     Ok((n > 0).then_some(says))
@@ -503,6 +519,17 @@ pub fn store_event(
             if contained { "contained" } else { "online" },
             None,
         )?;
+        let cut = env.action.as_ref().filter(|_| contained);
+        if cut.is_some() || crate::routing::not_contained(env) {
+            tx.exec(
+                "UPDATE agents SET cut_ts = $2, cut_by = $3 WHERE id = $1",
+                p![
+                    &env.agent.id,
+                    cut.map_or(0, |_| now),
+                    cut.map_or("", |a| a.response.as_str())
+                ],
+            )?;
+        }
     }
 
     let existing = tx.one(

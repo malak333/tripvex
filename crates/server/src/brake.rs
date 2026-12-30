@@ -26,6 +26,7 @@ use crate::config::Config;
 use crate::intake::NEW_AGENT_SECS;
 use crate::p;
 use crate::pipeline;
+use crate::routing::About;
 use crate::store::Tx;
 use crate::util::{rfc3339, trunc};
 use serde_json::json;
@@ -169,7 +170,7 @@ pub fn check(
             p![&report.incident_id, &report.summary, now],
         )?;
         if count > before && REPORT_AT.contains(&count) {
-            pipeline::notify(tx, cfg, &report, &raw, None, now)?;
+            pipeline::notify(tx, cfg, &report, About::Everyone, &raw, None, now)?;
         }
     }
     let reason = format!(

@@ -646,7 +646,11 @@ async fn a_quiet_host_raises_one_critical_alarm() {
     let last = got.lock().unwrap()[2]["envelope"]["findings"][0].clone();
     assert_eq!(last["evidence"]["host_count"], "2");
     let hosts = last["evidence"]["hosts"].as_str().unwrap();
-    assert!(hosts.contains("web-01.example.com (stopped)") && hosts.contains("web-02"));
+    assert!(hosts.contains("web-01.example.com (stopped, last heard 2"));
+    assert!(hosts.contains("web-02"));
+    // The agent that was stopped is no power cut.
+    let detail = last["detail"].as_str().unwrap();
+    assert!(detail.contains("one of them was stopped") && !detail.contains("looks like a power"));
 
     let v = json_of(&admin_get(&base, "/api/v1/agents", ADMIN_TOKEN).await);
     let one = |id: &str| {
@@ -684,32 +688,93 @@ async fn a_quiet_host_raises_one_critical_alarm() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosts_that_tripvex_silenced_are_not_quiet() {
     let (_, state) = spawn_server("quiet_after_secs = 900\n").await;
-    let rows = [
-        // (id, status, last heard, response, dry run)
-        ("isolated", "contained", 1010, "isolate", false),
-        ("shut-down", "stopped", 1200, "shutdown", false),
-        ("dry-run", "stopped", 1010, "shutdown", true),
-        ("alert-only", "stopped", 1010, "alert", false),
-        ("isolated-then-stopped", "stopped", 1100, "isolate", false),
-        ("online", "online", 1010, "alert", false),
-        ("blocked", "blocked", 1010, "alert", false),
+    // What the third call says, and what is heard after it (at 1000): when,
+    // for how long the agent has run by then, and whether it stops.
+    type Beat = (u64, u64, bool);
+    let hosts: [(&str, &str, ResponseKind, &[Beat]); 11] = [
+        ("isolated", "", ResponseKind::Isolate, &[(1010, 500, false)]),
+        (
+            "shut-down",
+            "",
+            ResponseKind::Shutdown,
+            &[(1010, 500, false), (1200, 690, true)],
+        ),
+        ("shut-down-at-once", "", ResponseKind::Shutdown, &[]),
+        (
+            "dry-run",
+            "dry",
+            ResponseKind::Shutdown,
+            &[(1010, 500, true)],
+        ),
+        ("alert-only", "", ResponseKind::Alert, &[(1010, 500, true)]),
+        (
+            "a-test",
+            "test",
+            ResponseKind::Isolate,
+            &[(1010, 500, true)],
+        ),
+        (
+            "isolated-then-stopped",
+            "",
+            ResponseKind::Isolate,
+            &[(1070, 500, false), (1071, 501, true)],
+        ),
+        (
+            "back-up",
+            "",
+            ResponseKind::Shutdown,
+            &[(1005, 500, true), (1040, 5, false), (1050, 15, true)],
+        ),
+        (
+            "not-shut-down",
+            "",
+            ResponseKind::Shutdown,
+            &[(1100, 600, false), (1110, 610, true)],
+        ),
+        (
+            "failed",
+            "failed",
+            ResponseKind::Shutdown,
+            &[(1010, 510, true)],
+        ),
+        ("online", "", ResponseKind::Alert, &[(1010, 500, false)]),
     ];
-    for (id, status, seen, response, dry) in rows {
-        state
-            .tx(move |tx| {
-                tx.exec(
-                    "INSERT INTO agents(id, hostname, status, first_seen, last_seen) VALUES($1, $1, $2, 1, $3)",
-                    crate::p![id, status, seen],
-                )?;
-                tx.exec(
-                    "INSERT INTO incidents(incident_id, agent_id, hostname, first_ts, last_ts, severity, sev_rank, summary, test, phases, source, response, dry_run)
-                     VALUES($1, $1, $1, 990, 1000, 'critical', 4, 's', FALSE, 'detected,action', 'agent', $2, $3)",
-                    crate::p![id, response, dry],
-                )
-            })
-            .await
-            .unwrap();
+    for (id, how, response, beats) in hosts {
+        let call = move |phase: Phase, incident: &str| {
+            let mut e = sample(phase);
+            e.incident_id = format!("{}-{}", id, incident);
+            e.agent.id = id.into();
+            e.agent.hostname = id.into();
+            e
+        };
+        let mut calls = vec![call(Phase::Detected, "1"), call(Phase::Action, "1")];
+        let a = calls[1].action.as_mut().unwrap();
+        a.response = response;
+        a.dry_run = how == "dry";
+        calls[1].test = how == "test";
+        if how == "failed" {
+            calls.push(call(Phase::Detected, "2"));
+            calls[2].findings[0].rule = "response.failed".into();
+        }
+        let store = move |tx: &mut dyn crate::store::Tx| {
+            for e in &calls {
+                db::store_event(tx, e, "{}", 1000, true)?;
+            }
+            for (at, up, stopping) in beats {
+                let hb = json!({ "agent": calls[0].agent, "ts": 1, "uptime_secs": up, "stopping": stopping });
+                let hb: Heartbeat = serde_json::from_value(hb).unwrap();
+                db::heartbeats(tx, &[(hb, *at)])?;
+            }
+            Ok(())
+        };
+        state.tx(store).await.unwrap();
     }
+    // (Its alarm is another one.)
+    let quiet = "UPDATE agents SET status = 'offline', quiet_seen = last_seen WHERE id = 'online'";
+    state
+        .tx(move |tx| tx.exec(quiet, crate::p![]))
+        .await
+        .unwrap();
     assert_eq!(worker::quiet_hosts(&state, 5000, false).await, Ok(1));
     let told = state
         .tx(|tx| {
@@ -723,9 +788,22 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
         .unwrap()
         .text(0);
     let v: Value = serde_json::from_str(&told).unwrap();
+    let listed = v["findings"][0]["evidence"]["hosts"].as_str().unwrap();
+    let listed: Vec<_> = listed
+        .split("), ")
+        .map(|h| h.split(' ').next().unwrap())
+        .collect();
     assert_eq!(
-        v["findings"][0]["evidence"]["hosts"],
-        "alert-only (stopped), dry-run (stopped), isolated-then-stopped (stopped)"
+        listed,
+        [
+            "a-test",
+            "alert-only",
+            "dry-run",
+            "failed",
+            "back-up",
+            "isolated-then-stopped",
+            "not-shut-down"
+        ]
     );
     // Hosts that are due soon come along, but do not bring an alarm about.
     let seen = |id: &'static str, t: u64| {
@@ -741,6 +819,89 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
     seen("alert-only", 6000).await.unwrap();
     assert_eq!(worker::quiet_hosts(&state, 6950, false).await, Ok(1));
     assert_eq!(worker::quiet_hosts(&state, 9000, false).await, Ok(0));
+}
+
+/// Once told of, a host is told of again after the time it may be quiet, and
+/// one that is let in again gets time to report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_allowance_ends() {
+    let (_, state) = spawn_server("quiet_after_secs = 900\n").await;
+    let quiet = |now: u64| worker::quiet_hosts(&state, now, false);
+    let row = "INSERT INTO agents(id, hostname, status, first_seen, last_seen) VALUES('a', 'a', 'stopped', 1, 1000)";
+    state.tx(move |tx| tx.exec(row, crate::p![])).await.unwrap();
+    assert_eq!(quiet(5000).await, Ok(1));
+    let allow =
+        |allow: &'static str, now: u64| state.tx(move |tx| db::allow_quiet(tx, "a", allow, now));
+    allow("1h", 5000).await.unwrap();
+    assert_eq!(quiet(8000).await, Ok(0));
+    assert_eq!(quiet(8700).await, Ok(1));
+    assert_eq!(quiet(9000).await, Ok(0));
+    allow("no", 9000).await.unwrap();
+    assert_eq!(quiet(9030).await, Ok(1));
+    assert_eq!(quiet(9060).await, Ok(0));
+
+    // Blocked, and let in again.
+    let block = |tx: &mut dyn crate::store::Tx| crate::agentkeys::block(tx, "a", 10_000);
+    state.tx(block).await.unwrap();
+    assert_eq!(quiet(20_000).await, Ok(0));
+    let reset = |tx: &mut dyn crate::store::Tx| crate::agentkeys::reset(tx, "a", 30_000);
+    assert_eq!(state.tx(reset).await, Ok(true));
+    assert_eq!(quiet(30_030).await, Ok(0));
+    assert_eq!(quiet(33_700).await, Ok(1));
+}
+
+/// A power cut is one alarm however many hosts it takes away, and whoever is
+/// told of any of them gets it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_quiet_hosts_are_one_alarm() {
+    let n = |name: &str, more: &str| {
+        format!(
+            "[[notifier]]\ntype = \"ntfy\"\nname = \"{}\"\nurl = \"http://127.0.0.1:1/t\"\n{}\n",
+            name, more
+        )
+    };
+    let more = format!(
+        "quiet_after_secs = 900\n{}{}{}",
+        n("phone", ""),
+        n("db", "only_hosts = [\"db-*\"]"),
+        n("lab", "only_hosts = [\"lab-*\"]")
+    );
+    let (_, state) = spawn_server(&more).await;
+    let fill = |tx: &mut dyn crate::store::Tx| {
+        for i in 0..120 {
+            let id = format!("{}-{:03}", if i % 2 == 0 { "db" } else { "web" }, i);
+            tx.exec(
+                "INSERT INTO agents(id, hostname, status, first_seen, last_seen) VALUES($1, $1, 'offline', 1, $2)",
+                crate::p![id, 1000 + i / 4],
+            )?;
+        }
+        Ok(())
+    };
+    state.tx(fill).await.unwrap();
+    assert_eq!(worker::quiet_hosts(&state, 5000, false).await, Ok(1));
+    let (body, told) = state
+        .tx(|tx| {
+            let body = tx
+                .one("SELECT body FROM events", crate::p![])?
+                .unwrap()
+                .text(0);
+            let told = tx.query("SELECT notifier FROM outbox ORDER BY notifier", crate::p![])?;
+            Ok((body, told.iter().map(|r| r.text(0)).collect::<Vec<_>>()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(told, ["db", "phone"]);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let f = &v["findings"][0];
+    assert_eq!(f["evidence"]["host_count"], "120");
+    let hosts = f["evidence"]["hosts"].as_str().unwrap();
+    assert!(hosts.ends_with(", and 70 more"), "{}", hosts);
+    assert!(f["title"]
+        .as_str()
+        .unwrap()
+        .starts_with("Nobody is watching 120 hosts: db-000"));
+    let detail = f["detail"].as_str().unwrap();
+    assert!(detail.contains("looks like a power cut"), "{}", detail);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
