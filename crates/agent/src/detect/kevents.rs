@@ -506,6 +506,9 @@ mod linux {
         if let Some((p, ancestors)) = procs::named_later(&c) {
             origin::note(p, ancestors);
         }
+        if cfg.detect.file_writers {
+            origin::session_began(&c.ancestors);
+        }
         let size = proc_size(&c.p) + c.ancestors.iter().map(proc_size).sum::<usize>();
         let mut q = EXECS.lock().unwrap_or_else(|e| e.into_inner());
         let dropped = q.push(c, size, MAX_EXECS, MAX_EXEC_BYTES);

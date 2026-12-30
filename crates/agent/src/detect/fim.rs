@@ -655,11 +655,15 @@ fn finding(wt: &Watch, path: &str, old: &str, new: &str) -> Finding {
 fn plain_finding(wt: &Watch, path: &str, old: &str, new: &str) -> Finding {
     let ch = change(old, new);
     let ch = ch.as_str();
+    let did = match ch.split(' ').next() {
+        Some("owner" | "permissions") => format!("had its {}", ch),
+        _ => format!("was {}", ch),
+    };
     Finding::new(wt.rule, wt.severity, format!("{} {}: {}", wt.what, ch, path))
         .key(format!("{}|{}", path, new))
         .detail(format!(
-            "The {} at {} was {} since the last check. Unexpected changes here are a common sign of persistence or privilege escalation.",
-            wt.what, path, ch
+            "The {} at {} {} since the last check. Unexpected changes here are a common sign of persistence or privilege escalation.",
+            wt.what, path, did
         ))
         .ev("path", path)
         .ev("change", ch)

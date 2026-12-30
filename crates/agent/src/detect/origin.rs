@@ -308,6 +308,55 @@ mod linux {
         }
     }
 
+    /// Sessions that have just begun: the sshd processes above each.
+    static BEGUN: Mutex<VecDeque<Vec<(u32, u64)>>> = Mutex::new(VecDeque::new());
+    const MAX_BEGUN: usize = 64;
+    static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// A program has started. If it is the first of an SSH session, look up
+    /// its client now: `ssh host 'command'` has closed the connection by the
+    /// time the kernel reports what the command wrote. Not in this thread,
+    /// which has the next starts to read.
+    pub fn session_began(ancestors: &[ProcInfo]) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let above: Vec<(u32, u64)> = ancestors
+            .iter()
+            .take_while(|a| is_sshd(&a.exe) && a.start != 0)
+            .map(|a| (a.pid, a.start))
+            .collect();
+        if above.is_empty() {
+            return;
+        }
+        let next = || BEGUN.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        {
+            let mut q = BEGUN.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() >= MAX_BEGUN {
+                return;
+            }
+            q.push_back(above);
+        }
+        if LOOKING.swap(true, SeqCst) {
+            return;
+        }
+        let started = std::thread::Builder::new()
+            .name("sessions".into())
+            .spawn(move || loop {
+                while let Some(above) = next() {
+                    // The first of root's: it has the connection.
+                    above.iter().find_map(|(p, s)| client_of(*p, *s));
+                }
+                LOOKING.store(false, SeqCst);
+                // One that came in just now found this thread still here.
+                let more = !BEGUN.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                if !more || LOOKING.swap(true, SeqCst) {
+                    break;
+                }
+            });
+        if started.is_err() {
+            LOOKING.store(false, SeqCst);
+        }
+    }
+
     /// The SSH client in whose session a process runs that the kernel has
     /// just reported. It may have ended since; its parents not yet.
     pub fn client(p: &ProcInfo, ancestors: &[ProcInfo]) -> Option<IpAddr> {

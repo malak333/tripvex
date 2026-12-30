@@ -138,7 +138,11 @@ fn belongs_there(_w: &Watch, _path: &str, _file: &std::fs::Metadata) -> bool {
 /// The text of a file, or None if it is none.
 fn text_of(bytes: &[u8]) -> Option<String> {
     let wide = |b: &[u8], one: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = b.chunks_exact(2).map(|c| one([c[0], c[1]])).collect();
+        let units: Vec<u16> = b
+            .chunks(2)
+            .filter(|c| c.len() == 2)
+            .map(|c| one([c[0], c[1]]))
+            .collect();
         String::from_utf16_lossy(&units)
     };
     match bytes {
