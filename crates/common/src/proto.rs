@@ -329,6 +329,11 @@ pub struct Heartbeat {
     /// agents, which do not say, and before the first pass over the files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partly_watched: Option<PartlyWatched>,
+    /// Planned work on this host (`tripvex-agent disarm --for`): it only
+    /// alerts until this Unix time, and then arms itself again. `None` when
+    /// there is none, and from older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_until: Option<u64>,
 }
 
 /// Watched paths with more entries than an agent looks at. A change to one

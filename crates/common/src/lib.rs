@@ -3,6 +3,7 @@
 pub mod http;
 pub mod proto;
 pub mod sign;
+pub mod span;
 #[cfg(feature = "tls")]
 pub mod tls;
 

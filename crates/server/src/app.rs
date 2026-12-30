@@ -2107,6 +2107,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(tripvex_common::API_REVIEW, post(review))
         .route(tripvex_common::API_COMMAND_RESULT, post(command_result))
         .route("/api/v1/agents/{id}/block", post(admin::block_agent))
+        .route("/api/v1/agents/{id}/quiet", post(admin::allow_quiet))
         .route(
             "/api/v1/agents/{id}/reset-key",
             post(admin::reset_agent_key),

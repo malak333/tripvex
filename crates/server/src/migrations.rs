@@ -405,7 +405,20 @@ const V11: &str = "
 ALTER TABLE agents ADD COLUMN partly_watched TEXT NOT NULL DEFAULT '';
 ";
 
-pub const LATEST: i64 = 11;
+/// Hosts that nobody watches any more, and planned work.
+const V12: &str = "
+-- `last_seen` as it was when it was last told that this host has gone quiet.
+ALTER TABLE agents ADD COLUMN quiet_seen {int} NOT NULL DEFAULT 0;
+-- Until when it may be quiet without an alarm: 0 when it is always on.
+ALTER TABLE agents ADD COLUMN quiet_ok_until {int} NOT NULL DEFAULT 0;
+-- When the planned work on it ends (`tripvex-agent disarm --for`): 0 for
+-- none, -1 when not heard yet.
+ALTER TABLE agents ADD COLUMN work_until {int} NOT NULL DEFAULT 0;
+-- Those that have been quiet since before the upgrade are not told of.
+UPDATE agents SET quiet_seen = last_seen WHERE status <> 'online';
+";
+
+pub const LATEST: i64 = 12;
 
 fn render(sql: &str, d: Dialect) -> String {
     let (int, serial, boolean, f, t) = match d {
@@ -445,6 +458,7 @@ pub(crate) fn script(version: i64, d: Dialect) -> String {
         (9, _) => render(V9, d),
         (10, _) => render(V10, d),
         (11, _) => render(V11, d),
+        (12, _) => render(V12, d),
         _ => String::new(),
     }
 }
@@ -520,7 +534,9 @@ mod tests {
     fn address_bans_are_added_to_an_existing_database() {
         let s = Store::memory();
         s.tx(|tx| {
-            tx.batch("DROP TABLE ip_bans; DROP TABLE known_addresses; ALTER TABLE agents DROP COLUMN partly_watched; DELETE FROM schema_migrations WHERE version >= 10;")?;
+            tx.batch("DROP TABLE ip_bans; DROP TABLE known_addresses; ALTER TABLE agents DROP COLUMN partly_watched;
+                      ALTER TABLE agents DROP COLUMN quiet_seen; ALTER TABLE agents DROP COLUMN quiet_ok_until; ALTER TABLE agents DROP COLUMN work_until;
+                      INSERT INTO agents(id, first_seen, last_seen, status) VALUES('off', 1, 77, 'stopped'), ('on', 1, 77, 'online'); DELETE FROM schema_migrations WHERE version >= 10;")?;
             tx.exec("INSERT INTO incidents(incident_id, agent_id, hostname, first_ts, last_ts, severity, sev_rank, summary, test, phases, source) VALUES('i', 'a', 'h', 1, 1, 'high', 3, 's', $1, 'detected', 'agent')", p![false])
         })
         .unwrap();
@@ -529,6 +545,12 @@ mod tests {
         assert_eq!(version(&s).unwrap(), LATEST);
         let d = s.tx(|tx| crate::db::get_incident(tx, "i")).unwrap();
         assert_eq!(d.unwrap()["address_bans"], serde_json::json!([]));
+        // Hosts that were off already raise no alarm because of the upgrade.
+        let quiet = s
+            .tx(|tx| tx.query("SELECT quiet_seen, quiet_ok_until FROM agents ORDER BY id", p![]))
+            .unwrap();
+        let quiet: Vec<_> = quiet.iter().map(|r| (r.int(0), r.int(1))).collect();
+        assert_eq!(quiet, [(77, 0), (0, 0)]);
         // An older server than the database says what to do.
         s.tx(|tx| {
             tx.exec(

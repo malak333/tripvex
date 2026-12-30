@@ -522,6 +522,7 @@ async fn silent_agent_raises_offline_incident_once() {
         isolated: None,
         armed: None,
         partly_watched: None,
+        work_until: None,
     };
     let r = post_signed(
         &base,
@@ -568,6 +569,180 @@ async fn silent_agent_raises_offline_incident_once() {
     assert_eq!(worker::deadman_pass(&state, now + 10_000).await.unwrap(), 0);
 }
 
+/// A host that nobody watches any more is told of once, also when its agent
+/// was stopped politely, unless it may be quiet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quiet_host_raises_one_critical_alarm() {
+    let (hook_url, got) = spawn_receiver().await;
+    let more = format!("quiet_after_secs = 900\n{}", hook(&hook_url))
+        .replace("\"low\"", "\"critical\"");
+    let (base, state) = spawn_server(&more).await;
+    let beat = |id: &str, stopping: bool| {
+        let mut agent = sample(Phase::Detected).agent;
+        agent.id = id.into();
+        agent.hostname = format!("{}.example.com", id);
+        let hb = json!({ "agent": agent, "ts": 1, "stopping": stopping, "work_until": 4_000_000_000u64 });
+        let (base, body) = (base.clone(), hb.to_string().into_bytes());
+        async move {
+            let r = post_signed(&base, API_HEARTBEAT, AGENT_TOKEN, body).await;
+            assert_eq!(r.status, 200);
+        }
+    };
+    let quiet = |n: usize, now: u64| {
+        let state = state.clone();
+        async move { assert_eq!(worker::quiet_hosts(&state, now, false).await, Ok(n)) }
+    };
+    beat("web-01", true).await;
+    beat("web-02", false).await;
+    beat("laptop", true).await;
+    let r = admin_send(
+        "POST",
+        &base,
+        "/api/v1/agents/laptop/quiet",
+        ADMIN_TOKEN,
+        json!({ "allow": "always" }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let now = crate::clock::now();
+    // An upgrade or a restart takes less than this.
+    quiet(0, now + 800).await;
+    quiet(1, now + 1000).await;
+    quiet(0, now + 5000).await;
+    wait_for(&got, 1).await;
+    let first = got.lock().unwrap()[0]["envelope"].clone();
+    let f = &first["findings"][0];
+    assert_eq!(
+        (&f["rule"], &first["severity"]),
+        (&json!("agent.quiet"), &json!("critical"))
+    );
+    assert!(f["title"].as_str().unwrap().contains("web-01.example.com"));
+    assert!(f["title"].as_str().unwrap().contains("was stopped"));
+    assert_eq!(f["evidence"]["planned_work_until"], "2096-10-02T07:06:40Z");
+    assert!(f["next_steps"][2].as_str().unwrap().contains("agent quiet web-01 --allow always"));
+
+    // The one that went silent counts as offline first, then as quiet.
+    assert_eq!(worker::deadman_pass(&state, now + 5000).await.unwrap(), 1);
+    quiet(1, now + 5000).await;
+    quiet(0, now + 9000).await;
+    // Heard again, and stopped again: that is news.
+    beat("web-01", false).await;
+    beat("web-01", true).await;
+    state
+        .tx(|tx| tx.exec("UPDATE agents SET last_seen = last_seen + 10000", crate::p![]))
+        .await
+        .unwrap();
+    // (Both web hosts: one alarm.)
+    quiet(1, now + 20_000).await;
+    wait_for(&got, 3).await;
+    let last = got.lock().unwrap()[2]["envelope"]["findings"][0].clone();
+    assert_eq!(last["evidence"]["host_count"], "2");
+    let hosts = last["evidence"]["hosts"].as_str().unwrap();
+    assert!(hosts.contains("web-01.example.com (stopped)") && hosts.contains("web-02"));
+
+    let v = json_of(&admin_get(&base, "/api/v1/agents", ADMIN_TOKEN).await);
+    let one = |id: &str| {
+        let all = v["agents"].as_array().unwrap();
+        all.iter().find(|a| a["id"] == id).unwrap().clone()
+    };
+    assert_eq!(one("laptop")["quiet_allowed"], "always");
+    assert_eq!(one("web-01")["quiet_allowed"], "no");
+    assert_eq!(one("web-01")["work_until"], 4_000_000_000u64);
+
+    // For a while; bad values; unknown hosts; and it is on record.
+    for (id, allow, status) in [
+        ("web-01", "3d", 200),
+        ("web-01", "forever", 400),
+        ("web-01", "0h", 400),
+        ("web-01", "400d", 400),
+        ("nobody", "no", 404),
+        ("laptop", "no", 200),
+    ] {
+        let path = format!("/api/v1/agents/{}/quiet", id);
+        let r = admin_send("POST", &base, &path, ADMIN_TOKEN, json!({ "allow": allow })).await;
+        assert_eq!(r.status, status, "{} {}: {}", id, allow, r.body);
+    }
+    let v = json_of(&admin_get(&base, "/api/v1/agents", ADMIN_TOKEN).await);
+    let until = |i: usize| v["agents"][i]["quiet_allowed"].as_u64();
+    assert!((0..3).any(|i| until(i).is_some_and(|t| t >= now + 3 * 86_400)));
+    let audit = admin_get(&base, "/api/v1/audit", ADMIN_TOKEN).await;
+    assert!(audit.body.contains("agent.quiet_allowed"));
+    // The laptop has been quiet for long: it is always on from now on.
+    quiet(1, now + 20_000).await;
+}
+
+/// Tripvex told everybody when it cut a host off: that it is silent since is
+/// no news. That it goes silent later is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_that_tripvex_silenced_are_not_quiet() {
+    let (_, state) = spawn_server("quiet_after_secs = 900\n").await;
+    let rows = [
+        // (id, status, last heard, response, dry run)
+        ("isolated", "contained", 1010, "isolate", false),
+        ("shut-down", "stopped", 1200, "shutdown", false),
+        ("dry-run", "stopped", 1010, "shutdown", true),
+        ("alert-only", "stopped", 1010, "alert", false),
+        ("isolated-then-stopped", "stopped", 1100, "isolate", false),
+        ("online", "online", 1010, "alert", false),
+        ("blocked", "blocked", 1010, "alert", false),
+    ];
+    for (id, status, seen, response, dry) in rows {
+        state
+            .tx(move |tx| {
+                tx.exec(
+                    "INSERT INTO agents(id, hostname, status, first_seen, last_seen) VALUES($1, $1, $2, 1, $3)",
+                    crate::p![id, status, seen],
+                )?;
+                tx.exec(
+                    "INSERT INTO incidents(incident_id, agent_id, hostname, first_ts, last_ts, severity, sev_rank, summary, test, phases, source, response, dry_run)
+                     VALUES($1, $1, $1, 990, 1000, 'critical', 4, 's', FALSE, 'detected,action', 'agent', $2, $3)",
+                    crate::p![id, response, dry],
+                )
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(worker::quiet_hosts(&state, 5000, false).await, Ok(1));
+    let told = state
+        .tx(|tx| {
+            tx.one(
+                "SELECT body FROM events e JOIN incidents i ON i.incident_id = e.incident_id WHERE i.source = 'server'",
+                crate::p![],
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .text(0);
+    let v: Value = serde_json::from_str(&told).unwrap();
+    assert_eq!(
+        v["findings"][0]["evidence"]["hosts"],
+        "alert-only (stopped), dry-run (stopped), isolated-then-stopped (stopped)"
+    );
+    // Hosts that are due soon come along, but do not bring an alarm about.
+    let seen = |id: &'static str, t: u64| {
+        state.tx(move |tx| {
+            tx.exec(
+                "UPDATE agents SET last_seen = $2 WHERE id = $1",
+                crate::p![id, t],
+            )
+        })
+    };
+    seen("dry-run", 6060).await.unwrap();
+    assert_eq!(worker::quiet_hosts(&state, 6950, false).await, Ok(0));
+    seen("alert-only", 6000).await.unwrap();
+    assert_eq!(worker::quiet_hosts(&state, 6950, false).await, Ok(1));
+    assert_eq!(worker::quiet_hosts(&state, 9000, false).await, Ok(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quiet_hosts_can_be_left_alone() {
+    let (_, state) = spawn_server("quiet_after_secs = 0\n").await;
+    let row = "INSERT INTO agents(id, hostname, status, first_seen, last_seen) VALUES('a', 'a', 'stopped', 1, 1)";
+    state.tx(move |tx| tx.exec(row, crate::p![])).await.unwrap();
+    assert_eq!(worker::quiet_hosts(&state, 1_000_000, false).await, Ok(0));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn heartbeats_are_coalesced() {
     let cfg = Config::parse(&format!("{}{}heartbeat_flush_ms = 50\n", base(), db_line())).unwrap();
@@ -583,6 +758,7 @@ async fn heartbeats_are_coalesced() {
         isolated: None,
         armed: None,
         partly_watched: None,
+        work_until: None,
     };
     let at = crate::clock::now() - 10;
     for i in 0..5 {
@@ -1189,6 +1365,7 @@ fn heartbeat_for(id: &str, stopping: bool) -> Vec<u8> {
         isolated: None,
         armed: None,
         partly_watched: None,
+        work_until: None,
     })
     .unwrap()
 }

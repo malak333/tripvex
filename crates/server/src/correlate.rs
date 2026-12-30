@@ -247,6 +247,15 @@ pub fn summary_envelope(
     }))
 }
 
+/// Id and name of each host in the group.
+pub fn hosts_of(tx: &mut dyn Tx, group_id: &str) -> Result<Vec<(String, String)>, String> {
+    let rows = tx.query(
+        "SELECT agent_id, hostname FROM group_hosts WHERE group_id = $1",
+        p![group_id],
+    )?;
+    Ok(rows.iter().map(|r| (r.text(0), r.text(1))).collect())
+}
+
 pub fn get_group(tx: &mut dyn Tx, group_id: &str) -> Result<Option<Value>, String> {
     let Some(g) = tx.one(
         "SELECT group_id, rule, indicator, title, first_ts, last_ts, severity, host_count, incident_count FROM incident_groups WHERE group_id = $1",

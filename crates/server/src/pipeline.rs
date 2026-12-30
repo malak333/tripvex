@@ -20,7 +20,7 @@ use crate::outbox::{self, Lane};
 use crate::store::Tx;
 use crate::{crowdsec, db, directory, intake};
 use std::sync::Arc;
-use tripvex_common::{Envelope, Phase};
+use tripvex_common::Envelope;
 
 #[derive(Debug, Default, Clone)]
 pub struct Outcome {
@@ -43,6 +43,8 @@ fn server_lane(tx: &mut dyn Tx, cfg: &Config, env: &Envelope, now: u64) -> Resul
         "!new".to_string()
     } else if rule == "agent.offline" {
         "!offline".to_string()
+    } else if rule == "agent.quiet" {
+        "!quiet".to_string()
     } else {
         format!("!a:{}", env.agent.id)
     };
@@ -66,37 +68,23 @@ pub fn notify(
             &own
         }
     };
-    queue(tx, cfg, lane, env, env.phase.as_str(), raw)
+    queue(tx, cfg, lane, env, &[], env.phase.as_str(), raw)
 }
 
-/// Whether this call says that Tripvex isolates the host or shuts it down. The
-/// first two calls only announce it: the AI review or the fleet brake may
-/// still hold it.
-fn cut_off(env: &Envelope) -> bool {
-    env.phase == Phase::Action
-        && !env.test
-        && env
-            .action
-            .as_ref()
-            .is_some_and(crate::ai::wants_containment)
-}
-
-/// `label` is the phase shown for the delivery.
+/// `hosts`: those the call is about, if more than the one it names. `label` is
+/// the phase shown for the delivery.
 fn queue(
     tx: &mut dyn Tx,
     cfg: &Config,
     lane: &Lane,
     env: &Envelope,
+    hosts: &[(String, String)],
     label: &str,
     raw: &str,
 ) -> Result<usize, String> {
     let ms = crate::clock::now_ms();
     let mut queued = 0;
-    for n in cfg
-        .notifiers
-        .iter()
-        .filter(|n| n.wants(env.severity, env.phase, cut_off(env)))
-    {
+    for n in crate::routing::recipients(&cfg.notifiers, env, hosts) {
         let new = outbox::New {
             notifier: &n.name,
             incident_id: &env.incident_id,
@@ -160,7 +148,8 @@ pub fn ingest_in_lane(
         if let Some(senv) = correlate::summary_envelope(tx, &gid, now)? {
             // In the lane of the agent that brought it about.
             let payload = serde_json::to_string(&senv).map_err(|e| e.to_string())?;
-            out.queued += queue(tx, cfg, lane, &senv, "group", &payload)?;
+            let hosts = correlate::hosts_of(tx, &gid)?;
+            out.queued += queue(tx, cfg, lane, &senv, &hosts, "group", &payload)?;
         }
     }
     crowdsec::take_turn(tx, cfg, env)?;
@@ -370,6 +359,7 @@ mod tests {
         let c = cfg();
         for rule in [
             "agent.offline",
+            "agent.quiet",
             "honeytoken.tripped",
             "directory.lockout_failed",
             "crowdsec.ban_failed",

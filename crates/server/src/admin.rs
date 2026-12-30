@@ -893,6 +893,45 @@ pub async fn reset_agent_key(
     Ok(Json(json!({ "ok": true, "agent_id": id, "note": "the old key no longer works. The agent asks for a new one within ten minutes; it then waits for approval (tripvex-server agent approve, or POST /api/v1/enrollments/{id}/approve)" })).into_response())
 }
 
+#[derive(Deserialize)]
+struct QuietChoice {
+    /// "no", "always" or how long ("2h").
+    allow: String,
+}
+
+/// Whether an alarm is raised when this host goes quiet: some are not always
+/// on, and some are retired.
+pub async fn allow_quiet(
+    State(state): State<Arc<AppState>>,
+    Caller(ip): Caller,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    b: Bytes,
+) -> ApiResult {
+    let p = authorize(&state, &headers, ip, Perm::Manage).await?;
+    let c: QuietChoice = body(&b)?;
+    db::quiet_allowance(&c.allow, 0).map_err(|e| fail(StatusCode::BAD_REQUEST, &e))?;
+    let key = state.audit_key.clone();
+    let aid = id.clone();
+    let says = state
+        .tx(move |tx| {
+            let now = crate::clock::now();
+            let says = db::allow_quiet(tx, &aid, &c.allow, now)?;
+            if says.is_some() {
+                let e = Entry::by(&p, "agent.quiet_allowed", &aid)
+                    .details(json!({ "allow": c.allow.trim() }));
+                audit::append(tx, key.as_deref(), &e, now)?;
+            }
+            Ok(says)
+        })
+        .await
+        .map_err(internal)?;
+    match says {
+        Some(s) => Ok(Json(json!({ "ok": true, "agent_id": id, "note": s })).into_response()),
+        None => Err(fail(StatusCode::NOT_FOUND, "no such agent")),
+    }
+}
+
 /// Enrollments waiting for an administrator (server.enrollment = "approval",
 /// or the agent's key was reset).
 pub async fn list_enrollments(
