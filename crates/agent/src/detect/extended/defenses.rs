@@ -363,6 +363,26 @@ fn runs(status: &str) -> Option<bool> {
     Some(!line("State:")?.trim_start().starts_with(['T', 't']))
 }
 
+/// Was its control group frozen (`systemctl freeze`)? The process itself looks
+/// as if it slept then. `read`: a file of the kernel.
+fn frozen(groups: &str, read: &dyn Fn(String) -> Option<String>) -> bool {
+    let says = |file: String, what: &str| {
+        let text = read(format!("/sys/fs/cgroup{}", file));
+        text.is_some_and(|t| t.lines().any(|l| l == what))
+    };
+    groups.lines().any(|l| {
+        // `0::/system.slice/auditd.service`
+        let l = l.split_once(':').unwrap_or_default().1;
+        match l.split_once(':').unwrap_or_default() {
+            ("", dir) => ["", "/unified"]
+                .iter()
+                .any(|at| says(format!("{}{}/cgroup.events", at, dir), "frozen 1")),
+            ("freezer", dir) => says(format!("/freezer{}/freezer.state", dir), "FROZEN"),
+            _ => false,
+        }
+    })
+}
+
 /// Does it belong to this host, and not to a container that shares its process
 /// numbers? Those come and go.
 fn of_this_host(p: &ProcInfo) -> bool {
@@ -397,15 +417,14 @@ fn all_now(cfg: &Config, all: &[ProcInfo]) -> HashMap<&'static str, Is> {
         let Some((part, file)) = counts(p, root).filter(|_| of_this_host(p)) else {
             continue;
         };
-        let status = || util::read_lossy(format!("/proc/{}/status", p.pid));
-        let one = if procs::allowed(p, cfg) {
-            Is::Allowed
-        } else {
-            match status().and_then(|s| runs(&s)) {
-                Some(true) => Is::On(file),
-                Some(false) => Is::Halted,
-                None => continue,
+        let read = |f: &str| util::read_lossy(format!("/proc/{}/{}", p.pid, f));
+        let one = match read("status").and_then(|s| runs(&s)) {
+            None => continue,
+            _ if procs::allowed(p, cfg) => Is::Allowed,
+            Some(true) if !frozen(&read("cgroup").unwrap_or_default(), &util::read_lossy) => {
+                Is::On(file)
             }
+            _ => Is::Halted,
         };
         let best = is.entry(part.key).or_insert(Is::Off);
         *best = one.max(best.clone());
@@ -571,6 +590,7 @@ fn command(p: &ProcInfo) -> (String, Vec<&str>) {
 fn switches_off(name: &str, args: &[&str]) -> bool {
     const OFF: &[&str] = &[
         "stop",
+        "freeze",
         "disable",
         "mask",
         "kill",
@@ -915,7 +935,7 @@ fn told(mut gone: Vec<Gone>, still: &dyn Fn(&Part) -> bool, up_for: Duration) ->
         ));
     }
     if gone.iter().any(|g| g.down.halted) {
-        detail.push("The process is still there, but somebody told it to stand still (the signal SIGSTOP): it does nothing until it gets SIGCONT.".into());
+        detail.push("The process is still there, but somebody made it stand still, so it does nothing. `systemctl thaw` with the name of its service wakes it up if it was frozen, `kill -CONT` with its number if it was stopped.".into());
     }
     detail.push("Intruders switch off what could see or stop them before they go on. Administrators do it for maintenance, and then it should be started again.".into());
     if gone.iter().any(|g| g.last) {
@@ -1217,7 +1237,34 @@ mod tests {
         let f = one(h.run(HOUR));
         assert_eq!(f.title, "The system log was halted on this host");
         assert_eq!(f.evidence["how"], "its process was halted");
-        assert!(f.detail.contains("SIGCONT"));
+        assert!(f.detail.contains("kill -CONT"));
+
+        // (With the older control groups, with both, with the new ones.)
+        for (groups, file, text) in [
+            (
+                "9:name=systemd:/system.slice/a.service\n6:freezer:/x\n0::/\n",
+                "/sys/fs/cgroup/freezer/x/freezer.state",
+                "FROZEN\n",
+            ),
+            (
+                "6:freezer:/\n0::/system.slice/a:b.service\n",
+                "/sys/fs/cgroup/unified/system.slice/a:b.service/cgroup.events",
+                "populated 1\nfrozen 1\n",
+            ),
+            (
+                "0::/system.slice/a.service\n",
+                "/sys/fs/cgroup/system.slice/a.service/cgroup.events",
+                "populated 1\nfrozen 1\n",
+            ),
+        ] {
+            let read = |text: &str| {
+                let text = text.to_string();
+                frozen(groups, &|f: String| (f == file).then(|| text.clone()))
+            };
+            assert!(read(text), "{}", file);
+            assert!(!read("populated 1\nfrozen 0\n") && !read("THAWED\n"));
+        }
+        assert!(!frozen("", &|_| Some("frozen 1".into())));
     }
 
     #[test]
@@ -1350,6 +1397,7 @@ mod tests {
                 "/usr/bin/systemctl",
                 "systemctl kill -s STOP fail2ban",
             ),
+            ("auditd", "/usr/bin/systemctl", "systemctl freeze auditd"),
             (
                 "syslog",
                 "/usr/bin/dash",
@@ -1501,6 +1549,36 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn how_this_host_is_now() {
+        let own = ProcInfo {
+            pid: std::process::id(),
+            ..p(5, 1, "/usr/sbin/auditd", "auditd")
+        };
+        let auditd = |p: &ProcInfo, allow: &str| {
+            let cfg = Config::parse(&format!("[allow]\n{}", allow)).unwrap();
+            all_now(&cfg, std::slice::from_ref(p)).remove("auditd")
+        };
+        assert_eq!(auditd(&own, ""), Some(Is::On(own.exe.clone())));
+        let allow = "process_names = [\"auditd\"]";
+        assert_eq!(auditd(&own, allow), Some(Is::Allowed));
+        let gone = ProcInfo {
+            pid: u32::MAX,
+            ..own
+        };
+        assert_eq!(auditd(&gone, allow), None);
+
+        let here = std::env::current_exe().unwrap();
+        assert!(!no_file(here.to_str().unwrap()) && !no_file("") && !no_file("x"));
+        let mut h = Host::learned(&["auditd"]);
+        h.is.insert("auditd", Is::On("/usr/sbin/tvx-none".into()));
+        h.look();
+        h.off(&["auditd"]);
+        let f = one(h.run(HOUR));
+        assert!(f.detail.contains("moved away: /usr/sbin/tvx-none."));
+    }
+
+    #[test]
     fn excluded_in_the_configuration() {
         let cfg = |t: &str| Config::parse(&format!("[allow]\n{}", t)).unwrap();
         let bouncer = "/usr/bin/crowdsec-firewall-bouncer";
@@ -1576,6 +1654,7 @@ mod tests {
         anything::texts(include_str!("defenses.rs"), |_, t| {
             confines(t);
             runs(t);
+            frozen(t, &|f: String| Some(f));
             counts(&p(1, 0, t, t), "root");
             let words: Vec<&str> = t.split_whitespace().collect();
             named(t, &words);
