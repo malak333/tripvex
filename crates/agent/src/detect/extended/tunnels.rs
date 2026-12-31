@@ -310,10 +310,15 @@ fn by_shape<'a>(args: &[&'a str]) -> Option<Tunnel<'a>> {
     let address = args.iter().find(|a| !a.starts_with('-') && !number(a));
     let of_socat = address.is_some_and(|a| a.contains(':'));
     let of_ssh = |valued: &&str| to_ssh(args, valued).filter(|_| has_full_remote(args, valued));
+    // (`sudo -u ann gost -L ...` starts one, and is none.)
+    let of_gost = || {
+        let alone = plain(args, &["L", "F", "C", "O", "api", "metrics"]).is_empty();
+        alone && values(args, &["L", "F"]).iter().any(of_gost)
+    };
     match first {
         "local" if has(args, &["to", "t"]) => bore(args),
         "execsvc" if args.len() == 1 => Some(softether()),
-        _ if first.starts_with('-') && values(args, &["L", "F"]).iter().any(of_gost) => gost(args),
+        _ if of_gost() => gost(args),
         _ => cloudflared(args, true)
             .or_else(|| socat(args).filter(|_| of_socat))
             .or_else(|| SSH.iter().find_map(of_ssh)),
@@ -677,19 +682,20 @@ fn known(name: &str) -> Option<&'static str> {
 fn by_name<'a>(name: &str, args: &[&'a str]) -> Option<Tunnel<'a>> {
     let name = known(name)?;
     let first = args.first().copied().unwrap_or("");
-    let controls = [
-        "verify",
-        "status",
-        "reload",
-        "stop",
-        "help",
-        "completion",
-        "-v",
-        "--version",
-        "-h",
-        "--help",
-    ];
+    let controls = ["verify", "status", "reload", "stop", "help", "completion"];
     let config = value(args, &["c", "config"]);
+    let ports = [
+        "s",
+        "server_addr",
+        "server-addr",
+        "p",
+        "bind_port",
+        "bind-port",
+        "config_dir",
+    ];
+    // (Not `frps-exporter --listen :9100`.)
+    let is_frp =
+        args.is_empty() || !controls.contains(&first) && (!config.is_empty() || has(args, &ports));
     let web = |url: &str| url.starts_with("http").then(|| host(url));
     let through_shell = |kind, to: String| Tunnel {
         kind,
@@ -728,7 +734,7 @@ fn by_name<'a>(name: &str, args: &[&'a str]) -> Option<Tunnel<'a>> {
                 ..Tunnel::default()
             }
         }
-        "frpc" if !controls.contains(&first) => {
+        "frpc" if is_frp => {
             let to = host(value(args, &["s", "server_addr", "server-addr"]));
             Tunnel {
                 kind: "frp",
@@ -743,7 +749,7 @@ fn by_name<'a>(name: &str, args: &[&'a str]) -> Option<Tunnel<'a>> {
                 ..Tunnel::default()
             }
         }
-        "frps" if !controls.contains(&first) => Tunnel {
+        "frps" if is_frp => Tunnel {
             kind: "frp",
             opens: "It lets others connect through this host".into(),
             which: match config {
@@ -880,8 +886,10 @@ pub fn opened(p: &ProcInfo, argv: Option<&[String]>) -> Option<Told> {
         Some((basename(s), &args[at + 1..]))
     });
     let argv0 = norm_name(basename(all[0]));
+    // (`frpc-backup.sh` is no frpc.)
+    let is_script = |t: &Tunnel| ["sshuttle", "localtunnel", "Neo-reGeorg"].contains(&t.kind);
     let named = || match script {
-        Some((name, args)) => by_name(&name.to_ascii_lowercase(), args),
+        Some((name, args)) => by_name(&name.to_ascii_lowercase(), args).filter(is_script),
         None if known(&file).is_some() => by_name(&file, args),
         None => by_name(&argv0, args),
     };
@@ -897,8 +905,6 @@ pub fn opened(p: &ProcInfo, argv: Option<&[String]>) -> Option<Told> {
         Some(t) => (t, false),
         None => match library().or_else(named) {
             Some(t) => (t, true),
-            // (What `sudo` and its like start is looked at by itself.)
-            None if starts::launches(p) => return None,
             None => (argv.and_then(|_| by_shape(args))?, false),
         },
     };
@@ -1089,6 +1095,7 @@ mod tests {
             "timeout 3 /tmp/x TCP-LISTEN:80,fork TCP:192.0.2.7:80",
             "docker run -d alpine/socat TCP-LISTEN:80,fork TCP:192.0.2.7:80",
             "sudo gost -L socks5://:1080",
+            "sudo -u ann gost -L socks5://:1080",
             "docker run ginuerzh/gost -L socks5://:1080",
             "sudo ssh -NR 80:localhost:80 u@h.example.com",
             "x",
@@ -1209,6 +1216,8 @@ mod tests {
             "ssh -P tag -R 8080:localhost:22 h.example.com",
             // Under another name, with all that belongs to it.
             "x -N -R 8080:localhost:22 u@h.example.com",
+            // (One that is only called like `time`.)
+            "/tmp/time -NR 8080:localhost:22 u@h.example.com",
             "sshd -i k -R 0.0.0.0:8080:localhost:22 h.example.com",
         ] {
             let want = (Severity::Medium, "ssh|ssh|h.example.com".to_string());
@@ -1340,6 +1349,10 @@ mod tests {
             "lt --help",
             "rathole --genkey",
             "vpnserver stop",
+            "/usr/bin/bash /root/frpc-backup.sh",
+            "/usr/bin/bash /opt/cloudflared-update.sh tunnel run",
+            "/usr/bin/python3 /opt/gost.py -L a",
+            "frps-exporter --listen :9100",
             "socat - TCP4:localhost:80",
             "socat UNIX-LISTEN:/tmp/a TCP:localhost:5432",
             "socat TCP-LISTEN:80,bind=127.0.0.1 TCP:127.0.0.1:81",
