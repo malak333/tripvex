@@ -523,6 +523,7 @@ impl Guests {
             kind: Kind::Destroyed,
             user,
             key,
+            step: 0,
             counts: in_use > 0 && checked,
             f,
         })
@@ -592,6 +593,7 @@ impl Guests {
             kind: Kind::Stopped,
             user,
             key,
+            step: 0,
             counts: true,
             f,
         })
@@ -636,6 +638,7 @@ impl Guests {
         Some(Found {
             kind: Kind::Backups,
             key: format!("images|{}", storages),
+            step: 0,
             user,
             counts: self.roots,
             f,
@@ -683,6 +686,7 @@ impl Guests {
             kind: Kind::Backups,
             user: "root".into(),
             key,
+            step: 0,
             counts: true,
             f,
         })

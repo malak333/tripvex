@@ -585,6 +585,8 @@ pub enum Left {
     Still(u32),
     /// What held them is gone itself.
     Gone,
+    /// So is this, and beside it are others with names like backups.
+    Others,
     Unknown,
 }
 
@@ -609,22 +611,42 @@ fn left_of_zfs(set: &str, ok: bool, out: &str) -> Left {
     }
 }
 
+/// `beside`: what is left where the dataset or pool was. One of many is not all
+/// backups: some make one for each day, and destroy the oldest.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn gone(beside: &str) -> Left {
+    match beside.lines().any(|l| sounds_like_backups(basename(l))) {
+        true => Left::Others,
+        false => Left::Gone,
+    }
+}
+
+/// How many snapshots are in this directory. snapper and timeshift make a
+/// directory for each, and that stays when only the snapshot is deleted.
+#[cfg(target_os = "linux")]
+fn left_in(dir: &std::path::Path) -> Option<u32> {
+    use super::places;
+    /// The top of every btrfs subvolume.
+    const TOP: u64 = 256;
+    let is_dir = |e: &places::Entry| e.file_type().is_ok_and(|t| t.is_dir());
+    let is_one = |e: &places::Entry| {
+        let top = places::at_once(&e.path()).is_some_and(|q| q.id.1 == TOP);
+        top || places::list(&e.path()).is_ok_and(|l| l.flatten().any(|e| is_dir(&e)))
+    };
+    let list = places::list(dir).ok()?.take(10_000).flatten();
+    Some(list.filter(|e| is_dir(e) && is_one(e)).count() as u32)
+}
+
 #[cfg(target_os = "linux")]
 fn ask(of: &str) -> Left {
-    use super::places::{self, Places};
+    use super::places::Places;
     use std::path::Path;
     use std::time::Duration;
     if of.starts_with('/') {
         let (root, places) = (Path::new("/"), Places::now());
-        let Some(dir) = places.real(root, Path::new(of)) else {
-            return Left::Unknown;
-        };
-        let Ok(list) = places::list(&dir) else {
-            return Left::Unknown;
-        };
-        let dirs = list.take(10_000).flatten();
-        let dirs = dirs.filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
-        return Left::Still(dirs.count() as u32);
+        let dir = places.real(root, Path::new(of));
+        let left = dir.and_then(|d| left_in(&d));
+        return left.map_or(Left::Unknown, Left::Still);
     }
     const PROGRAMS: &[&str] = &[
         "/usr/sbin/zfs",
@@ -636,28 +658,24 @@ fn ask(of: &str) -> Left {
     let Some(zfs) = PROGRAMS.iter().find(|p| Path::new(p).exists()) else {
         return Left::Unknown;
     };
-    let list = |set: &str, more: &[&str]| {
-        let args = [&["list", "-H", "-o", "name"], more, &[set]].concat();
-        crate::util::run_cmd_capped(zfs, &args, Duration::from_secs(5), 1 << 20)
+    let list = |more: &[&str]| {
+        let args = [&["list", "-H", "-o", "name", "-d"], more].concat();
+        let o = crate::util::run_cmd_capped(zfs, &args, Duration::from_secs(5), 1 << 20);
+        o.filter(|o| o.ended)
     };
-    let kinds = ["-d", "1", "-t", "filesystem,volume,snapshot"];
-    let Some(o) = list(of, &kinds).filter(|o| o.ended) else {
+    let Some(o) = list(&["1", "-t", "filesystem,volume,snapshot", of]) else {
         return Left::Unknown;
     };
     let left = left_of_zfs(of, o.ok, &o.stdout);
-    // (It fails for other reasons, too: then for any other dataset as well.)
-    let pools = || {
-        crate::util::run_cmd_capped(
-            zfs,
-            &["list", "-H", "-o", "name", "-d", "0"],
-            Duration::from_secs(5),
-            1 << 20,
-        )
-    };
-    if left == Left::Gone && !pools().is_some_and(|o| o.ok) {
-        return Left::Unknown;
+    if left != Left::Gone {
+        return left;
     }
-    left
+    // (It fails for other reasons, too: then for any other dataset as well.)
+    let above = of.rsplit_once('/').map(|(above, _)| above);
+    let beside = above.and_then(|a| list(&["1", "-t", "filesystem,volume", a]));
+    let beside = beside.filter(|o| o.ok).or_else(|| list(&["0"]));
+    let beside = beside.filter(|o| o.ok);
+    beside.map_or(Left::Unknown, |o| gone(&o.stdout))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -693,7 +711,7 @@ impl Questions {
     /// Ask about those that nobody has asked about since `since`.
     fn about(&mut self, all: BTreeSet<String>, since: u64, now: u64) {
         let new = |of: &String| self.answers.get(of).is_none_or(|a| a.0 < since);
-        let new: Vec<String> = all.into_iter().filter(new).take(8).collect();
+        let new: Vec<String> = all.into_iter().filter(new).take(64).collect();
         if new.is_empty() || self.running.is_some() {
             return;
         }
@@ -786,6 +804,8 @@ pub struct Found {
     pub kind: Kind,
     pub user: String,
     pub key: String,
+    /// How much of it, in steps that double: more is told again, less is not.
+    pub step: u32,
     /// Can it be more than medium, together with something else?
     pub counts: bool,
     pub f: Finding,
@@ -963,18 +983,24 @@ impl Recovery {
     /// Those that lost several, or all. (Of root's alone: others are never told
     /// of with more than medium, and shall not make the agent run something.)
     fn to_ask(&self, user: &str) -> BTreeSet<String> {
-        let mut sums: BTreeMap<&str, (u32, bool)> = BTreeMap::new();
+        // In a directory they have to be of the same thing: a backup script
+        // makes one of each subvolume, and deletes them when it is done.
+        let series = |l: &Loss| match l.place {
+            Place::Dir => l.name.chars().filter(|c| c.is_alphabetic()).collect(),
+            _ => String::new(),
+        };
+        let mut sums: BTreeMap<(&str, String), (u32, bool)> = BTreeMap::new();
         let mine = |i: &&Item| i.by.who == user && i.by.root;
         for i in self.items.iter().filter(mine) {
             let of_place = i.loss.kind == Kind::Snapshots || i.loss.all;
             if of_place && i.loss.place != Place::Closed && askable(&i.loss.of) {
-                let s = sums.entry(&i.loss.of).or_default();
+                let s = sums.entry((&i.loss.of, series(&i.loss))).or_default();
                 s.0 += if i.loss.all { ASK } else { i.loss.weight };
                 s.1 |= !i.asked;
             }
         }
         let asked = sums.into_iter().filter(|(_, (n, new))| *n >= ASK && *new);
-        asked.map(|(of, _)| of.to_string()).collect()
+        asked.map(|((of, _), _)| of.to_string()).collect()
     }
 
     fn judge(&mut self, user: &str, asked: u64, until: u64) -> Vec<Found> {
@@ -990,7 +1016,8 @@ impl Recovery {
         // retiring a dataset is no attack.
         let mut gone: BTreeSet<&str> = BTreeSet::new();
         for i in self.items.iter().filter(|i| i.by.who == user) {
-            if i.loss.kind == Kind::Disks || left.get(&i.loss.of) == Some(&Left::Gone) {
+            let is_gone = matches!(left.get(&i.loss.of), Some(Left::Gone | Left::Others));
+            if i.loss.kind == Kind::Disks || is_gone {
                 gone.insert(&i.loss.of);
             }
         }
@@ -1004,26 +1031,23 @@ impl Recovery {
         let mut out = Vec::new();
         let mut done: BTreeSet<usize> = BTreeSet::new();
         let mut rest: Vec<Took> = Vec::new();
-        let new = |i: &&(usize, &Item)| !i.1.told && i.1.by.who == user && i.1.at <= until;
-        let items: Vec<(usize, &Item)> = self.items.iter().enumerate().collect();
-        let items: Vec<&(usize, &Item)> = items.iter().filter(new).collect();
+        let new = |i: &Item| !i.told && i.by.who == user && i.at <= until;
+        let all = self.items.iter().enumerate().filter(|(_, i)| new(i));
+        let took = |n: usize, i: &Item| (n, i.loss.clone(), i.by.clone());
+        // Before every excuse.
+        let (none, items): (Vec<_>, Vec<_>) = all.partition(|(_, i)| {
+            i.loss.kind == Kind::Snapshots && left.get(&i.loss.of) == Some(&Left::Still(0))
+        });
+        if !none.is_empty() {
+            let none: Vec<Took> = none.into_iter().map(|(n, i)| took(n, i)).collect();
+            done.extend(none.iter().map(|t| t.0));
+            out.push(none_left(&none, gone.len()));
+        }
         let mut told: BTreeSet<&str> = BTreeSet::new();
-        for (n, i) in items.iter().copied() {
-            let (n, loss, by) = (*n, &i.loss, &i.by);
-            let as_it_is = (n, loss.clone(), by.clone());
+        for (n, i) in items {
+            let (loss, by) = (&i.loss, &i.by);
             match (loss.kind, left.get(&loss.of)) {
-                // Before every excuse.
-                (Kind::Snapshots, Some(Left::Still(0))) => {
-                    done.insert(n);
-                    if told.insert(&loss.of) {
-                        let same = items.iter().filter(|(_, o)| o.loss.of == loss.of);
-                        let same: Vec<Took> = same
-                            .map(|(n, o)| (*n, o.loss.clone(), o.by.clone()))
-                            .collect();
-                        out.push(none_left(loss, by, &same));
-                    }
-                }
-                (Kind::Snapshots, Some(Left::Still(_))) => rest.push(as_it_is),
+                (Kind::Snapshots, Some(Left::Still(_))) => rest.push(took(n, i)),
                 (Kind::Snapshots, _) if went(&loss.of).is_some() => {
                     let of = went(&loss.of).unwrap_or_default();
                     match rest
@@ -1044,14 +1068,14 @@ impl Recovery {
                 (_, answer) if loss.all => {
                     done.insert(n);
                     if told.insert(&loss.of) {
-                        out.push(all_of(loss, by, answer == Some(&Left::Gone)));
+                        out.push(all_of(loss, by, answer.copied()));
                     }
                 }
                 // (The same dataset is not counted twice.)
                 (Kind::Disks, _) if rest.iter().any(|(_, l, _)| *l == *loss) => {
                     done.insert(n);
                 }
-                _ => rest.push(as_it_is),
+                _ => rest.push(took(n, i)),
             }
         }
         for kind in [Kind::Snapshots, Kind::Backups, Kind::Disks] {
@@ -1077,28 +1101,38 @@ impl Recovery {
         for Found {
             kind,
             user,
-            key,
+            mut key,
+            step,
             counts,
             mut f,
         } in found
         {
-            let key = format!("{:?}|{}", kind, key);
-            let other = self
-                .raised
-                .iter()
-                .rev()
-                .find(|r| r.0 != kind && now.abs_diff(r.1) < WINDOW);
+            // (A copy of a dataset goes together with the snapshot it was made
+            // from: that is one thing.)
+            let one = |k: Kind| matches!(k, Kind::Snapshots | Kind::Disks);
+            let other =
+                self.raised.iter().rev().find(|r| {
+                    r.0 != kind && !(one(r.0) && one(kind)) && now.abs_diff(r.1) < WINDOW
+                });
             if let Some((_, _, title)) = other.filter(|_| counts) {
                 f.evidence.insert("also".into(), title.clone());
                 if f.severity == Severity::Medium {
                     f.severity = Severity::High;
+                    // (That it was told as medium hides nothing.)
+                    key.push_str("|high");
+                    f.key.push_str("|high");
                     f.detail.push_str(" By itself this could be somebody tidying up. But it comes within ten minutes of something else of that kind (`also` in the evidence), and together they are what happens before files or guests are encrypted.");
                 }
             }
             let (today, daily) = (now / 86_400, &mut memory.daily);
             let room = || daily.room(&f.rule, f.severity, &user, today);
-            if !memory.removals.told.tell_if(&user, &key, today, room) {
+            let key = |step: u32| format!("{:?}|{}|{}", kind, step, key);
+            let told = &mut memory.removals.told;
+            if !told.tell_if(&user, &key(step), today, room) {
                 continue;
+            }
+            for less in 0..step {
+                told.tell(&user, &key(less), today);
             }
             if counts {
                 self.raised.push_back((kind, now, f.title.clone()));
@@ -1154,50 +1188,79 @@ fn with_commands(f: Finding, new: &[Took]) -> Finding {
     f.ev("commands", lines.join("\n")).ev("what", names(new))
 }
 
-fn none_left(loss: &Loss, by: &Arc<Actor>, new: &[Took]) -> Found {
-    let f = about(RULE, Severity::High, format!("All snapshots of {} were deleted", clip(&loss.of, 80)), by)
-        .key(format!("none|{}", loss.of))
-        .detail("There is no snapshot left to go back to, and the data itself is still there. Ransomware does this right before it encrypts, so that nothing can be restored. If nobody on your team did it just now, act before you look for the cause: take the host off the network.")
+/// `gone`: how many datasets were destroyed as well.
+fn none_left(new: &[Took], gone: usize) -> Found {
+    let by = &new[0].2;
+    let places: BTreeSet<&str> = new.iter().map(|(_, l, _)| l.of.as_str()).collect();
+    let all: Vec<&str> = places.iter().copied().collect();
+    let title = match all.as_slice() {
+        [one] => format!("All snapshots of {} were deleted", clip(one, 80)),
+        _ => format!(
+            "All snapshots of {} datasets were deleted: {}",
+            all.len(),
+            clip(&all.join(", "), 120)
+        ),
+    };
+    // Tools for containers and test databases make a snapshot for each copy,
+    // and delete both together.
+    let copies = gone >= new.len() && new.iter().all(|(_, l, _)| l.weight == 1);
+    let (severity, detail) = match copies {
+        false => (Severity::High, "There is no snapshot left to go back to, and the data itself is still there. Ransomware does this right before it encrypts, so that nothing can be restored. If nobody on your team did it just now, act before you look for the cause: take the host off the network."),
+        true => (Severity::Medium, "There is no snapshot left to go back to, and the data itself is still there. As many datasets were destroyed in the same minutes: if those were copies made from these snapshots, somebody tidied up. If nobody did, take the host off the network: ransomware does this right before it encrypts."),
+    };
+    let key = format!("none|{}", all.join("|"));
+    let f = about(RULE, severity, title, by)
+        .key(clip(&key, 300))
+        .detail(detail)
         .ev("left", "none");
     Found {
         kind: Kind::Snapshots,
         user: by.who.clone(),
-        key: format!("none|{}", loss.of),
+        key,
+        step: 0,
         counts: by.root,
         f: with_commands(f, new),
     }
 }
 
-/// `gone`: that was checked.
-fn all_of(loss: &Loss, by: &Arc<Actor>, gone: bool) -> Found {
+/// `left`: what was found, if it was checked.
+fn all_of(loss: &Loss, by: &Arc<Actor>, left: Option<Left>) -> Found {
     let of = match loss.of.trim() {
         "" => "its repository".to_string(),
         of => clip(of, 80),
     };
-    let high = gone && by.root;
-    let what = if loss.kind == Kind::Snapshots {
-        "snapshots"
-    } else {
-        "backups"
+    let what = match loss.kind {
+        Kind::Snapshots => "snapshots",
+        _ => "backups",
     };
-    let (title, detail) = if gone {
-        (format!("{} was destroyed, with the backups in it", of), "By its name it held backups, and it is gone. Whoever wants a ransom starts with those. If nobody on your team did it just now, act before you look for the cause: take the host off the network.")
-    } else {
-        (format!("{} was told to delete all {} in {}", command(&by.p).0, what, of), "The command removes everything, not only what is old. The agent could not check what is left there: look yourself, and find out who ran it. Whoever wants a ransom starts with the backups. Retiring a repository looks the same.")
+    let destroyed = format!("{} was destroyed, with the backups in it", of);
+    let (kind, title, detail) = match left {
+        Some(Left::Gone) => ("gone", destroyed, "By its name it held backups, and it is gone. Whoever wants a ransom starts with those. If nobody on your team did it just now, act before you look for the cause: take the host off the network."),
+        Some(Left::Others) => ("one", destroyed, "By its name it held backups. Others with such names are still there. When old backups make room for new ones, it looks like this. If that was not it, check that the others can be used: whoever wants a ransom starts here."),
+        _ => ("all", format!("{} was told to delete all {} in {}", command(&by.p).0, what, of), "The command removes everything, not only what is old. The agent could not check what is left there: look yourself, and find out who ran it. Whoever wants a ransom starts with the backups. Retiring a repository looks the same."),
     };
-    let severity = if high {
-        Severity::High
-    } else {
-        Severity::Medium
+    let severity = match kind {
+        "gone" if by.root => Severity::High,
+        _ => Severity::Medium,
     };
+    // (One for each day has the date in its name.)
+    let key = format!("{}|{}", kind, without_numbers(&loss.of));
     let f = about(RULE, severity, title, by)
-        .key(format!("all|{}", loss.of))
+        .key(&key)
         .detail(detail)
-        .ev("left", if gone { "none" } else { "not known" });
+        .ev(
+            "left",
+            match kind {
+                "gone" => "none",
+                "one" => "others",
+                _ => "not known",
+            },
+        );
     Found {
         kind: loss.kind,
         user: by.who.clone(),
-        key: format!("{}|{}", if gone { "gone" } else { "all" }, loss.of),
+        key,
+        step: 0,
         counts: by.root,
         f: with_commands(f, &[(0, loss.clone(), by.clone())]),
     }
@@ -1222,8 +1285,7 @@ fn many(kind: Kind, new: &[Took], left: &BTreeMap<String, Left>) -> Option<Found
     if sources.contains("") {
         key.extend(places.iter().map(String::as_str));
     }
-    // (Far more than usual is something else.)
-    let key = format!("many|{}|{}", (n / MANY).ilog2(), key.join("|"));
+    let key = format!("many|{}", key.join("|"));
     let what = match kind {
         Kind::Snapshots => "snapshots",
         Kind::Backups => "backups",
@@ -1249,6 +1311,8 @@ fn many(kind: Kind, new: &[Took], left: &BTreeMap<String, Left>) -> Option<Found
         kind,
         user: by.who.clone(),
         key,
+        // (Far more than usual is something else.)
+        step: (n / MANY).ilog2(),
         counts: by.root,
         f: with_commands(f, new),
     })
@@ -1426,10 +1490,30 @@ mod tests {
             Left::Still(0)
         );
         assert_eq!(left_of_zfs("tank/data", false, ""), Left::Gone);
+        assert_eq!(gone("tank\ntank/www\n"), Left::Gone);
+        assert_eq!(gone("tank\ntank/backup-2026-12-30\n"), Left::Others);
         for bad in ["", "-r", "a b", "a;b", "/srv/../etc", "tank/\u{e9}"] {
             assert!(!askable(bad), "{}", bad);
         }
         assert!(askable("rpool/ROOT/pve-1") && askable("/.snapshots"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_directory_that_a_snapshot_leaves_behind_is_none() {
+        let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let dir = tmp.join(format!("tripvex-snapshots-{}", std::process::id()));
+        for n in ["1", "2", "3"] {
+            std::fs::create_dir_all(dir.join(n).join("snapshot")).unwrap();
+            std::fs::write(dir.join(n).join("info.xml"), "").unwrap();
+        }
+        assert_eq!(left_in(&dir), Some(3));
+        for n in ["1", "2", "3"] {
+            std::fs::remove_dir(dir.join(n).join("snapshot")).unwrap();
+        }
+        assert_eq!(ask(dir.to_str().unwrap()), Left::Still(0));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(ask(dir.to_str().unwrap()), Left::Unknown);
     }
 
     // -------------------------------------------------------------- the rule
@@ -1580,6 +1664,92 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_script_deletes_the_snapshots_it_made() {
+        // One of each subvolume, every night.
+        let mut h = Host::new(NONE).below("/bin/sh /etc/cron.daily/backup");
+        for s in ["root", "home", "var"] {
+            let cmd = format!("btrfs subvolume delete /mnt/snapshots/{}-2026-12-30", s);
+            h.run("root", &cmd, T);
+        }
+        assert!(h.told(T + 40).is_empty());
+        // Several of the same are all there was to go back to.
+        for cmd in [
+            "btrfs subvolume delete /mnt/snapshots/home.1 /mnt/snapshots/home.2 /mnt/snapshots/home.3",
+            "btrfs subvolume delete /.snapshots/7/snapshot /.snapshots/8/snapshot /.snapshots/12/snapshot",
+            "snapper delete 1 2 5-6",
+        ] {
+            let mut h = Host::new(NONE);
+            h.run("root", cmd, T);
+            assert_eq!(h.told(T + 13)[0].0, High, "{}", cmd);
+        }
+    }
+
+    /// Incus and LXD, and test databases: a snapshot for each copy.
+    #[test]
+    fn copies_go_with_their_snapshots() {
+        let copies = |ask, n: u32| {
+            let mut h = Host::new(ask).below("/usr/sbin/incusd");
+            for i in 0..n {
+                h.run("root", &format!("zfs destroy -r pool/containers/c{}", i), T);
+                h.run(
+                    "root",
+                    &format!("zfs destroy pool/containers/base@copy-{}", i),
+                    T,
+                );
+            }
+            h
+        };
+        let rated = |f: Vec<(Severity, String)>| f.into_iter().map(|f| f.0).collect::<Vec<_>>();
+        assert_eq!(rated(copies(SOME, 6).told(T + 13)), [Medium, Medium]);
+        let mut h = copies(NONE, 3);
+        assert_eq!(rated(h.told(T + 13)), [Medium]);
+        // More snapshots than copies.
+        let mut h = copies(NONE, 3);
+        h.run("root", "zfs destroy pool/containers/base@daily", T);
+        assert_eq!(rated(h.told(T + 13)), [High]);
+    }
+
+    #[test]
+    fn one_of_many_backups_makes_room() {
+        let mut told = Vec::new();
+        let mut h = Host::new(|_| Left::Others).below("/bin/sh /etc/cron.daily/backup");
+        for d in 1..6 {
+            let now = T + d * 86_400;
+            h.run(
+                "root",
+                &format!("zfs destroy -r tank/backup-2026-12-0{}", d),
+                now,
+            );
+            told.extend(h.pass(now + 13));
+        }
+        assert_eq!((told.len(), told[0].severity), (1, Medium));
+        assert_eq!(told[0].evidence["left"], "others");
+        // The last one.
+        h.r.questions.ask = GONE;
+        h.run(
+            "root",
+            "zfs destroy -r tank/backup-2026-12-09",
+            T + 9 * 86_400,
+        );
+        assert_eq!(h.told(T + 9 * 86_400 + 13)[0].0, High);
+    }
+
+    /// Whoever deletes everything everywhere is one alert.
+    #[test]
+    fn many_datasets_at_once() {
+        let mut h = Host::new(NONE);
+        for i in 0..40 {
+            h.run("root", &format!("zfs destroy tank/d{:02}@a,b,c", i), T);
+        }
+        let f = h.pass(T + 13);
+        assert_eq!((f.len(), f[0].severity), (1, High));
+        assert!(f[0]
+            .title
+            .starts_with("All snapshots of 40 datasets were deleted: tank/d00, tank/d01"));
+        assert!(f[0].evidence["what"].ends_with("and 100 more"));
+    }
+
+    #[test]
     fn some_are_left_or_nobody_knows() {
         let mut h = Host::new(SOME);
         h.run("root", "zfs destroy tank/data@%", T);
@@ -1658,6 +1828,7 @@ mod tests {
         h.shell = process("root", "/bin/sh /usr/local/bin/tidy --before 2026-12-02");
         assert_eq!(night(&mut h, 1, 7), 0, "every night");
         assert_eq!(night(&mut h, 2, 25), 1, "far more than usual");
+        assert_eq!(night(&mut h, 3, 12), 0, "less is no news");
         // At a prompt: for each place.
         let mut h = Host::new(SOME);
         assert_eq!(night(&mut h, 0, 6), 1);
@@ -1679,6 +1850,11 @@ mod tests {
         let f = h.pass(T + 253);
         assert_eq!((f.len(), f[0].severity), (1, High));
         assert!(f[0].evidence["also"].starts_with("5 snapshots deleted"));
+        // That one of them is known hides nothing.
+        h.run("root", "borg delete /srv/borg", T + 86_400);
+        assert_eq!(h.told(T + 86_413)[0].0, Medium);
+        h.run("root", "zfs destroy tank/data@f,g,h,i,j", T + 86_460);
+        assert_eq!(h.told(T + 86_473)[0].0, High);
         // Not an hour later, and not by two users who are not root.
         let mut h = Host::new(SOME);
         h.run("root", "zfs destroy tank/data@a,b,c,d,e", T);
