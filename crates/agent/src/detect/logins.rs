@@ -3,9 +3,10 @@
 
 use super::bans::{Ban, Bans, CrowdSec};
 use super::failures::{self, Accounts, Failures, Record};
+use super::pve;
 use super::usual::Usual;
 use crate::config::Config;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use tripvex_common::{Finding, ProcInfo, Session, Severity};
 
@@ -221,6 +222,10 @@ pub struct LoginMon {
     pub syslog_running: bool,
     #[cfg(windows)]
     bookmarks: HashMap<&'static str, u64>,
+    /// Proxmox VE's access.log, on a node of it.
+    #[cfg(target_os = "linux")]
+    pve_log: Option<Tail>,
+    pve: PveUsers,
     /// Where each account usually signs in from, during a pass.
     usual: Usual,
     /// None: the rules about it are off, or the clock is not set.
@@ -241,6 +246,34 @@ struct SignIn<'a> {
     evidence: Vec<(&'static str, String)>,
     /// The source is from a log that is not root's. How far it is confirmed.
     heard: Option<&'static str>,
+}
+
+/// Those who use Proxmox VE's web interface or API from a network that is new
+/// for them. Until it is known whether they really signed in, they wait.
+#[derive(Default)]
+struct PveUsers {
+    waiting: BTreeMap<PveUser, IpAddr>,
+    /// Those that were judged, or not confirmed, until when.
+    rest: HashMap<PveUser, u64>,
+    /// When the journal was last asked.
+    asked: u64,
+}
+
+/// A user, and their network.
+type PveUser = (String, String);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl PveUsers {
+    const MAX_NEW: usize = 200;
+    const MAX_WAITING: usize = 32;
+    const MAX_REST: usize = 256;
+    const ASK_SECS: u64 = 60;
+    /// A page that stays open asks every few seconds.
+    const UNCONFIRMED_SECS: u64 = 600;
+    const JUDGED_SECS: u64 = 86_400;
+    /// Whoever is signed in has a ticket for two hours, and the page gets a
+    /// new one every quarter of an hour: each is logged as a sign-in.
+    const TICKET_SECS: u64 = 7_500;
 }
 
 /// Programs that write `/var/log/auth.log` or `/var/log/secure`.
@@ -270,6 +303,7 @@ impl LoginMon {
                 super::bans::LOG,
                 m.journal.is_some(),
             ));
+            m.pve_log = crate::hypervisor::is_node().then(|| Tail::careful(pve::ACCESS_LOG));
         }
         m
     }
@@ -366,6 +400,77 @@ impl LoginMon {
             f = f.ev(k, v);
         }
         out.push(f);
+    }
+
+    /// Proxmox VE's own users. (`used`: only one address for each network.)
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn pve_users(
+        &mut self,
+        cfg: &Config,
+        used: BTreeMap<PveUser, IpAddr>,
+        now: u64,
+        signed_in: impl FnOnce(&BTreeSet<&str>) -> Option<HashSet<String>>,
+        out: &mut Vec<Finding>,
+    ) {
+        let Some(today) = self.today else {
+            return;
+        };
+        // (No account of the system has a colon in its name.)
+        let account = |user: &str| format!("pve:{}", user);
+        let rest = &mut self.pve.rest;
+        rest.retain(|_, until| *until > now && *until <= now + PveUsers::JUDGED_SECS);
+        for (user, ip) in used {
+            let (a, net) = (account(&user.0), Some(user.1.as_str()));
+            let known = self.usual.knows(&a, &user.1, today);
+            if known && self.usual.odd(&a, net, today).is_none() {
+                self.usual.note(&a, net, today, true);
+            } else if !rest.contains_key(&user) && self.pve.waiting.len() < PveUsers::MAX_WAITING {
+                self.pve.waiting.insert(user, ip);
+            }
+        }
+        if self.pve.waiting.is_empty() || now.abs_diff(self.pve.asked) < PveUsers::ASK_SECS {
+            return;
+        }
+        self.pve.asked = now;
+        let waiting = std::mem::take(&mut self.pve.waiting);
+        let users = waiting.keys().map(|(u, _)| u.as_str());
+        let users: BTreeSet<&str> = users.filter(|u| !pve::is_token(u)).collect();
+        let signed_in = if users.is_empty() {
+            Some(HashSet::new())
+        } else {
+            signed_in(&users)
+        };
+        for (user, ip) in waiting {
+            let how = match &signed_in {
+                _ if pve::is_token(&user.0) => {
+                    Some("not confirmed, because API tokens are logged nowhere else")
+                }
+                None => Some("not confirmed, because the system's journal did not answer"),
+                Some(s) => s
+                    .contains(&user.0)
+                    .then_some("a sign-in of this user within the two hours before is on record"),
+            };
+            if self.pve.rest.len() < PveUsers::MAX_REST {
+                let secs = match how {
+                    Some(_) => PveUsers::JUDGED_SECS,
+                    None => PveUsers::UNCONFIRMED_SECS,
+                };
+                self.pve.rest.insert(user.clone(), now + secs);
+            }
+            if how.is_some() {
+                let sign_in = SignIn {
+                    account: &account(&user.0),
+                    user: &user.0,
+                    source: &ip.to_string(),
+                    via: "Proxmox VE web interface or API",
+                    heard: how,
+                    ..Default::default()
+                };
+                let mut f = Vec::new();
+                self.unusual(cfg, sign_in, &mut f);
+                out.extend(f);
+            }
+        }
     }
 
     pub fn scan(&mut self, cfg: &Config, sessions: &[Session]) -> Vec<Finding> {
@@ -754,6 +859,31 @@ impl LoginMon {
             self.tails = tails;
         }
         out.extend(self.journal_files.scan());
+        self.scan_pve(cfg, now, out);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn scan_pve(&mut self, cfg: &Config, now: u64, out: &mut Vec<Finding>) {
+        let on = self.today.is_some();
+        let Some(log) = self.pve_log.as_mut().filter(|_| on) else {
+            return;
+        };
+        let mut used = BTreeMap::new();
+        // (It is read a megabyte at a time.)
+        for _ in 0..4 {
+            let (lines, _) = log.read_new();
+            for r in lines.iter().filter_map(|l| pve::request(l)) {
+                let user = (r.user.to_string(), super::usual::network(r.ip));
+                if used.len() < PveUsers::MAX_NEW || used.contains_key(&user) {
+                    used.insert(user, r.ip);
+                }
+            }
+            if lines.iter().map(|l| l.len() + 1).sum::<usize>() < 1 << 19 {
+                break;
+            }
+        }
+        let since = now.saturating_sub(PveUsers::TICKET_SECS);
+        self.pve_users(cfg, used, now, |u| pve_signed_in(u, since), out);
     }
 
     #[cfg(windows)]
@@ -1110,7 +1240,6 @@ impl Tail {
     /// For a log in a directory that belongs to somebody else than root. They
     /// can put a link there, a FIFO, or a file system that never answers. None
     /// of these is followed or waited for: it is as if there was no log.
-    #[allow(dead_code)] // Proxmox VE's access.log and its task logs
     pub(super) fn careful(path: &str) -> Tail {
         Tail {
             careful: true,
@@ -1363,6 +1492,23 @@ impl Journal {
         }
         lines
     }
+}
+
+/// Which of these signed in to Proxmox VE since then. Its daemon runs as root
+/// and says so: no other program can log under its unit. None: no answer.
+#[cfg(target_os = "linux")]
+fn pve_signed_in(users: &BTreeSet<&str>, since: u64) -> Option<HashSet<String>> {
+    let since = format!("--since=@{}", since);
+    let mut args = vec![since.as_str(), "-r", "-n", "2000"];
+    args.extend(["_UID=0", "_SYSTEMD_UNIT=pvedaemon.service"]);
+    // These messages and no others, or failures could push them out.
+    let messages = users.iter().flat_map(|u| pve::says_signed_in(u));
+    let messages: Vec<String> = messages.map(|m| format!("MESSAGE={}", m)).collect();
+    args.extend(messages.iter().map(String::as_str));
+    let entries = journal_entries_in(&Journal::query(&args)?, journal_entry).1;
+    let text = entries.iter().filter_map(|l| l.split_once("]: "));
+    let users = text.filter_map(|(_, m)| pve::signed_in(m));
+    Some(users.map(str::to_string).collect())
 }
 
 /// (cursor, what of interest is in it) from one entry.
@@ -4303,6 +4449,138 @@ mod unusual_tests {
         let f = login(&mut m, &extended(), "alice", HOME);
         assert_eq!(rules(&f), ["auth.unused_account"]);
         assert_eq!(f[0].evidence["unused_days"], "100");
+    }
+
+    // ------------------------------------------------------- Proxmox VE
+
+    /// These use the web interface. `signed_in`: what the journal says.
+    fn pve(
+        m: &mut LoginMon,
+        now: u64,
+        used: &[(&str, &str)],
+        signed_in: Option<&[&str]>,
+    ) -> Vec<Finding> {
+        let used = used.iter().map(|(user, ip)| {
+            let ip: IpAddr = ip.parse().unwrap();
+            ((user.to_string(), super::super::usual::network(ip)), ip)
+        });
+        let mut out = Vec::new();
+        let said = |_: &BTreeSet<&str>| Some(signed_in?.iter().map(|s| s.to_string()).collect());
+        m.pve_users(&extended(), used.collect(), now, said, &mut out);
+        out
+    }
+
+    const ROOT: &[&str] = &["root@pam"];
+
+    /// root uses it from the office for twenty days.
+    fn pve_settled() -> (LoginMon, u64) {
+        let mut now = 1_800_000_000;
+        let m = after_days(20, |m| {
+            now += 86_400;
+            let used = [("root@pam", HOME), ("mon@pve!graph", HOME)];
+            assert!(pve(m, now, &used, Some(ROOT)).is_empty());
+        });
+        (m, now + 1000)
+    }
+
+    #[test]
+    fn a_proxmox_user_from_a_new_network() {
+        let (mut m, now) = pve_settled();
+        let f = pve(&mut m, now, &[("root@pam", AWAY)], Some(ROOT));
+        assert_eq!(rules(&f), ["auth.new_network"]);
+        assert_eq!(f[0].evidence["user"], "root@pam");
+        assert_eq!(f[0].evidence["source"], AWAY);
+        assert!(f[0].evidence["confirmed"].contains("on record"));
+        let f = pve(&mut m, now + 100, &[("root@pam", AWAY)], Some(ROOT));
+        assert!(f.is_empty(), "known now");
+        // The account of the system with that name is another one.
+        assert_eq!(m.usual.odd("root", Some("198.51.100.0/24"), D + 19), None);
+    }
+
+    #[test]
+    fn what_nobody_confirms() {
+        // www-data can write that, and once a visitor could: it is nothing,
+        // and it is not remembered either.
+        let (mut m, now) = pve_settled();
+        let away = [("root@pam", AWAY)];
+        assert!(pve(&mut m, now, &away, Some(&[])).is_empty());
+        assert!(!m.usual.knows("pve:root@pam", "203.0.113.0/24", D + 19));
+        // Asked again after a while, not at once.
+        assert!(pve(&mut m, now + 100, &away, Some(ROOT)).is_empty());
+        let f = pve(&mut m, now + 700, &away, Some(ROOT));
+        assert_eq!(rules(&f), ["auth.new_network"]);
+        // Whoever stops journald must not gain by it. Nor by using a token.
+        let (mut m, now) = pve_settled();
+        let f = pve(&mut m, now, &away, None);
+        assert!(f[0].detail.contains("not confirmed"), "{}", f[0].detail);
+        let f = pve(&mut m, now + 100, &[("mon@pve!graph", AWAY)], Some(&[]));
+        assert!(f[0].evidence["confirmed"].contains("API tokens"));
+        assert_eq!(f[0].severity, Severity::Medium);
+    }
+
+    /// Made-up lines about somebody who is signed in: they are told of, and
+    /// neither make the account one that changes all the time nor use up what
+    /// can be reported in a week.
+    #[test]
+    fn made_up_requests_silence_nothing() {
+        let (mut m, now) = pve_settled();
+        let ips: Vec<String> = (11..40).map(|i| format!("10.1.{}.1", i)).collect();
+        let made_up: Vec<(&str, &str)> = ips.iter().map(|i| ("root@pam", i.as_str())).collect();
+        let f = pve(&mut m, now, &made_up, Some(ROOT));
+        assert_eq!(f.len(), 3);
+        assert!(f[2].detail.contains("several such logins"));
+        for u in ["alice", "bob"] {
+            m.usual.locals([u.to_string()].into_iter(), D);
+        }
+        assert!(m
+            .usual
+            .odd("pve:root@pam", Some("203.0.113.0/24"), D + 19)
+            .is_some());
+        assert_eq!(m.usual.tell(D + 19, false), Some(false));
+        // However many wait, the journal is asked once a minute.
+        assert!(m.pve.waiting.is_empty() && m.pve.rest.len() <= PveUsers::MAX_REST);
+        let many: Vec<String> = (0..500).map(|i| format!("u{}@pve", i)).collect();
+        let many: Vec<(&str, &str)> = many.iter().map(|u| (u.as_str(), AWAY)).collect();
+        let said = |_: &BTreeSet<&str>| -> Option<HashSet<String>> { panic!("asked again") };
+        let used = many.iter().map(|(u, ip)| {
+            (
+                (u.to_string(), "203.0.113.0/24".to_string()),
+                ip.parse().unwrap(),
+            )
+        });
+        m.pve_users(&extended(), used.collect(), now + 30, said, &mut Vec::new());
+        assert_eq!(m.pve.waiting.len(), PveUsers::MAX_WAITING);
+    }
+
+    /// The whole way from the file, which can be anything.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_log_of_the_web_server() {
+        let d = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let d = d.join(format!("tripvex-pve-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("access.log");
+        std::fs::write(&log, "").unwrap();
+        let mut m = after_days(1, |m| {
+            m.pve_log = Some(Tail::careful(log.to_str().unwrap()));
+        });
+        let mut out = Vec::new();
+        m.scan_pve(&extended(), 1_800_000_000, &mut out);
+        let line = |u: &str| {
+            format!("::ffff:{} - {} [31/12/2026:10:00:00 +0100] \"GET /api2/json/version HTTP/1.1\" 200 9\n", HOME, u)
+        };
+        // (A token: the journal is not asked.)
+        let lines = [line("-"), line("mon@pve!graph"), line("mon@pve!graph")];
+        std::fs::write(&log, lines.concat()).unwrap();
+        m.scan_pve(&extended(), 1_800_000_000, &mut out);
+        assert!(m.usual.knows("pve:mon@pve!graph", "192.0.2.0/24", D));
+        std::fs::remove_file(&log).unwrap();
+        let path = std::ffi::CString::new(log.to_str().unwrap()).unwrap();
+        // SAFETY: a path that ends in a NUL byte.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        m.scan_pve(&extended(), 1_800_000_000, &mut out);
+        assert!(out.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     // ---------------------------------------------------------- Windows

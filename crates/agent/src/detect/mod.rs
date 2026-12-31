@@ -18,6 +18,8 @@ pub mod net;
 pub mod origin;
 pub mod playbook;
 pub mod procs;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod pve;
 pub mod shells;
 pub mod updates;
 pub mod usual;
