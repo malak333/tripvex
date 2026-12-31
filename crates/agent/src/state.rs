@@ -192,6 +192,9 @@ pub struct State {
     /// See `work.rs`.
     #[serde(skip)]
     pub work_run: crate::work::Run,
+    /// The server was told that an agent ended while it isolated this host.
+    /// (Not all is known of what that did: `isolation` still says so.)
+    pub isolation_told: bool,
     /// The host is meant to be isolated, and is not: its firewall rules are
     /// gone and could not be put back.
     #[serde(skip)]

@@ -418,7 +418,7 @@ fn catch_up(state: &mut State, state_dir: &Path, done: &Released) -> Vec<String>
     let again = new("isolated");
     // Also if nothing is on record: an agent that was isolating the host then
     // can have gone on with that, and ended before it noted it.
-    if !again && listed && (old || state.isolation.is_empty()) {
+    if !again && listed {
         for m in respond::left_behind(&done.undo) {
             if !state.isolation.contains(&m) {
                 state.isolation.push(m);
@@ -1099,6 +1099,19 @@ mod tests {
         note(&["under-way"]);
         respond::note_to_undo(dir, &[link.into()]);
         let mut st = State::default();
+        let did = take_notes(&cfg, &mut st).concat();
+        assert_eq!(
+            did.contains("interface tvx-none0"),
+            cfg!(not(target_os = "linux")),
+            "{did}"
+        );
+        assert!(st.isolation.is_empty() && !requested(&cfg));
+        // The same, and the command could not undo all that it knew of.
+        note(&["test-only"]);
+        respond::note_to_undo(dir, &[link.into()]);
+        let mut st = State::default();
+        isolate(&mut st, "bbb", "t", NOW);
+        st.isolation_managed = false;
         let did = take_notes(&cfg, &mut st).concat();
         assert_eq!(
             did.contains("interface tvx-none0"),
