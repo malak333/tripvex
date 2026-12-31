@@ -758,13 +758,7 @@ impl LoginMon {
 
     #[cfg(windows)]
     fn scan_logs(&mut self, cfg: &Config, out: &mut Vec<Finding>) {
-        for (log, ids) in [
-            (
-                "Security",
-                "EventID=4624 or EventID=4625 or EventID=4720 or EventID=4732 or EventID=1102",
-            ),
-            ("System", "EventID=7045 or EventID=104"),
-        ] {
+        for (log, from, ids) in WINDOWS_EVENTS {
             let Some(last) = self.bookmarks.get(log).copied() else {
                 // First pass: start from the newest record, do not replay history.
                 if let Some(o) =
@@ -777,7 +771,7 @@ impl LoginMon {
                 }
                 continue;
             };
-            let q = format!("/q:*[System[({}) and EventRecordID>{}]]", ids, last);
+            let q = windows_query(from, ids, last);
             let Some(o) = crate::util::cmd_stdout("wevtutil", &["qe", log, &q, "/f:xml", "/c:500"])
             else {
                 continue;
@@ -807,21 +801,50 @@ impl LoginMon {
                 self.failure(cfg, &src, &user, out);
             }
             "4624" => {
-                let ty = data("LogonType");
                 let (src, user) = (data("IpAddress"), data("TargetUserName"));
-                if ty == "10" {
-                    let f = self.login(cfg, &user, &src, "remote desktop", true);
-                    out.extend(f);
-                } else if ty == "3"
-                    && !is_local(&src)
-                    && self.recent_failures(&src) >= cfg.detect.bruteforce_threshold
-                {
-                    let f = self.login(cfg, &user, &src, "network logon", true);
-                    out.extend(
-                        f.into_iter()
-                            .filter(|f| f.rule == "auth.bruteforce_success"),
-                    );
+                let account = windows_account(ev);
+                let mut f = Vec::new();
+                let via = match data("LogonType").as_str() {
+                    "10" => {
+                        f = self.login(cfg, &user, &src, "remote desktop", true);
+                        "remote desktop"
+                    }
+                    "3" => {
+                        if !is_local(&src)
+                            && self.recent_failures(&src) >= cfg.detect.bruteforce_threshold
+                        {
+                            f = self.login(cfg, &user, &src, "network logon", true);
+                            f.retain(|f| f.rule == "auth.bruteforce_success");
+                        }
+                        // (Remote desktop logs one of these first.)
+                        "network logon (file sharing, WMI or remote desktop)"
+                    }
+                    // At the machine, a task, a service: nothing to report, but
+                    // the account is in use.
+                    "2" | "4" | "5" | "7" | "11" => {
+                        if let (Some(a), Some(today)) = (account, self.today) {
+                            self.usual.note(&a, None, today, false);
+                        }
+                        return;
+                    }
+                    _ => return,
+                };
+                if let Some(account) = account {
+                    let sign_in = SignIn {
+                        account: &account,
+                        user: &user,
+                        source: &src,
+                        via,
+                        evidence: vec![
+                            ("domain", data("TargetDomainName")),
+                            ("logon_process", data("LogonProcessName")),
+                            ("auth_package", data("AuthenticationPackageName")),
+                        ],
+                        ..Default::default()
+                    };
+                    self.unusual(cfg, sign_in, &mut f);
                 }
+                out.extend(f);
             }
             "4720" => out.push(
                 Finding::new(
@@ -884,6 +907,59 @@ impl LoginMon {
             _ => {}
         }
     }
+}
+
+/// What is read of the Windows event logs: the log, who writes it, the events.
+/// An account that may write to a log can put any event there, but not under
+/// the name of the system itself.
+#[cfg(any(windows, test))]
+const WINDOWS_EVENTS: [(&str, [&str; 2], &[u32]); 2] = [
+    (
+        "Security",
+        [
+            "Microsoft-Windows-Security-Auditing",
+            "Microsoft-Windows-Eventlog",
+        ],
+        &[4624, 4625, 4720, 4732, 1102],
+    ),
+    (
+        "System",
+        ["Service Control Manager", "Microsoft-Windows-Eventlog"],
+        &[7045, 104],
+    ),
+];
+
+/// These events after number `last`, as wevtutil is asked for them.
+#[cfg(any(windows, test))]
+fn windows_query(from: [&str; 2], ids: &[u32], last: u64) -> String {
+    let ids: Vec<String> = ids.iter().map(|i| format!("EventID={}", i)).collect();
+    format!(
+        "/q:*[System[Provider[@Name='{}' or @Name='{}'] and ({}) and EventRecordID>{}]]",
+        from[0],
+        from[1],
+        ids.join(" or "),
+        last
+    )
+}
+
+/// Whose account a Windows logon is about, by its number: the name of the
+/// domain is not always written the same way. None: not a person's or a
+/// program's, but the system's own, or that of a computer of the domain. A
+/// local account that is named like one is no such thing: it is named so to
+/// be overlooked.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_account(ev: &str) -> Option<String> {
+    let data = |n: &str| xml_data(ev, n).unwrap_or_default();
+    let sid = data("TargetUserSid");
+    let of_a_domain = sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-");
+    if !of_a_domain {
+        return None;
+    }
+    let here = xml_tag(ev, "Computer").unwrap_or_default();
+    let here = here.split('.').next().unwrap_or("");
+    let here: String = here.chars().take(15).collect();
+    let local = data("TargetDomainName").eq_ignore_ascii_case(&here);
+    (local || !data("TargetUserName").ends_with('$')).then_some(sid)
 }
 
 /// "password", or "keyboard-interactive/pam" where passwords go through
@@ -4227,5 +4303,106 @@ mod unusual_tests {
         let f = login(&mut m, &extended(), "alice", HOME);
         assert_eq!(rules(&f), ["auth.unused_account"]);
         assert_eq!(f[0].evidence["unused_days"], "100");
+    }
+
+    // ---------------------------------------------------------- Windows
+
+    const SID: &str = "S-1-5-21-1-2-3-1001";
+
+    fn logon(kind: &str, sid: &str, user: &str, domain: &str, ip: &str) -> String {
+        format!("<Event><System><Provider Name='Microsoft-Windows-Security-Auditing'/><EventID>4624</EventID><Computer>FILES.example.com</Computer></System><EventData><Data Name='TargetUserSid'>{}</Data><Data Name='TargetUserName'>{}</Data><Data Name='TargetDomainName'>{}</Data><Data Name='LogonType'>{}</Data><Data Name='LogonProcessName'>NtLmSsp </Data><Data Name='AuthenticationPackageName'>NTLM</Data><Data Name='IpAddress'>{}</Data></EventData></Event>", sid, user, domain, kind, ip)
+    }
+
+    fn windows(m: &mut LoginMon, ev: &str) -> Vec<Finding> {
+        let mut out = Vec::new();
+        m.windows_event(&extended(), ev, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_network_logon_from_a_new_network() {
+        let mut m = after_days(20, |m| {
+            let ev = logon("3", SID, "alice", "EXAMPLE", HOME);
+            assert!(windows(m, &ev).is_empty());
+        });
+        // (With Kerberos the domain is often written like this.)
+        let away = |kind| logon(kind, SID, "Alice", "EXAMPLE.COM", AWAY);
+        let f = windows(&mut m, &away("3"));
+        assert_eq!(rules(&f), ["auth.new_network"]);
+        assert_eq!(f[0].evidence["user"], "Alice");
+        assert_eq!(f[0].evidence["domain"], "EXAMPLE.COM");
+        assert_eq!(f[0].evidence["auth_package"], "NTLM");
+        // Remote desktop logs both kinds for one login.
+        assert_eq!(rules(&windows(&mut m, &away("10"))), ["auth.login"]);
+    }
+
+    #[test]
+    fn a_guessed_windows_password_is_one_finding() {
+        let from = |ip: &str| logon("3", SID, "alice", "EXAMPLE", ip);
+        let mut m = after_days(20, |m| {
+            windows(m, &from(HOME));
+        });
+        for _ in 0..5 {
+            m.failure(&extended(), AWAY, "alice", &mut Vec::new());
+        }
+        let f = windows(&mut m, &from(AWAY));
+        assert_eq!(rules(&f), ["auth.bruteforce_success"]);
+        assert_eq!(f[0].evidence["new_network"], "203.0.113.0/24");
+    }
+
+    #[test]
+    fn windows_accounts_that_are_nobodys() {
+        for (sid, user, domain, who) in [
+            (SID, "alice", "EXAMPLE", true),
+            ("S-1-12-1-1-2-3-4", "alice", "AzureAD", true),
+            ("S-1-5-18", "SYSTEM", "NT AUTHORITY", false),
+            ("S-1-5-7", "ANONYMOUS LOGON", "NT AUTHORITY", false),
+            ("S-1-5-90-0-1", "DWM-1", "Window Manager", false),
+            (SID, "PC7$", "EXAMPLE", false),
+            // A local account that wants to look like a computer's.
+            (SID, "help$", "files", true),
+            ("", "alice", "EXAMPLE", false),
+        ] {
+            let ev = logon("3", sid, user, domain, HOME);
+            assert_eq!(windows_account(&ev).is_some(), who, "{} {}", sid, user);
+        }
+        let long = logon("3", SID, "help$", "A-NAME-OF-MORE-", HOME);
+        let long = long.replace("FILES.", "a-name-of-more-than-fifteen.");
+        assert!(windows_account(&long).is_some());
+    }
+
+    /// Whoever works at the machine, and what runs there as a task or a
+    /// service, uses the account.
+    #[test]
+    fn a_windows_account_in_use() {
+        for (kind, ip, used) in [
+            ("2", "127.0.0.1", true),
+            ("4", "-", true),
+            ("5", "-", true),
+            ("7", "-", true),
+            ("3", "-", true),
+            ("3", "::1", true),
+            ("8", HOME, false),
+        ] {
+            let mut m = after_days(100, |m| {
+                if m.today == Some(D) {
+                    windows(m, &logon("3", SID, "alice", "EXAMPLE", HOME));
+                } else {
+                    let f = windows(m, &logon(kind, SID, "alice", "EXAMPLE", ip));
+                    assert!(f.is_empty(), "{} {:?}", kind, f);
+                }
+            });
+            let f = windows(&mut m, &logon("3", SID, "alice", "EXAMPLE", HOME));
+            assert_eq!(rules(&f).is_empty(), used, "{}", kind);
+        }
+    }
+
+    /// Without the name of who writes the log, an account that may write to it
+    /// could have it "cleared".
+    #[test]
+    fn windows_events_are_asked_for_by_who_writes_them() {
+        let [security, system] = WINDOWS_EVENTS.map(|(_, from, ids)| windows_query(from, ids, 7));
+        assert_eq!(security, "/q:*[System[Provider[@Name='Microsoft-Windows-Security-Auditing' or @Name='Microsoft-Windows-Eventlog'] and (EventID=4624 or EventID=4625 or EventID=4720 or EventID=4732 or EventID=1102) and EventRecordID>7]]");
+        assert_eq!(system, "/q:*[System[Provider[@Name='Service Control Manager' or @Name='Microsoft-Windows-Eventlog'] and (EventID=7045 or EventID=104) and EventRecordID>7]]");
     }
 }
