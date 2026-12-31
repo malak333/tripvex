@@ -256,7 +256,7 @@ signal is what must be validated.
 | 03 | Keys compromised & used (SSH decoy + root `authorized_keys`) | `honeytoken.tripped` + `fim.authorized_keys` | app1 |
 | 04 | Traversal to another server (pivot web1→app1, backdoor admin) | `account.admin_added` + `correlation.multi_host` | app1 |
 
-**Tier 1 — on-host post-exploitation (05–14, 19, 22):**
+**Tier 1 — on-host post-exploitation (05–14, 19, 22–25):**
 
 | # | Scenario | Rule(s) |
 |---|----------|---------|
@@ -269,9 +269,12 @@ signal is what must be validated.
 | 11 | Shadow admin | `account.uid0`, `account.root_group_added` |
 | 12 | Anti-forensics (auth-log wipe) | `log.truncated` |
 | 13 | Tripwires | `canary.tripped`, `fim.watched` |
-| 14 | Blind the agent | `agent.offline` (dead-man), `agent.stopped`, and `agent.quiet` if it stays away for 15 minutes |
+| 14 | Blind the agent | `agent.offline` (dead-man), `agent.stopped` |
 | 19 | ptrace attach to sshd | `proc.ptrace_attach` |
 | 22 | Dropper: code from a pipe, rival miners killed, a hidden program, a program dropped by the web server (web1); first their look-alikes, which must stay quiet | `proc.piped_shell`, `proc.lolbin`, `proc.kills_rivals`, `proc.hidden_exe`, `proc.service_dropped_exe` |
+| 23 | What an alert about a file says: the line that was added, a secret in it hidden, and on Linux the program, the login and the address of whoever did it. Also on Windows and macOS (`TVX_TARGET=win11`) | `fim.sudoers`, `fim.shell_profile`, `fim.hosts` |
+| 24 | Planned work: `disarm --for 1m`, a critical finding meanwhile, and one after it. Also on Windows and macOS | `agent.disarmed`, `agent.armed`; alerts only, then isolates |
+| 25 | The agent is stopped and does not come back; once more on a host that may be silent. Takes about 6 minutes; needs the lab's own server. Also on Windows and macOS | `agent.quiet`, after `quiet_after_secs` (90 in the lab) |
 
 **Tier 2 — networked / policy / response (15–18, 20, 21):**
 

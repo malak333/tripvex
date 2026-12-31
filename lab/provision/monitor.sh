@@ -37,6 +37,10 @@ audit_key = "$AUD"
 offline_after_secs = 30
 heartbeat_flush_ms = 200
 TOML
+# (a server from before this setting refuses to start with it; scenario 25 is then skipped)
+if sudo /opt/tvx/tripvex-server help 2>&1 | grep 'agent quiet' >/dev/null; then
+  echo 'quiet_after_secs = 90' | sudo tee -a /opt/tvx/server.toml >/dev/null
+fi
 
 # CrowdSec from the distribution, on this machine only (127.0.0.1:8080). A
 # credentials file with only a comment, there before the package, keeps it from
