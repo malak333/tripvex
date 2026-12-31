@@ -1,0 +1,27 @@
+{
+  "displayName": "Tripvex: no new backup for 12 hours",
+  "combiner": "OR",
+  "severity": "ERROR",
+  "conditions": [
+    {
+      "displayName": "Tripvex: no new backup for 12 hours",
+      "conditionPrometheusQueryLanguage": {
+        "query": "(sum(increase({\"storage.googleapis.com/network/received_bytes_count\",monitored_resource=\"gcs_bucket\",bucket_name=\"@BUCKET@\",method=\"WriteObject\",response_code=\"OK\"}[12h])) or vector(0)) < 1000",
+        "duration": "900s",
+        "evaluationInterval": "300s"
+      }
+    }
+  ],
+  "documentation": {
+    "subject": "Tripvex: no new backup for 12 hours",
+    "content": "No new backup has arrived in the bucket @BUCKET@ for 12 hours. One is due every six, so at least one is missing. What happened since the last backup would be lost with the disk.\n\nOn the VM:\n\n- `systemctl list-timers tripvex-backup.timer` shows when the next one is due. If it lists no timer, it is stopped (a restore does that): `sudo systemctl enable --now tripvex-backup.timer`.\n- `sudo journalctl -u tripvex-backup | tail -30` says why the last one failed.\n- `sudo systemctl start tripvex-backup` makes one now. This mail stops after that, also if the timer is still off.",
+    "mimeType": "text/markdown"
+  },
+  "alertStrategy": {
+    "autoClose": "1800s"
+  },
+  "repeatEvery": "86400s",
+  "userLabels": {
+    "app": "tripvex"
+  }
+}

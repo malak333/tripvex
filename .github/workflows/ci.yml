@@ -58,6 +58,7 @@ jobs:
           bash scripts/tests/tag-release-test.sh
           bash scripts/tests/soak-report-test.sh
           bash scripts/tests/backup-retention-test.sh
+          bash scripts/tests/gcp-monitoring-test.sh
       # The shell of small systems is BusyBox's.
       - name: The installer under BusyBox
         env:

@@ -1,0 +1,38 @@
+{
+  "displayName": "Tripvex: the server cannot store alerts",
+  "combiner": "OR",
+  "severity": "CRITICAL",
+  "conditions": [
+    {
+      "displayName": "Tripvex: the server cannot store alerts",
+      "conditionThreshold": {
+        "filter": "metric.type=\"monitoring.googleapis.com/uptime_check/check_passed\" AND resource.type=\"uptime_url\" AND metric.label.\"check_id\"=\"@READY_CHECK@\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "60s",
+            "perSeriesAligner": "ALIGN_NEXT_OLDER",
+            "crossSeriesReducer": "REDUCE_COUNT_FALSE",
+            "groupByFields": [
+              "resource.label.*"
+            ]
+          }
+        ],
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 1,
+        "duration": "120s"
+      }
+    }
+  ],
+  "documentation": {
+    "subject": "Tripvex: the server cannot store alerts",
+    "content": "https://@PUBLIC_IP@:8443/readyz does not answer 200.\n\n- If \"Tripvex: agent endpoint unreachable\" came as well, the server or its network is down: start there.\n- If only this one came, the server runs but its database takes no writes: the disk is full or read-only, or the database hangs or is very slow. Agents keep their alerts and send them later, but nobody is told about an attack meanwhile.\n\nOn the VM: `df -h /` shows whether the disk is full. The log says the rest, once, when the trouble starts:\n\n`sudo journalctl -u tripvex-server | grep -E 'not ready|does not come to an end|dead-man check failed|[Ww]atchdog' | tail`\n\nIf the last of these lines is from before the trouble and the disk has room, the database is slow to answer: look for disk errors with `sudo dmesg | tail -30`.",
+    "mimeType": "text/markdown"
+  },
+  "alertStrategy": {
+    "autoClose": "1800s"
+  },
+  "repeatEvery": "86400s",
+  "userLabels": {
+    "app": "tripvex"
+  }
+}

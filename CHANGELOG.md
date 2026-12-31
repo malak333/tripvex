@@ -8,6 +8,30 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- GCP deployment: `deploy/gcp/monitoring.sh` also mails you when the server
+  cannot store alerts (`/readyz`, asked from several regions), when its disk is
+  80% full, and when no new backup has reached the bucket for 12 hours, also if
+  that is because the VM is gone. The guide creates the VM with deletion
+  protection and keeps its disk if the VM is deleted, and says how to turn both
+  on for a VM that runs.
+
+### Fixed
+
+- GCP deployment: the uptime check that `deploy/gcp/monitoring.sh` made always
+  failed, because it checked the server's certificate, which is from a private
+  CA. Its one incident stayed open for good, so nobody was told when agents could
+  not reach a server that ran (firewall, address, network). A stopped server or
+  VM was still reported, by "the server is down". **Run the script once more**,
+  with `ALERT_EMAIL`: it repairs the check, and now ends by seeing that the
+  uptime checks pass.
+- GCP deployment: `deploy/gcp/monitoring.sh` says so when nobody is mailed about
+  its alerts, or when a policy looks at another VM or bucket than the one named.
+- GCP deployment: the alert "notification deliveries failed" missed the first
+  failed delivery of each notifier. If you have this alert, delete it and run
+  `deploy/gcp/monitoring.sh` again, with `ALERT_EMAIL`.
+
 ## [0.8.0] - 2026-12-31
 
 Only the agent changed: the server does what 0.7.0 does, and the database stays
