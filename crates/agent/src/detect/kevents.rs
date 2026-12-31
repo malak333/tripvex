@@ -75,18 +75,27 @@ pub struct DecoyOpen {
     /// and no ids if it was gone already.
     pub pid: u32,
     pub uids: Vec<u32>,
+    /// Which file it is, whatever name it was opened by: its file system, and
+    /// its number there. Not known with inotify.
+    pub file: Option<(u64, u64)>,
 }
 
 /// One report for each decoy and account in a pass: a loop that opens a decoy
 /// must not grow memory or keep the agent busy, and a backup by root must not
-/// hide somebody else. Of those who were gone at once, a few.
+/// hide somebody else. Of those who were gone at once a few, and not many of
+/// all: whoever has a container has thousands of accounts.
 #[cfg(target_os = "linux")]
-fn is_waiting(q: &[DecoyOpen], path: &str, pid: u32, uids: &[u32]) -> bool {
-    let mut same = q.iter().filter(|x| x.path == path && x.uids == uids);
-    if pid == 0 || !uids.is_empty() {
+fn is_waiting(q: &[DecoyOpen], o: &DecoyOpen) -> bool {
+    let file = |x: &&DecoyOpen| x.path == o.path || o.file.is_some() && x.file == o.file;
+    let same = q.iter().filter(file);
+    if same.clone().count() >= 16 {
+        return true;
+    }
+    let mut same = same.filter(|x| x.uids == o.uids);
+    if o.pid == 0 || !o.uids.is_empty() {
         return same.next().is_some();
     }
-    same.clone().any(|x| x.pid == pid) || same.count() >= 8
+    same.clone().any(|x| x.pid == o.pid) || same.count() >= 8
 }
 
 #[cfg(target_os = "linux")]
@@ -108,7 +117,7 @@ mod other {
     }
     pub fn watch_dirs(_dirs: &[(std::path::PathBuf, Option<Vec<String>>)]) {}
     pub fn watch_decoys(_paths: &[String]) {}
-    pub fn take_decoy_opens(_wanted: &dyn Fn(&str) -> bool) -> Vec<DecoyOpen> {
+    pub fn take_decoy_opens(_wanted: &dyn Fn(&DecoyOpen) -> bool) -> Vec<DecoyOpen> {
         Vec::new()
     }
     pub fn names_readers() -> bool {
@@ -132,6 +141,7 @@ mod linux {
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -1042,11 +1052,9 @@ mod linux {
     }
 
     /// Those of the decoys that are `wanted`. The others wait.
-    pub fn take_decoy_opens(wanted: &dyn Fn(&str) -> bool) -> Vec<DecoyOpen> {
+    pub fn take_decoy_opens(wanted: &dyn Fn(&DecoyOpen) -> bool) -> Vec<DecoyOpen> {
         let mut q = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-        let (out, rest) = std::mem::take(&mut *q)
-            .into_iter()
-            .partition(|o| wanted(&o.path));
+        let (out, rest) = std::mem::take(&mut *q).into_iter().partition(wanted);
         *q = rest;
         out
     }
@@ -1113,16 +1121,15 @@ mod linux {
             origin::note(p, &[]);
         }
         let mut q = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() < 256 && !is_waiting(&q, &o.path, o.pid, &o.uids) {
+        if q.len() < 256 && !is_waiting(&q, &o) {
             q.push(o);
         }
         drop(q);
         wake();
     }
 
-    fn already_pending(path: &str, pid: u32, uids: &[u32]) -> bool {
-        let q = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-        is_waiting(&q, path, pid, uids)
+    fn already_pending(o: &DecoyOpen) -> bool {
+        is_waiting(&OPENS.lock().unwrap_or_else(|e| e.into_inner()), o)
     }
 
     /// The kernel opens each file it reports for us. That must not show
@@ -1293,24 +1300,24 @@ mod linux {
             let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            drop(file);
             if pid == me || path.is_empty() {
                 continue;
             }
             // (Asked for first: a moment later it can be gone.)
             let status = crate::util::read_lossy(format!("/proc/{}/status", pid));
-            let uids = crate::detect::accounts::uids(&status.unwrap_or_default());
-            let pid = pid as u32;
-            if already_pending(&path, pid, &uids) {
-                continue;
-            }
-            push_open(DecoyOpen {
+            let m = std::fs::File::from(file).metadata().ok();
+            let mut o = DecoyOpen {
                 path,
-                proc: procs::read_proc(pid, &users),
+                proc: None,
                 source: "fanotify",
-                pid,
-                uids,
-            });
+                pid: pid as u32,
+                uids: crate::detect::accounts::uids(&status.unwrap_or_default()),
+                file: m.map(|m| (m.dev(), m.ino())),
+            };
+            if !already_pending(&o) {
+                o.proc = procs::read_proc(o.pid, &users);
+                push_open(o);
+            }
         }
     }
 
@@ -1413,13 +1420,17 @@ mod linux {
                                     if mask & libc::IN_OPEN == 0 {
                                         return;
                                     }
-                                    let p = path.to_string_lossy().into_owned();
-                                    if touched_by_self(&p) || already_pending(&p, 0, &[]) {
+                                    let mut o = DecoyOpen {
+                                        path: path.to_string_lossy().into_owned(),
+                                        source: "inotify",
+                                        ..Default::default()
+                                    };
+                                    if touched_by_self(&o.path) || already_pending(&o) {
                                         return;
                                     }
                                     // Who has it open: a walk of /proc, so at
                                     // most once a second.
-                                    let proc = {
+                                    o.proc = {
                                         let mut last =
                                             last_walk.lock().unwrap_or_else(|e| e.into_inner());
                                         if last.is_none_or(|t: Instant| {
@@ -1432,12 +1443,7 @@ mod linux {
                                             None
                                         }
                                     };
-                                    push_open(DecoyOpen {
-                                        path: p,
-                                        proc,
-                                        source: "inotify",
-                                        ..Default::default()
-                                    });
+                                    push_open(o);
                                 })
                             });
                         }
@@ -1504,19 +1510,34 @@ mod linux {
                 ..Default::default()
             };
             let mut q = vec![open(1, &[0; 4])];
-            assert!(is_waiting(&q, "/x", 2, &[0; 4]), "root again");
-            assert!(!is_waiting(&q, "/x", 2, &[33; 4]));
-            assert!(!is_waiting(&q, "/y", 2, &[0; 4]));
+            assert!(is_waiting(&q, &open(2, &[0; 4])), "root again");
+            assert!(!is_waiting(&q, &open(2, &[33; 4])));
+            let y = |file: Option<(u64, u64)>| DecoyOpen {
+                path: "/y".into(),
+                file,
+                ..open(2, &[0; 4])
+            };
+            assert!(!is_waiting(&q, &y(None)) && !is_waiting(&q, &y(Some((1, 7)))));
+            q[0].file = Some((1, 7));
+            assert!(is_waiting(&q, &y(Some((1, 7)))), "by another name");
             // Gone before it could be looked at: a few of those.
             for pid in 10..18 {
-                assert!(!is_waiting(&q, "/x", pid, &[]));
+                assert!(!is_waiting(&q, &open(pid, &[])));
                 q.push(open(pid, &[]));
-                assert!(is_waiting(&q, "/x", pid, &[]));
+                assert!(is_waiting(&q, &open(pid, &[])));
             }
-            assert!(is_waiting(&q, "/x", 18, &[]));
+            assert!(is_waiting(&q, &open(18, &[])));
             // (inotify names nobody.)
-            assert!(!is_waiting(&[], "/x", 0, &[]));
-            assert!(is_waiting(&[open(0, &[])], "/x", 0, &[]));
+            assert!(!is_waiting(&[], &open(0, &[])));
+            assert!(is_waiting(&[open(0, &[])], &open(0, &[])));
+            // One who has thousands of accounts leaves room for other decoys.
+            for uid in 100_000..101_000 {
+                let o = open(1, &[uid; 4]);
+                if !is_waiting(&q, &o) {
+                    q.push(o);
+                }
+            }
+            assert_eq!(q.len(), 16);
         }
 
         fn exec_pids(buf: &[u8]) -> Vec<u32> {

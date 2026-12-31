@@ -89,6 +89,29 @@ fn reached_by(
     Ok(gid)
 }
 
+/// Which file system, and which file there.
+#[cfg(unix)]
+fn id_of(path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn id_of(_path: &str) -> Option<(u64, u64)> {
+    None
+}
+
+/// Which of these was opened. (With a bind mount in a namespace of their own
+/// anybody can give one another name.)
+pub fn which(planted: &BTreeMap<String, Times>) -> impl Fn(&DecoyOpen) -> Option<String> {
+    let all: Vec<_> = planted.keys().map(|p| (p.clone(), id_of(p))).collect();
+    move |o| {
+        let is = |(p, id): &&(String, _)| *p == o.path || o.file.is_some() && *id == o.file;
+        all.iter().find(is).map(|(p, _)| p.clone())
+    }
+}
+
 /// What fits the name: keys of AWS, a private key, or passwords.
 fn content(path: &str, seed: &str) -> String {
     let name = basename(path).to_ascii_lowercase();
@@ -226,7 +249,11 @@ impl Decoys {
             return Vec::new();
         }
         kevents::watch_decoys(&planted.keys().cloned().collect::<Vec<_>>());
-        let opens = kevents::take_decoy_opens(&|p| planted.contains_key(p));
+        let which = which(planted);
+        let mut opens = kevents::take_decoy_opens(&|o| which(o).is_some());
+        for o in &mut opens {
+            o.path = which(o).unwrap_or_default();
+        }
         let now = Instant::now();
         self.look(cfg, planted, memory, (opens, started), first, now)
     }
@@ -353,9 +380,15 @@ fn reader(o: &DecoyOpen, started: &[Captured]) -> (ProcInfo, Option<bool>) {
     (p, root)
 }
 
+/// Accounts that packages make for a scanner. (Under another one it is somebody
+/// who has it read the file out: `clamscan -f`. And in a namespace of their own
+/// anybody can put a program at `/usr/sbin/clamd`.)
+const SCANNERS: &[&str] = &["clamav", "clamscan", "mdatp"];
+
 /// `None`: these may.
 fn rated(p: &ProcInfo, root: Option<bool>, cfg: &Config) -> Option<Severity> {
-    if procs::allowed(p, cfg) || secrets::guards(p) {
+    let scanner = SCANNERS.contains(&p.user.as_str()) && secrets::guards(p);
+    if scanner || procs::allowed(p, cfg) {
         return None;
     }
     match root {
@@ -420,6 +453,7 @@ mod tests {
             source: "fanotify",
             pid: 70,
             uids: uids.into(),
+            file: None,
         }
     }
 
@@ -453,6 +487,13 @@ mod tests {
             ),
             (
                 open(Some(by("clamav", "/tmp/clamd", "clamd")), &[101; 4]),
+                high,
+            ),
+            (
+                open(
+                    Some(by("www-data", "/usr/bin/clamscan", "clamscan -f x")),
+                    &www,
+                ),
                 high,
             ),
             (
@@ -632,6 +673,30 @@ mod tests {
         std::fs::remove_file(&t.path).unwrap();
         assert_eq!(t.pass(&[], false), one(Severity::Medium, "deleted"));
         assert!(t.planted.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn one_file_by_any_name() {
+        let t = Try::new("names");
+        let other = t.dir.join("other").to_string_lossy().into_owned();
+        std::fs::hard_link(&t.path, &other).unwrap();
+        std::fs::write(t.dir.join("x"), "x").unwrap();
+        let which = which(&t.planted);
+        let by = |path: &str, id: &str| {
+            which(&DecoyOpen {
+                path: path.into(),
+                file: id_of(id),
+                ..Default::default()
+            })
+        };
+        assert_eq!(by(&t.path, ""), Some(t.path.clone()));
+        assert_eq!(by("/mnt/site.env", &other), Some(t.path.clone()));
+        assert_eq!(
+            by("/mnt/site.env", &t.dir.join("x").to_string_lossy()),
+            None
+        );
+        assert_eq!(by("/mnt/site.env", ""), None);
     }
 
     #[test]

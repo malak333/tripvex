@@ -418,8 +418,10 @@ pub fn scan(cfg: &Config, state: &mut State) -> Vec<Finding> {
     let keys: Vec<String> = state.honeytokens.keys().cloned().collect();
     super::kevents::watch_decoys(&keys);
     let mut reported = std::collections::HashSet::new();
-    let extra = &state.extra_decoys; // (They have a rule of their own.)
-    for open in super::kevents::take_decoy_opens(&|p| !extra.contains_key(p)) {
+    // (Those that others can read have a rule of their own.)
+    let extra = super::extended::decoys::which(&state.extra_decoys);
+    let opens = super::kevents::take_decoy_opens(&|o| extra(o).is_none());
+    for open in opens {
         let Some(&(mtime, _, size)) = state.honeytokens.get(&open.path) else {
             continue;
         };
