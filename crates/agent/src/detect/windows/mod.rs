@@ -15,7 +15,7 @@ mod starts;
 
 use super::extended::{self, same_program, today, without_numbers};
 use super::procs::{self, norm_name, Captured};
-use super::{rule_active, same_key};
+use super::{rule_active, same_key, told_once};
 use crate::config::Config;
 use events::{Aside, Event, Read};
 use serde::{Deserialize, Serialize};
@@ -334,7 +334,7 @@ impl Windows {
         let (mut pid, mut time, mut exe) = (p.ppid, p.start, parent);
         while out.len() < 3 && pid != 0 && pid != p.pid {
             let is = |a: &&ProcInfo| {
-                starts::before(a, time)
+                procs::before(a, time)
                     && (exe.is_empty() || a.exe.is_empty() || a.exe.eq_ignore_ascii_case(exe))
             };
             let running = at.get(&pid).map(|i| &all[*i]).filter(is);
@@ -365,6 +365,17 @@ impl Windows {
         ended: &[Captured],
         all: &[ProcInfo],
     ) -> Vec<Finding> {
+        self.judge_asking(&procs::system_started, cfg, memory, ended, all)
+    }
+
+    fn judge_asking(
+        &mut self,
+        of_system: &dyn Fn(&ProcInfo) -> bool,
+        cfg: &Config,
+        memory: &mut extended::Memory,
+        ended: &[Captured],
+        all: &[ProcInfo],
+    ) -> Vec<Finding> {
         if !self.on {
             return Vec::new();
         }
@@ -378,12 +389,12 @@ impl Windows {
         let host = Host {
             root: &root,
             lsass: all.iter().find(is_lsass).map(|p| p.pid),
-            of_system: &once_each(procs::system_started),
+            of_system: &once_each(of_system),
         };
         let me = std::process::id();
         let mut out = Vec::new();
         for c in ended {
-            let mut found = procs::evaluate_ended(c, cfg);
+            let mut found = procs::evaluate_ended(c, cfg, host.of_system);
             let above: Vec<&ProcInfo> = c.ancestors.iter().collect();
             let admin = || self.admins.get(&(c.p.pid, c.p.start)).copied().flatten();
             found.extend(host.judge(&c.p, &above, cfg, &admin));
@@ -404,7 +415,7 @@ impl Windows {
                 .get(&child.ppid)
                 .filter(|a| a.pid != 0 && above.len() < 3)
             {
-                if a.pid == p.pid || !starts::before(a, child.start) {
+                if a.pid == p.pid || !procs::before(a, child.start) {
                     break;
                 }
                 above.push(a);
@@ -632,25 +643,21 @@ impl Host<'_> {
 fn from_the_log(mut f: Finding, c: &Captured, seen: bool) -> Finding {
     // Known only from a text: that must not cut a host off at critical.
     f.severity = f.severity.min(Severity::High);
-    let same = f
-        .key
-        .strip_prefix(&f.rule)
-        .is_some_and(|k| k.starts_with("|same|"));
-    if !same && !seen {
-        // (So it is told once, like all that is the same again: a job that a
-        // site runs every hour, or a loop.)
+    if !told_once(&f) && !seen {
+        // (A job that a site runs every hour, or a loop.)
         let parent = c.ancestors.first().map_or("", |a| a.exe.as_str());
-        let what = [
+        let key = same_key(&[
             &same_program(parent),
             &same_program(&c.p.exe),
             &without_numbers(&c.p.cmdline),
-        ];
-        f = f.key(same_key(&what.map(|s| s.as_str())));
+            f.severity.as_str(),
+        ]);
+        f = f.key(key);
     }
     f.detail.push_str(if seen {
-        " Its command line is known only from Windows' own record. It is rated high at most."
+        " Its command line is known only from Windows' own record."
     } else {
-        " It had ended before the agent looked, so this is known only from Windows' own record. It is rated high at most."
+        " It had ended before the agent looked, so this is known only from Windows' own record."
     });
     f.ev("seen_in", "Windows' record of program starts (event 4688)")
 }
@@ -784,9 +791,9 @@ mod tests {
 
     /// What the engine makes of it.
     fn told(cfg: &Config, memory: &mut extended::Memory, found: Vec<Finding>) -> Vec<Finding> {
-        let same = |f: &Finding| f.key.starts_with(&format!("{}|same|", f.rule));
         let new = found.into_iter().filter(|f| rule_active(cfg, &f.rule));
-        new.filter(|f| !same(f) || memory.tell(f, false)).collect()
+        new.filter(|f| !told_once(f) || memory.tell(f, false))
+            .collect()
     }
 
     #[test]
@@ -949,7 +956,9 @@ mod tests {
         let ended = sorted(&mut w, &mut all, &both);
         assert_eq!((ended.len(), all[0].cmdline.as_str()), (1, ""));
         let mut memory = extended::Memory::default();
-        assert!(w.judge(&extended(), &mut memory, &ended, &all).is_empty());
+        assert!(w
+            .judge_asking(&|_| true, &extended(), &mut memory, &ended, &all)
+            .is_empty());
     }
 
     #[test]
@@ -1023,12 +1032,18 @@ mod tests {
         let mut w = windows();
         let cmd = r"C:\Windows\System32\cmd.exe";
         let mut all = vec![proc(2500, 700, W3WP, "", NOON - 9000)];
-        assert!(w.judge(&cfg, &mut memory, &[], &all).is_empty());
+        assert!(w
+            .judge_asking(&|_| true, &cfg, &mut memory, &[], &all)
+            .is_empty());
         let shell = [wrote(70, 2500, cmd, "cmd /c dir", W3WP, 1)];
         let ended = sorted(&mut w, &mut all, &shell);
-        let f = w.judge(&cfg, &mut memory, &ended, &all);
+        let f = w.judge_asking(&|_| true, &cfg, &mut memory, &ended, &all);
         assert_eq!(rules(&f), [("proc.service_shell", Severity::High)]);
         assert!(f[0].evidence["seen_in"].contains("4688"));
+        // (An operator who tries a web server on their own desktop.)
+        let f = w.judge_asking(&|_| false, &cfg, &mut memory, &ended, &all);
+        assert_eq!(rules(&f), [("proc.service_shell", Severity::Medium)]);
+        assert!(f[0].detail.contains("so this is rated medium"));
         // The same found running is critical, as ever.
         let by_list = procs::evaluate(&ended[0].p, &[&all[0]], &cfg);
         assert_eq!(
@@ -1048,7 +1063,9 @@ mod tests {
                 &mut [all[0].clone()],
                 &[wrote(pid, 2500, cmd, cmdline, W3WP, 2)],
             );
-            w.judge(&cfg, memory, &ended, &all)[0].key.clone()
+            w.judge_asking(&|_| true, &cfg, memory, &ended, &all)[0]
+                .key
+                .clone()
         };
         let first = key(&mut w, 71, "cmd /c dir 1", &mut memory);
         assert!(first.starts_with("proc.service_shell|same|"));
@@ -1064,10 +1081,12 @@ mod tests {
             2,
         )];
         let ended = sorted(&mut w, &mut [], &tmp);
-        assert!(w.judge(&cfg, &mut memory, &ended, &all).is_empty());
+        assert!(w
+            .judge_asking(&|_| true, &cfg, &mut memory, &ended, &all)
+            .is_empty());
         let tool = [wrote(75, 700, r"C:\x\mimikatz.exe", "mimikatz", "", 2)];
         let ended = sorted(&mut w, &mut [], &tool);
-        let f = w.judge(&cfg, &mut memory, &ended, &all);
+        let f = w.judge_asking(&|_| true, &cfg, &mut memory, &ended, &all);
         assert_eq!(rules(&f), [("proc.attack_tool", Severity::High)]);
     }
 
@@ -1165,14 +1184,14 @@ mod tests {
         let php = proc(90, 2500, r"C:\php\php-cgi.exe", "php-cgi", 2000);
         let mut all = vec![iis, php.clone()];
         // It ran before the update that brought these rules.
-        let f = w.judge(&cfg, &mut memory, &[], &all);
+        let f = w.judge_asking(&|_| true, &cfg, &mut memory, &[], &all);
         assert!(told(&cfg, &mut memory, f).is_empty());
         all.push(ProcInfo {
             pid: 91,
             start: 3000,
             ..php
         });
-        let f = w.judge(&cfg, &mut memory, &[], &all);
+        let f = w.judge_asking(&|_| true, &cfg, &mut memory, &[], &all);
         assert!(told(&cfg, &mut memory, f).is_empty(), "known");
         let new = |pid, version| {
             proc(
@@ -1184,7 +1203,7 @@ mod tests {
             )
         };
         all.push(new(92, 1));
-        let f = w.judge(&cfg, &mut memory, &[], &all);
+        let f = w.judge_asking(&|_| true, &cfg, &mut memory, &[], &all);
         assert_eq!(
             rules(&told(&cfg, &mut memory, f)),
             [(starts::SERVICE_RULE, Severity::Medium)]
@@ -1194,12 +1213,12 @@ mod tests {
         let mut memory: extended::Memory = serde_json::from_str(&text).unwrap();
         let mut w = windows();
         all.push(new(93, 12));
-        let f = w.judge(&cfg, &mut memory, &[], &all);
+        let f = w.judge_asking(&|_| true, &cfg, &mut memory, &[], &all);
         assert_eq!(f.len(), 4, "a restart looks at all");
         assert!(told(&cfg, &mut memory, f).is_empty());
         // A new baseline learns again.
         memory.start_over();
-        let f = windows().judge(&cfg, &mut memory, &[], &all);
+        let f = windows().judge_asking(&|_| true, &cfg, &mut memory, &[], &all);
         assert!(told(&cfg, &mut memory, f).is_empty());
     }
 
@@ -1265,7 +1284,7 @@ mod tests {
         let (mut w, mut memory) = (windows(), extended::Memory::default());
         for severity in [Severity::Medium, Severity::High] {
             let ended = ended(&mut w);
-            let f = w.judge(&cfg, &mut memory, &ended, &[]);
+            let f = w.judge_asking(&|_| true, &cfg, &mut memory, &ended, &[]);
             assert_eq!(rules(&f), [(starts::DUMP_RULE, severity)]);
         }
     }
@@ -1381,10 +1400,14 @@ mod tests {
             proc(2500, 700, W3WP, "", NOON - 9000),
             proc(90, 2500, php, "php-cgi", NOON - 8000),
         ];
-        assert!(w.judge(&cfg, &mut memory, &[], &all).is_empty(), "learns");
+        assert!(
+            w.judge_asking(&|_| true, &cfg, &mut memory, &[], &all)
+                .is_empty(),
+            "learns"
+        );
         let again = [wrote(91, 2500, php, "php-cgi", W3WP, 1)];
         let ended = sorted(&mut w, &mut all, &again);
-        let f = w.judge(&cfg, &mut memory, &ended, &all);
+        let f = w.judge_asking(&|_| true, &cfg, &mut memory, &ended, &all);
         assert_eq!(f[0].evidence["user"], r"IIS APPPOOL\shop");
         assert!(told(&cfg, &mut memory, f).is_empty());
     }
@@ -1410,7 +1433,7 @@ mod tests {
         let cfg = extended();
         let (mut w, mut memory) = (windows(), extended::Memory::default());
         let mut all = vec![proc(2500, 700, W3WP, "", NOON - 9000)];
-        w.judge(&cfg, &mut memory, &[], &all);
+        w.judge_asking(&|_| true, &cfg, &mut memory, &[], &all);
         let (cmd, reg) = (
             r"C:\Windows\System32\cmd.exe",
             r"C:\Windows\System32\reg.exe",
@@ -1420,7 +1443,7 @@ mod tests {
             .collect();
         events.push(wrote(9000, 700, reg, r"reg save hklm\sam x", "", 2));
         let ended = sorted(&mut w, &mut all, &events);
-        let f = w.judge(&cfg, &mut memory, &ended, &all);
+        let f = w.judge_asking(&|_| true, &cfg, &mut memory, &ended, &all);
         assert_eq!(
             rules(&told(&cfg, &mut memory, f)),
             [

@@ -2236,9 +2236,10 @@ fn program(_p: &ProcInfo) -> Option<Program> {
     None
 }
 
-/// Did `a` begin after this one, and so can't have started it? (0: not known.)
-fn began_later(a: &ProcInfo, child: &ProcInfo) -> bool {
-    a.start != 0 && child.start != 0 && a.start > child.start
+/// Can `a` have started something at `time`? Windows keeps the number of a
+/// parent that is gone, and gives it to somebody else. (0: not known.)
+pub(super) fn before(a: &ProcInfo, time: u64) -> bool {
+    a.start == 0 || time == 0 || a.start <= time + 5
 }
 
 /// Does this file lie below a path of `allow.process_paths`? Paths have no
@@ -2368,11 +2369,9 @@ impl ProcMon {
             );
         }
         let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
-        // Windows keeps the number of a parent that is gone, and gives it to
-        // somebody else. (One that was there at the last pass is no such: the
-        // clock was set.)
+        // (One that was there at the last pass began before: the clock was set.)
         let reused = |child: &ProcInfo, a: &ProcInfo| {
-            cfg!(windows) && began_later(a, child) && !self.seen.contains_key(&(a.pid, a.start))
+            cfg!(windows) && !before(a, child.start) && !self.seen.contains_key(&(a.pid, a.start))
         };
         let above = |p: &ProcInfo| {
             let mut ancestors = Vec::new();
@@ -2693,14 +2692,34 @@ pub fn evaluate_captured(c: &Captured, cfg: &Config) -> Vec<Finding> {
     evaluate_by(&c.p, &anc, &c.started_by, cfg)
 }
 
+/// Why something that a service did is not high.
+pub(super) const NOT_OF_SYSTEM: &str = " Nothing shows that the system started this service, and not somebody with an account on this host, so this is rated medium.";
+
 /// The process rules for a start that only Windows' own record tells of: it
-/// had ended before the agent looked. (Who started a service is not asked:
-/// high is the most that these can be.)
-pub(super) fn evaluate_ended(c: &Captured, cfg: &Config) -> Vec<Finding> {
+/// had ended before the agent looked. `of_system`: did the system start this
+/// service?
+pub(super) fn evaluate_ended(
+    c: &Captured,
+    cfg: &Config,
+    of_system: &dyn Fn(&ProcInfo) -> bool,
+) -> Vec<Finding> {
     let above: Vec<&ProcInfo> = c.ancestors.iter().collect();
     let mut found = evaluate_by(&c.p, &above, &[StartedBy::System; 3], cfg);
     // Installers and updates run from temp folders all day and end at once.
     found.retain(|f| f.rule != "proc.suspicious_path");
+    // Whoever tries a web server on their own desktop is no reason to cut the
+    // host off.
+    for f in found.iter_mut().filter(|f| f.rule == "proc.service_shell") {
+        let pid = f.evidence.get("service_pid").cloned().unwrap_or_default();
+        let service = above.iter().find(|a| a.pid.to_string() == pid);
+        if f.evidence.contains_key("doubt") {
+            f.severity = Severity::Medium;
+            f.detail = f.detail.replace("rated high, not critical", "rated medium");
+        } else if !service.is_some_and(|s| of_system(s)) {
+            f.severity = Severity::Medium;
+            f.detail.push_str(NOT_OF_SYSTEM);
+        }
+    }
     found
 }
 
@@ -6017,7 +6036,7 @@ mod tests {
         let mut m = ProcMon::default();
         m.scan_with(&cfg, &mut [web(200)], &[], |_| None);
         assert_eq!(rules(&found(&mut m, 200, 100)), ["proc.service_shell"]);
-        assert!(began_later(&web(200), &sh(100)) && !began_later(&web(100), &sh(100)));
+        assert!(!before(&web(200), 100) && before(&web(100), 100));
     }
 
     #[test]

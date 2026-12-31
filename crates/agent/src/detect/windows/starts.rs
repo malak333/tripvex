@@ -84,12 +84,6 @@ pub fn same(p: &ProcInfo, s: &ProcInfo) -> bool {
     p.pid == s.pid && near && exe
 }
 
-/// Can `a` have started something at `time`? Windows keeps the number of a
-/// parent that is gone, and gives it to somebody else.
-pub fn before(a: &ProcInfo, time: u64) -> bool {
-    a.start == 0 || time == 0 || a.start <= time + 5
-}
-
 // ------------------------------------------- what a service has no use for
 
 /// What somebody new on a machine runs first, and what gets them further.
@@ -270,7 +264,7 @@ pub fn service_program(
         false => "",
     };
     let doubt = match unsure {
-        true => " Nothing shows that the system started this service, and not somebody with an account on this host, so this is rated medium.",
+        true => procs::NOT_OF_SYSTEM,
         false => "",
     };
     let command = if p.cmdline.is_empty() {

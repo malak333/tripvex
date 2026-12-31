@@ -376,15 +376,8 @@ impl Engine {
     /// Drop what was reported before and is the same again (`same_key`).
     fn tell_once(&mut self, found: &mut Vec<Finding>) {
         let (cfg, memory) = (&self.cfg, &mut self.state.extended);
-        found.retain(|f| {
-            let same = f
-                .key
-                .strip_prefix(&f.rule)
-                .and_then(|k| k.strip_prefix('|'));
-            // (Of a rule that is off nothing is noted: it may be on tomorrow.)
-            !same.is_some_and(|k| k.starts_with(SAME))
-                || rule_active(cfg, &f.rule) && memory.tell(f, false)
-        });
+        // (Of a rule that is off nothing is noted: it may be on tomorrow.)
+        found.retain(|f| !told_once(f) || rule_active(cfg, &f.rule) && memory.tell(f, false));
     }
 
     /// Is this one reported to the server?
@@ -938,6 +931,13 @@ pub(super) fn same_key(parts: &[&str]) -> String {
     format!("{}{}", SAME, tripvex_common::hex(&hash[..16]))
 }
 const SAME: &str = "same|";
+
+/// Does this finding have such a key?
+fn told_once(f: &Finding) -> bool {
+    let key = f.key.strip_prefix(&f.rule);
+    key.and_then(|k| k.strip_prefix('|'))
+        .is_some_and(|k| k.starts_with(SAME))
+}
 
 /// Is this rule reported at all, by the profile and its override?
 pub(super) fn rule_active(cfg: &Config, rule: &str) -> bool {

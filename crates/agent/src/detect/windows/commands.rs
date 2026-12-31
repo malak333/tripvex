@@ -380,8 +380,10 @@ pub fn fetched(name: &str, cmdline: &str) -> Option<(String, String)> {
     let mut it = words.iter().skip(1);
     while let Some(w) = it.next() {
         let l = w.to_ascii_lowercase();
+        // (PowerShell takes the beginning of a switch for the whole.)
+        let to = |whole: &str| l.len() >= 5 && whole.starts_with(&l);
         let after = if shell {
-            matches!(&*l, "-outfile" | "-outf" | "-destination" | "-dest").then(|| it.next())
+            (to("-outfile") || to("-destination")).then(|| it.next())
         } else if l == "--output" {
             Some(it.next())
         } else if l == "--remote-name" {
@@ -675,6 +677,11 @@ mod tests {
                 "powershell",
                 r"powershell iwr https://example.com/x -OutFile 'C:\x\a.ps1'",
                 r"C:\x\a.ps1",
+            ),
+            (
+                "powershell",
+                "powershell iwr https://example.com/x -OutFi a.ps1",
+                "a.ps1",
             ),
         ] {
             let found = of(name, cmd);
