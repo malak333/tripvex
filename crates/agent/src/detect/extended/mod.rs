@@ -768,6 +768,10 @@ impl Extended {
             if let Some(c) = start {
                 o.by = secrets::together(&o.by, &c.p);
             }
+            // (A `cat` is often gone before anybody can ask for its parent.)
+            if o.by.ppid == 0 {
+                o.by.ppid = kevents::started_by(o.by.pid).map_or(0, |(by, _)| by);
+            }
             // (Not at once: a start is not always heard of first.)
             let settled = above.is_some() || o.at.elapsed() >= secrets::LATEST;
             if settled && o.by.exe.is_empty() && o.by.name.is_empty() {
