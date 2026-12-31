@@ -110,6 +110,16 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If nobody knows it, assume that somebody can run commands through the application. Save its log and the access log of the web server in front of it, then take it off the network (\"app\" in the evidence names its systemd unit or container).",
             "Before it goes back on, update it, and replace every key, token and password it could read: those in its environment and in its configuration files.",
         ],
+        "cred.dump" => &[
+            "Ask the user in the evidence, and whoever runs your backups, whether this was theirs. If it was, there is nothing to do: the same command is not reported again.",
+            "If not, take every account that was signed in to this machine as stolen: change those passwords from another machine, administrators first. For ntds.dit that is every account of the domain.",
+            "Look at the program that started it (`ppid` and `started_by` in the evidence), and find the file it wrote before somebody takes it away.",
+        ],
+        "malware.found" => &[
+            "Open Windows Security > Virus & threat protection > Protection history, and check that the file in the evidence was really removed.",
+            "Find out how it got here: who was signed in, what was downloaded or opened just before, and whether a service in the evidence wrote it.",
+            "If it was not removed, or was running, take the host off the network, and look for the same file name on your other hosts.",
+        ],
         "web.script_written" => &[
             "Look at the file (`path` in the evidence) before you delete it, and keep a copy. Did someone just install or update the application or one of its add-ons?",
             "If not, find the request that wrote it in the web server's access log, and search the log for requests to the file itself: they show what was done with it.",
@@ -226,6 +236,9 @@ mod tests {
             "proc.suid_crash",
             "proc.kills_rivals",
             "proc.hidden_exe",
+            "cred.dump",
+            "malware.found",
+            "defense.tool_off",
             "agent.isolation_undone",
             "response.failed",
             "something.unknown",

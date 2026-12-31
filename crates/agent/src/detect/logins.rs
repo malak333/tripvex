@@ -1208,7 +1208,7 @@ fn user_from(rest: &str) -> Option<(String, String)> {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn xml_tag(xml: &str, tag: &str) -> Option<String> {
+pub(super) fn xml_tag(xml: &str, tag: &str) -> Option<String> {
     let start = xml.find(&format!("<{}", tag))?;
     let rest = &xml[start..];
     let open_end = rest.find('>')?;

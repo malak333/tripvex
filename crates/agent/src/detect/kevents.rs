@@ -81,8 +81,8 @@ mod other {
     use super::DecoyOpen;
     use crate::config::Config;
 
-    pub fn start(_cfg: &Config) -> Vec<String> {
-        Vec::new()
+    pub fn start(cfg: &Config) -> Vec<String> {
+        crate::detect::windows::told_by_check(cfg, true)
     }
     pub fn probe() -> Vec<String> {
         Vec::new()

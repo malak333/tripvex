@@ -1213,6 +1213,9 @@ fn cmd_check(cfg_path: &std::path::Path, explicit: bool) -> Result<(), String> {
     for line in detect::kevents::probe() {
         println!("{}", line);
     }
+    for line in detect::windows::told_by_check(&cfg, false) {
+        println!("{}", line);
+    }
     println!(
         "response configured: {} at severity >= {}",
         cfg.response.action, cfg.response.min_severity

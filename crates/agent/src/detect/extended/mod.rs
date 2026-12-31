@@ -46,14 +46,13 @@ use std::time::{Duration, Instant};
 use tripvex_common::{Finding, ProcInfo};
 
 pub use ask::{Held, NOTICED};
-#[allow(unused_imports)] // (for Microsoft Defender)
-pub use defenses::switched_off;
+pub use defenses::{switched_off, RULE as TOOL_OFF_RULE};
 pub use hooks::watches;
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 pub use starts::is_loader;
 #[cfg(target_os = "linux")]
 pub use startup::changed_at_home;
-#[allow(unused_imports)] // (so far only the rules in here use them)
+pub(super) use told::one_per_start;
 pub use told::{today, Daily, Told};
 
 pub const NEW_PROGRAM_RULE: &str = "proc.new_program";
@@ -176,6 +175,10 @@ pub struct Memory {
     daily: Daily,
     /// What applications run.
     apps: apps::Known,
+    /// Findings that are not reported again for the same thing (`same_key`).
+    told: Told,
+    /// What the rules for Windows remember.
+    windows: super::windows::Memory,
     /// It is still to be seen whether the firewall stays open.
     #[serde(skip)]
     firewall_waits: bool,
@@ -195,6 +198,7 @@ impl Memory {
         self.firewall_waits
             || self.defenses_wait
             || self.web_waits
+            || self.windows.waits()
             || self.held.iter().any(|h| !h.told)
     }
 
@@ -230,7 +234,24 @@ impl Memory {
         }
         changed |= std::mem::take(&mut self.daily.changed);
         changed |= self.apps.take_changed();
+        changed |= std::mem::take(&mut self.told.changed);
+        changed |= std::mem::take(&mut self.windows.changed);
         changed
+    }
+
+    /// What the rules for Windows remember, and what was told.
+    pub(super) fn of_windows(&mut self) -> (&mut super::windows::Memory, &mut Told, &mut Daily) {
+        (&mut self.windows, &mut self.told, &mut self.daily)
+    }
+
+    /// Is this to be reported, or was the same thing before? `learn`: it is
+    /// only noted. (For findings with a `same_key`.)
+    pub(super) fn tell(&mut self, f: &Finding, learn: bool) -> bool {
+        let user = f.evidence.get("user").map_or("", String::as_str);
+        let (today, daily) = (today(), &mut self.daily);
+        let room = || learn || daily.room(&f.rule, f.severity, user, today);
+        let whose = self.told.whose(user, &f.key);
+        self.told.tell_if(&whose, &f.key, today, room) && !learn
     }
 }
 
@@ -360,7 +381,7 @@ fn without_lines(cfg: &Config, mut f: Finding) -> Finding {
 }
 
 /// What goes out with a finding, without the passwords in it.
-fn tidy(mut f: Finding) -> Finding {
+pub(super) fn tidy(mut f: Finding) -> Finding {
     const COMMANDS: &[&str] = &["started_by", "command", "commands", "ancestors"];
     for (k, v) in &mut f.evidence {
         if k.ends_with("cmdline") || COMMANDS.contains(&k.as_str()) {
@@ -372,7 +393,7 @@ fn tidy(mut f: Finding) -> Finding {
 }
 
 /// The same text for the same thing in another version, or on another day.
-pub(super) fn without_numbers(s: &str) -> String {
+pub(in crate::detect) fn without_numbers(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     // (And for names with a hash in them.)
     for word in s.split_inclusive(|c: char| !c.is_ascii_alphanumeric()) {
@@ -390,7 +411,7 @@ pub(super) fn without_numbers(s: &str) -> String {
             b.windows(2)
                 .any(|p| p[0].is_ascii_digit() && p[1].is_ascii_alphabetic())
         };
-        let folder = end == "/"
+        let folder = matches!(end, "/" | "\\")
             && digits > 0
             && ((7..=40).contains(&w.len()) && hex || w.len() >= 6 && mixed());
         if hash || folder {
@@ -413,7 +434,7 @@ pub(super) fn without_numbers(s: &str) -> String {
 /// hash in front of it in a Nix or Guix store, and whatever else changes with
 /// each build. Good for knowing it again. It proves nothing: anybody can give
 /// a file such a name.
-pub(super) fn same_program(path: &str) -> String {
+pub(in crate::detect) fn same_program(path: &str) -> String {
     let path = path.trim_end_matches(" (deleted)");
     let of_store = ["/nix/store/", "/gnu/store/"].iter().find_map(|store| {
         let (hash, rest) = path.strip_prefix(store)?.split_once('-')?;
@@ -616,6 +637,20 @@ fn homes_in(passwd: &str) -> Vec<PathBuf> {
 }
 
 impl Extended {
+    /// Where none of these rules is on (they are for Linux), somebody else has
+    /// to say what is left of `Memory`: the daily summaries, and that it
+    /// changed.
+    pub fn rest(&self, state: &mut State) -> Vec<Finding> {
+        if self.on {
+            return Vec::new();
+        }
+        let out = state.extended.daily.summaries();
+        if state.extended.take_changed() {
+            state.touch();
+        }
+        out
+    }
+
     pub fn new(cfg: &Config) -> Extended {
         let mut rules = RULES.iter().chain(&[hooks::PROFILE_RULE]);
         let on = cfg!(target_os = "linux") && rules.any(|r| rule_active(cfg, r));
@@ -840,7 +875,7 @@ impl Extended {
         }
         out.extend(memory.daily.summaries());
         let seen = started.iter().chain(&fresh).map(|c| (c.p.pid, c.p.start));
-        told::one_per_start(out, ONE_PER_START, TOGETHER_WITH, seen)
+        one_per_start(out, ONE_PER_START, TOGETHER_WITH, seen)
             .into_iter()
             .map(|f| without_lines(cfg, tidy(f)))
             .collect()
@@ -1351,6 +1386,7 @@ mod tests {
         }
         assert_ne!(without_numbers("/opt/a/x"), without_numbers("/opt/b/x"));
         assert_eq!(without_numbers("/opt/decade/x"), "/opt/decade/x");
+        assert_eq!(without_numbers(r"C:\ci\8f3kQz\x"), r"C:\ci\#\x");
         assert_eq!(without_numbers("/opt/python3/x"), "/opt/python#/x");
         // Another place, or another program there.
         for other in [

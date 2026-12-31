@@ -20,7 +20,6 @@ const A_DAY: u32 = 10;
 const SANE_DAY: u64 = 19_675;
 
 /// Days since 1970.
-#[allow(dead_code)] // (for the callers of `Told` and `Daily`)
 pub fn today() -> u64 {
     tripvex_common::now() / 86_400
 }
@@ -121,10 +120,10 @@ pub struct Told {
     pub(super) changed: bool,
 }
 
-#[allow(dead_code)] // proc.tunnel, proc.attack_tool, malware.found, backup.destroyed ...
 impl Told {
     /// Is this to be told? It is noted that it was seen today, so whoever only
     /// learns calls this too, and tells nothing.
+    #[allow(dead_code)] // proc.tunnel, backup.destroyed ...
     pub(in crate::detect) fn tell(&mut self, user: &str, key: &str, today: u64) -> bool {
         self.tell_if(user, key, today, || true)
     }
@@ -167,6 +166,21 @@ impl Told {
             .filter(|(w, _)| w.starts_with(&start))
             .count()
     }
+
+    /// Under which user this is noted, if that is not known now, or was not
+    /// then: on Windows the list of processes does not say who runs them, and
+    /// the log of program starts does.
+    pub(super) fn whose(&self, user: &str, key: &str) -> String {
+        let nobody = entry("", key);
+        let noted = |what: &str| self.seen.iter().any(|(w, _)| w == what);
+        if user.is_empty() {
+            let mut all = self.seen.iter().filter_map(|(w, _)| w.split_once('|'));
+            let same = all.find(|(_, k)| *k == &nobody[1..]);
+            return same.map_or("", |(who, _)| who).to_string();
+        }
+        let other = !noted(&entry(user, key)) && noted(&nobody);
+        if other { "" } else { user }.to_string()
+    }
 }
 
 // -------------------------------------------------------- so many in a day
@@ -199,7 +213,6 @@ impl Daily {
     ///
     /// Each severity has its own number: what somebody can do as often as they
     /// like must not take the room of what is worse.
-    #[allow(dead_code)] // proc.tunnel, net.drop_site, cred.metadata
     pub(in crate::detect) fn room(
         &mut self,
         rule: &str,
@@ -295,7 +308,7 @@ fn who(share: &str) -> String {
 /// joined with. Between two of those nothing changes. `seen`: the processes
 /// this pass was about, with their start times: a number that two of them had
 /// says nothing.
-pub(super) fn one_per_start(
+pub(in crate::detect) fn one_per_start(
     mut found: Vec<Finding>,
     new: &[&str],
     with: &[&str],
@@ -427,6 +440,18 @@ mod tests {
         assert!(b.learn_of("a", &format!("{}2", long)), "begins alike");
         assert!(!b.learn_of("a", &format!("{}2", long)));
         assert!(b.seen.iter().all(|s| s.chars().count() <= 500));
+    }
+
+    #[test]
+    fn told_once_whether_or_not_it_is_known_who_it_was() {
+        let mut t = Told::default();
+        let mut tell = |user: &str, key: &str| {
+            let user = t.whose(user, key);
+            t.tell(&user, key, DAY)
+        };
+        assert!(tell("", "x") && !tell("ann", "x") && !tell("bob", "x"));
+        assert!(tell("ann", "y|z") && !tell("", "y|z") && !tell("ann", "y|z"));
+        assert!(tell("bob", "y|z") && tell("", "z"));
     }
 
     #[test]
