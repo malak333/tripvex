@@ -9,6 +9,7 @@
 
 #[cfg(test)]
 mod anything;
+mod apps;
 mod ask;
 mod code;
 mod commands;
@@ -58,6 +59,7 @@ pub const NEW_PROGRAM_RULE: &str = "proc.new_program";
 /// `detect::fim`).
 pub const RULES: &[&str] = &[
     starts::SERVICE_RULE,
+    apps::RULE,
     starts::UPLOAD_RULE,
     starts::FIREWALL_RULE,
     NEW_PROGRAM_RULE,
@@ -75,7 +77,7 @@ pub const RULES: &[&str] = &[
 
 /// Of these rules only one reports a start (see `told::one_per_start`)...
 const ONE_PER_START: &[&str] = &[
-    "proc.app_shell",
+    apps::RULE,
     "proc.tunnel",
     "proc.campaign_name",
     "net.drop_site",
@@ -164,6 +166,8 @@ pub struct Memory {
     config_moved: bool,
     /// How much was reported today.
     daily: Daily,
+    /// What applications run.
+    apps: apps::Known,
     /// It is still to be seen whether the firewall stays open.
     #[serde(skip)]
     firewall_waits: bool,
@@ -211,6 +215,7 @@ impl Memory {
             changed |= std::mem::take(&mut b.changed);
         }
         changed |= std::mem::take(&mut self.daily.changed);
+        changed |= self.apps.take_changed();
         changed
     }
 }
@@ -394,7 +399,6 @@ pub(super) fn without_numbers(s: &str) -> String {
 /// hash in front of it in a Nix or Guix store, and whatever else changes with
 /// each build. Good for knowing it again. It proves nothing: anybody can give
 /// a file such a name.
-#[allow(dead_code)] // proc.app_shell, proc.tunnel, defense.tool_off, windows
 pub(super) fn same_program(path: &str) -> String {
     let path = path.trim_end_matches(" (deleted)");
     let of_store = ["/nix/store/", "/gnu/store/"].iter().find_map(|store| {
@@ -456,7 +460,9 @@ pub fn wants_arguments(program: &str, ppid: u32) -> bool {
         }
         Some(p)
     };
-    traces::worth_a_wait(program) || starts::worth_a_wait(program, parent, cfg)
+    traces::worth_a_wait(program)
+        || apps::worth_a_wait(program, ppid)
+        || starts::worth_a_wait(program, parent, cfg)
 }
 
 /// Are any of these rules on?
@@ -501,6 +507,7 @@ pub struct Extended {
     /// When all files were last looked at.
     walked_at: Option<Instant>,
     starts: starts::Starts,
+    apps: apps::Apps,
     fresh: fresh::Fresh,
     polled: starts::Polled,
     encryption: encryption::Encryption,
@@ -608,6 +615,7 @@ impl Extended {
             programs_read: false,
             walked_at: None,
             starts: Default::default(),
+            apps: Default::default(),
             fresh: Default::default(),
             polled: Default::default(),
             encryption: Default::default(),
@@ -654,6 +662,14 @@ impl Extended {
             self.starts
                 .judge(cfg, on, &fresh, memory, learn || self.first),
         );
+        // (What ran before the agent did was not started now.)
+        if active(apps::RULE) && !self.first {
+            let new = started.iter().chain(&fresh);
+            let day = tripvex_common::now();
+            out.extend(apps::here(|h| {
+                self.apps.judge(cfg, new, memory, h, day, now)
+            }));
+        }
         if active(traces::LOG_RULE) {
             self.logs.started(started.iter().chain(&fresh), all);
         }
@@ -807,6 +823,21 @@ impl Extended {
             .into_iter()
             .map(|f| without_lines(cfg, tidy(f)))
             .collect()
+    }
+
+    /// Who takes connections, as of this pass.
+    #[cfg(target_os = "linux")]
+    pub fn serving(
+        &mut self,
+        cfg: &Config,
+        state: &mut State,
+        listeners: &[tripvex_common::Listener],
+        all: &[ProcInfo],
+    ) {
+        if self.on && apps::ASKED_BY.iter().any(|r| rule_active(cfg, r)) {
+            self.apps
+                .look(cfg, &mut state.extended.apps, listeners, all);
+        }
     }
 
     /// Files that run something by themselves, on top of what the integrity

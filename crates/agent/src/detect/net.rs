@@ -256,20 +256,46 @@ fn elsewhere_in(
     cfg: &Config,
     deadline: Instant,
 ) -> Option<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    let complete = namespaces(proc, deadline, &mut |found| {
+        out.extend(found.into_iter().filter_map(|(addr, port, _)| {
+            let l = Listener {
+                proto: "tcp".into(),
+                addr,
+                port,
+                pid: 0,
+                process: String::new(),
+            };
+            key_of(cfg, &l)
+        }));
+    });
+    complete.then_some(out)
+}
+
+/// Hands `each` the listeners of one network namespace after the other, but
+/// for the agent's own. False: not all of them could be read.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn namespaces(
+    proc: &std::path::Path,
+    deadline: Instant,
+    each: &mut dyn FnMut(Vec<(String, u16, u64)>),
+) -> bool {
     use std::os::unix::fs::MetadataExt;
     // Each namespace has a table, and so an inode, of its own. (The links in
     // ns/ say the same, but kernels before 3.8 have none.)
     let namespace = |net: &std::path::Path| std::fs::metadata(net.join("tcp")).map(|m| m.ino());
-    let mut out = BTreeSet::new();
     let own = match namespace(&proc.join("self/net")) {
         Ok(ns) => ns,
         // Before 2.6.25 there were no namespaces.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(out),
-        Err(_) => return None,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
     };
     let mut read = BTreeSet::from([own]);
     let mut failed = BTreeSet::new();
-    for e in std::fs::read_dir(proc).ok()?.flatten() {
+    let Ok(all) = std::fs::read_dir(proc) else {
+        return false;
+    };
+    for e in all.flatten() {
         let name = e.file_name();
         if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
             continue;
@@ -281,7 +307,7 @@ fn elsewhere_in(
             continue;
         }
         if Instant::now() >= deadline {
-            return None;
+            return false;
         }
         let (found, complete) = tables(&net);
         // (If the process ended meanwhile, a table may have been missing.)
@@ -289,20 +315,54 @@ fn elsewhere_in(
             failed.insert(ns);
             continue;
         }
-        out.extend(found.into_iter().filter_map(|(addr, port, _)| {
-            let l = Listener {
-                proto: "tcp".into(),
-                addr,
-                port,
-                pid: 0,
-                process: String::new(),
-            };
-            key_of(cfg, &l)
-        }));
+        each(found);
         failed.remove(&ns);
         read.insert(ns);
     }
-    failed.is_empty().then_some(out)
+    failed.is_empty()
+}
+
+/// The TCP listeners in the network namespaces of containers, with the
+/// processes that have them open. None is read after `deadline`.
+#[cfg(target_os = "linux")]
+pub fn in_containers(deadline: Instant) -> Vec<Listener> {
+    let mut found = Vec::new();
+    namespaces(std::path::Path::new("/proc"), deadline, &mut |l| {
+        found.extend(l)
+    });
+    if found.is_empty() {
+        return Vec::new();
+    }
+    // (A socket's number is one of the whole host.)
+    let owners = socket_owners();
+    let listener = |(addr, port, inode)| {
+        Some(Listener {
+            proto: "tcp".into(),
+            addr,
+            port,
+            pid: owners.get(&inode).copied()?,
+            process: String::new(),
+        })
+    };
+    found.into_iter().filter_map(listener).collect()
+}
+
+/// The ports this process takes TCP connections on.
+#[cfg(target_os = "linux")]
+pub fn listens(pid: u32) -> Vec<(String, u16)> {
+    let of = |f: &str| std::path::PathBuf::from(format!("/proc/{}/{}", pid, f));
+    let open = std::fs::read_dir(of("fd")).into_iter().flatten().flatten();
+    let own: BTreeSet<u64> = open
+        .take(4096)
+        .filter_map(|fd| socket(&fd.path()))
+        .collect();
+    if own.is_empty() {
+        return Vec::new();
+    }
+    let all = tables(&of("net")).0.into_iter();
+    all.filter(|(_, _, inode)| own.contains(inode))
+        .map(|(addr, port, _)| (addr, port))
+        .collect()
 }
 
 /// The listeners in the TCP tables of one network namespace (address, port,
@@ -411,6 +471,14 @@ pub fn parse_proc_net_line(line: &str, v6: bool) -> Option<(String, u16, u64)> {
     Some((addr, port, f[9].parse().unwrap_or(0)))
 }
 
+/// The number of the socket behind a descriptor, if it is one.
+#[cfg(target_os = "linux")]
+fn socket(fd: &std::path::Path) -> Option<u64> {
+    let l = std::fs::read_link(fd).ok()?;
+    let l = l.to_str()?;
+    l.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()
+}
+
 #[cfg(target_os = "linux")]
 fn socket_owners() -> std::collections::HashMap<u64, u32> {
     let mut m = std::collections::HashMap::new();
@@ -425,14 +493,7 @@ fn socket_owners() -> std::collections::HashMap<u64, u32> {
             continue;
         };
         for fd in fds.flatten() {
-            let inode = std::fs::read_link(fd.path()).ok().and_then(|l| {
-                l.to_string_lossy()
-                    .strip_prefix("socket:[")?
-                    .strip_suffix(']')?
-                    .parse::<u64>()
-                    .ok()
-            });
-            if let Some(i) = inode {
+            if let Some(i) = socket(&fd.path()) {
                 m.entry(i).or_insert(pid);
             }
         }
@@ -1279,5 +1340,11 @@ mod tests {
         let (all, complete) = list(&[]);
         assert!(complete);
         assert!(all.iter().any(|x| x.port == port));
+        #[cfg(target_os = "linux")]
+        {
+            let own = listens(std::process::id());
+            assert!(own.contains(&("127.0.0.1".into(), port)), "{:?}", own);
+            assert!(listens(u32::MAX).is_empty());
+        }
     }
 }

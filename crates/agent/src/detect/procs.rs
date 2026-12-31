@@ -222,7 +222,7 @@ fn known_service(name: &str, cmdline: &str) -> Option<bool> {
 /// its process and that of its program. The first is the one to suggest: the
 /// program's where the process has a name of its own. (Samba 4.22 calls the
 /// process of each client `smbd[192.0.2.10]`.)
-fn listed_as(a: &ProcInfo) -> Vec<String> {
+pub(super) fn listed_as(a: &ProcInfo) -> Vec<String> {
     let name = norm_name(&a.name);
     let program = norm_name(program_name(&a.exe));
     if unnamed_node(&name, &program) {
@@ -398,6 +398,89 @@ fn started_by(a: &ProcInfo) -> StartedBy {
     }
 }
 
+/// Where something that the system started lives, as only root can say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) enum Home {
+    /// A systemd unit. In a guest its name has that of the guest in front.
+    Unit(String),
+    /// A container for one application, by its id.
+    Container(String),
+    /// A guest system (LXC, systemd-nspawn) or, without a name, this host:
+    /// what is in it belongs to no unit.
+    System(String),
+}
+
+/// Where this service lives, if the system started it and it is there for
+/// nobody in particular.
+#[cfg(target_os = "linux")]
+pub(super) fn system_service(a: &ProcInfo) -> Option<Home> {
+    if started_by(a) != StartedBy::System {
+        return None;
+    }
+    // (All of root's counts as the system's there, also what root started at
+    // a prompt.)
+    let read = |f: &str| crate::util::read_lossy(format!("/proc/{}/{}", a.pid, f));
+    let home = home_of(&read("cgroup").unwrap_or_default())?;
+    let login = read("loginuid").and_then(|l| l.trim().parse::<u32>().ok());
+    let stat = read("stat")?;
+    let same = parse_stat(&stat).is_some_and(|(_, _, start)| start == a.start);
+    // (Containers can have a terminal nobody sits at, and only root starts one.)
+    let own = matches!(home, Home::Container(_));
+    let by_hand = login.is_some_and(|l| l != u32::MAX) || has_terminal(&stat);
+    (same && (own || !by_hand)).then_some(home)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn system_service(_a: &ProcInfo) -> Option<Home> {
+    None
+}
+
+/// The same going by its control groups, as in /proc/<pid>/cgroup.
+#[cfg(any(target_os = "linux", test))]
+fn home_of(cgroup: &str) -> Option<Home> {
+    let paths = || {
+        let path = cgroup.lines().filter_map(|l| l.splitn(3, ':').nth(2));
+        path.map(|p| p.split('/').filter(|c| !c.is_empty()).collect::<Vec<_>>())
+    };
+    let any = |is: &dyn Fn(&str) -> bool| paths().any(|p| p.iter().any(|c| is(c)));
+    if any(&|c| c == "user.slice") {
+        // (`su app` in an init script.)
+        return any(&|c| c.starts_with("session-c")).then(|| Home::System(String::new()));
+    }
+    if any(&|c| runs_for_people(c) || manages_the_host(c)) {
+        return None;
+    }
+    let clip = |s: String| crate::util::clip(&s, 160);
+    let id = |c: &&str| {
+        let hex = |w: &&str| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit());
+        c.split(['-', '.']).find(hex).map(str::to_string)
+    };
+    if let Some(id) = paths().find_map(|p| p.iter().find_map(id)) {
+        return Some(Home::Container(id));
+    }
+    let unit = |p: &[&str]| {
+        p.iter()
+            .rfind(|c| c.ends_with(".service"))
+            .map(|u| u.to_string())
+    };
+    for p in paths() {
+        let Some(i) = p.iter().position(|c| is_container(c)) else {
+            continue;
+        };
+        // (/lxc/101/ns/system.slice/x.service, /lxc.payload.web/...)
+        let bare = ["lxc", "lxc.payload", "lxc.monitor", "machine.slice"].contains(&p[i]);
+        let end = (i + 1 + usize::from(bare)).min(p.len());
+        let guest = p[i..end].join("/");
+        return Some(match unit(&p[end..]) {
+            Some(u) => Home::Unit(clip(format!("{}/{}", guest, u))),
+            None => Home::System(clip(guest)),
+        });
+    }
+    let unit = paths().find_map(|p| unit(&p));
+    Some(unit.map_or(Home::System(String::new()), |u| Home::Unit(clip(u))))
+}
+
 /// `ps` tells the account, and nothing about how the process came about.
 #[cfg(target_os = "macos")]
 fn started_by(a: &ProcInfo) -> StartedBy {
@@ -522,8 +605,8 @@ fn services_started_by<'a>(
 }
 
 /// The same program, also when an upgrade replaces its file meanwhile?
-#[cfg(any(target_os = "linux", test))]
-fn same_file(a: &str, b: &str) -> bool {
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn same_file(a: &str, b: &str) -> bool {
     fn path(e: &str) -> &str {
         e.trim_end_matches(" (deleted)")
             .trim_end_matches(".dpkg-tmp")
@@ -549,8 +632,8 @@ fn same_service(a: &ProcInfo, name: &str, exe: &str) -> bool {
 /// Does this program, which runs under another account than the service below
 /// it, start services? Others that change to an account run what somebody
 /// with that account tells them to: a mail server a filter, for example.
-#[cfg(any(target_os = "linux", test))]
-fn starts_services(name: &str, exe: &str) -> bool {
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn starts_services(name: &str, exe: &str) -> bool {
     const EXACT: &[&str] = &[
         "init",
         "systemd",
@@ -709,6 +792,42 @@ fn runs_for_people(unit: &str) -> bool {
         return false;
     };
     let name = name.split('@').next().unwrap_or(name);
+    UNITS.iter().any(|u| match u.strip_suffix('*') {
+        Some(start) => name.starts_with(start),
+        None => name == *u,
+    })
+}
+
+/// systemd units that manage this host or watch over it: starting programs is
+/// their work. `*`: whatever follows.
+#[cfg(any(target_os = "linux", test))]
+fn manages_the_host(unit: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "pve*",
+        "pmg*",
+        "proxmox-*",
+        "spiceproxy*",
+        "salt-*",
+        "puppet*",
+        "pcsd*",
+        "k3s*",
+        "rke2*",
+        "kubelet*",
+        "munin-node*",
+        "check-mk-agent*",
+        "nrpe*",
+        "nagios*",
+        "icinga*",
+        "zabbix*",
+        "netdata*",
+        "splunk*",
+        "datadog-agent*",
+        "wazuh*",
+    ];
+    let Some(name) = unit.strip_suffix(".service") else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
     UNITS.iter().any(|u| match u.strip_suffix('*') {
         Some(start) => name.starts_with(start),
         None => name == *u,
@@ -6837,5 +6956,105 @@ mod socket_tests {
         let mut mon = ProcMon::default();
         let f = mon.scan_with(&cfg, &mut [], &[with_socket], |_| None);
         assert!(f.iter().any(|f| f.rule == "proc.socket_shell"));
+    }
+
+    #[test]
+    fn where_a_service_lives() {
+        let id = "0123456789abcdef".repeat(4);
+        let unit = |u: &str| Some(Home::Unit(u.into()));
+        let container = || Some(Home::Container(id.clone()));
+        let system = |g: &str| Some(Home::System(g.into()));
+        for (cgroup, want) in [
+            (
+                "0::/system.slice/app.service".to_string(),
+                unit("app.service"),
+            ),
+            (
+                "0::/system.slice/system-app.slice/app@1.service".into(),
+                unit("app@1.service"),
+            ),
+            (
+                "0::/system.slice/app.service/worker".into(),
+                unit("app.service"),
+            ),
+            (
+                "12:cpu:/\n1:name=systemd:/system.slice/app.service\n".into(),
+                unit("app.service"),
+            ),
+            (format!("0::/system.slice/docker-{}.scope", id), container()),
+            (
+                format!("12:cpu:/docker/{0}\n1:name=systemd:/docker/{0}", id),
+                container(),
+            ),
+            (
+                format!("0::/docker/{}/system.slice/x.service", id),
+                container(),
+            ),
+            (
+                format!("0::/machine.slice/libpod-{}.scope/container", id),
+                container(),
+            ),
+            (
+                format!(
+                    "0::/kubepods.slice/kubepods-burstable.slice/cri-containerd-{}.scope",
+                    id
+                ),
+                container(),
+            ),
+            (format!("0::/kubepods/besteffort/pod1/{}", id), container()),
+            // Guests are hosts of their own, and one is not the other.
+            (
+                "0::/lxc/101/ns/system.slice/app.service".into(),
+                unit("lxc/101/app.service"),
+            ),
+            (
+                "0::/lxc/102/ns/system.slice/app.service".into(),
+                unit("lxc/102/app.service"),
+            ),
+            (
+                "0::/lxc.payload.web/system.slice/app.service".into(),
+                unit("lxc.payload.web/app.service"),
+            ),
+            ("0::/lxc/101/ns".into(), system("lxc/101")),
+            // Without systemd.
+            ("".into(), system("")),
+            ("0::/".into(), system("")),
+            (
+                "0::/user.slice/user-0.slice/session-c1.scope".into(),
+                system(""),
+            ),
+            // Somebody's, or there to run what others want.
+            (
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service".into(),
+                None,
+            ),
+            (
+                "0::/user.slice/user-1000.slice/session-3.scope".into(),
+                None,
+            ),
+            ("0::/system.slice/ssh.service".into(), None),
+            ("0::/lxc/101/ns/system.slice/ssh.service".into(), None),
+            ("0::/system.slice/pvedaemon.service".into(), None),
+            ("0::/system.slice/salt-minion.service".into(), None),
+            ("0::/system.slice/zabbix-agent2.service".into(), None),
+        ] {
+            assert_eq!(home_of(&cgroup), want, "{}", cgroup);
+        }
+        anything_in(&[
+            "/lxc/",
+            "/",
+            "a.service",
+            ":",
+            "0::",
+            "docker-",
+            "\n",
+            "machine.slice",
+        ]);
+        fn anything_in(parts: &[&str]) {
+            for n in 0..parts.len().pow(4) {
+                let at = |i: u32| parts[n / parts.len().pow(i) % parts.len()];
+                home_of(&[at(0), at(1), at(2), at(3)].concat());
+            }
+        }
     }
 }

@@ -99,7 +99,7 @@ pub(super) fn base(w: &str) -> &str {
 }
 
 /// `NAME=value`
-fn assigns(w: &str) -> bool {
+pub(super) fn assigns(w: &str) -> bool {
     w.split_once('=').is_some_and(|(n, _)| {
         !n.is_empty()
             && !n.starts_with(|c: char| c.is_ascii_digit())
@@ -108,7 +108,7 @@ fn assigns(w: &str) -> bool {
 }
 
 /// Words that only change how the command after them is run.
-const AHEAD: &[&str] = &[
+pub(super) const AHEAD: &[&str] = &[
     "sudo", "doas", "env", "command", "builtin", "nohup", "setsid", "exec", "time", "nice",
     "ionice", "then", "do", "else", "!", "if", "while", "busybox", "stdbuf", "timeout", "eval",
     "-",
@@ -116,7 +116,7 @@ const AHEAD: &[&str] = &[
 
 impl<'a> Cmd<'a> {
     /// The program and its arguments, without what stands ahead of it.
-    fn program(&self) -> Option<(&'a str, &[&'a str])> {
+    pub(super) fn program(&self) -> Option<(&'a str, &[&'a str])> {
         let mut i = 0;
         while let Some(w) = self.words.get(i) {
             let ahead = AHEAD.contains(&base(w));
@@ -498,12 +498,14 @@ pub fn odd_command(line: &str) -> Option<&'static str> {
     })
 }
 
-fn odd_line(l: &str, rest: &[&str]) -> Option<&'static str> {
+/// Everything in these commands, those of the line `l`, that has no business in
+/// a start-up file.
+pub(super) fn odd(l: &str, cmds: &[Cmd]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
     let has = |w: &str| l.contains(w);
     if has("/dev/tcp/") || has("/dev/udp/") {
-        return Some("it opens a network connection");
+        out.push("it opens a network connection");
     }
-    let cmds = commands_of(l);
     let mut fetched = false;
     for (i, c) in cmds.iter().enumerate() {
         let before = i.checked_sub(1).and_then(|i| cmds.get(i));
@@ -522,7 +524,7 @@ fn odd_line(l: &str, rest: &[&str]) -> Option<&'static str> {
         };
         fetched |= gets;
         if run || fetched && makes_program(c) {
-            return Some("it fetches or decodes something and runs it");
+            out.push("it fetches or decodes something and runs it");
         }
         let Some((p, args)) = c.program() else {
             continue;
@@ -533,7 +535,7 @@ fn odd_line(l: &str, rest: &[&str]) -> Option<&'static str> {
             .flatten();
         let started = script.copied().unwrap_or(p);
         if in_temp(started) {
-            return Some("it runs a file from a temp directory");
+            out.push("it runs a file from a temp directory");
         }
         if (c.left
             || c.words
@@ -541,14 +543,14 @@ fn odd_line(l: &str, rest: &[&str]) -> Option<&'static str> {
                 .any(|w| matches!(base(w), "nohup" | "setsid")))
             && hidden(started)
         {
-            return Some("it starts a hidden program and leaves it running");
+            out.push("it starts a hidden program and leaves it running");
         }
         let inline = args.iter().any(|a| {
             matches!(*a, "-c" | "-e" | "-r")
                 || a.starts_with("-m") && a.len() > 2 && p.contains("perl")
         });
         if is_interpreter(base(p)) && inline && has("socket") {
-            return Some("it opens a network connection");
+            out.push("it opens a network connection");
         }
         let shell = args
             .iter()
@@ -557,8 +559,15 @@ fn odd_line(l: &str, rest: &[&str]) -> Option<&'static str> {
             || base(p) == "socat" && has("exec:")
             || base(p) == "mkfifo"
         {
-            return Some("it looks like a remote shell");
+            out.push("it looks like a remote shell");
         }
+    }
+    out
+}
+
+fn odd_line(l: &str, rest: &[&str]) -> Option<&'static str> {
+    if let Some(why) = odd(l, &commands_of(l)).first() {
+        return Some(why);
     }
     if sets_preload(l) {
         return Some("it loads a library into every program");

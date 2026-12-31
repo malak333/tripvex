@@ -158,6 +158,15 @@ impl Told {
         self.seen.push_back((what, day));
         tell
     }
+
+    /// How many of this user begin like this?
+    pub(super) fn known(&self, user: &str, start: &str) -> usize {
+        let start = entry(user, start);
+        self.seen
+            .iter()
+            .filter(|(w, _)| w.starts_with(&start))
+            .count()
+    }
 }
 
 // -------------------------------------------------------- so many in a day
@@ -202,7 +211,6 @@ impl Daily {
     }
 
     /// The same with another number than ten.
-    #[allow(dead_code)] // proc.app_shell
     pub(in crate::detect) fn room_of(
         &mut self,
         most: u32,
@@ -360,6 +368,17 @@ mod tests {
     use super::*;
 
     const DAY: u64 = 20_800;
+
+    #[test]
+    fn how_many_begin_like_this() {
+        let mut t = Told::default();
+        for what in ["curl a", "curl b", "curlx c", "wget a"] {
+            t.tell("app", what, DAY);
+            t.tell("other", what, DAY);
+        }
+        assert_eq!((t.known("app", "curl "), t.known("app", "nc ")), (2, 0));
+        assert_eq!(t.known("ap", "curl "), 0);
+    }
 
     #[test]
     fn nobody_pushes_out_what_is_known_of_others() {

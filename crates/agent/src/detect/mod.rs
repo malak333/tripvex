@@ -207,6 +207,9 @@ impl Engine {
         out.extend(self.procs.scan_crashes(&self.cfg, &heard));
 
         let (listeners, all_listed) = net::list(&plist);
+        #[cfg(target_os = "linux")]
+        self.extended
+            .serving(&self.cfg, &mut self.state, &listeners, &plist);
         // Those audit reported first: they name the process, even if the
         // listener closed again within the pass.
         let mut opened = net::heard(&heard);
