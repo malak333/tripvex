@@ -34,15 +34,30 @@ pub fn is(exe: &str) -> bool {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OnDisk {
     path: String,
-    /// It is on this host under that name. Otherwise it is so for those who
-    /// see the files below this directory.
+    /// `None`: it is on this host under that name.
     #[cfg(unix)]
-    root: Option<(u64, u64)>,
+    view: Option<Box<View>>,
     /// The file that was compared. `updated`: root has put another in its
     /// place since, so this one is there no more.
     #[cfg(unix)]
     file: Quick,
     updated: bool,
+}
+
+/// The files as those in a container see them, or in a namespace of their own.
+#[cfg(unix)]
+#[derive(Clone, Debug, Default, PartialEq)]
+struct View {
+    /// The directory that all of them are below.
+    root: (u64, u64),
+    mounts: Option<std::path::PathBuf>,
+    /// Where the program is for them. (They can have a part of what is there
+    /// as their root.)
+    path: std::path::PathBuf,
+    /// The process that ran the program, and those above it that see the same.
+    /// The first one of a container lives as long as that does. None: it cannot
+    /// be looked for.
+    pids: Vec<u32>,
 }
 
 impl OnDisk {
@@ -113,7 +128,7 @@ fn unchecked(mut f: Finding) -> Finding {
         "Program in memory that could not be checked: {} (pid {})",
         name, pid
     );
-    f.detail = "The process runs from an anonymous in-memory file (memfd). Container tools do this with a copy of themselves, and intruders to leave no binary on disk. Which of the two this is could not be found out: too much was started from memory at once, it ended too soon, or the program it may be a copy of is too large or lies where the agent does not look. The command line and the parent process in the evidence tell more.".into();
+    f.detail = "The process runs from an anonymous in-memory file (memfd). Container tools do this with a copy of themselves, and intruders to leave no binary on disk. Which of the two this is could not be found out: too much was started from memory at once, it ended too soon, or the program it may be a copy of lies where the agent does not look. The command line and the parent process in the evidence tell more.".into();
     // On a busy host this is one alert per `alert.dedup_secs`, not one for
     // every such program; the log has them all.
     f.key = format!("unchecked|{}", user);
@@ -136,6 +151,9 @@ struct Open {
 pub struct Judged {
     open: HashMap<(u32, u64), Open>,
     told: HashMap<(u32, u64), Severity>,
+    /// Copies that ran at the last pass.
+    #[cfg(target_os = "linux")]
+    copies: HashMap<(u32, u64), (ProcInfo, Start)>,
 }
 
 impl Judged {
@@ -168,6 +186,48 @@ impl Judged {
                 );
             }
         }
+    }
+
+    /// Remember one that started as a copy. While it runs its program is looked
+    /// at on every pass, but it can remove that and end between two of them.
+    #[cfg(target_os = "linux")]
+    pub fn started(&mut self, p: &ProcInfo, start: &Start) {
+        if matches!(start, Start::Copy(..)) {
+            let copy = (p.clone(), start.clone());
+            self.copies.insert((p.pid, p.start), copy);
+        }
+    }
+
+    /// Of those that have ended since the last pass, or went on to another
+    /// program: which had none on disk any more, or one that nobody can look
+    /// for?
+    #[cfg(target_os = "linux")]
+    fn ended(&mut self, cfg: &Config, procs: &[ProcInfo]) -> Vec<Finding> {
+        if self.copies.is_empty() {
+            return Vec::new();
+        }
+        let running: HashMap<_, _> = procs.iter().map(|p| ((p.pid, p.start), &p.exe)).collect();
+        let mut out = Vec::new();
+        self.copies.retain(|id, (p, start)| {
+            let exe = running.get(id).map(|exe| exe.as_str());
+            // (Anything else in memory is judged as that.)
+            if let Some(exe) = exe.filter(|exe| *exe == p.exe || is(exe)) {
+                return exe == p.exe;
+            }
+            check_again(p, start);
+            let found = match start {
+                // Its first thread can end alone: then it has no path either.
+                Start::Copy(..) => return exe == Some("") && goes_on(p.pid),
+                Start::Known => fileless(p),
+                // (All that saw the same files has ended with it.)
+                Start::Unsure => unchecked(fileless(p)),
+            };
+            if !allowed(p, cfg) {
+                out.push(found);
+            }
+            false
+        });
+        out
     }
 
     /// Judge what started, and all that runs from memory by now: a program can
@@ -203,12 +263,13 @@ impl Judged {
                 }
             }
         }
-        self.told.retain(|id, _| running.contains_key(id));
         let mut out = Vec::new();
+        #[cfg(target_os = "linux")]
+        out.extend(self.ended(cfg, procs));
         for (id, mut o) in std::mem::take(&mut self.open) {
             let at = running.get(&id).copied();
-            let running = at.and_then(|i| Some((i, procs.get(i)?)));
-            let finding = match running.map(|(i, p)| (i, is(&p.exe), now(p))) {
+            let p = at.and_then(|i| Some((i, procs.get(i)?)));
+            let finding = match p.map(|(i, p)| (i, is(&p.exe), now(p))) {
                 _ if !o.unsure => o.finding,
                 Some((_, _, Now::Unsure)) if !o.asked => {
                     o.asked = true;
@@ -233,11 +294,10 @@ impl Judged {
             if self.told.get(&id).is_some_and(|t| *t >= finding.severity) {
                 continue;
             }
-            if at.is_some() {
-                self.told.insert(id, finding.severity);
-            }
+            self.told.insert(id, finding.severity);
             out.push(finding);
         }
+        self.told.retain(|id, _| running.contains_key(id));
         out
     }
 }
@@ -290,6 +350,9 @@ mod compare {
     #[derive(Clone, Copy)]
     pub struct Purse {
         pub most: Duration,
+        /// Nothing of it is spent while there is something more urgent.
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        pub waits: bool,
         spent: Duration,
         since: Option<Instant>,
     }
@@ -298,9 +361,16 @@ mod compare {
         pub const fn new(most: Duration) -> Purse {
             Purse {
                 most,
+                waits: false,
                 spent: Duration::ZERO,
                 since: None,
             }
+        }
+
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        pub const fn waits(mut self) -> Purse {
+            self.waits = true;
+            self
         }
 
         pub fn has_some(&mut self, now: Instant) -> bool {
@@ -322,11 +392,12 @@ mod compare {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::compare::{same, Purse};
-    use super::{is, Now, OnDisk, Start};
+    use super::{is, Now, OnDisk, Start, View};
     use crate::detect::extended::places::{self, at_once, held_below, same_root, Held};
     use crate::detect::extended::places::{Places, Quick};
     use crate::detect::{accounts, fim, kevents, procs};
     use crate::serverhost::only_root_put_it_there;
+    use std::cell::{Cell, LazyCell};
     use std::collections::{BTreeSet, HashMap};
     use std::io::Seek;
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -335,21 +406,30 @@ mod linux {
     use std::time::{Duration, Instant};
     use tripvex_common::ProcInfo;
 
-    /// Larger programs are not compared. (runc has 10 to 20 MB, podman 40 to
-    /// 70, incusd and lxd less than 100.)
-    const MOST: u64 = 128 << 20;
-    /// So long one comparison may take. (The first time it is read from disk.)
-    const LONGEST: Duration = Duration::from_secs(2);
+    /// No tool that does this is larger, so nothing that is larger is taken for
+    /// a copy: comparing would take too long, and who is asked to believe that
+    /// has made it so. (runc has 10 to 20 MB, podman 40 to 70, incusd and lxd
+    /// less than 100.)
+    const MOST: u64 = 256 << 20;
+    /// So long one comparison may take. (Whoever made the copy has just read
+    /// the program from disk.)
+    const LONGEST: Duration = Duration::from_millis(500);
     /// Of ten seconds. What root of this host starts has its own time: nobody
     /// else can use that up.
     const FOR_ROOT: Duration = Duration::from_secs(3);
     const FOR_OTHERS: Duration = Duration::from_secs(1);
+    /// So many programs that ended wait to be compared.
+    const KEPT: usize = 64;
     /// F_SEAL_SEAL, _SHRINK, _GROW and _WRITE: nobody can change it any more.
     const SEALED: i32 = 0xF;
     /// Answers about programs that have ended are kept up to this number.
     const ENDED: usize = 256;
     /// No more is noted between two passes.
-    const AT_MOST: usize = 65_536;
+    const AT_MOST: usize = 16_384;
+    /// Nobody has a program with a longer path for a good reason.
+    const LONGEST_PATH: usize = 1024;
+    /// How many of those above a process are asked what it sees.
+    const ABOVE: usize = 16;
     /// Whether the file is still there is asked again after this long ...
     const AGAIN: Duration = Duration::from_secs(1);
     /// ... and if there was no time for that for so long, it is not known.
@@ -412,7 +492,22 @@ mod linux {
     /// rests on may be gone by the time it is asked for again.
     static NOTED: Mutex<Option<HashMap<Key, Noted>>> = Mutex::new(None);
     static ROOTS: Mutex<Purse> = Mutex::new(Purse::new(FOR_ROOT));
-    static OTHERS: Mutex<Purse> = Mutex::new(Purse::new(FOR_OTHERS));
+    static OTHERS: Mutex<Purse> = Mutex::new(Purse::new(FOR_OTHERS).waits());
+
+    /// Programs that were not compared as they started, with the one above them
+    /// and since when. Held here, they can be even if they have ended.
+    static LATER: Mutex<Vec<(Running, u32, Instant)>> = Mutex::new(Vec::new());
+
+    thread_local! {
+        static HEARS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// This thread hears of programs as they start. Some end within a
+    /// millisecond, so it must not spend time on what others start: whoever
+    /// starts many could hide one among them.
+    pub fn no_time_for_others() {
+        HEARS.with(|h| h.set(true));
+    }
 
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         m.lock().unwrap_or_else(|e| e.into_inner())
@@ -457,18 +552,24 @@ mod linux {
 
     /// The program a process runs, held on to: it can end or become another
     /// one before there is time to compare.
+    #[derive(Clone)]
     pub struct Running {
         pid: u32,
         exe: String,
-        held: Option<(Held, Quick)>,
+        held: Option<(Arc<Held>, Quick)>,
         purse: &'static Mutex<Purse>,
-        /// It was in memory, and gone before it could be held.
+        /// (Only of one that is in memory.)
         missed: bool,
     }
 
-    /// Takes no time.
-    pub fn running(pid: u32) -> Option<Running> {
+    /// Takes no time. `before`: what it was a moment ago.
+    pub fn running(pid: u32, before: Option<&Running>) -> Option<Running> {
         let path = format!("/proc/{}/exe", pid);
+        if let Some((_, q)) = before.and_then(|b| b.held.as_ref()) {
+            if at_once(path.as_ref()).is_some_and(|now| key(&now) == key(q)) {
+                return before.cloned();
+            }
+        }
         let exe = link(path.as_ref())?;
         let mut out = Running {
             pid,
@@ -481,7 +582,7 @@ mod linux {
             return Some(out);
         }
         let held = Held::top(&path).ok();
-        out.held = held.and_then(|h| h.quick().map(|q| (h, q)));
+        out.held = held.and_then(|h| h.quick().map(|q| (Arc::new(h), q)));
         out.missed = out.held.is_none();
         if let Some((held, q)) = &out.held {
             // It can be another program by now: `runc init` becomes that of
@@ -496,25 +597,56 @@ mod linux {
     }
 
     impl Running {
-        pub fn is_called(&self, exe: &str) -> bool {
-            self.exe == exe
+        pub fn in_memory(&self) -> bool {
+            is(&self.exe)
+        }
+
+        /// Of what was seen of one process, the first that goes by this path.
+        /// Better one that could be held than one that could not any more.
+        pub fn called(exe: &str, seen: [Option<Running>; 3]) -> Option<Running> {
+            let of_it = seen.into_iter().flatten().filter(|r| r.exe == exe);
+            of_it.min_by_key(|r| r.missed)
+        }
+
+        /// This, or the same as it could be held a moment before.
+        pub fn or_held(self, before: Option<Running>) -> Running {
+            match before.filter(|b| self.missed && !b.missed && b.exe == self.exe) {
+                Some(b) => b,
+                None => self,
+            }
         }
 
         /// Its path, and for a copy in memory that of the program on disk.
-        pub fn judge(self, ppid: u32) -> (String, Start) {
+        pub fn judge(&self, ppid: u32) -> (String, Start) {
+            let exe = self.exe.clone();
             let Some((held, q)) = &self.held else {
                 let start = match self.missed {
                     true => Start::Unsure,
                     false => Start::Known,
                 };
-                return (self.exe, start);
+                return (exe, start);
             };
             let _hangs = crate::util::at_work();
             match look(held, q, self.pid, ppid, self.purse) {
-                Answer::Copy(of) => (of.shown(), Start::Copy(self.exe, of)),
-                Answer::Alone => (self.exe, Start::Known),
-                Answer::Unsure(_) => (self.exe, Start::Unsure),
+                Answer::Copy(of) => (of.shown(), Start::Copy(exe, of)),
+                Answer::Alone => (exe, Start::Known),
+                Answer::Unsure(_) => (exe, Start::Unsure),
             }
+        }
+
+        /// The same for a start. What was not compared is with the next pass
+        /// (see `check_again`), and that is soon.
+        pub fn judge_start(self, ppid: u32) -> (String, Start) {
+            let (exe, start) = self.judge(ppid);
+            if start == Start::Unsure && self.held.is_some() {
+                let mut later = lock(&LATER);
+                later.retain(|(_, _, since)| since.elapsed() < UNSEEN);
+                if later.len() < KEPT {
+                    later.push((self, ppid, Instant::now()));
+                    kevents::wake();
+                }
+            }
+            (exe, start)
         }
     }
 
@@ -565,7 +697,8 @@ mod linux {
     }
 
     fn has_time(purse: &Mutex<Purse>) -> bool {
-        lock(purse).has_some(Instant::now())
+        let mut purse = lock(purse);
+        purse.has_some(Instant::now()) && !(purse.waits && HEARS.with(Cell::get))
     }
 
     fn look(held: &Held, q: &Quick, pid: u32, ppid: u32, purse: &Mutex<Purse>) -> Answer {
@@ -623,28 +756,84 @@ mod linux {
     }
 
     fn find(of: &OnDisk, pid: u32) -> There {
-        let path = Path::new(&of.path);
-        let (top, places) = match of.root {
-            None => ("/".to_string(), Places::now()),
-            Some(_) => (format!("/proc/{}/root/", pid), Places::of_process(pid)),
+        let found = match &of.view {
+            None => {
+                let path = Path::new(&of.path);
+                let near = Places::now().near(Path::new("/"), path);
+                near.then(|| held_below("/", path))
+            }
+            Some(view) if view.pids.is_empty() => None,
+            Some(view) => {
+                // (The process itself last: a container starts among the files
+                // of whoever starts it, and anybody can leave them.)
+                let sees = |p: u32| view.is_of(p) || p == pid && root_of(p) == Some(view.root);
+                let who = view.pids.iter().copied().chain([pid]).find(|p| sees(*p));
+                who.and_then(|p| places::held_by(p, &view.path).filter(|_| sees(p)))
+            }
         };
-        // (A container starts among the files of whoever starts it.)
-        let same = || at_once(top.as_ref()).is_some_and(|t| of.root.is_none_or(|r| r == t.id));
-        if !places.near(Path::new("/"), path) || !same() {
-            return There::Unknown;
-        }
-        match held_below(&top, path).map(|h| h.quick().map(|q| (h, q))) {
-            Ok(Some((h, q))) if q.is_file() => There::File(h, q),
-            Ok(Some(_)) => There::Gone, // something else has its name
-            Err(e) if fim::gone(&e) && same() => There::Gone,
+        match found.map(|r| r.map(|h| h.quick().map(|q| (h, q)))) {
+            Some(Ok(Some((h, q)))) if q.is_file() => There::File(h, q),
+            Some(Ok(Some(_))) => There::Gone, // something else has its name
+            Some(Err(e)) if fim::gone(&e) => There::Gone,
             _ => There::Unknown,
+        }
+    }
+
+    fn root_of(pid: u32) -> Option<(u64, u64)> {
+        Some(at_once(format!("/proc/{}/root/", pid).as_ref())?.id)
+    }
+
+    fn mounts_of(pid: u32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{}/ns/mnt", pid)).ok()
+    }
+
+    /// Has it a thread that still runs?
+    pub fn goes_on(pid: u32) -> bool {
+        let tasks = std::fs::read_dir(format!("/proc/{}/task", pid));
+        let mut tasks = tasks.into_iter().flatten().flatten();
+        tasks.any(|t| link(&t.path().join("exe")).is_some())
+    }
+
+    /// The process above this one.
+    fn above(pid: u32) -> Option<u32> {
+        let stat = crate::util::read_lossy(format!("/proc/{}/stat", pid))?;
+        Some(procs::parse_stat(&stat)?.1)
+    }
+
+    /// A path as those see it who have this directory as their root.
+    fn below(root: &Path, path: &Path) -> PathBuf {
+        Path::new("/").join(path.strip_prefix(root).unwrap_or(path))
+    }
+
+    impl View {
+        /// `path`: the program of this process, as this one here sees it.
+        fn of(pid: u32, path: &Path, file: &Quick) -> View {
+            let root = std::fs::read_link(format!("/proc/{}/root", pid)).unwrap_or_default();
+            let mut view = View {
+                root: root_of(pid).unwrap_or_default(),
+                mounts: mounts_of(pid),
+                path: below(&root, path),
+                pids: Vec::new(),
+            };
+            let there = places::held_by(pid, &view.path).and_then(|h| h.ok()?.quick());
+            let is_it = there.is_some_and(|t| t.id == file.id);
+            let mut next = is_it.then_some(pid);
+            while let Some(p) = next.filter(|p| view.pids.len() < ABOVE && view.is_of(*p)) {
+                view.pids.push(p);
+                next = above(p);
+            }
+            view
+        }
+
+        fn is_of(&self, pid: u32) -> bool {
+            root_of(pid) == Some(self.root) && mounts_of(pid) == self.mounts
         }
     }
 
     impl OnDisk {
         /// This is there now, on this host, and root alone can have put it there.
         fn is_roots(&self, now: &Quick) -> bool {
-            self.root.is_none() && only_root(Path::new(&self.path), now)
+            self.view.is_none() && only_root(Path::new(&self.path), now)
         }
     }
 
@@ -679,8 +868,20 @@ mod linux {
     }
 
     /// The same for one that has started since the last pass, and may have
-    /// ended by now. Without its content only what became of the file tells.
+    /// ended by now. Without its content only what became of the file tells,
+    /// if that can still be seen.
     pub fn check_again(p: &mut ProcInfo, start: &mut Start) {
+        if *start == Start::Unsure {
+            let kept = {
+                let mut later = lock(&LATER);
+                let is = |r: &Running| r.pid == p.pid && r.exe == p.exe;
+                let at = later.iter().position(|(r, ..)| is(r));
+                at.map(|i| later.remove(i))
+            };
+            if let Some((r, ppid, _)) = kept {
+                (p.exe, *start) = r.judge(ppid);
+            }
+        }
         let Start::Copy(name, of) = &*start else {
             return;
         };
@@ -695,7 +896,8 @@ mod linux {
                     false => Start::Known,
                 }
             }
-            _ => return,
+            There::File(..) => return,
+            There::Unknown => Start::Unsure,
         };
         if p.exe == of.shown() {
             p.exe.clone_from(name);
@@ -732,21 +934,19 @@ mod linux {
     fn program_of(pid: u32, size: u64, here: &Places) -> Option<Candidate> {
         let held = Held::top(&format!("/proc/{}/exe", pid)).ok()?;
         let file = held.quick().filter(|f| f.size == size)?;
-        let path = link(held.path()).filter(|p| p.starts_with('/'))?;
-        let root = Path::new("/");
-        let is = |top: &str| {
-            let there = held_below(top, path.as_ref()).ok().and_then(|h| h.quick());
-            there.is_some_and(|t| t.id == file.id)
-        };
-        let host = here.near(root, path.as_ref()) && is("/");
-        let top = format!("/proc/{}/root/", pid);
-        let answers = host
-            || Places::of_process(pid).near(root, path.as_ref()) && is(&top)
-            || places::answers(pid, file.id.0);
-        let top = at_once(top.as_ref()).map(|t| t.id).unwrap_or_default();
+        let path = link(held.path())?;
+        if !path.starts_with('/') || path.len() > LONGEST_PATH {
+            return None;
+        }
+        let near = here.near(Path::new("/"), path.as_ref());
+        let there = near.then(|| held_below("/", path.as_ref()).ok()?.quick());
+        let host = there.flatten().is_some_and(|t| t.id == file.id);
+        let view = (!host).then(|| Box::new(View::of(pid, path.as_ref(), &file)));
+        let found = view.as_ref().is_none_or(|v| !v.pids.is_empty());
+        let answers = found || places::answers(pid, file.id.0);
         let of = OnDisk {
             path,
-            root: (!host).then_some(top),
+            view,
             file,
             updated: false,
         };
@@ -762,7 +962,7 @@ mod linux {
         let file = held.quick().filter(|f| f.size == size)?;
         let of = OnDisk {
             path: path.to_string_lossy().into_owned(),
-            root: None,
+            view: None,
             file,
             updated: false,
         };
@@ -793,14 +993,14 @@ mod linux {
         out
     }
 
-    /// `None`: there was no time for it, or it is too large or cannot be read.
+    /// `None`: there was no time for it, or it cannot be read.
     fn compare(
         memory: &std::fs::File,
         disk: &Held,
         size: u64,
         purse: &Mutex<Purse>,
     ) -> Option<bool> {
-        if size > MOST || !has_time(purse) {
+        if !has_time(purse) {
             return None;
         }
         let mut memory = memory;
@@ -824,10 +1024,10 @@ mod linux {
         // can be another one a moment later. (Some old kernels can't tell.)
         // SAFETY: asks for flags of an open descriptor.
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
-        if seals >= 0 && seals & SEALED != SEALED || q.size == 0 {
+        if seals >= 0 && seals & SEALED != SEALED || !(1..=MOST).contains(&q.size) {
             return Answer::Alone;
         }
-        let here = Places::now();
+        let here = LazyCell::new(Places::now);
         let mut unsure = Vec::new();
         let mut tried = BTreeSet::new();
         let mut same_as = |c: Candidate, unsure: &mut Vec<OnDisk>| {
@@ -861,17 +1061,16 @@ mod linux {
                 There::Unknown => unsure.push(of),
             }
         }
-        let mut above = ppid;
+        let mut by = ppid;
         for _ in 0..3 {
-            let stat = crate::util::read_lossy(format!("/proc/{}/stat", above));
-            let Some((_, next, _)) = stat.as_deref().and_then(procs::parse_stat) else {
+            let Some(next) = above(by) else {
                 break;
             };
-            let c = program_of(above, q.size, &here);
+            let c = program_of(by, q.size, &here);
             if let Some(copy) = c.and_then(|c| same_as(c, &mut unsure)) {
                 return copy;
             }
-            above = next;
+            by = next;
         }
         let tools = tools(&here);
         let tools = tools.iter().filter(|(_, size)| *size == q.size);
@@ -883,11 +1082,14 @@ mod linux {
         }
         // (Wherever that is: on NixOS all programs are in directories of
         // their own.)
-        let c = kevents::ran_before(pid).and_then(|p| of_root(p.as_ref(), q.size, &here));
+        let ran = kevents::ran_before(pid, has_time(purse));
+        let told = ran.is_some();
+        let c = ran.flatten();
+        let c = c.and_then(|p| of_root(p.as_ref(), q.size, &here));
         if let Some(copy) = c.and_then(|c| same_as(c, &mut unsure)) {
             return copy;
         }
-        match unsure.is_empty() {
+        match told && unsure.is_empty() {
             true => Answer::Alone,
             false => Answer::Unsure(unsure),
         }
@@ -898,6 +1100,7 @@ mod linux {
         use super::*;
         use std::io::Write;
         use std::process::{Child, Command};
+        use tripvex_common::Severity;
 
         /// A file in memory, as one can be run from: open for reading only.
         /// `None` where the kernel refuses that.
@@ -1037,7 +1240,7 @@ mod linux {
             // One that runs, seen as every process is.
             let f = in_memory("x", &content, SEALED).unwrap();
             let child = Runs::new(format!("/proc/{}/fd/{}", me, f.as_raw_fd()).as_ref());
-            let (exe, start) = running(child.0.id()).unwrap().judge(parent.0.id());
+            let (exe, start) = running(child.0.id(), None).unwrap().judge(parent.0.id());
             assert_eq!(Path::new(&exe), path);
             assert!(matches!(start, Start::Copy(name, _) if name == "/memfd:x (deleted)"));
             let p = ProcInfo {
@@ -1100,14 +1303,17 @@ mod linux {
                 let (held, q) = super::tests::held(&f);
                 let look = |purse| look(&held, &q, me, runs.0.id(), purse);
                 assert!(copy_of_app(&look(&rich), &path));
-                let see_from = |root: (u64, u64)| {
+                let see_from = |pid: u32| {
+                    let file = at_once(&path).unwrap();
+                    let view = View::of(pid, &path, &file);
+                    assert_eq!((view.pids[0], &view.path), (pid, &path));
                     noted(|all| match &mut all.get_mut(&key(&q)).unwrap().answer {
-                        Answer::Copy(of) => of.root = Some(root),
+                        Answer::Copy(of) => of.view = Some(view.into()),
                         a => panic!("{a:?}"),
                     });
                 };
                 if contained {
-                    see_from(at_once("/".as_ref()).unwrap().id);
+                    see_from(me);
                     earlier(&q, AGAIN);
                     assert!(copy_of_app(&look(&rich), &path));
                 }
@@ -1117,11 +1323,13 @@ mod linux {
             }
             // It sees other files than those the program was found among.
             std::fs::write(&path, &content).unwrap();
-            let of = OnDisk {
+            let mut of = OnDisk {
                 path: path.to_string_lossy().into_owned(),
-                root: Some((0, 1)),
+                view: Some(View::of(me, &path, &at_once(&path).unwrap()).into()),
                 ..Default::default()
             };
+            assert!(matches!(find(&of, me), There::File(..)));
+            of.view.as_mut().unwrap().root = (0, 1);
             assert!(matches!(find(&of, me), There::Unknown));
         }
 
@@ -1179,7 +1387,7 @@ mod linux {
             let purse = purse(Duration::from_secs(60));
             let answer = look(&held, &q, std::process::id(), 1, &purse);
             assert!(
-                matches!(&answer, Answer::Copy(of) if of.root.is_none()),
+                matches!(&answer, Answer::Copy(of) if of.view.is_none()),
                 "{answer:?}"
             );
             // The same file where anybody can put one.
@@ -1187,6 +1395,227 @@ mod linux {
             let path = d.0.join("runc");
             std::fs::write(&path, &content).unwrap();
             assert!(of_root(&path, content.len() as u64, &here).is_none());
+        }
+
+        #[test]
+        fn a_path_below_another_root() {
+            for (root, path, seen) in [
+                ("/", "/opt/x", "/opt/x"),
+                ("/mnt/a", "/mnt/a/opt/x", "/opt/x"),
+                ("/mnt/a", "/mnt/ab/x", "/mnt/ab/x"),
+                ("", "/opt/x", "/opt/x"),
+            ] {
+                assert_eq!(below(root.as_ref(), path.as_ref()), Path::new(seen));
+            }
+        }
+
+        #[test]
+        fn too_large_for_a_tool() {
+            let d = Dir::temp("large");
+            let path = d.0.join("sleep");
+            let (_, content, _) = app(&Dir::temp("large-sleep"));
+            put(&path, &content);
+            // (Nothing of the rest is on the disk, or in memory.)
+            let large = |f: &std::fs::File| f.set_len(MOST + 1).unwrap();
+            large(&std::fs::OpenOptions::new().write(true).open(&path).unwrap());
+            let parent = Runs::new(&path);
+            let Some(f) = in_memory("x", &content, 0) else {
+                return;
+            };
+            let fd = format!("/proc/self/fd/{}", f.as_raw_fd());
+            let writes = std::fs::OpenOptions::new().write(true).open(fd).unwrap();
+            large(&writes);
+            // SAFETY: a descriptor that is open.
+            let rc = unsafe { libc::fcntl(writes.as_raw_fd(), libc::F_ADD_SEALS, SEALED) };
+            assert_eq!(rc, 0);
+            let (held, q) = held(&f);
+            assert_eq!(q.size, MOST + 1);
+            let me = std::process::id();
+            for time in [Duration::ZERO, Duration::from_secs(60)] {
+                let answer = look(&held, &q, me, parent.0.id(), &purse(time));
+                assert_eq!(answer, Answer::Alone);
+            }
+        }
+
+        #[test]
+        fn what_others_start_is_compared_by_the_next_pass() {
+            let d = Dir::temp("kept");
+            let (path, content, parent) = app(&d);
+            let mut other = content.clone();
+            *other.last_mut().unwrap() ^= 1;
+            let me = std::process::id();
+            for content in [&content, &other] {
+                let Some(f) = in_memory("kept", content, SEALED) else {
+                    return;
+                };
+                let child = Runs::new(format!("/proc/{}/fd/{}", me, f.as_raw_fd()).as_ref());
+                let (pid, ppid) = (child.0.id(), parent.0.id());
+                let mut r = running(pid, None).unwrap();
+                r.purse = &OTHERS;
+                let hears = move || {
+                    no_time_for_others();
+                    r.judge_start(ppid)
+                };
+                let (exe, mut start) = std::thread::spawn(hears).join().unwrap();
+                assert_eq!(exe, "/memfd:kept (deleted)");
+                assert_eq!(start, Start::Unsure);
+                // It is over by then.
+                drop((child, f));
+                let mut p = ProcInfo {
+                    pid,
+                    exe,
+                    ..Default::default()
+                };
+                check_again(&mut p, &mut start);
+                if content == &other {
+                    assert_eq!(start, Start::Known);
+                    assert_eq!(p.exe, "/memfd:kept (deleted)");
+                } else {
+                    assert_eq!(Path::new(&p.exe), path);
+                    assert!(matches!(start, Start::Copy(..)));
+                }
+                assert!(lock(&LATER).iter().all(|(r, ..)| r.pid != pid));
+            }
+        }
+
+        #[test]
+        fn one_that_could_be_held() {
+            let d = Dir::temp("held");
+            let (_, content, _) = app(&d);
+            let Some(f) = in_memory("bash", &content, SEALED) else {
+                return;
+            };
+            let me = std::process::id();
+            let child = Runs::new(format!("/proc/{}/fd/{}", me, f.as_raw_fd()).as_ref());
+            let r = running(child.0.id(), None).unwrap();
+            assert!(r.in_memory() && !r.missed);
+            let exe = r.exe.clone();
+            let gone = || {
+                let mut r = r.clone();
+                (r.held, r.missed) = (None, true);
+                Some(r)
+            };
+            let other = running(me, None);
+            assert!(!other.as_ref().unwrap().in_memory());
+            // What was seen last had ended by then.
+            let seen = [gone(), other.clone(), Some(r.clone())];
+            assert!(Running::called(&exe, seen).unwrap().held.is_some());
+            let seen = [None, other.clone(), gone()];
+            assert!(Running::called(&exe, seen).unwrap().missed);
+            assert!(Running::called(&exe, [None, other.clone(), None]).is_none());
+            let last = gone().unwrap();
+            assert!(last.clone().or_held(Some(r.clone())).held.is_some());
+            // It was another program before.
+            assert!(last.or_held(other).missed);
+            // Not opened once more while it is the same.
+            let again = running(child.0.id(), Some(&r)).unwrap();
+            let same = |a: &Running, b: &Running| {
+                Arc::ptr_eq(&a.held.as_ref().unwrap().0, &b.held.as_ref().unwrap().0)
+            };
+            assert!(same(&again, &r));
+            assert!(!same(&running(child.0.id(), None).unwrap(), &r));
+        }
+
+        #[test]
+        fn a_copy_that_ended_between_two_passes() {
+            let d = Dir::temp("ended");
+            let path = d.0.join("app");
+            let name = "/memfd:x (deleted)";
+            let p = ProcInfo {
+                pid: u32::MAX,
+                start: 7,
+                exe: path.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let as_other = |exe: &str| ProcInfo {
+                exe: exe.into(),
+                ..p.clone()
+            };
+            let (other, ended, alone) = (as_other("/usr/bin/nginx"), as_other(""), as_other(name));
+            use Severity::{High, Medium};
+            // (Is its file gone by the last pass, can it be looked for, did it
+            // run at the one before, what runs at the last one, and how is it
+            // reported?)
+            for (gone, seen, before, last, reported) in [
+                (true, true, true, None, Some(High)),
+                (true, true, false, None, Some(High)),
+                (false, true, true, None, None),
+                (true, true, true, Some(&other), Some(High)),
+                (false, true, true, Some(&other), None),
+                (true, true, true, Some(&ended), Some(High)),
+                (false, true, true, Some(&ended), None),
+                (true, true, true, Some(&alone), None),
+                (true, true, true, Some(&p), None),
+                (false, false, true, None, Some(Medium)),
+            ] {
+                std::fs::write(&path, "one").unwrap();
+                let of = OnDisk {
+                    path: p.exe.clone(),
+                    view: (!seen).then(Box::default),
+                    file: at_once(&path).unwrap(),
+                    ..Default::default()
+                };
+                let mut judged = super::super::Judged::default();
+                let mut pass = |runs: Option<&ProcInfo>, started: bool| {
+                    if started {
+                        judged.started(&p, &Start::Copy(name.into(), of.clone()));
+                    }
+                    let (cfg, procs) = (crate::config::Config::default(), runs.cloned());
+                    judged.settle(&cfg, procs.as_slice(), |_| Now::Copy, |_| Vec::new())
+                };
+                if before {
+                    assert!(pass(Some(&p), true).is_empty());
+                }
+                if gone {
+                    std::fs::remove_file(&path).unwrap();
+                }
+                let found = pass(last, !before);
+                let rated: Vec<Severity> = found.iter().map(|f| f.severity).collect();
+                assert_eq!(rated, Vec::from_iter(reported), "{gone} {seen} {last:?}");
+                assert!(found.iter().all(|f| f.evidence["exe"] == name));
+                assert!(last.is_some() || pass(None, false).is_empty(), "once");
+            }
+        }
+
+        #[test]
+        fn a_program_whose_first_thread_has_ended() {
+            assert!(goes_on(std::process::id()));
+            // (One that has ended, and that nobody has waited for.)
+            let mut c = Command::new("/bin/true").spawn().unwrap();
+            let exe = format!("/proc/{}/exe", c.id());
+            while std::fs::read_link(&exe).is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!goes_on(c.id()));
+            c.wait().unwrap();
+
+            let d = Dir::temp("threads");
+            let path = d.0.join("app");
+            std::fs::write(&path, "one").unwrap();
+            let of = OnDisk {
+                path: path.to_string_lossy().into_owned(),
+                file: at_once(&path).unwrap(),
+                ..Default::default()
+            };
+            let copy = ProcInfo {
+                pid: std::process::id(),
+                exe: of.path.clone(),
+                ..Default::default()
+            };
+            let mut judged = super::super::Judged::default();
+            judged.started(&copy, &Start::Copy("/memfd:x (deleted)".into(), of));
+            let now = [ProcInfo {
+                exe: String::new(),
+                ..copy
+            }];
+            let cfg = crate::config::Config::default();
+            let mut pass = || judged.settle(&cfg, &now, |_| Now::Unsure, |_| Vec::new());
+            for _ in 0..2 {
+                assert!(pass().is_empty());
+            }
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(pass().len(), 1);
+            assert!(pass().is_empty());
         }
 
         #[test]
@@ -1251,6 +1680,14 @@ mod linux {
             assert_eq!(look(), (name.into(), Start::Unsure));
             std::fs::write(&path, "another").unwrap();
             assert_eq!(look(), (name.into(), Start::Known));
+            // Whoever could see it has ended too.
+            let (mut p, mut s) = start();
+            let Start::Copy(_, of) = &mut s else {
+                panic!("{s:?}");
+            };
+            of.view = Some(Default::default());
+            check_again(&mut p, &mut s);
+            assert_eq!((p.exe, s), (name.into(), Start::Unsure));
         }
 
         #[test]
@@ -1391,7 +1828,11 @@ mod tests {
         assert_eq!(m.pass(Some(&p), Now::Alone), high);
         assert!(m.pass(Some(&p), Now::Alone).is_empty());
         // It started and ended between two passes.
-        m.started(&p, false);
+        let next = ProcInfo {
+            start: 8,
+            ..p.clone()
+        };
+        m.started(&next, false);
         assert_eq!(m.pass(None, Now::Disk), high);
         // Nobody reported its start; and one whose file has gone since.
         let mut m = passes();
@@ -1426,6 +1867,18 @@ mod tests {
         let high = [(RULE.to_string(), Severity::High)];
         assert_eq!(m.pass(Some(&p), Now::Alone), high);
         assert!(m.pass(Some(&p), Now::Alone).is_empty());
+        // It ends at any moment.
+        for passes in 1..6 {
+            let mut m = self::passes();
+            m.started(&p, true);
+            let mut told = 0;
+            for _ in 0..passes {
+                told += m.pass(Some(&p), Now::Unsure).len();
+            }
+            told += m.pass(None, Now::Disk).len();
+            assert_eq!(told, 1, "after {passes}");
+            assert!(m.0.told.is_empty() && m.0.open.is_empty());
+        }
         let f = unchecked(fileless(&p));
         assert!(f.detail.contains("could not be found out"));
         assert_eq!(f.evidence["compared"], "no");

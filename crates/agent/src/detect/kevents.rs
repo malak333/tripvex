@@ -309,8 +309,9 @@ mod linux {
     }
 
     /// The same for one that has turned into something the kernel did not name:
-    /// the report of what it ran before can be a moment behind.
-    pub(crate) fn ran_before(pid: u32) -> Option<String> {
+    /// the report of what it ran before can be a moment behind. `None`: it may
+    /// still come, and there was no time to `wait` for it.
+    pub(crate) fn ran_before(pid: u32, wait: bool) -> Option<Option<String>> {
         let fd = EXEC_FILES.load(Ordering::Relaxed);
         let began = Instant::now();
         // (In this order, as in `note_programs`.)
@@ -318,9 +319,12 @@ mod linux {
             && !(left(fd) == Some(0) && EXEC_FILES_IDLE.load(Ordering::SeqCst))
             && began.elapsed() < Duration::from_millis(5)
         {
+            if !wait {
+                return None;
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
-        exec_path(pid)
+        Some(exec_path(pid))
     }
 
     /// The dynamic loader is opened for execution too; it is not the program,
@@ -475,6 +479,7 @@ mod linux {
     const AT_ONCE: usize = 16;
 
     fn exec_fanotify_thread(fd: i32, cfg: Config) {
+        memory::no_time_for_others();
         let me = std::process::id() as i32;
         EXEC_FILES.store(fd, Ordering::Relaxed);
         let mut users = crate::detect::accounts::uid_names();
@@ -793,6 +798,7 @@ mod linux {
     }
 
     fn exec_thread(fd: i32, cfg: Config) {
+        memory::no_time_for_others();
         let me = std::process::id();
         let mut users = crate::detect::accounts::uid_names();
         let mut users_at = Instant::now();

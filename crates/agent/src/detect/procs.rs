@@ -2116,6 +2116,8 @@ impl ProcMon {
             let mut found = evaluate_captured(c, cfg);
             let unsure = c.memory == memory::Start::Unsure;
             self.memory.note(id, &mut found, unsure);
+            #[cfg(target_os = "linux")]
+            self.memory.started(&c.p, &c.memory);
             out.append(&mut found);
             if deleted_outside_system(&c.p.exe) {
                 self.deleted.insert((c.p.pid, c.p.start));
@@ -2506,6 +2508,7 @@ pub fn capture(pid: u32, users: &HashMap<u32, String>, me: u32) -> Option<Captur
         ..Default::default()
     };
     let mut pipe = None;
+    let mut held = None;
     if let Some((name, ppid, start)) = stat.as_deref().and_then(parse_stat) {
         // `base64 -d` on a few bytes is gone just as soon.
         if let Some(fd) = pipe_fd(&norm_name(&name)) {
@@ -2513,12 +2516,15 @@ pub fn capture(pid: u32, users: &HashMap<u32, String>, me: u32) -> Option<Captur
         }
         if ppid != me && is_shell(&norm_name(&name)) {
             (shell.name, shell.ppid, shell.start) = (name, ppid, start);
+            // (Anything can call itself a shell, and be gone before its
+            // command is read.)
+            held = memory::running(pid, None).filter(memory::Running::in_memory);
             await_exec(&mut shell, &Until::Now);
         }
     }
     // The program next: on a fast machine a short-lived one has exited, and
     // its /proc entry lost the path, within a millisecond.
-    let first = memory::running(pid);
+    let first = memory::running(pid, held.as_ref());
     // Gone already: what is known of it is filled in from the file it
     // executed (kevents, fanotify) before it is judged.
     let nothing = || {
@@ -2528,7 +2534,7 @@ pub fn capture(pid: u32, users: &HashMap<u32, String>, me: u32) -> Option<Captur
         };
         (p, None)
     };
-    let (mut p, mut running) = read_proc_only(pid, users).unwrap_or_else(nothing);
+    let (mut p, mut running) = read_proc_only(pid, users, first.as_ref()).unwrap_or_else(nothing);
     let mut seen_as = None;
     if shell.start != 0 {
         // Whatever it is by now, a shell is what started.
@@ -2542,15 +2548,20 @@ pub fn capture(pid: u32, users: &HashMap<u32, String>, me: u32) -> Option<Captur
             .as_ref()
             .filter(|s| is_shell(&norm_name(&s.name)))
         {
-            running = running.or(first).filter(|r| r.is_called(&s.exe));
+            running = memory::Running::called(&s.exe, [running, first, held]);
             seen_as = Some(s.exe.clone());
+        } else if running.is_none() {
+            running = held;
         }
         if !shell.cmdline.is_empty() {
             p.cmdline = shell.cmdline;
         }
         p.shell = shell.shell;
     } else {
-        running = running.or(first);
+        running = match running {
+            Some(r) => Some(r.or_held(first)),
+            None => first,
+        };
     }
     if p.ppid == me {
         return None;
@@ -2571,7 +2582,7 @@ pub fn capture(pid: u32, users: &HashMap<u32, String>, me: u32) -> Option<Captur
     let program = program(&p);
     // Last: it can take a moment.
     let (exe, memory) = match (running, seen_as) {
-        (Some(r), _) => r.judge(p.ppid),
+        (Some(r), _) => r.judge_start(p.ppid),
         (None, Some(exe)) => {
             let start = memory::Start::of(&exe);
             (exe, start)
@@ -3348,17 +3359,18 @@ fn read_cmdline(pid: u32) -> String {
 /// One process from `/proc/<pid>`, or None once it has gone.
 #[cfg(target_os = "linux")]
 pub fn read_proc(pid: u32, users: &HashMap<u32, String>) -> Option<ProcInfo> {
-    let (mut p, running) = read_proc_only(pid, users)?;
+    let (mut p, running) = read_proc_only(pid, users, None)?;
     p.exe = running.map(|r| r.judge(p.ppid).0).unwrap_or_default();
     Some(p)
 }
 
 /// The same, without its program yet: that can take a moment, and the process
-/// may not be there for so long.
+/// may not be there for so long. `before`: what it ran a moment ago.
 #[cfg(target_os = "linux")]
 fn read_proc_only(
     pid: u32,
     users: &HashMap<u32, String>,
+    before: Option<&memory::Running>,
 ) -> Option<(ProcInfo, Option<memory::Running>)> {
     use std::os::unix::fs::MetadataExt;
     static OWN_NS: std::sync::OnceLock<(Option<PathBuf>, Option<PathBuf>)> =
@@ -3373,7 +3385,7 @@ fn read_proc_only(
     let stat = crate::util::read_lossy(dir.join("stat"))?;
     let (name, ppid, start) = parse_stat(&stat)?;
     let cmdline = read_cmdline(pid);
-    let running = memory::running(pid);
+    let running = memory::running(pid, before);
     let user = std::fs::metadata(&dir)
         .map(|m| {
             // A container's uids are not this host's accounts: naming
