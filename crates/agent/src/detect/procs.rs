@@ -263,7 +263,9 @@ pub fn named_by_program(procs: &[ProcInfo], cfg: &Config) -> Vec<String> {
         let (name, program) = (norm_name(&p.name), norm_name(program_name(&p.exe)));
         named_by_config(&name, &program, cfg) && !named_by_config(&name, "", cfg)
     };
-    let say = |p: &ProcInfo| format!("{} (pid {}, {})", p.name, p.pid, p.exe);
+    // (Whoever started it chose both.)
+    let plain = |s: &str| crate::state::plain(s, 100);
+    let say = |p: &ProcInfo| format!("{} (pid {}, {})", plain(&p.name), p.pid, plain(&p.exe));
     procs.iter().filter(newly).map(say).collect()
 }
 
@@ -5727,6 +5729,10 @@ mod tests {
         let named = p(12, 1, "myapp", "/opt/myapp/myapp", "myapp");
         let new = named_by_program(&[app.clone(), named, f2b], &cfg);
         assert_eq!(new, ["worker 3 (pid 10, /opt/myapp/myapp)"]);
+        // A name must not add a line to the log.
+        let forged = p(13, 1, "x\n[info] ok", "/tmp/a\nb/myapp", "x");
+        let new = named_by_program(&[forged], &cfg);
+        assert_eq!(new, ["x?[info] ok (pid 13, /tmp/a?b/myapp)"]);
         assert!(named_by_program(&[app], &Config::default()).is_empty());
     }
 
