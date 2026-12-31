@@ -82,8 +82,9 @@ contains anyway, so blocking the server can't be used to stop containment.
 
 They can, and a host agent can't prevent that. What Tripvex does instead is
 make it loud: stopping the agent sends an `agent.stopped` alert on its way
-out, and a host that goes quiet without a clean stop or an announced
-containment raises `agent.offline` on the server. Decoys copied off the host
+out, a host that vanishes without a clean stop or an announced containment
+raises `agent.offline` on the server, and one that has been quiet for 15
+minutes raises a critical `agent.quiet`, however its agent ended. Decoys copied off the host
 keep working after the agent is gone: a decoy AWS key or canary hostname used
 from anywhere is reported by the server. See [DISCLAIMER.md](../DISCLAIMER.md)
 for the limits.

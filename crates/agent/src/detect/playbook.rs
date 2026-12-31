@@ -61,8 +61,8 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If it belongs to software you know, add its directory to allow.process_paths.",
         ],
         "fim.sudoers" | "fim.authorized_keys" => &[
-            "Compare the file with your backup or configuration management copy and remove entries nobody recognises.",
-            "Find the session that made the change (evidence call) and confirm with that person.",
+            "Look at what changed (changed_lines or what_changed) and remove what nobody recognises. If the alert does not show it, compare the file with your backup or configuration management copy.",
+            "Ask whoever changed it (writer, writer_login and writer_from; otherwise the sessions in the evidence call) whether it was them.",
             "If it was not them, rotate that account's password and keys.",
         ],
         "auth.guessed_login" => &[

@@ -37,7 +37,7 @@ use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tripvex_common::http::HttpClient;
-use tripvex_common::{Action, Envelope, ResponseKind};
+use tripvex_common::{Action, Envelope, ResponseKind, CHANGED_LINES};
 
 pub const VERDICTS: &[&str] = &[
     "malicious",
@@ -174,8 +174,14 @@ pub fn incident_document(
     events: &[Envelope],
     proposed: Option<&Action>,
     group: Option<&Value>,
+    file_lines: bool,
 ) -> Value {
     let first = events.first();
+    let shown = |k: &str, v: &str| match k {
+        CHANGED_LINES if !file_lines => json!("(not sent to you)"),
+        CHANGED_LINES => json!(clip(v, 2000)),
+        _ => json!(clip(v, 500)),
+    };
     let findings: Vec<Value> = first
         .map(|e| {
             e.findings
@@ -185,7 +191,7 @@ pub fn incident_document(
                     json!({
                         "rule": f.rule, "severity": f.severity, "title": clip(&f.title, 300),
                         "detail": clip(&f.detail, 800),
-                        "evidence": f.evidence.iter().take(30).map(|(k, v)| (k.clone(), json!(clip(v, 500)))).collect::<serde_json::Map<_, _>>(),
+                        "evidence": f.evidence.iter().take(30).map(|(k, v)| (k.clone(), shown(k, v))).collect::<serde_json::Map<_, _>>(),
                     })
                 })
                 .collect()
@@ -837,7 +843,7 @@ mod tests {
         e.findings[0]
             .evidence
             .insert("cmdline".into(), "x".repeat(10_000));
-        let d = incident_document(&[e], None, None);
+        let d = incident_document(&[e], None, None, false);
         assert!(
             d["findings"][0]["evidence"]["cmdline"]
                 .as_str()
@@ -846,6 +852,19 @@ mod tests {
                 .count()
                 <= 500
         );
+    }
+
+    /// Lines of a changed file go to an AI provider only on request.
+    #[test]
+    fn changed_lines_are_not_sent_unasked() {
+        let mut e = crate::notify::tests::sample(tripvex_common::Phase::Detected);
+        e.findings[0]
+            .evidence
+            .insert(CHANGED_LINES.into(), "+ PermitRootLogin yes".into());
+        let text =
+            |lines| incident_document(std::slice::from_ref(&e), None, None, lines).to_string();
+        assert!(!text(false).contains("PermitRootLogin"));
+        assert!(text(true).contains("+ PermitRootLogin yes"));
     }
 
     #[test]
@@ -941,10 +960,10 @@ mod tests {
         let g = json!({"rule": "proc.reverse_shell", "indicator": "source=203.0.113.9", "host_count": 3,
             "incident_count": 3, "first_ts": 1, "last_ts": 2,
             "incidents": [{"hostname": "web-01"}, {"hostname": "web-02"}, {"hostname": "web-03"}]});
-        let d = incident_document(std::slice::from_ref(&e), None, Some(&g));
+        let d = incident_document(std::slice::from_ref(&e), None, Some(&g), false);
         assert_eq!(d["attack_group"]["host_count"], 3);
         assert_eq!(d["attack_group"]["hosts"].as_array().unwrap().len(), 3);
         let single = json!({"host_count": 1});
-        assert!(incident_document(&[e], None, Some(&single))["attack_group"].is_null());
+        assert!(incident_document(&[e], None, Some(&single), false)["attack_group"].is_null());
     }
 }

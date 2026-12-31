@@ -127,6 +127,16 @@ audit_retention_days = 400
 ## heartbeat interval.
 offline_after_secs = 180
 
+## A host whose agent has not been heard of for this many seconds raises a
+## critical `agent.quiet` incident, also when the agent was stopped politely:
+## an intruder with root can do that too. An upgrade or a restart takes less
+## than the default of 15 minutes. Hosts that go quiet together share one
+## incident. For a host that is not always on, choose "never an alarm" on the
+## dashboard (Agents), or run
+##   tripvex-server agent quiet <agent id> --allow always
+## 0 turns this off.
+quiet_after_secs = 900
+
 ## Incidents older than this are deleted. 0 keeps everything.
 retention_days = 90
 
@@ -241,6 +251,8 @@ enabled = false
 # base_url = "https://api.anthropic.com"
 # proxy = "http://proxy.internal:3128"
 # min_severity = "high"
+## Also send the provider the lines that changed in a file (secrets hidden).
+# send_file_lines = false
 # gate = "advise"
 # veto_confidence = 0.9
 # never_veto = ["honeytoken.tripped", "honeytoken.used_elsewhere", "fim.canary"]
@@ -264,6 +276,28 @@ enabled = false
 ##                 "detected" (what tripped), "evidence" (host snapshot),
 ##                 "action" (what the agent did). Default ["detected", "action"];
 ##                 the generic webhook defaults to all three.
+##
+## To choose by rule or by host (`*` stands for any text; docs/RULES.md lists
+## the rules):
+##
+##   also_rules    these rules too, whatever their severity
+##   only_rules    only these rules, at min_severity or higher
+##   except_rules  never these rules
+##   only_hosts    only these hosts, by host name or agent id
+##   except_hosts  never these hosts
+##
+## When a watched file changed, notifiers are told how many lines and by whom.
+## The lines themselves are on the dashboard. To send them too:
+##
+##   file_lines    true | false                             (default: false)
+##
+## For example, critical alerts and guessed SSH passwords:
+##   min_severity = "critical"
+##   also_rules = ["auth.guessed_login"]
+##
+## A host that is isolated or shut down is told to every notifier that covers
+## it, whatever the rules say, and to all of them if none does.
+## `tripvex-server check-config` prints who is told of what.
 ##
 ## Check your setup with: tripvex-server test-notify --config <this file>
 ## ---------------------------------------------------------------------------

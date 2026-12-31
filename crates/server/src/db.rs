@@ -33,6 +33,17 @@ pub struct OfflineAgent {
     pub last_seen: u64,
 }
 
+/// A host that has gone quiet, whatever the reason.
+#[derive(Debug, Clone)]
+pub struct QuietAgent {
+    pub info: AgentInfo,
+    pub last_seen: u64,
+    /// "stopped", "offline" or "contained".
+    pub status: String,
+    /// When the planned work on it ends, if it spoke of any.
+    pub work_until: u64,
+}
+
 pub struct MetricsSnapshot {
     pub counters: Vec<(Vec<String>, i64)>,
     /// (status, count)
@@ -67,6 +78,9 @@ pub fn bump_by(tx: &mut dyn Tx, parts: &[&str], by: i64) -> Result<(), String> {
 /// More than ten minutes "older" is something else: the stored time came from
 /// a clock that was ahead, and must not hide a silent agent until it is true.
 /// Only a key reset ends "blocked".
+///
+/// A host that was cut off is back when its agent was started since, or goes on
+/// reporting for longer than a shutdown takes, and what comes before it.
 const ON_AGENT_CONFLICT: &str =
     "ON CONFLICT(id) DO UPDATE SET hostname = excluded.hostname, os = excluded.os,
        os_version = excluded.os_version, arch = excluded.arch, version = excluded.version,
@@ -75,6 +89,11 @@ const ON_AGENT_CONFLICT: &str =
        response = CASE WHEN excluded.response = '' THEN agents.response ELSE excluded.response END,
        armed = CASE WHEN excluded.armed = '?' THEN agents.armed ELSE excluded.armed END,
        partly_watched = CASE WHEN excluded.partly_watched = '?' THEN agents.partly_watched ELSE excluded.partly_watched END,
+       work_until = CASE WHEN excluded.work_until < 0 THEN agents.work_until ELSE excluded.work_until END,
+       started_ts = CASE WHEN excluded.started_ts = 0 THEN agents.started_ts ELSE excluded.started_ts END,
+       cut_ts = CASE WHEN excluded.started_ts > agents.cut_ts
+                       OR (excluded.status <> 'stopped' AND excluded.last_seen > agents.cut_ts + agents.cut_takes + 60)
+                     THEN 0 ELSE agents.cut_ts END,
        status = CASE WHEN agents.status = 'blocked' THEN 'blocked'
                      WHEN agents.last_seen > excluded.last_seen + 600 THEN excluded.status
                      WHEN excluded.last_seen < agents.last_seen THEN agents.status
@@ -83,10 +102,12 @@ const ON_AGENT_CONFLICT: &str =
                      ELSE excluded.status END";
 
 /// Columns of one agent row, as bound below.
-const AGENT_COLUMNS: usize = 11;
+const AGENT_COLUMNS: usize = 13;
 
 /// `armed`: "yes", "no", "" (the agent does not say) or "?" (this call says
-/// nothing about it). `partly`: JSON, "" or "?" likewise.
+/// nothing about it). `partly`: JSON, "" or "?" likewise. `work_until`: 0 for
+/// none, or `NOT_SAID`. `started`: 0 when this call does not say.
+#[allow(clippy::too_many_arguments)]
 fn agent_row(
     a: &AgentInfo,
     now: u64,
@@ -94,6 +115,8 @@ fn agent_row(
     response: &str,
     armed: &str,
     partly: &str,
+    work_until: i64,
+    started: u64,
 ) -> Vec<Val> {
     vec![
         a.id.as_str().into(),
@@ -107,8 +130,12 @@ fn agent_row(
         status.into(),
         armed.into(),
         partly.into(),
+        work_until.into(),
+        started.into(),
     ]
 }
+
+const NOT_SAID: i64 = -1;
 
 /// Insert or update agents in one statement (each id at most once).
 fn upsert_agents(tx: &mut dyn Tx, rows: Vec<Vec<Val>>) -> Result<(), String> {
@@ -119,7 +146,7 @@ fn upsert_agents(tx: &mut dyn Tx, rows: Vec<Vec<Val>>) -> Result<(), String> {
         .map(|i| {
             let c = |n: usize| i * AGENT_COLUMNS + n;
             format!(
-                "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
+                "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
                 c(1),
                 c(2),
                 c(3),
@@ -131,12 +158,14 @@ fn upsert_agents(tx: &mut dyn Tx, rows: Vec<Vec<Val>>) -> Result<(), String> {
                 c(8),
                 c(9),
                 c(10),
-                c(11)
+                c(11),
+                c(12),
+                c(13)
             )
         })
         .collect();
     let sql = format!(
-        "INSERT INTO agents(id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status, armed, partly_watched)
+        "INSERT INTO agents(id, hostname, os, os_version, arch, version, first_seen, last_seen, response, status, armed, partly_watched, work_until, started_ts)
          VALUES {} {}",
         values.join(", "),
         ON_AGENT_CONFLICT
@@ -154,7 +183,16 @@ pub fn upsert_agent(
 ) -> Result<(), String> {
     upsert_agents(
         tx,
-        vec![agent_row(a, now, status, response.unwrap_or(""), "?", "?")],
+        vec![agent_row(
+            a,
+            now,
+            status,
+            response.unwrap_or(""),
+            "?",
+            "?",
+            NOT_SAID,
+            0,
+        )],
     )
 }
 
@@ -240,10 +278,24 @@ pub fn heartbeats(tx: &mut dyn Tx, batch: &[(Heartbeat, u64)]) -> Result<(), Str
                 hb.response.as_str(),
                 armed,
                 &partly,
+                hb.work_until.unwrap_or(0).min(i64::MAX as u64) as i64,
+                match hb.uptime_secs {
+                    0 => 0,
+                    up => now.saturating_sub(up),
+                },
             )
         })
         .collect();
-    upsert_agents(tx, rows)
+    upsert_agents(tx, rows)?;
+    // An isolated host that still reports can reach this server: if it goes
+    // silent later, isolation is not why.
+    for (hb, now) in batch.iter().filter(|(hb, _)| hb.isolated == Some(true)) {
+        tx.exec(
+            "UPDATE agents SET cut_ts = 0 WHERE id = $1 AND cut_by = 'isolate' AND cut_ts > 0 AND cut_ts < $2",
+            p![&hb.agent.id, *now],
+        )?;
+    }
+    Ok(())
 }
 
 /// An agent cannot have been seen after `now`: such a time is from before the
@@ -254,18 +306,20 @@ pub fn heartbeats(tx: &mut dyn Tx, batch: &[(Heartbeat, u64)]) -> Result<(), Str
 /// A time that is further ahead no longer stands in the way of a report (see
 /// `ON_AGENT_CONFLICT`), and `now` may be the wrong one: a machine that starts
 /// with a clock in the last century. Such a time is only put right for an agent
-/// that is to be looked for, and only when `now` has proved `steady`.
+/// that is to be looked for, and only when `now` has proved `steady`. A host
+/// that was told of as quiet stays one that was told of.
 pub fn not_seen_yet(tx: &mut dyn Tx, now: u64, steady: bool) -> Result<u64, String> {
     let (not_yet, far) = (now.saturating_add(NOT_YET), now.saturating_add(600));
     // (Every status there is, for the index.)
     let mut n = tx.exec(
-        "UPDATE agents SET last_seen = $1
+        "UPDATE agents SET quiet_seen = CASE WHEN quiet_seen = last_seen THEN $1 ELSE quiet_seen END, last_seen = $1
          WHERE status IN ('online', 'contained', 'stopped', 'offline', 'blocked') AND last_seen > $2 AND last_seen <= $3",
         p![now, not_yet, far],
     )?;
     if steady {
         n += tx.exec(
-            "UPDATE agents SET last_seen = $1 WHERE status = 'online' AND last_seen > $2",
+            "UPDATE agents SET quiet_seen = CASE WHEN quiet_seen = last_seen THEN $1 ELSE quiet_seen END, last_seen = $1
+             WHERE status IN ('online', 'contained', 'stopped', 'offline') AND last_seen > $2",
             p![now, far],
         )?;
     }
@@ -301,9 +355,120 @@ pub fn mark_offline(tx: &mut dyn Tx, cutoff: u64, limit: u32) -> Result<Vec<Offl
         .collect())
 }
 
+/// How close to its own containment the last word of a host may have come for
+/// its silence to be Tripvex's own doing: one that isolated itself by taking
+/// its interfaces down is not heard again, and one that shuts itself down
+/// still says that its agent stops.
+const CUT_OFF_QUIET: u64 = 30;
+const SHUT_DOWN_QUIET: u64 = 300;
+
+/// Hosts whose agent has not been heard of since `cutoff`, whether it was
+/// stopped, went silent or was isolated: each is returned once, until it
+/// reports again. Not a host that may be quiet (`quiet_ok_until`), nor one
+/// that Tripvex itself silenced. When there are any, those that will be due
+/// before `soon` come with them, so that a power cut is one alarm and not
+/// many.
+pub fn mark_quiet(
+    tx: &mut dyn Tx,
+    now: u64,
+    cutoff: u64,
+    soon: u64,
+    limit: u32,
+) -> Result<Vec<QuietAgent>, String> {
+    // (Statuses as in the index. One that is online is `mark_offline`'s first.)
+    const DUE: &str = "status IN ('stopped', 'offline', 'contained') AND last_seen <> quiet_seen
+           AND quiet_ok_until <= $1 AND last_seen < $2";
+    // Everybody was told of these when they were cut off.
+    tx.exec(
+        &format!(
+            "UPDATE agents SET quiet_seen = last_seen WHERE {} AND cut_ts > 0
+               AND last_seen <= cut_ts + cut_takes + CASE WHEN cut_by = 'shutdown' THEN $3 ELSE $4 END",
+            DUE
+        ),
+        p![now, soon, SHUT_DOWN_QUIET, CUT_OFF_QUIET],
+    )?;
+    let due = format!("SELECT 1 FROM agents WHERE {} LIMIT 1", DUE);
+    if tx.one(&due, p![now, cutoff])?.is_none() {
+        return Ok(Vec::new());
+    }
+    let rows = tx.query(
+        &format!(
+            "UPDATE agents SET quiet_seen = last_seen WHERE {} AND id IN (SELECT id FROM agents WHERE {} ORDER BY id LIMIT $3)
+             RETURNING id, hostname, os, os_version, arch, version, last_seen, status, work_until",
+            DUE, DUE
+        ),
+        p![now, soon, limit],
+    )?;
+    let mut found: Vec<QuietAgent> = rows
+        .iter()
+        .map(|r| QuietAgent {
+            info: AgentInfo {
+                id: r.text(0),
+                hostname: r.text(1),
+                os: r.text(2),
+                os_version: r.text(3),
+                arch: r.text(4),
+                version: r.text(5),
+            },
+            last_seen: r.uint(6),
+            status: r.text(7),
+            work_until: r.uint(8),
+        })
+        .collect();
+    found.sort_by(|a, b| (a.last_seen, &a.info.id).cmp(&(b.last_seen, &b.info.id)));
+    Ok(found)
+}
+
+/// For ever, as `quiet_ok_until`.
+const ALWAYS: i64 = i64::MAX;
+
+/// Let a host be quiet without an alarm: `allow` is "no", "always" or for how
+/// long from now ("2h"). Returns what that means, or None when there is no
+/// such host. If it is quiet already, it is told of (again) after that time.
+pub fn allow_quiet(
+    tx: &mut dyn Tx,
+    id: &str,
+    allow: &str,
+    now: u64,
+) -> Result<Option<String>, String> {
+    let (until, says) = quiet_allowance(allow, now)?;
+    let n = tx.exec(
+        // (Told of again if it is still silent, but not for saying the same
+        // once more.)
+        "UPDATE agents SET quiet_ok_until = $2,
+           quiet_seen = CASE WHEN $2 = 0 AND quiet_ok_until = 0 THEN quiet_seen ELSE 0 END
+         WHERE id = $1",
+        p![id, until],
+    )?;
+    Ok((n > 0).then_some(says))
+}
+
+/// Until when that is, and in words.
+pub fn quiet_allowance(allow: &str, now: u64) -> Result<(i64, String), String> {
+    match allow.trim() {
+        "no" => Ok((0, "an alarm is raised when it goes quiet".into())),
+        "always" => Ok((ALWAYS, "no alarm is raised when it goes quiet".into())),
+        t => match tripvex_common::span::parse(t).filter(|s| (1..=MAX_ALLOWED).contains(s)) {
+            Some(secs) => Ok((
+                (now + secs) as i64,
+                format!(
+                    "no alarm is raised when it goes quiet, until {}",
+                    crate::util::rfc3339(now + secs)
+                ),
+            )),
+            None => Err(format!(
+                "'{}' is not \"no\", \"always\" or a length of time up to 366 days, such as 2h or 3d",
+                crate::util::printable(t)
+            )),
+        },
+    }
+}
+const MAX_ALLOWED: u64 = 366 * 86_400;
+
 /// Incident ids only the server itself uses.
-pub const SERVER_ID_PREFIXES: &[&str] =
-    &["decoy-", "offline-", "lockout-", "flood-", "held-", "ban-"];
+pub const SERVER_ID_PREFIXES: &[&str] = &[
+    "decoy-", "offline-", "quiet-", "lockout-", "flood-", "held-", "ban-",
+];
 /// Error for a call about an incident that is not the agent's own.
 pub const FOREIGN_INCIDENT: &str = "this incident belongs to another agent";
 /// Findings of one call that are counted and indexed.
@@ -323,12 +488,15 @@ pub struct Stored {
 }
 
 /// Store one envelope and update its incident. `from_agent` is false for
-/// incidents the server raises itself (dead-man switch, decoy use).
+/// incidents the server raises itself (dead-man switch, decoy use). `late`: so
+/// many seconds after it was written it was sent, when the agent could not reach
+/// the server before.
 pub fn store_event(
     tx: &mut dyn Tx,
     env: &Envelope,
     raw: &str,
     now: u64,
+    late: u64,
     from_agent: bool,
 ) -> Result<Stored, String> {
     if from_agent {
@@ -360,13 +528,52 @@ pub fn store_event(
         env.phase == Phase::Action && a.response != ResponseKind::Alert && !a.dry_run && !env.test
     });
     if from_agent {
-        upsert_agent(
-            tx,
-            &env.agent,
-            now,
-            if contained { "contained" } else { "online" },
-            None,
-        )?;
+        let cut_ts = now.saturating_sub(late);
+        // Its agent was started since then: it is not shut down any more.
+        let over = contained
+            && late > 0
+            && env.action.as_ref().map(|a| a.response) == Some(ResponseKind::Shutdown)
+            && tx
+                .one(
+                    "SELECT 1 FROM agents WHERE id = $1 AND started_ts > $2",
+                    p![&env.agent.id, cut_ts],
+                )?
+                .is_some();
+        let status = match contained && !over {
+            true => "contained",
+            false => "online",
+        };
+        upsert_agent(tx, &env.agent, now, status, None)?;
+        // It was on the network after it had been cut off.
+        let undone = !env.test
+            && env
+                .findings
+                .iter()
+                .any(|f| f.rule == "agent.isolation_undone");
+        if let Some(a) = env.action.as_ref().filter(|_| contained) {
+            // It locks these accounts before it goes down, and each can take
+            // a minute.
+            let locks = match a.response {
+                ResponseKind::Shutdown => a.accounts.len(),
+                _ => 0,
+            };
+            tx.exec(
+                "UPDATE agents SET cut_ts = CASE WHEN started_ts > $2 THEN 0 ELSE $2 END, cut_takes = $3, cut_by = $4 WHERE id = $1",
+                p![
+                    &env.agent.id,
+                    cut_ts,
+                    60 * locks.min(10) as u64,
+                    a.response.as_str()
+                ],
+            )?;
+        } else if undone || crate::routing::not_contained(env) {
+            // (Of a host that shuts down, a failure says that an account
+            // could not be locked. One that stays up goes on reporting.)
+            tx.exec(
+                "UPDATE agents SET cut_ts = 0, cut_by = '' WHERE id = $1 AND cut_by = 'isolate'",
+                p![&env.agent.id],
+            )?;
+        }
     }
 
     let existing = tx.one(
@@ -990,7 +1197,7 @@ pub fn list_agents(
                 (SELECT c.result FROM agent_commands c WHERE c.agent_id = a.id AND c.kind = $4 ORDER BY c.id DESC LIMIT 1),
                 (SELECT x.incident_id FROM incidents x WHERE x.agent_id = a.id AND x.test = FALSE
                     AND x.dry_run = FALSE AND x.response IN ('isolate', 'shutdown') ORDER BY x.first_ts DESC, x.incident_id LIMIT 1),
-                a.partly_watched
+                a.partly_watched, a.work_until, a.quiet_ok_until
          FROM agents a
          LEFT JOIN incidents i ON i.incident_id = (SELECT x.incident_id FROM incidents x
                                                    WHERE x.agent_id = a.id AND x.test = FALSE ORDER BY x.last_ts DESC LIMIT 1)
@@ -1068,6 +1275,15 @@ pub fn list_agents(
                 // Null when the agent does not say.
                 "partly_watched": serde_json::from_str(&r.text(26)).unwrap_or(Value::Null),
                 "status": r.text(9),
+                // Planned work: only alerts until then, and arms itself.
+                "work_until": (r.int(27) > now as i64).then(|| r.int(27)),
+                // Whether an alarm is raised when it goes quiet: "no" for a
+                // host that is always on, else "always" or until when not.
+                "quiet_allowed": match r.int(28) {
+                    ALWAYS => json!("always"),
+                    t if t > now as i64 => json!(t),
+                    _ => json!("no"),
+                },
                 "last_incident": breach,
                 "release": (!release.is_empty()).then(|| json!({
                     "status": release,
@@ -1176,7 +1392,7 @@ mod tests {
     use tripvex_common::{Action, PartlyWatched};
 
     fn ingest(s: &Store, env: &Envelope, now: u64) -> bool {
-        s.tx(|tx| store_event(tx, env, "{}", now, true))
+        s.tx(|tx| store_event(tx, env, "{}", now, 0, true))
             .unwrap()
             .fresh
     }
@@ -1305,6 +1521,7 @@ mod tests {
                     paths: if a { vec!["/home/*".into()] } else { vec![] },
                     more: 0,
                 }),
+                work_until: None,
             };
             s.tx(|tx| heartbeats(tx, &[(hb.clone(), now)])).unwrap();
         };
@@ -1783,6 +2000,7 @@ mod tests {
             isolated: None,
             armed: None,
             partly_watched: None,
+            work_until: None,
         };
         let id = hb.agent.id.clone();
         s.tx(|tx| {
@@ -1855,6 +2073,7 @@ mod tests {
             isolated: None,
             armed: None,
             partly_watched: None,
+            work_until: None,
         };
         s.tx(|tx| {
             heartbeats(tx, &[(hb.clone(), 100)])?;
@@ -1929,6 +2148,7 @@ mod tests {
             isolated: Some(false),
             armed: None,
             partly_watched: None,
+            work_until: None,
         };
         let s = Store::memory();
         s.tx(|tx| {
@@ -1947,14 +2167,15 @@ mod tests {
             )?;
             assert_eq!(not_seen_yet(tx, 1000, false)?, 1);
             assert_eq!(not_seen_yet(tx, 1000, false)?, 0);
-            // So far ahead: only who is looked for, once the clock is steady.
-            assert_eq!(not_seen_yet(tx, 1000, true)?, 1);
+            // So far ahead: only once the clock is steady. (A host that is
+            // cut off is looked for as well.)
+            assert_eq!(not_seen_yet(tx, 1000, true)?, 2);
             // What it reports now counts again.
             heartbeats(tx, &[(beat("a"), 1010)])?;
             let r = tx.query("SELECT status, last_seen FROM agents ORDER BY id", p![])?;
             let r: Vec<_> = r.iter().map(|r| (r.text(0), r.int(1))).collect();
             let online = |t| ("online".to_string(), t);
-            let contained = ("contained".to_string(), 9000);
+            let contained = ("contained".to_string(), 1000);
             assert_eq!(
                 r,
                 [

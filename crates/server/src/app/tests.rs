@@ -522,6 +522,7 @@ async fn silent_agent_raises_offline_incident_once() {
         isolated: None,
         armed: None,
         partly_watched: None,
+        work_until: None,
     };
     let r = post_signed(
         &base,
@@ -568,6 +569,500 @@ async fn silent_agent_raises_offline_incident_once() {
     assert_eq!(worker::deadman_pass(&state, now + 10_000).await.unwrap(), 0);
 }
 
+/// A host that nobody watches any more is told of once, also when its agent
+/// was stopped politely, unless it may be quiet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quiet_host_raises_one_critical_alarm() {
+    let (hook_url, got) = spawn_receiver().await;
+    let more =
+        format!("quiet_after_secs = 900\n{}", hook(&hook_url)).replace("\"low\"", "\"critical\"");
+    let (base, state) = spawn_server(&more).await;
+    let beat = |id: &str, stopping: bool| {
+        let mut agent = sample(Phase::Detected).agent;
+        agent.id = id.into();
+        agent.hostname = format!("{}.example.com", id);
+        let hb = json!({ "agent": agent, "ts": 1, "stopping": stopping, "work_until": 4_000_000_000u64 });
+        let (base, body) = (base.clone(), hb.to_string().into_bytes());
+        async move {
+            let r = post_signed(&base, API_HEARTBEAT, AGENT_TOKEN, body).await;
+            assert_eq!(r.status, 200);
+        }
+    };
+    let quiet = |n: usize, now: u64| {
+        let state = state.clone();
+        async move { assert_eq!(worker::quiet_hosts(&state, now, false).await, Ok(n)) }
+    };
+    beat("web-01", true).await;
+    beat("web-02", false).await;
+    beat("laptop", true).await;
+    let r = admin_send(
+        "POST",
+        &base,
+        "/api/v1/agents/laptop/quiet",
+        ADMIN_TOKEN,
+        json!({ "allow": "always" }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let now = crate::clock::now();
+    // An upgrade or a restart takes less than this.
+    quiet(0, now + 800).await;
+    quiet(1, now + 1000).await;
+    quiet(0, now + 5000).await;
+    wait_for(&got, 1).await;
+    let first = got.lock().unwrap()[0]["envelope"].clone();
+    let f = &first["findings"][0];
+    assert_eq!(
+        (&f["rule"], &first["severity"]),
+        (&json!("agent.quiet"), &json!("critical"))
+    );
+    assert!(f["title"].as_str().unwrap().contains("web-01.example.com"));
+    assert!(f["title"].as_str().unwrap().contains("was stopped"));
+    assert_eq!(f["evidence"]["planned_work_until"], "2096-10-02T07:06:40Z");
+    assert!(f["next_steps"][2]
+        .as_str()
+        .unwrap()
+        .contains("agent quiet web-01 --allow always"));
+
+    // The one that went silent counts as offline first, then as quiet.
+    assert_eq!(worker::deadman_pass(&state, now + 5000).await.unwrap(), 1);
+    quiet(1, now + 5000).await;
+    quiet(0, now + 9000).await;
+    // Heard again, and stopped again: that is news.
+    beat("web-01", false).await;
+    beat("web-01", true).await;
+    state
+        .tx(|tx| {
+            tx.exec(
+                "UPDATE agents SET last_seen = last_seen + 10000",
+                crate::p![],
+            )
+        })
+        .await
+        .unwrap();
+    // (Both web hosts: one alarm.)
+    quiet(1, now + 20_000).await;
+    wait_for(&got, 3).await;
+    let last = got.lock().unwrap()[2]["envelope"]["findings"][0].clone();
+    assert_eq!(last["evidence"]["host_count"], "2");
+    let hosts = last["evidence"]["hosts"].as_str().unwrap();
+    assert!(hosts.contains("web-01.example.com (stopped, last heard 2"));
+    assert!(hosts.contains("web-02"));
+    // The agent that was stopped is no power cut.
+    let detail = last["detail"].as_str().unwrap();
+    assert!(detail.contains("one of them was stopped") && !detail.contains("looks like a power"));
+
+    let v = json_of(&admin_get(&base, "/api/v1/agents", ADMIN_TOKEN).await);
+    let one = |id: &str| {
+        let all = v["agents"].as_array().unwrap();
+        all.iter().find(|a| a["id"] == id).unwrap().clone()
+    };
+    assert_eq!(one("laptop")["quiet_allowed"], "always");
+    assert_eq!(one("web-01")["quiet_allowed"], "no");
+    assert_eq!(one("web-01")["work_until"], 4_000_000_000u64);
+
+    // For a while; bad values; unknown hosts; and it is on record.
+    for (id, allow, status) in [
+        ("web-01", "3d", 200),
+        ("web-01", "forever", 400),
+        ("web-01", "0h", 400),
+        ("web-01", "400d", 400),
+        ("nobody", "no", 404),
+        ("laptop", "no", 200),
+    ] {
+        let path = format!("/api/v1/agents/{}/quiet", id);
+        let r = admin_send("POST", &base, &path, ADMIN_TOKEN, json!({ "allow": allow })).await;
+        assert_eq!(r.status, status, "{} {}: {}", id, allow, r.body);
+    }
+    let v = json_of(&admin_get(&base, "/api/v1/agents", ADMIN_TOKEN).await);
+    let until = |i: usize| v["agents"][i]["quiet_allowed"].as_u64();
+    assert!((0..3).any(|i| until(i).is_some_and(|t| t >= now + 3 * 86_400)));
+    let audit = admin_get(&base, "/api/v1/audit", ADMIN_TOKEN).await;
+    assert!(audit.body.contains("agent.quiet_allowed"));
+    // The laptop has been quiet for long: it is always on from now on.
+    quiet(1, now + 20_000).await;
+}
+
+/// Tripvex told everybody when it cut a host off: that it is silent since is
+/// no news. That it goes silent later is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_that_tripvex_silenced_are_not_quiet() {
+    let (_, state) = spawn_server("quiet_after_secs = 900\n").await;
+    // What the third call says, and what is heard after it (at 1000): when,
+    // for how long the agent has run by then, and whether it stops.
+    type Beat = (u64, u64, bool);
+    let hosts: [(&str, &str, ResponseKind, &[Beat]); 19] = [
+        ("isolated", "", ResponseKind::Isolate, &[(1010, 500, false)]),
+        (
+            "shut-down",
+            "",
+            ResponseKind::Shutdown,
+            &[(1010, 500, false), (1200, 690, true)],
+        ),
+        ("shut-down-at-once", "", ResponseKind::Shutdown, &[]),
+        (
+            "dry-run",
+            "dry",
+            ResponseKind::Shutdown,
+            &[(1010, 500, true)],
+        ),
+        ("alert-only", "", ResponseKind::Alert, &[(1010, 500, true)]),
+        (
+            "a-test",
+            "test",
+            ResponseKind::Isolate,
+            &[(1010, 500, true)],
+        ),
+        (
+            "isolated-then-stopped",
+            "",
+            ResponseKind::Isolate,
+            &[(1070, 500, false), (1071, 501, true)],
+        ),
+        (
+            "back-up",
+            "",
+            ResponseKind::Shutdown,
+            &[(1005, 500, true), (1040, 5, false), (1050, 15, true)],
+        ),
+        (
+            "not-shut-down",
+            "",
+            ResponseKind::Shutdown,
+            &[(1100, 600, false), (1110, 610, true)],
+        ),
+        (
+            "failed",
+            "failed",
+            ResponseKind::Isolate,
+            &[(1010, 510, true)],
+        ),
+        // (What failed was locking an account.)
+        (
+            "shut-down-account-not-locked",
+            "failed",
+            ResponseKind::Shutdown,
+            &[(1010, 510, true)],
+        ),
+        // (It locks two accounts first, which takes long. Or it does not go
+        // down after that either.)
+        (
+            "shut-down-after-locks",
+            "locks",
+            ResponseKind::Shutdown,
+            &[(1100, 600, false), (1170, 670, true)],
+        ),
+        (
+            "not-shut-down-after-locks",
+            "locks",
+            ResponseKind::Shutdown,
+            &[(1100, 600, false), (1190, 690, false), (1200, 700, true)],
+        ),
+        // (Somebody switched it on again within that time.)
+        (
+            "back-up-after-locks",
+            "locks",
+            ResponseKind::Shutdown,
+            &[(1005, 505, true), (1050, 5, false), (1090, 45, true)],
+        ),
+        // (The call was delivered after the restart.)
+        (
+            "told-late",
+            "late",
+            ResponseKind::Shutdown,
+            &[(1010, 60, false), (1070, 120, false), (1080, 130, true)],
+        ),
+        // It was on the network after the cut, or reports in spite of it: its
+        // silence is not from that.
+        (
+            "undone",
+            "undone",
+            ResponseKind::Isolate,
+            &[(1010, 510, true)],
+        ),
+        (
+            "still-reports",
+            "isolated",
+            ResponseKind::Isolate,
+            &[(1010, 510, false), (1020, 520, true)],
+        ),
+        // (That one came in before it.)
+        (
+            "reported-before",
+            "isolated",
+            ResponseKind::Isolate,
+            &[(1000, 500, false)],
+        ),
+        ("online", "", ResponseKind::Alert, &[(1010, 500, false)]),
+    ];
+    for (id, how, response, beats) in hosts {
+        let call = move |phase: Phase, incident: &str| {
+            let mut e = sample(phase);
+            e.incident_id = format!("{}-{}", id, incident);
+            e.agent.id = id.into();
+            e.agent.hostname = id.into();
+            e
+        };
+        let mut calls = vec![call(Phase::Detected, "1"), call(Phase::Action, "1")];
+        let a = calls[1].action.as_mut().unwrap();
+        a.response = response;
+        a.dry_run = how == "dry";
+        a.accounts.clear();
+        if how == "locks" || how == "late" {
+            a.accounts = vec!["bob".into(), "mallory".into()];
+        }
+        let late = if how == "late" { 100 } else { 0 };
+        calls[1].test = how == "test";
+        if how == "failed" {
+            calls.push(call(Phase::Detected, "2"));
+            calls[2].findings[0].rule = "response.failed".into();
+        }
+        if how == "undone" {
+            calls.push(call(Phase::Detected, "2"));
+            calls[2].findings[0].rule = "agent.isolation_undone".into();
+        }
+        let isolated = (how == "isolated").then_some(true);
+        let store = move |tx: &mut dyn crate::store::Tx| {
+            for e in &calls {
+                db::store_event(tx, e, "{}", 1000, late, true)?;
+            }
+            for (at, up, stopping) in beats {
+                let hb = json!({ "agent": calls[0].agent, "ts": 1, "uptime_secs": up, "stopping": stopping, "isolated": isolated });
+                let hb: Heartbeat = serde_json::from_value(hb).unwrap();
+                db::heartbeats(tx, &[(hb, *at)])?;
+            }
+            Ok(())
+        };
+        state.tx(store).await.unwrap();
+    }
+    // (Its alarm is another one.)
+    let quiet = "UPDATE agents SET status = 'offline', quiet_seen = last_seen WHERE id = 'online'";
+    state
+        .tx(move |tx| tx.exec(quiet, crate::p![]))
+        .await
+        .unwrap();
+    assert_eq!(worker::quiet_hosts(&state, 5000, false).await, Ok(1));
+    let told = state
+        .tx(|tx| {
+            tx.one(
+                "SELECT body FROM events e JOIN incidents i ON i.incident_id = e.incident_id WHERE i.source = 'server'",
+                crate::p![],
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .text(0);
+    let v: Value = serde_json::from_str(&told).unwrap();
+    let listed = v["findings"][0]["evidence"]["hosts"].as_str().unwrap();
+    let listed: Vec<_> = listed
+        .split("), ")
+        .map(|h| h.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "a-test",
+            "alert-only",
+            "dry-run",
+            "failed",
+            "undone",
+            "still-reports",
+            "back-up",
+            "isolated-then-stopped",
+            "told-late",
+            "back-up-after-locks",
+            "not-shut-down",
+            "not-shut-down-after-locks"
+        ]
+    );
+    // Hosts that are due soon come along, but do not bring an alarm about.
+    let seen = |id: &'static str, t: u64| {
+        state.tx(move |tx| {
+            tx.exec(
+                "UPDATE agents SET last_seen = $2 WHERE id = $1",
+                crate::p![id, t],
+            )
+        })
+    };
+    seen("dry-run", 6060).await.unwrap();
+    assert_eq!(worker::quiet_hosts(&state, 6950, false).await, Ok(0));
+    seen("alert-only", 6000).await.unwrap();
+    assert_eq!(worker::quiet_hosts(&state, 6950, false).await, Ok(1));
+    assert_eq!(worker::quiet_hosts(&state, 9000, false).await, Ok(0));
+}
+
+/// An agent that could not reach the server says so after the restart: that
+/// its host was shut down then is no reason for silence now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_told_late_does_not_excuse_silence() {
+    let (base, state) = spawn_server("quiet_after_secs = 900\n").await;
+    let now = crate::clock::now();
+    // By a clock that is `behind`.
+    let send = |path: &'static str, id: &str, body: Value, behind: u64| {
+        let (base, mut body) = (base.clone(), body);
+        body["agent"]["id"] = json!(id);
+        body["agent"]["hostname"] = json!(id);
+        async move {
+            let (ts, body) = (now - behind, body.to_string().into_bytes());
+            let headers = vec![
+                (
+                    "Authorization".to_string(),
+                    format!("Bearer {}", AGENT_TOKEN),
+                ),
+                (sign::HDR_TIMESTAMP.to_string(), ts.to_string()),
+                (
+                    sign::HDR_SIGNATURE.to_string(),
+                    sign::sign(AGENT_TOKEN, ts, &body),
+                ),
+            ];
+            let r = call("POST", format!("{}{}", base, path), headers, body).await;
+            assert_eq!(r.status, 200, "{}", r.body);
+        }
+    };
+    let beat =
+        |up: u64| json!({ "agent": sample(Phase::Detected).agent, "ts": 1, "uptime_secs": up });
+    let shutdown = |id: &str, written: u64| {
+        let mut e = sample(Phase::Action);
+        e.incident_id = format!("{}-1", id);
+        e.ts = written;
+        let a = e.action.as_mut().unwrap();
+        a.response = ResponseKind::Shutdown;
+        a.dry_run = false;
+        a.accounts = vec!["bob".into(), "mallory".into()];
+        serde_json::to_value(&e).unwrap()
+    };
+    // Started a minute ago, told of five minutes ago, and never heard again.
+    send(API_HEARTBEAT, "before", beat(60), 0).await;
+    send(API_EVENTS, "before", shutdown("before", now - 300), 0).await;
+    send(API_EVENTS, "after", shutdown("after", now - 300), 0).await;
+    send(API_HEARTBEAT, "after", beat(60), 0).await;
+    // (In the same second, so that it still counts as contained.)
+    // Shut down just now. Its clock is two minutes behind.
+    send(API_HEARTBEAT, "down", beat(5000), 120).await;
+    send(API_EVENTS, "down", shutdown("down", now - 121), 120).await;
+    state
+        .tx(|tx| {
+            let status = "SELECT id, status FROM agents ORDER BY id";
+            let rows = tx.query(status, crate::p![])?;
+            let all: Vec<_> = rows.iter().map(|r| (r.text(0), r.text(1))).collect();
+            let want = [("after", "contained"), ("before", "online"), ("down", "contained")];
+            assert_eq!(all, want.map(|(a, b)| (a.to_string(), b.to_string())));
+            // It locks two accounts first, and says that its agent stops.
+            let last = "UPDATE agents SET last_seen = last_seen + 170, status = 'stopped' WHERE id = 'down'";
+            tx.exec(last, crate::p![])
+        })
+        .await
+        .unwrap();
+    assert_eq!(worker::deadman_pass(&state, now + 500).await, Ok(1));
+    assert_eq!(worker::quiet_hosts(&state, now + 5000, false).await, Ok(1));
+    let told = state
+        .tx(|tx| {
+            tx.one(
+                "SELECT body FROM events WHERE body LIKE '%agent.quiet%'",
+                crate::p![],
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .text(0);
+    let v: Value = serde_json::from_str(&told).unwrap();
+    assert_eq!(v["findings"][0]["evidence"]["host_count"], "2");
+    assert!(!told.contains("down ("), "{}", told);
+}
+
+/// Once told of, a host is told of again after the time it may be quiet, and
+/// one that is let in again gets time to report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_allowance_ends() {
+    let (_, state) = spawn_server("quiet_after_secs = 900\n").await;
+    let quiet = |now: u64| worker::quiet_hosts(&state, now, false);
+    let row = "INSERT INTO agents(id, hostname, status, first_seen, last_seen) VALUES('a', 'a', 'stopped', 1, 1000)";
+    state.tx(move |tx| tx.exec(row, crate::p![])).await.unwrap();
+    assert_eq!(quiet(5000).await, Ok(1));
+    let allow =
+        |allow: &'static str, now: u64| state.tx(move |tx| db::allow_quiet(tx, "a", allow, now));
+    allow("1h", 5000).await.unwrap();
+    assert_eq!(quiet(8000).await, Ok(0));
+    assert_eq!(quiet(8700).await, Ok(1));
+    assert_eq!(quiet(9000).await, Ok(0));
+    allow("no", 9000).await.unwrap();
+    assert_eq!(quiet(9030).await, Ok(1));
+    assert_eq!(quiet(9060).await, Ok(0));
+
+    // Blocked, and let in again.
+    let block = |tx: &mut dyn crate::store::Tx| crate::agentkeys::block(tx, "a", 10_000);
+    state.tx(block).await.unwrap();
+    assert_eq!(quiet(20_000).await, Ok(0));
+    let reset = |tx: &mut dyn crate::store::Tx| crate::agentkeys::reset(tx, "a", 30_000);
+    assert_eq!(state.tx(reset).await, Ok(true));
+    assert_eq!(quiet(30_030).await, Ok(0));
+    assert_eq!(quiet(33_700).await, Ok(1));
+}
+
+/// A power cut is one alarm however many hosts it takes away, and whoever is
+/// told of any of them gets it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_quiet_hosts_are_one_alarm() {
+    let n = |name: &str, more: &str| {
+        format!(
+            "[[notifier]]\ntype = \"ntfy\"\nname = \"{}\"\nurl = \"http://127.0.0.1:1/t\"\n{}\n",
+            name, more
+        )
+    };
+    let more = format!(
+        "quiet_after_secs = 900\n{}{}{}",
+        n("phone", ""),
+        n("db", "only_hosts = [\"db-*\"]"),
+        n("lab", "only_hosts = [\"lab-*\"]")
+    );
+    let (_, state) = spawn_server(&more).await;
+    let fill = |tx: &mut dyn crate::store::Tx| {
+        for i in 0..120 {
+            let id = format!("{}-{:03}", if i % 2 == 0 { "db" } else { "web" }, i);
+            tx.exec(
+                "INSERT INTO agents(id, hostname, status, first_seen, last_seen) VALUES($1, $1, 'offline', 1, $2)",
+                crate::p![id, 1000 + i / 4],
+            )?;
+        }
+        Ok(())
+    };
+    state.tx(fill).await.unwrap();
+    assert_eq!(worker::quiet_hosts(&state, 5000, false).await, Ok(1));
+    let (body, told) = state
+        .tx(|tx| {
+            let body = tx
+                .one("SELECT body FROM events", crate::p![])?
+                .unwrap()
+                .text(0);
+            let told = tx.query("SELECT notifier FROM outbox ORDER BY notifier", crate::p![])?;
+            Ok((body, told.iter().map(|r| r.text(0)).collect::<Vec<_>>()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(told, ["db", "phone"]);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let f = &v["findings"][0];
+    assert_eq!(f["evidence"]["host_count"], "120");
+    let hosts = f["evidence"]["hosts"].as_str().unwrap();
+    assert!(hosts.ends_with(", and 70 more"), "{}", hosts);
+    assert!(f["title"]
+        .as_str()
+        .unwrap()
+        .starts_with("Nobody is watching 120 hosts: db-000"));
+    let detail = f["detail"].as_str().unwrap();
+    assert!(detail.contains("looks like a power cut"), "{}", detail);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quiet_hosts_can_be_left_alone() {
+    let (_, state) = spawn_server("quiet_after_secs = 0\n").await;
+    let row = "INSERT INTO agents(id, hostname, status, first_seen, last_seen) VALUES('a', 'a', 'stopped', 1, 1)";
+    state.tx(move |tx| tx.exec(row, crate::p![])).await.unwrap();
+    assert_eq!(worker::quiet_hosts(&state, 1_000_000, false).await, Ok(0));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn heartbeats_are_coalesced() {
     let cfg = Config::parse(&format!("{}{}heartbeat_flush_ms = 50\n", base(), db_line())).unwrap();
@@ -583,6 +1078,7 @@ async fn heartbeats_are_coalesced() {
         isolated: None,
         armed: None,
         partly_watched: None,
+        work_until: None,
     };
     let at = crate::clock::now() - 10;
     for i in 0..5 {
@@ -1189,6 +1685,7 @@ fn heartbeat_for(id: &str, stopping: bool) -> Vec<u8> {
         isolated: None,
         armed: None,
         partly_watched: None,
+        work_until: None,
     })
     .unwrap()
 }
@@ -4152,7 +4649,7 @@ async fn a_ban_that_fails_is_reported() {
                 name: "a:web-01".into(),
                 server: false,
             };
-            crate::pipeline::ingest_in_lane(tx, &st.cfg, &e, &raw, now, Some(&lane), true)
+            crate::pipeline::ingest_in_lane(tx, &st.cfg, &e, &raw, now, 0, Some(&lane), true)
                 .map(|_| ())
         })
         .await

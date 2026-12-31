@@ -106,6 +106,10 @@ pub struct ServerCfg {
     pub tls_key: Option<String>,
     #[serde(default = "d_offline")]
     pub offline_after_secs: u64,
+    /// A host whose agent has not been heard of for this long, whatever the
+    /// reason, raises a critical alarm (0: never). See `quiet_after`.
+    #[serde(default = "d_quiet")]
+    pub quiet_after_secs: u64,
     #[serde(default = "d_retention")]
     pub retention_days: u64,
     #[serde(default)]
@@ -176,6 +180,14 @@ pub struct ServerCfg {
     pub location: Option<Location>,
 }
 
+impl ServerCfg {
+    /// After how many seconds a host counts as quiet, if that is told: never
+    /// before it counts as offline.
+    pub fn quiet_after(&self) -> Option<u64> {
+        (self.quiet_after_secs > 0).then(|| self.quiet_after_secs.max(self.offline_after_secs))
+    }
+}
+
 fn d_agent_auth() -> String {
     "mixed".into()
 }
@@ -193,6 +205,9 @@ fn d_pool() -> u32 {
 }
 fn d_offline() -> u64 {
     180
+}
+fn d_quiet() -> u64 {
+    900
 }
 fn d_retention() -> u64 {
     90
@@ -265,6 +280,20 @@ pub struct NotifierCfg {
     pub enabled: bool,
     #[serde(default)]
     pub phases: Option<Vec<String>>,
+    /// Rules and hosts, with `*` for any text: see `routing.rs`.
+    #[serde(default)]
+    pub also_rules: Vec<String>,
+    #[serde(default)]
+    pub only_rules: Option<Vec<String>>,
+    #[serde(default)]
+    pub except_rules: Vec<String>,
+    #[serde(default)]
+    pub only_hosts: Option<Vec<String>>,
+    #[serde(default)]
+    pub except_hosts: Vec<String>,
+    /// Also send it the lines that changed in a file, not only how many.
+    #[serde(default)]
+    pub file_lines: bool,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -291,18 +320,6 @@ pub struct NotifierCfg {
     pub severity: Option<Severity>,
     #[serde(skip)]
     pub phase_list: Vec<Phase>,
-}
-
-impl NotifierCfg {
-    pub fn min(&self) -> Severity {
-        self.severity.unwrap_or(Severity::Medium)
-    }
-    /// `cut_off`: the call says that Tripvex isolates the host or shuts it down.
-    /// That is never below `min_severity`: a false alarm must not take a
-    /// healthy host off the network without anybody being told.
-    pub fn wants(&self, sev: Severity, phase: Phase, cut_off: bool) -> bool {
-        self.enabled && (cut_off || sev >= self.min()) && self.phase_list.contains(&phase)
-    }
 }
 
 /// Cross-host grouping: incidents with the same rule and indicator (source
@@ -449,6 +466,8 @@ pub struct AiCfg {
     pub base_url: String,
     /// HTTP(S) proxy for outbound calls, e.g. "http://proxy.internal:3128".
     pub proxy: String,
+    /// Also send it the lines that changed in a file, not only how many.
+    pub send_file_lines: bool,
     /// Review every incident at or above `min_severity` (advisory).
     pub review_incidents: bool,
     pub min_severity: String,
@@ -476,6 +495,7 @@ impl Default for AiCfg {
             model: String::new(),
             base_url: String::new(),
             proxy: String::new(),
+            send_file_lines: false,
             review_incidents: true,
             min_severity: "high".into(),
             gate: "advise".into(),
@@ -642,7 +662,7 @@ impl CrowdsecCfg {
         );
         // (LAPI versions before 1.8 forget alerts, with their bans, after
         // seven days.)
-        self.duration_secs = parse_duration(&self.duration)
+        self.duration_secs = tripvex_common::span::parse(&self.duration)
             .filter(|s| (60..=7 * 86_400 - 3600).contains(s))
             .ok_or_else(|| {
                 format!(
@@ -700,23 +720,6 @@ impl CrowdsecCfg {
         // no alarm says so.)
         crate::crowdsec::Client::new(self).map(|_| ())
     }
-}
-
-/// "90s", "30m", "4h", "2d" in seconds.
-fn parse_duration(s: &str) -> Option<u64> {
-    let s = s.trim();
-    let unit = match s.chars().last()? {
-        's' => 1,
-        'm' => 60,
-        'h' => 3600,
-        'd' => 86_400,
-        _ => return None,
-    };
-    s[..s.len() - 1]
-        .trim()
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(unit)
 }
 
 /// See `Config::storage`.
@@ -1221,6 +1224,32 @@ impl Config {
                 }
                 None => vec![Phase::Detected, Phase::Action],
             };
+            for (field, list) in [("only_rules", &n.only_rules), ("only_hosts", &n.only_hosts)] {
+                if list.as_ref().is_some_and(Vec::is_empty) {
+                    return Err(format!("{}: {} must name at least one", at, field));
+                }
+            }
+            for (field, list) in [
+                ("also_rules", Some(&n.also_rules)),
+                ("only_rules", n.only_rules.as_ref()),
+                ("except_rules", Some(&n.except_rules)),
+            ] {
+                for r in list.into_iter().flatten() {
+                    if !crate::clip::plain_rule(&r.replace('*', "x")) {
+                        return Err(format!("{}: {}: '{}' is not a rule name", at, field, r));
+                    }
+                }
+            }
+            for (field, list) in [
+                ("only_hosts", n.only_hosts.as_ref()),
+                ("except_hosts", Some(&n.except_hosts)),
+            ] {
+                for h in list.into_iter().flatten() {
+                    if h.is_empty() || h.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                        return Err(format!("{}: {}: '{}' is not a host name", at, field, h));
+                    }
+                }
+            }
             let need = |ok: bool, field: &str| {
                 if ok {
                     Ok(())
@@ -1500,9 +1529,7 @@ pub mod tests {
         );
         assert_eq!(c.notifiers[1].phase_list.len(), 3);
         assert_eq!(c.notifiers[2].name, "webhook-3");
-        assert!(c.notifiers[0].wants(Severity::Critical, Phase::Detected, false));
-        assert!(!c.notifiers[0].wants(Severity::Medium, Phase::Detected, false));
-        assert!(!c.notifiers[0].wants(Severity::Critical, Phase::Evidence, false));
+        assert_eq!(c.notifiers[0].phase_list, [Phase::Detected, Phase::Action]);
 
         let missing = format!("{}[[notifier]]\ntype = \"slack\"\n", base());
         assert!(Config::parse(&missing)

@@ -26,6 +26,7 @@ mod notify;
 mod outbox;
 mod pipeline;
 mod restore;
+mod routing;
 mod stats;
 mod store;
 mod util;
@@ -60,6 +61,9 @@ COMMANDS:
     agent pending           List enrollments waiting for approval
     agent approve <agent id> [--request <id>]   Let the installation that asked have its key
     agent reject <agent id> [--request <id>]    Turn a pending enrollment away
+    agent quiet <agent id> --allow <always|no|how long, like 2h or 3d>
+                            Whether this host may go quiet without an alarm
+                            (it is not always on, or no longer used)
     audit accept-start      Accept where the log starts (after an older server
                             pruned it during an upgrade); recorded in the log
     audit verify            Re-compute the audit log's hash chain
@@ -98,7 +102,7 @@ fn parse_args() -> Result<Args, String> {
             "-V" | "--version" => a.command = vec!["version".into()],
             s if s.starts_with("--config=") => a.config = PathBuf::from(&s["--config=".len()..]),
             "--name" | "--role" | "--expires-days" | "--after" | "--days" | "--to" | "--from"
-            | "--request" => {
+            | "--request" | "--allow" => {
                 let v = it.next().ok_or_else(|| format!("{} needs a value", arg))?;
                 a.flags.insert(arg.trim_start_matches('-').to_string(), v);
             }
@@ -148,7 +152,13 @@ fn main() -> ExitCode {
                 } else {
                     String::new()
                 }
-            )
+            );
+            for n in &c.notifiers {
+                println!("  {} is told of {}", n.name, n.told_of());
+            }
+            for d in routing::doubts(&c.notifiers) {
+                println!("note: {}", d);
+            }
         }),
         ["migrate"] => Config::load(&args.config).and_then(|c| {
             let s = open_store(&c)?;
@@ -456,7 +466,31 @@ fn agent_cmd(c: &Config, rest: &[&str], args: &Args) -> Result<(), String> {
             println!("removed {} pending enrollment(s) of {}", n, id);
             Ok(())
         }
-        _ => Err("usage: agent pending | agent approve <id> [--request <id>] | agent reject <id> [--request <id>]".into()),
+        ["quiet", id] => {
+            let allow = args.flags.get("allow").ok_or(
+                "agent quiet needs --allow: always, no, or how long from now (like 2h or 3d)",
+            )?;
+            db::quiet_allowance(allow, now)?;
+            let says = s.tx(|tx| {
+                let says = db::allow_quiet(tx, id, allow, now)?;
+                if says.is_some() {
+                    audit::append(
+                        tx,
+                        key,
+                        &audit::Entry::new(&actor, "cli", "agent.quiet_allowed", id)
+                            .details(json!({ "allow": allow.trim() })),
+                        now,
+                    )?;
+                }
+                Ok(says)
+            })?;
+            let says = says.ok_or_else(|| {
+                format!("no agent {}: its id is in the alarm, and on the dashboard under the host's name", util::printable(id))
+            })?;
+            println!("{}: {}", util::printable(id), says);
+            Ok(())
+        }
+        _ => Err("usage: agent pending | agent approve <id> [--request <id>] | agent reject <id> [--request <id>] | agent quiet <id> --allow <always|no|2h>".into()),
     }
 }
 

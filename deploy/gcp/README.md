@@ -132,9 +132,13 @@ phone app ntfy:
 ```toml
 [[notifier]]
 type = "ntfy"
-min_severity = "high"
+min_severity = "critical"
+also_rules = ["auth.guessed_login"]
 url = "https://ntfy.sh/<a long random topic>"
 ```
+
+(`also_rules` adds guessed SSH passwords to what is critical; see
+[Which alerts go where](../../docs/OPERATIONS.md#which-alerts-go-where).)
 
 Keep the file to yourself (`chmod 600`): it holds the notifiers' keys, and with
 ntfy whoever knows the topic can read the alerts. Every type is listed in

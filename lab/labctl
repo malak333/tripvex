@@ -421,7 +421,7 @@ cmd_run(){
 }
 
 # The scenarios that act on one host only: these run on every target.
-ONHOST="05 06 07 08 09 10 11 12 13 14 15 16 19 20 22 90"
+ONHOST="05 06 07 08 09 10 11 12 13 14 15 16 19 20 22 23 24 25 90"
 cmd_run_hosts(){
   local hosts="${1:-all}" only="${2:-}" h s f
   [ "$hosts" = all ] && hosts="$(for n in $(lab_names); do [ "$(lab_role "$n")" = target ] && echo "$n"; done)"

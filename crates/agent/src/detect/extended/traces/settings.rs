@@ -4,7 +4,7 @@
 use super::super::places;
 use super::super::{Memory, Settings};
 use super::CONFIG_RULE;
-use crate::config::{AuditMode, Config, Profile};
+use crate::config::{AuditMode, Config, Profile, ShowChanges};
 use crate::detect::rule_active;
 use crate::state::State;
 use crate::util::clip;
@@ -370,6 +370,21 @@ fn judge(name: &str, o: &Config, n: &Config) -> Does {
             o.detect.audit_connect && !n.detect.audit_connect,
             "connections are not recorded".into(),
         ),
+        "detect.file_writers" => less(
+            o.detect.file_writers && !n.detect.file_writers,
+            "alerts no longer say who changed a file".into(),
+        ),
+        "watch.show_changes" => {
+            let shown = |c: ShowChanges| match c {
+                ShowChanges::Off => 0,
+                ShowChanges::Defaults => 1,
+                ShowChanges::All => 2,
+            };
+            less(
+                shown(n.watch.show_changes) < shown(o.watch.show_changes),
+                "alerts no longer say what changed in a file, or in fewer of them".into(),
+            )
+        }
         _ => Unknown,
     }
 }
@@ -860,6 +875,8 @@ mod tests {
             "[response]\nnever_lock = [\"root\"]",
             "[response]\nreview_unreachable = \"hold\"",
             "[detect]\nkernel_audit = \"off\"",
+            "[detect]\nfile_writers = false",
+            "[watch]\nshow_changes = \"off\"",
             "[detect]\nbruteforce_threshold = 100000",
         ] {
             let (s, what) = does(all, &line(more));

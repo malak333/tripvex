@@ -83,6 +83,25 @@ then restart the agent. (`min_severity` is `critical`, so `high` only alerts.)
 every setting**, also over `arming = "auto"` and `alert_only_days = 0`, until
 the next `arm`. It does not reconnect an isolated host: that is `release`.
 
+For planned work, say how long it takes, and nobody has to remember `arm`:
+
+```bash
+sudo tripvex-agent disarm --for 2h     # also 30m, 1h30m, 1d; 1 minute to 7 days
+```
+
+The host only alerts until then and is armed again afterwards, by itself. Ten minutes
+before the end the agent tells root and whoever ran the command, on the terminals where
+they are logged in, so that they can run it again for more time. (For work of less than
+20 minutes it is two minutes before, and below 5 minutes nobody is told. On Windows the
+message is only in the agent's log.) Other users are not told: they could be the
+intruder. `arm` ends it early. When the time is up, the agent
+first looks at everything once more: what changed during the work still only alerts,
+and what changes after it contains the host. The report at the end (`agent.armed`)
+lists what would have contained the host in between. If there was anything, it comes
+as medium, so that somebody checks that it was the work: an intruder's program that
+was found during the work and still runs is not judged again. On a host that is not
+armed the command changes nothing, and says so.
+
 Both take effect within seconds and need no restart. Both are reported to the
 server with the name of whoever ran them: `agent.disarmed` (medium), and
 `agent.armed` (low, so it is on record but notifies only those who ask for
@@ -113,6 +132,10 @@ Good to know:
   (`agent.disarmed`). With `alert_only_days = 0` or, once the days are over
   again, `arming = "auto"` such a host arms as its config says: if you had
   disarmed it, disarm it again.
+- Planned work goes on across a restart of the agent or of the host, and ends at the
+  time you were told. If the agent is stopped at that moment, it ends at the next
+  start. An agent older than this setting (after a downgrade) takes it for a plain
+  `disarm`.
 - `disarm` also counts for an incident being handled at that moment, up to
   the point where the agent begins to isolate.
 - On a machine whose clock is wrong after a start (no battery, no time server
@@ -294,9 +317,10 @@ so (`agent.isolation_undone`):
   Docker does when it starts, or removed those in `iptables`.
 
 If the firewall fails three times in a row, the agent takes the network interfaces down,
-as it does where there is no firewall. The Tripvex server can't reach the host then. The
-agent keeps trying, and once the firewall cuts the host off again, IPv6 included, it brings
-the interfaces back up. The log names an interface or a default route that did not come back.
+as it does where there is no firewall. The Tripvex server can't reach the host then, and
+raises `agent.quiet` after 15 minutes. The agent keeps trying, and once the firewall cuts
+the host off again, IPv6 included, it brings the interfaces back up. The log names an
+interface or a default route that did not come back.
 
 If nothing works, the agent raises `response.failed` (critical), and the
 dashboard shows the host as connected, not as contained, until it is isolated again.

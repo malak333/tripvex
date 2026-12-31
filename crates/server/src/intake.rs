@@ -21,6 +21,7 @@ use crate::crowdsec;
 use crate::outbox::Lane;
 use crate::p;
 use crate::pipeline::{self, Outcome};
+use crate::routing::About;
 use crate::store::Tx;
 use std::net::IpAddr;
 use tripvex_common::{AgentInfo, Envelope, Phase, Severity};
@@ -34,6 +35,8 @@ pub struct Sender {
     pub ip: IpAddr,
     /// Signed with the agent's own key, not the shared token.
     pub own_key: bool,
+    /// When it was signed, by the agent's clock.
+    pub signed: u64,
 }
 
 pub enum Accepted {
@@ -193,7 +196,9 @@ pub fn accept(
     if vouched && cfg.crowdsec.enabled {
         crowdsec::saw(tx, from.ip, "agent", &env.agent.id, now)?;
     }
-    let out = pipeline::ingest_in_lane(tx, cfg, env, raw, now, Some(&lane), vouched)?;
+    // (Both are times of the same clock.)
+    let late = from.signed.saturating_sub(env.ts);
+    let out = pipeline::ingest_in_lane(tx, cfg, env, raw, now, late, Some(&lane), vouched)?;
     if out.fresh {
         // Last, so that agents that share a budget do not wait for each other
         // any longer than they must.
@@ -282,7 +287,12 @@ fn flooding(
         test: false,
     };
     let raw = serde_json::to_string(&alarm).map_err(|e| e.to_string())?;
-    let out = pipeline::ingest_in_lane(tx, cfg, &alarm, &raw, now, None, false)?;
+    // (Which of the new hosts it is, is up to whoever is behind them.)
+    let whom = match source {
+        None => About::Itself,
+        Some(_) => About::Everyone,
+    };
+    let out = pipeline::ingest_about(tx, cfg, &alarm, whom, &raw, now)?;
     Ok(out.fresh.then(|| Box::new(alarm)))
 }
 
@@ -327,6 +337,7 @@ pub mod tests {
         let from = Sender {
             ip: ip.parse().unwrap(),
             own_key,
+            signed: 0,
         };
         let raw = serde_json::to_string(e).unwrap();
         match s.tx(|tx| accept(tx, c, e, &raw, &from, now)).unwrap() {

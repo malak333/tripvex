@@ -47,6 +47,8 @@ pre { margin:0; padding:12px; white-space:pre-wrap; word-break:break-word; font:
 .detail dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; margin:0 0 12px; }
 .detail dt { color:var(--muted); } .detail dd { margin:0; word-break:break-word; }
 .finding { border-left:3px solid var(--line); padding:4px 0 4px 12px; margin:8px 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.diff { border:1px solid var(--line); border-radius:6px; padding:6px 10px; margin:4px 0; }
+.diff .added { color:var(--ok); } .diff .removed { color:var(--critical); }
 .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:8px 0; }
 .badge { display:inline-block; padding:1px 8px; border-radius:10px; border:1px solid var(--line); font-size:12px; }
 .ai { border:1px solid var(--line); border-radius:8px; padding:8px 12px; margin:8px 0; }
@@ -504,7 +506,12 @@ async function detail(id) {
         const div = el("div", undefined, "finding");
         div.append(el("div", "[" + f.severity + "] " + f.rule + ": " + f.title, sevClass(f.severity)));
         if (f.detail) div.append(el("div", f.detail));
-        for (const [k, v] of Object.entries(f.evidence || {})) div.append(el("div", k + " = " + v, "muted"));
+        for (const [k, v] of Object.entries(f.evidence || {})) {
+          if (k !== "changed_lines") { div.append(el("div", k + " = " + v, "muted")); continue; }
+          const pre = el("pre", undefined, "diff");
+          for (const l of v.split("\n")) pre.append(el("div", l, l[0] === "+" ? "added" : l[0] === "-" ? "removed" : "muted"));
+          div.append(el("div", "What changed in the file (+ added, - removed, what looks like a secret is hidden):"), pre);
+        }
         for (const s of f.next_steps || []) div.append(el("div", "→ " + s));
         box.append(div);
       }
@@ -634,6 +641,24 @@ async function loadAgents() {
     else if (g.connected) conn.append(el("div", "connected", "good"));
     else conn.append(el("div", "lost contact", "sev sev-critical"));
     conn.append(el("div", "last report " + when(g.last_seen), "muted"));
+    // Hosts that are not always on: no alarm when they go quiet.
+    const quietWords = g.quiet_allowed === "always" ? "may go quiet: no alarm"
+      : typeof g.quiet_allowed === "number" ? "may go quiet until " + when(g.quiet_allowed) : "";
+    if (quietWords) conn.append(el("div", quietWords, "muted"));
+    if (can("manage") && g.status !== "blocked") {
+      const s = el("select"); s.setAttribute("aria-label", "If " + host + " goes quiet"); s.style.maxWidth = "170px";
+      for (const [v, t] of [["", "If it goes quiet..."], ["no", "raise an alarm"], ["2h", "no alarm for 2 hours"], ["1d", "no alarm for a day"], ["7d", "no alarm for a week"], ["always", "never an alarm"]]) {
+        const o = el("option", t); o.value = v; s.append(o);
+      }
+      s.addEventListener("change", async () => {
+        const allow = s.value;
+        if (!allow) return;
+        if (allow === "always" && !confirm("Never raise an alarm when " + host + " goes quiet? Someone who stops its agent will not be noticed either.")) { s.value = ""; return; }
+        try { const q = await api("/api/v1/agents/" + encodeURIComponent(g.id) + "/quiet", { method: "POST", body: { allow } });
+          await loadAgents(); $("status").textContent = host + ": " + q.note; } catch (e) { s.value = ""; problem(e); }
+      });
+      conn.append(s);
+    }
 
     // Network: has the agent cut the host off?
     const net = el("td"); net.style.whiteSpace = "normal"; net.style.minWidth = "150px";
@@ -691,7 +716,10 @@ async function loadAgents() {
     const arm = el("td"); arm.style.whiteSpace = "normal"; arm.style.minWidth = "120px";
     arm.append(el("div", g.response || "unknown"));
     if (g.armed === true) arm.append(el("div", "armed", "good"));
-    else if (g.armed === false) {
+    else if (g.armed === false && g.work_until) {
+      arm.append(el("div", "alert only until " + when(g.work_until), "sev sev-medium"));
+      arm.append(el("div", "planned work: it arms itself again then, or now with `tripvex-agent arm` on the host", "muted"));
+    } else if (g.armed === false) {
       arm.append(el("div", "alert only: not armed", "sev sev-medium"));
       arm.append(el("div", g.response === "alert" ? "set response.action in its agent.toml, then run `tripvex-agent arm` on the host" : "review its alerts, then run `tripvex-agent arm` on the host", "muted"));
     } else arm.append(el("div", "armed or not: unknown (the agent does not say)", "muted"));

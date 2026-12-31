@@ -596,8 +596,15 @@ pub async fn record(
 ) -> Result<bool, String> {
     let now = crate::clock::now();
     let h = hit.clone();
-    let env = match state.tx(move |tx| incident_for(tx, &h, now)).await {
-        Ok(Some(env)) => env,
+    let found = state.tx(move |tx| {
+        let env = incident_for(tx, &h, now)?;
+        // Several hosts can hold the same key.
+        let hosts = owners(tx, &h.token)?;
+        let hosts = hosts.into_iter().map(|o| (o.agent_id, o.hostname));
+        Ok(env.map(|e| (e, hosts.collect::<Vec<_>>())))
+    });
+    let (env, hosts) = match found.await {
+        Ok(Some(found)) => found,
         Ok(None) => return Ok(false),
         Err(e) => return Err(e),
     };
@@ -608,7 +615,7 @@ pub async fn record(
         hit.source,
         env.incident_id
     );
-    crate::pipeline::raise(state, env).await?;
+    crate::pipeline::raise(state, env, hosts).await?;
     Ok(true)
 }
 

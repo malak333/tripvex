@@ -42,6 +42,8 @@ pub struct WouldHave {
     pub count: u64,
     pub first_ts: u64,
     pub last_ts: u64,
+    /// Seen during the planned work that is under way (or was the last).
+    pub in_work: bool,
 }
 
 /// An incident for which this host contained itself.
@@ -63,6 +65,12 @@ pub struct ArmingReport {
     pub armed: bool,
     pub by: String,
     pub ts: u64,
+    /// When the planned work ends that it was disarmed for (0: no end).
+    pub until: u64,
+    /// That work is over.
+    pub over: bool,
+    /// What would have contained the host during it.
+    pub found: Vec<String>,
 }
 
 /// The keys in an `authorized_keys` file, to tell a rewrite that only removes
@@ -162,6 +170,8 @@ pub struct State {
     /// Whether this host may act (since 0.5). `None`: written by an earlier
     /// version, and not judged yet (see `respond::settle_arming`).
     pub arming: Option<Arming>,
+    /// `arming` is `Disarmed` only until this is over (see `work.rs`).
+    pub work: Option<crate::work::Work>,
     /// Changes of `arming` still to be reported.
     pub arming_reports: Vec<ArmingReport>,
     /// What would have contained this host while it only alerted.
@@ -179,6 +189,9 @@ pub struct State {
     /// including whether the host was armed, is lost. Kept until that has
     /// been reported.
     pub lost: bool,
+    /// See `work.rs`.
+    #[serde(skip)]
+    pub work_run: crate::work::Run,
     /// The host is meant to be isolated, and is not: its firewall rules are
     /// gone and could not be put back.
     #[serde(skip)]
@@ -369,6 +382,7 @@ impl State {
         findings: impl Iterator<Item = &'a tripvex_common::Finding>,
         now: u64,
     ) {
+        let in_work = self.work.is_some();
         for f in findings {
             self.dirty = true;
             let (rule, key) = (plain(&f.rule, 80), plain(&f.key, 300));
@@ -379,6 +393,7 @@ impl State {
             {
                 w.count = w.count.saturating_add(1);
                 w.last_ts = now;
+                w.in_work |= in_work;
                 continue;
             }
             self.would_have.push(WouldHave {
@@ -388,6 +403,7 @@ impl State {
                 count: 1,
                 first_ts: now,
                 last_ts: now,
+                in_work,
             });
             if self.would_have.len() <= WOULD_HAVE_MAX {
                 continue;

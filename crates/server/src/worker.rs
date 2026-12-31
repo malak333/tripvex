@@ -814,7 +814,9 @@ pub async fn deadman_check(
     // in between, nobody looks silent by the new one's time. But this server's
     // own clock may just have been set ahead, and `now` with it. And should the
     // new one's clock be behind, it is asked again when the agents are judged.
-    let found = silent_agents(state, now.min(clock.time), true).await?;
+    let now = now.min(clock.time);
+    let found = silent_agents(state, now, true).await?;
+    quiet_hosts(state, now, true).await?;
     Ok(Looked::Found(found))
 }
 
@@ -880,6 +882,202 @@ async fn deadman_portion(state: &Arc<AppState>, now: u64, ask: bool) -> Result<u
         state.review_in_background(env);
     }
     Ok(raised.len())
+}
+
+/// Hosts in one alarm, and how many of them it names.
+const QUIET_PORTION: u32 = 1000;
+const QUIET_NAMED: usize = 50;
+/// Hosts that a power cut takes away are last heard within this time.
+const AT_ONCE: u64 = 120;
+
+/// Tell of hosts that nobody watches any more: however their agents came to
+/// be silent, also by a clean stop, which an intruder with root can do too.
+/// (An upgrade or a restart takes less time than `quiet_after`.) Returns how
+/// many alarms that made.
+pub async fn quiet_hosts(state: &Arc<AppState>, now: u64, ask: bool) -> Result<usize, String> {
+    let Some(after) = state.cfg.server.quiet_after() else {
+        return Ok(0);
+    };
+    let mut total = 0;
+    loop {
+        let st = state.clone();
+        // One transaction, as for the silent ones.
+        let (found, raised) = state
+            .tx(move |tx| {
+                let mut now = now;
+                if ask {
+                    tx.set_clock()?;
+                    now = now.min(clock::now());
+                }
+                let cutoff = now.saturating_sub(after);
+                // What takes many hosts away at once, a power cut or a broken
+                // link, does so within the time between two heartbeats.
+                let soon = cutoff + (after / 10).min(90);
+                let gone = db::mark_quiet(tx, now, cutoff, soon, QUIET_PORTION)?;
+                let found = gone.len();
+                // Made-up hosts must not hide a real one among them.
+                let mut together: std::collections::BTreeMap<_, Vec<_>> = Default::default();
+                for a in gone {
+                    let made_up = !crate::intake::vouched(tx, &st.cfg, &a.info.id, now)?;
+                    together.entry(made_up).or_default().push(a);
+                }
+                let mut raised = Vec::new();
+                for hosts in together.into_values() {
+                    let env = quiet_alarm(&hosts, now);
+                    let about = |a: &db::QuietAgent| (a.info.id.clone(), a.info.hostname.clone());
+                    let about: Vec<_> = hosts.iter().map(about).collect();
+                    let names: Vec<_> = hosts.iter().map(|a| a.info.id.as_str()).collect();
+                    crate::warn!("quiet for more than {} s: {}", after, names.join(", "));
+                    let raw = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+                    let whom = crate::routing::About::Hosts(&about);
+                    if crate::pipeline::ingest_about(tx, &st.cfg, &env, whom, &raw, now)?.fresh {
+                        raised.push(env);
+                    }
+                }
+                Ok((found, raised))
+            })
+            .await?;
+        if !raised.is_empty() {
+            state.wake();
+        }
+        for env in &raised {
+            state.review_in_background(env);
+        }
+        total += raised.len();
+        if found < QUIET_PORTION as usize {
+            return Ok(total);
+        }
+    }
+}
+
+/// One alarm about these hosts (at least one). The one that has been quiet for
+/// longest comes first.
+fn quiet_alarm(hosts: &[db::QuietAgent], now: u64) -> Envelope {
+    let first = &hosts[0];
+    // (Written by whoever is on the host: one line, and not too long.)
+    let name = |a: &db::QuietAgent| {
+        let n = match a.info.hostname.as_str() {
+            "" => a.info.id.as_str(),
+            h => h,
+        };
+        crate::util::trunc(&crate::util::printable(n), 80)
+    };
+    let how = |a: &db::QuietAgent| match a.status.as_str() {
+        "stopped" => "its agent was stopped and has not been started again",
+        "contained" => "Tripvex isolated it, and since then its agent has gone silent too",
+        _ => "its agent went silent without a word",
+    };
+    let words = |a: &db::QuietAgent| tripvex_common::span::words(now.saturating_sub(a.last_seen));
+    let stopped = hosts.iter().filter(|a| a.status == "stopped").count();
+    let (title, detail) = match hosts {
+        [one] => (
+            format!("Nobody is watching {}: {}", name(one), how(one)),
+            format!(
+                "Nothing has been heard from this host for {}. Until its agent runs again, nothing that happens there is noticed. It may be down or off the network. Stopping the agent is also one of the first things an intruder does.",
+                words(one)
+            ),
+        ),
+        _ => {
+            let last = &hosts[hosts.len() - 1];
+            let at_once = last.last_seen.saturating_sub(first.last_seen) <= AT_ONCE;
+            let what = match stopped {
+                0 if at_once => "They vanished at about the same time: that looks like a power cut or a broken network link.".to_string(),
+                0 => "Their agents went silent without a word: the hosts may be down or off the network.".into(),
+                n => format!(
+                    "{} stopped, which no power cut or broken network link does: somebody did that, or something such as an update. Stopping the agents is also one of the first things an intruder does.",
+                    match n == hosts.len() {
+                        true => "Their agents were all".to_string(),
+                        false if n == 1 => "The agent of one of them was".into(),
+                        false => format!("The agents of {} of them were", n),
+                    }
+                ),
+            };
+            let named: Vec<_> = hosts.iter().take(5).map(name).collect();
+            (
+                format!(
+                    "Nobody is watching {} hosts{}: {}{}",
+                    hosts.len(),
+                    match stopped {
+                        0 => String::new(),
+                        n if n == hosts.len() => " whose agents were stopped".into(),
+                        n => format!(" ({} of the agents were stopped)", n),
+                    },
+                    named.join(", "),
+                    if hosts.len() > 5 { ", ..." } else { "" }
+                ),
+                format!(
+                    "Nothing has been heard from these {} hosts for {}. {} Until their agents run again, nothing that happens there is noticed.",
+                    hosts.len(),
+                    match words(first) == words(last) {
+                        true => words(first),
+                        false => format!("{} to {}", words(last), words(first)),
+                    },
+                    what
+                ),
+            )
+        }
+    };
+    let mut finding =
+        crate::clock::finding("agent.quiet", Severity::Critical, title).detail(detail);
+    finding = finding
+        .key(&first.info.id)
+        .ev("last_seen", rfc3339(first.last_seen))
+        .ev("silent_for_secs", now.saturating_sub(first.last_seen));
+    if hosts.len() == 1 {
+        finding = finding.ev("why", how(first));
+    } else {
+        let mut list: Vec<_> = hosts
+            .iter()
+            .take(QUIET_NAMED)
+            .map(|a| {
+                format!(
+                    "{} ({}, last heard {})",
+                    name(a),
+                    a.status,
+                    rfc3339(a.last_seen)
+                )
+            })
+            .collect();
+        if hosts.len() > QUIET_NAMED {
+            list.push(format!("and {} more", hosts.len() - QUIET_NAMED));
+        }
+        finding = finding
+            .ev("host_count", hosts.len())
+            .ev("stopped", stopped)
+            .ev("hosts", list.join(", "));
+    }
+    if first.work_until > 0 {
+        finding = finding.ev("planned_work_until", rfc3339(first.work_until));
+    }
+    finding.next_steps = vec![
+        "Is the host up, and does its agent run? On Linux: `systemctl status tripvex-agent`. Start it again if it was stopped on purpose and the work is done.".into(),
+        "If nobody on your team stopped it, someone else is root on this host: treat it as compromised.".into(),
+        format!(
+            "If the host is not always on, or is no longer used, say so on the dashboard (under Agents) or with `tripvex-server agent quiet {} --allow always`: then there is no such alarm for it.",
+            match hosts {
+                [one] => crate::util::shell_word(&one.info.id),
+                _ => "<agent id>".into(),
+            }
+        ),
+    ];
+    Envelope {
+        incident_id: format!(
+            "quiet-{}",
+            &tripvex_common::sha256_hex(
+                format!("{}|{}|{}", first.info.id, first.last_seen, now).as_bytes()
+            )[..20]
+        ),
+        phase: Phase::Detected,
+        seq: 1,
+        ts: now,
+        agent: first.info.clone(),
+        severity: Severity::Critical,
+        summary: finding.title.clone(),
+        findings: vec![finding],
+        context: None,
+        action: None,
+        test: false,
+    }
 }
 
 /// Wait until `works`, asked every `every`, has answered for as long as
@@ -1644,6 +1842,7 @@ mod tests {
             isolated: None,
             armed: None,
             partly_watched: None,
+            work_until: None,
         };
         let waiting = std::sync::Mutex::new(std::collections::HashMap::from([(
             "a".to_string(),

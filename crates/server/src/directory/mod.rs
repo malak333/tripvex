@@ -1038,12 +1038,12 @@ mod tests {
         c.directories[0].max_per_hour = 4;
         s.tx(|tx| {
             let e = action(&["a1", "a2", "a3", "a4", "a5"], false);
-            crate::db::store_event(tx, &e, "{}", 100, true)?;
+            crate::db::store_event(tx, &e, "{}", 100, 0, true)?;
             assert_eq!(plan(tx, &c, &e, 100)?.0, 2, "half the cap for one host");
             let mut other = action(&["real"], false);
             other.incident_id = "other".into();
             other.agent.id = "db-01".into();
-            crate::db::store_event(tx, &other, "{}", 100, true)?;
+            crate::db::store_event(tx, &other, "{}", 100, 0, true)?;
             assert_eq!(plan(tx, &c, &other, 100)?.0, 1, "another host still can");
             Ok(())
         })

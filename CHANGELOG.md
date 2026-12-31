@@ -8,8 +8,53 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Upgrade the server first, then the agents.
+
 ### Added
 
+- **An alarm when a host goes quiet.** `agent.quiet`, critical: the server has not
+  heard from a host for 15 minutes (`quiet_after_secs`), also when its agent was
+  stopped politely, which an intruder with root can do too. Until now a clean stop
+  raised a medium `agent.stopped` and nothing more. An upgrade or a restart takes
+  less time and raises nothing. Hosts that go quiet together share one alarm, and a
+  host that falls silent because Tripvex cut it off raises none. For a laptop,
+  or a host that is no longer used: "If it goes quiet" on the dashboard's Agents
+  tab, or `tripvex-server agent quiet <agent id> --allow always` (or `--allow 2h`
+  before longer work). See
+  [Hosts that go quiet](docs/OPERATIONS.md#hosts-that-go-quiet).
+
+  Hosts that are already offline or stopped at the upgrade raise no alarm until
+  they have reported once more. The next time one of your machines that are not
+  always on is off for 15 minutes, you do get one: name them after the upgrade.
+- **Planned work that ends by itself.** `tripvex-agent disarm --for 2h`: the host only
+  alerts for so long and then arms itself again. Whoever asked for it is told
+  before it ends, and what changed until the end still counts as part of the work.
+  See [Arming](docs/RESPONSE.md#arming).
+- **What changed in a file, and who changed it.** An alert about a watched file says
+  which lines were added and removed, or for `authorized_keys` which key came or
+  went (type, fingerprint and comment), and for `/etc/shadow` whose password
+  changed. On Linux with kernel audit it also names the program that made the
+  change, the user who had logged in to start it and, over SSH, from which address.
+  Until now that needed `allow.config_management`.
+
+  For this the agent keeps a copy of the small text files of the built-in watch list
+  in its state directory, readable by root alone, and none of the password hashes.
+  What looks like a password, key or token is replaced by `[hidden]` before
+  anything leaves the host, or by `[hidden, 3 words]` where it is more than one
+  word. The lines are shown on the dashboard. Notifiers and the
+  AI review get only their number, unless you set `file_lines = true` at the
+  notifier or `send_file_lines = true` under `[ai]`. To switch it off:
+  `show_changes = "off"` under `[watch]` and `file_writers = false` under
+  `[detect]` in the agent's config. See
+  [What changed in a file](docs/RULES.md#what-changed-in-a-file).
+- **Choose which alerts go where.** A notifier can take or leave alerts by rule and by
+  host: `also_rules`, `only_rules`, `except_rules`, `only_hosts` and `except_hosts`.
+  For example `min_severity = "critical"` with `also_rules = ["auth.guessed_login"]`
+  sends a guessed SSH password to your phone without every other high alert. Without
+  these settings nothing changes. That a host was cut off, or that cutting it off
+  failed, is always told.
+  `tripvex-server check-config` now prints who is told of what. See
+  [Which alerts go where](docs/OPERATIONS.md#which-alerts-go-where).
 - 14 new detection rules in the extended profile (Linux). They find what an
   intruder does without starting a shell, and what follows a break-in:
   `web.script_written`, `proc.service_program`, `proc.new_program`,
@@ -33,8 +78,20 @@ and versions follow [Semantic Versioning](https://semver.org/).
   processor time while many files are written. It raises its own limit of open
   files to 65536 if that is allowed.
 
+### Changed
+
+- The database gets new columns (schema version 12). To go back to an earlier
+  version you need the copy from before the upgrade: see
+  [Rolling back](docs/OPERATIONS.md#rolling-back). An older agent does not start
+  with the new settings (`show_changes`, `file_writers`) in its config: take them
+  out before you go back.
+
 ### Fixed
 
+- `tripvex-agent disarm` said "It is still isolated" of a host whose isolation was on
+  record but not in force. Now it says that instead.
+- When somebody ran `disarm` while the host was about to act, the finding was missing
+  from the list that `tripvex-agent arm` shows.
 - In every profile: the agent no longer waits for a file system that does not
   answer. Before Linux 5.6 this does not hold for every check: watch the server
   for `agent.offline` there.

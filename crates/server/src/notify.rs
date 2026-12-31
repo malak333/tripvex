@@ -5,9 +5,10 @@ use crate::app::AppState;
 use crate::config::NotifierCfg;
 use crate::util::{rfc3339, trunc};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use tripvex_common::http::HttpClient;
 use tripvex_common::sign;
-use tripvex_common::{Envelope, Phase, ResponseKind, Severity};
+use tripvex_common::{Envelope, Finding, Phase, ResponseKind, Severity, CHANGED_LINES};
 
 /// With doubling backoff capped at 15 minutes: about an hour and a half.
 pub const MAX_ATTEMPTS: u32 = 15;
@@ -135,6 +136,11 @@ pub fn body(env: &Envelope, public_url: Option<&str>) -> String {
                 out.push(format!("    {}", f.detail));
             }
             for (k, v) in &f.evidence {
+                if k == CHANGED_LINES && v.contains('\n') {
+                    out.push(format!("    {}:", k));
+                    out.extend(trunc(v, 2000).lines().map(|l| format!("      {}", l)));
+                    continue;
+                }
                 out.push(format!("    {} = {}", k, trunc(v, 500)));
             }
         }
@@ -275,12 +281,30 @@ fn json_out(
     })
 }
 
+/// The envelope as this notifier gets it. Lines of a changed file stay on the
+/// server: a chat keeps what it is sent, and more people read it.
+fn as_told<'a>(n: &NotifierCfg, env: &'a Envelope) -> Cow<'a, Envelope> {
+    let has = |f: &Finding| f.evidence.contains_key(CHANGED_LINES);
+    if n.file_lines || !env.findings.iter().any(has) {
+        return Cow::Borrowed(env);
+    }
+    let mut e = env.clone();
+    for f in e.findings.iter_mut().filter(|f| has(f)) {
+        f.evidence.insert(
+            CHANGED_LINES.into(),
+            "not sent here, see the incident in Tripvex".into(),
+        );
+    }
+    Cow::Owned(e)
+}
+
 /// Build the provider-specific request for one envelope.
 pub fn build(
     n: &NotifierCfg,
     env: &Envelope,
     public_url: Option<&str>,
 ) -> Result<Outbound, String> {
+    let env = &*as_told(n, env);
     let title = title(env);
     let text = body(env, public_url);
     let link =
@@ -885,6 +909,38 @@ pub mod tests {
             .headers
             .iter()
             .all(|(_, v)| v.is_ascii() && !v.contains('\n')));
+    }
+
+    /// The text of a file goes to the dashboard, and to a chat only on request.
+    #[test]
+    fn changed_lines_stay_here_unless_asked_for() {
+        let mut env = sample(Phase::Detected);
+        env.findings[0].evidence.insert(
+            CHANGED_LINES.into(),
+            "- PermitRootLogin no\n+ PermitRootLogin yes".into(),
+        );
+        for kind in [
+            "pagerduty",
+            "alertmanager",
+            "slack",
+            "discord",
+            "teams",
+            "opsgenie",
+            "datadog",
+            "splunk_hec",
+            "telegram",
+            "ntfy",
+            "webhook",
+        ] {
+            let mut n = notifier(kind);
+            let text =
+                |n: &NotifierCfg| String::from_utf8(build(n, &env, None).unwrap().body).unwrap();
+            assert!(!text(&n).contains("PermitRootLogin"), "{}", kind);
+            n.file_lines = true;
+            if ["slack", "ntfy", "webhook", "splunk_hec"].contains(&kind) {
+                assert!(text(&n).contains("+ PermitRootLogin yes"), "{}", kind);
+            }
+        }
     }
 
     #[test]

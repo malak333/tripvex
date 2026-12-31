@@ -54,6 +54,7 @@ fn send(s: &Store, c: &Config, e: &Envelope) {
         let from = Sender {
             ip: "192.0.2.77".parse().unwrap(),
             own_key: true,
+            signed: 0,
         };
         let raw = serde_json::to_string(e).unwrap();
         match intake::accept(tx, c, e, &raw, &from, now())? {
@@ -332,6 +333,7 @@ fn only_a_vouched_agent_with_its_own_key_can_have_an_address_banned() {
         let from = Sender {
             ip: "192.0.2.77".parse().unwrap(),
             own_key,
+            signed: 0,
         };
         s.tx(|tx| intake::accept(tx, &c, &e, "{}", &from, now()).map(|_| ()))
             .unwrap();

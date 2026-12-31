@@ -137,6 +137,12 @@ canaries = []
 # Skip the built-in per-OS watch list (passwd, sudoers, sshd_config, cron,
 # launchd, startup folders, ...).
 disable_defaults = false
+# Say in an alert what changed in a file. For that the agent keeps a copy of
+# small text files in its state directory (root only; no password hashes).
+# "defaults": files of the built-in list. "all": also those in `files` above.
+# "off": no copies. What looks like a password or key is hidden before it is
+# sent; see "What changed in a file" in docs/RULES.md.
+show_changes = "defaults"
 
 [honeytokens]
 # Plant decoy credentials (fake AWS keys, an SSH private key, database
@@ -177,6 +183,9 @@ include_loopback = false
 # modules only ("off"). The agent adds its own rules, keyed "tripvex", and
 # never changes anyone else's; it reads beside auditd. See docs/RULES.md.
 kernel_audit = "auto"
+# Linux, with kernel_audit: name the program that changed a watched file, who
+# had logged in to start it, and from where.
+file_writers = true
 # Linux, with kernel_audit: also record outbound connections, and attach the
 # addresses a process connected to to any finding about it. Off by default:
 # on busy servers connections are frequent enough to load the audit queue.

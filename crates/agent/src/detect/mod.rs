@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod audit;
 pub mod bans;
+pub mod changes;
 pub mod cm;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod extended;
@@ -11,6 +12,7 @@ pub mod fim;
 pub mod honeytokens;
 pub mod kevents;
 pub mod logins;
+pub mod mask;
 pub mod net;
 pub mod origin;
 pub mod playbook;
@@ -109,15 +111,19 @@ pub struct Engine {
     updates: updates::Updates,
     /// The rules of the extended profile that need more than a look.
     extended: extended::Extended,
+    /// What the watched files said at the last pass.
+    copies: Option<changes::Copies>,
 }
 
 impl Engine {
     pub fn new(cfg: Config, mut state: State) -> Engine {
         fix_first_seen(&mut state, tripvex_common::now(), CLOCK_PATIENCE);
         let cm = cm::entries(&cfg.allow.config_management);
+        let fim = fim::Fim::new(&cfg);
         Engine {
-            fim: fim::Fim::new(&cfg),
             extended: extended::Extended::new(&cfg),
+            copies: changes::Copies::open(&cfg, &fim, &state),
+            fim,
             cfg,
             state,
             procs: procs::ProcMon::default(),
@@ -136,6 +142,11 @@ impl Engine {
             fim_window: None,
             updates: updates::Updates::new(crate::packages::Packages::here()),
         }
+    }
+
+    /// The next pass looks at the files too, whenever it last did.
+    pub fn look_at_everything(&mut self) {
+        self.last_slow = None;
     }
 
     /// Snapshot of the host as of the last pass, for the evidence call.
@@ -163,7 +174,8 @@ impl Engine {
         let reliable = audit::events_reliable();
         let writes_complete = audit::writes_complete();
         audit::maintain();
-        if !self.cm.is_empty() {
+        let name_writers = !self.cm.is_empty() || self.cfg.detect.file_writers;
+        if name_writers {
             self.collect_writes(reliable && writes_complete);
         }
         // Parents of processes that may be gone by now, for ptrace targets:
@@ -235,6 +247,10 @@ impl Engine {
             kevents::clear_fim_dirty();
             let before = updates::fingerprints(&self.fim, &self.state);
             let mut changed = self.fim.scan(&mut self.state);
+            if let Some(c) = &mut self.copies {
+                c.explain(&mut changed);
+                c.learn(&self.state);
+            }
             changed.extend(self.extended.start_up_files(&self.cfg, &mut self.state));
             // Read in the same window as the files, so that an account
             // configuration management added (useradd under a Puppet run)
@@ -253,7 +269,8 @@ impl Engine {
             if cfg!(target_os = "linux") {
                 changed.append(&mut accts);
             }
-            if !self.cm.is_empty() {
+            if name_writers {
+                self.await_writers(&changed);
                 self.judge_writers(&mut changed, started);
             }
             // (What the start-up scan finds is never acted on, so it is not
@@ -271,7 +288,17 @@ impl Engine {
             let dirs = self.extended.watch_dirs(&self.cfg, self.fim.watch_dirs());
             kevents::watch_dirs(&self.extended.watch_homes(&self.cfg, &dirs));
             if !self.cm.is_empty() {
-                audit::watch_writes(&dirs);
+                audit::watch_writes(&dirs, true);
+            } else if name_writers {
+                // Only for what would be reported.
+                let cfg = &self.cfg;
+                let own = |rule: &str| rule == OWN_FILES;
+                let mut dirs = self.fim.dirs_of(&|r| rule_active(cfg, r) && !own(r));
+                // Not whole directories of the operator's own: there can be
+                // any amount of writing in those.
+                let files = self.fim.dirs_of(&|r| rule_active(cfg, r) && own(r));
+                dirs.extend(files.into_iter().filter(|(_, names)| names.is_some()));
+                audit::watch_writes(&dirs, false);
             }
             let found = self.kernel_modules(&[]);
             if !found.is_empty() {
@@ -435,12 +462,30 @@ impl Engine {
         if !reliable || !audit::active() {
             self.writes_reliable = false;
         }
-        // Bounded: a window that overflows is not trusted.
-        if self.writes.len() + w.len() > 8192 {
-            self.writes_reliable = false;
-            self.writes.clear();
-        }
         self.writes.append(&mut w);
+        // Bounded: a window that overflows is not trusted. The newest say who
+        // made the last change.
+        let over = self.writes.len().saturating_sub(8192);
+        if over > 0 {
+            self.writes_reliable = false;
+            self.writes.drain(..over);
+        }
+    }
+
+    /// The kernel's report of a write can come a moment after the change it
+    /// made was seen. Without configuration management to tell apart, nothing
+    /// else has waited for it.
+    fn await_writers(&mut self, changed: &[Finding]) {
+        if !audit::active() {
+            return;
+        }
+        let since = Instant::now();
+        while !cm::all_named(changed, &self.writes, &LiveHost { window: None })
+            && since.elapsed() < Duration::from_millis(500)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+            self.collect_writes(true);
+        }
     }
 
     /// Tell configuration management's changes from anyone else's, then
@@ -453,6 +498,28 @@ impl Engine {
         };
         let trusted = self.writes_reliable && self.fim_window.is_some() && audit::active();
         cm::judge(&self.cm, changed, &self.writes, trusted, &host);
+        // Not left open: a missing name must not look like a missing feature.
+        if cfg!(target_os = "linux") && !self.first {
+            for f in changed.iter_mut().filter(|f| f.rule.starts_with("fim.")) {
+                if f.evidence.contains_key("writer") {
+                    continue;
+                }
+                let path = f.evidence.get("path").map(|p| audit::canonical(p));
+                let watched = path.as_ref().is_some_and(|p| cm::Host::watched(&host, p));
+                let why = if !audit::active() {
+                    "not known: kernel audit is not available on this host, or switched off"
+                } else if f.rule == OWN_FILES && !watched {
+                    "not known: the kernel is asked about files that watch.files names one by one, not about whole directories"
+                } else if !path.is_some_and(|p| cm::Host::covered(&host, &p)) {
+                    "not known: the kernel did not watch this file for the agent when it changed"
+                } else if !trusted {
+                    "not known: not every write that the kernel reported arrived"
+                } else {
+                    "not known: the kernel did not report the write (changed through another name, or not on this host)"
+                };
+                f.evidence.insert("writer".into(), why.into());
+            }
+        }
         // Kept a little longer: an event read just before this pass may
         // be for a write the next one sees.
         let keep = started
@@ -800,6 +867,9 @@ fn evidence_first(
     procs.sort_by_key(|p| (!named.contains(&p.pid), std::cmp::Reverse((p.start, p.pid))));
     procs
 }
+
+/// The rule for what the operator lists in `watch.files`.
+const OWN_FILES: &str = "fim.watched";
 
 /// The default rule set: detections that are almost never benign.
 pub const HIGH_CERTAINTY: &[&str] = &[
