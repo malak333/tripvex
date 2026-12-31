@@ -150,6 +150,16 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If nobody did, take every password and key in those files as known to someone else: change them, starting with those that open other hosts.",
             "Look at what the same user and its parent process did next, above all at uploads and at logins on other hosts.",
         ],
+        "cred.metadata" => &[
+            "Do you know the command or script in the evidence? Some deployment and backup scripts fetch these keys.",
+            "If not, end the role's current sessions in the cloud console (AWS: revoke the role's active sessions), and look in its audit log for use from other addresses.",
+            "Look at what the same user and its parent process did before and after. Have the machine's metadata service answer only requests with a token (AWS: require IMDSv2).",
+        ],
+        "honeytoken.touched" => &[
+            "Look at the user and process in the evidence. If it is a backup or scanner of yours with an account of its own, add its program to allow.process_paths.",
+            "If it is the account of a web application, take the application as broken into: look in its access log for the request made at that moment, and for new files in its directories.",
+            "Change the passwords and keys which that account can read, those in its own settings first.",
+        ],
         "proc.upload" => &[
             "Is the destination in the evidence yours, or a backup service you use? Then this is a backup or a deployment.",
             "If not, `sent` and `sender_cmdline` say what left the host. Take it as public, and change the passwords and keys that were in it.",

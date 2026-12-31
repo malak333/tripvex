@@ -3,8 +3,9 @@
 use super::code::{self, Given};
 #[cfg(unix)]
 use super::places::{self, Places};
+use super::secrets::names;
 use super::sends::{self, PACKERS, PASSERS, SENDERS};
-use super::{without_numbers, Memory};
+use super::{today, without_numbers, Memory};
 use crate::config::Config;
 use crate::detect::procs::{self, norm_name, program_name, Captured};
 use crate::util::{basename, clip};
@@ -586,6 +587,8 @@ pub enum Whose {
     Roots,
     /// The user the service runs as.
     Services,
+    /// It is not there, and the same user can put one there.
+    ServicesGone,
     Others,
     /// It is gone, or cannot be asked for without waiting.
     Unknown,
@@ -628,7 +631,10 @@ pub(super) fn whose_is(service: &ProcInfo, file: &str) -> Whose {
     let found = stat(real);
     let near = [&found, &stat(dir)];
     if near.iter().any(|m| m.as_ref().is_some_and(theirs)) {
-        return Whose::Services;
+        return match found {
+            Some(_) => Whose::Services,
+            None => Whose::ServicesGone,
+        };
     }
     if found.is_none() {
         return Whose::Unknown;
@@ -790,13 +796,19 @@ fn service_program(
             || exe.contains("/cgi-bin/");
         own && p.exe == service.exe || named && roots()
     };
+    let mut shows = None;
     let why = match lies_open(service, exe, whose) {
         Some(why) => Some(why),
         None if excused() => return None,
         None if looks.is_some() => looks.map(|s| {
             format!("'{}' was told to start '{}', which tells an intruder where they are, or gets them further", name, clip(s, 100))
         }),
-        None => alarming(c, &told, service, whose),
+        None => alarming(c, &told, service, whose)
+            .or_else(|| {
+                let (severity, why) = shows_secrets(&told, p, service, whose, memory)?;
+                shows = Some(severity);
+                Some(why)
+            }),
     };
     if why.is_none() && (!web || c.script_told) {
         return None;
@@ -822,7 +834,8 @@ fn service_program(
     // neither busybox nor the loader says what was started.)
     let unknown = which || is_loader(program_name(&p.exe));
     let mut new_words = None;
-    if why.is_none() && !unknown {
+    // (What shows a secret is told of now, and not again for the program.)
+    if (why.is_none() || shows.is_some()) && !unknown {
         let book = &mut memory.service_programs;
         let known = !book.learn(format!("{}|{}", by, without_numbers(&known_as)));
         for (key, word) in remarkable(&told, exe, &mut |k| {
@@ -833,7 +846,7 @@ fn service_program(
                 new_words = Some(word);
             }
         }
-        if known && new_words.is_none() {
+        if known && new_words.is_none() && why.is_none() {
             return None;
         }
         new_words = new_words.filter(|_| known);
@@ -842,7 +855,7 @@ fn service_program(
         return None;
     }
     let (sev, detail) = match (&why, new_words) {
-        (Some(why), _) => (Severity::High, format!("{}. An intruder who can run code inside the service does this without ever starting a shell.", why)),
+        (Some(why), _) => (shows.unwrap_or(Severity::High), format!("{}. An intruder who can run code inside the service does this without ever starting a shell.", why)),
         (None, Some(word)) => (Severity::Medium, format!("It has started this program before, but not with something like '{}'. If this is not the application's own work (an update, an import), an intruder may be using it to bring files onto this host.", clip(word, 150))),
         (None, None) => (Severity::Medium, "It has not been seen to do that before. Some applications call other programs for their work (to resize pictures, to write a PDF); each of them is reported once. An intruder who can run code inside the service does the same.".to_string()),
     };
@@ -900,7 +913,8 @@ fn lies_open(
             exe
         ));
     }
-    (open_place(exe).0 && whose(service, exe) == Whose::Services).then(|| {
+    let theirs = |w| matches!(w, Whose::Services | Whose::ServicesGone);
+    (open_place(exe).0 && theirs(whose(service, exe))).then(|| {
         format!("The program lies among the files the web server hands out, where the service itself can write ({})", exe)
     })
 }
@@ -912,7 +926,7 @@ fn in_uploads(service: &ProcInfo, file: &str, whose: &dyn Fn(&ProcInfo, &str) ->
     uploads
         && (served
             || match whose(service, file) {
-                Whose::Services => true,
+                Whose::Services | Whose::ServicesGone => true,
                 Whose::Roots => false,
                 _ => file.to_ascii_lowercase().contains("upload"),
             })
@@ -1103,6 +1117,74 @@ fn alarming(
         )),
         _ => None,
     }
+}
+
+/// It shows a file that has secrets in it, going by the name. Some applications
+/// look into their own settings like this: once for each file.
+fn shows_secrets(
+    told: &Told,
+    p: &ProcInfo,
+    service: &ProcInfo,
+    whose: &dyn Fn(&ProcInfo, &str) -> Whose,
+    memory: &mut Memory,
+) -> Option<(Severity, String)> {
+    if told.given.is_some() || !names::displays(&told.name, &p.cmdline) {
+        return None;
+    }
+    // A visitor can choose a name, and have the application show it: of a file
+    // that is not there, or one that came in from outside. Those do not count.
+    let own = |path: &str| {
+        !temp(path)
+            && !in_uploads(service, path, whose)
+            && match whose(service, path) {
+                Whose::Roots | Whose::Others => true,
+                Whose::Services => super::web::served(Path::new(path)),
+                Whose::ServicesGone | Whose::Unknown => false,
+            }
+    };
+    let dir = std::cell::OnceCell::new();
+    let (file, seen) = told.args.iter().find_map(|a| {
+        let path = names::path_of(a)?;
+        if path.starts_with("/proc/") && path.ends_with("/environ") {
+            return Some((path, true));
+        }
+        if !names::surely(a) {
+            return None;
+        }
+        let from = || dir.get_or_init(|| super::secrets::dir_of([p, service]));
+        let whole = match path.starts_with('/') {
+            true => path.clone(),
+            false => match from() {
+                Some(dir) => names::path_of(&format!("{}/{}", dir, path))?,
+                None => return Some((path, false)),
+            },
+        };
+        own(&whole).then_some((whole, true))
+    })?;
+    let today = today();
+    let severity = match seen && memory.knows_the_host(today) {
+        true => Severity::High,
+        false => Severity::Medium,
+    };
+    let key = format!(
+        "shows|{}|{}",
+        norm_name(&service.name),
+        without_numbers(&file)
+    );
+    let daily = &mut memory.daily;
+    let room = || daily.room(SERVICE_RULE, severity, &p.user, today);
+    let new = memory.told_secrets.tell_if(&p.user, &key, today, room);
+    new.then(|| {
+        let why = format!(
+            "It shows {}, a file with passwords, keys or what somebody typed{}",
+            clip(&file, 100),
+            match seen {
+                true => "",
+                false => " (in which directory, and whether it is there, could not be seen)",
+            }
+        );
+        (severity, why)
+    })
 }
 
 // ---------------------------------------------------------------- firewall
@@ -1507,7 +1589,7 @@ impl Polled {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::detect::extended::anything;
+    use crate::detect::extended::{anything, old_memory};
 
     pub fn p(pid: u32, ppid: u32, exe: &str, cmdline: &str) -> ProcInfo {
         ProcInfo {
@@ -1522,7 +1604,7 @@ pub mod tests {
         }
     }
 
-    fn captured(p: ProcInfo, above: &[ProcInfo]) -> Captured {
+    pub fn captured(p: ProcInfo, above: &[ProcInfo]) -> Captured {
         Captured {
             started_by: Vec::new(),
             opened: false,
@@ -1566,6 +1648,7 @@ pub mod tests {
             _ if below(&["/var/www/html/uploads/", "/var/www/app/", "/srv/shop/var/"]) => {
                 Whose::Services
             }
+            _ if below(&["/var/www/gone/"]) => Whose::ServicesGone,
             _ if below(&["/data/", "/tmp/"]) => Whose::Others,
             _ if below(&["/gone/"]) || !file.starts_with('/') => Whose::Unknown,
             _ => Whose::Roots,
@@ -1582,7 +1665,7 @@ pub mod tests {
 
     /// What Apache starts, with a memory of its own each time.
     fn severity(exe: &str, cmd: &str) -> Option<Severity> {
-        let f = judged(exe, cmd, &[apache()], &mut Memory::default());
+        let f = judged(exe, cmd, &[apache()], &mut old_memory());
         assert!(
             f.len() < 2 && f.iter().all(|(r, _)| r == SERVICE_RULE),
             "{}",
@@ -1637,6 +1720,82 @@ pub mod tests {
     }
 
     #[test]
+    fn files_with_secrets_that_a_service_shows() {
+        for (exe, cmd) in [
+            ("/usr/bin/cat", "cat /var/www/html/uploads/../wp-config.php"),
+            (
+                "/usr/bin/cat",
+                "cat /var/www/html/wp-content/../wp-config.php",
+            ),
+            ("/usr/bin/grep", "grep DB_ /var/www/shop/.env"),
+            ("/usr/bin/tail", "tail /home/ann/.bash_history"),
+            ("/usr/bin/head", "head -5 /proc/1234/environ"),
+            ("/usr/bin/cat", "cat /home/ann/.kube/config"),
+            ("/bin/busybox", "cat /home/ann/.claude/.credentials.json"),
+        ] {
+            assert_eq!(severity(exe, cmd), HIGH, "{}", cmd);
+        }
+        // Names that a visitor can have chosen, and those that say little.
+        for (exe, cmd) in [
+            ("/usr/bin/head", "head -c 512 /var/www/html/uploads/.env"),
+            ("/usr/bin/cat", "cat /var/www/html/uploads/x/wp-config.php"),
+            ("/usr/bin/cat", "cat /srv/shop/var/4711/.env"),
+            ("/usr/bin/cat", "cat /gone/.bash_history"),
+            ("/usr/bin/cat", "cat /var/www/gone/.env"),
+            // From where it was started is not known.
+            ("/usr/bin/cat", "cat ../wp-config.php"),
+            ("/usr/bin/cat", "cat /tmp/up/.env"),
+            ("/usr/bin/cat", "cat .env"),
+            ("/usr/bin/cat", "cat files/ann/.env"),
+            ("/usr/bin/cat", "cat /var/www/html/config.php"),
+            ("/usr/bin/grep", "grep x /srv/app/settings.py"),
+            ("/usr/bin/cat", "cat page.html"),
+            ("/usr/bin/zip", "zip b.zip /var/www/html/wp-config.php"),
+            ("/usr/bin/php8.4", "php /var/www/html/config.php"),
+            ("/usr/bin/sed", "sed -i s/a/b/ /var/www/shop/.env"),
+        ] {
+            assert_eq!(severity(exe, cmd), MEDIUM, "{}", cmd);
+        }
+        // What an application does all the time is told once.
+        let mut m = old_memory();
+        let mut once = |cmd: &str| judged("/usr/bin/grep", cmd, &[apache()], &mut m).pop();
+        let env = "grep KEY /var/www/shop/.env";
+        assert_eq!(once(env).map(|f| f.1), HIGH);
+        assert_eq!(once(env), None);
+        assert_eq!(once("grep KEY /var/www/other/.env").map(|f| f.1), HIGH);
+        // It may have done that before anybody looked.
+        let mut m: Memory = serde_json::from_str(r#"{"learned":true}"#).unwrap();
+        let first = judged("/usr/bin/grep", env, &[apache()], &mut m).pop();
+        assert_eq!(first.map(|f| f.1), MEDIUM);
+        m.told_since = 1;
+        judged("/usr/bin/grep", env, &[apache()], &mut m);
+        assert!(judged("/usr/bin/grep", env, &[apache()], &mut m).is_empty());
+        // Whoever is in there cannot bury the operator with it.
+        let mut m = old_memory();
+        let many = (b'a'..=b'z').map(|c| format!("cat /var/www/{}/.env", char::from(c)));
+        let told = many.map(|cmd| judged("/usr/bin/cat", &cmd, &[apache()], &mut m).pop());
+        assert_eq!(told.filter(|f| f.as_ref().map(|f| f.1) == HIGH).count(), 10);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_secret_named_from_where_the_service_is() {
+        let me = procs::read_proc(std::process::id(), &Default::default()).unwrap();
+        let service = |start: u64| ProcInfo {
+            pid: me.pid,
+            start,
+            ..apache()
+        };
+        let rated = |start: u64| {
+            let above = [service(start)];
+            let f = judged("/usr/bin/cat", "cat ../.env", &above, &mut old_memory());
+            f.first().map(|f| f.1)
+        };
+        assert_eq!(rated(me.start), HIGH);
+        assert_eq!(rated(me.start + 1), MEDIUM, "another process");
+    }
+
+    #[test]
     fn a_name_is_no_excuse_for_what_was_dropped() {
         for exe in [
             "/var/www/html/uploads/old/tool",
@@ -1649,6 +1808,8 @@ pub mod tests {
             // Not in a folder for uploads, but the service can write there.
             "/var/www/app/tmp/php-fpm",
             "/var/www/app/cgi-bin/x",
+            // The same, and it removed itself.
+            "/var/www/gone/x",
         ] {
             assert_eq!(severity(exe, exe), HIGH, "{}", exe);
         }

@@ -17,7 +17,7 @@ const AGAIN_DAYS: u64 = 30;
 /// So many findings of one rule about one user are reported in a day.
 const A_DAY: u32 = 10;
 /// Before this day (in 2023) the clock has not been set.
-const SANE_DAY: u64 = 19_675;
+pub(super) const SANE_DAY: u64 = 19_675;
 
 /// Days since 1970.
 pub fn today() -> u64 {
@@ -27,7 +27,7 @@ pub fn today() -> u64 {
 /// Whose share something counts in. Of numbers without an account whoever has
 /// a container has thousands: those are one user here, and so are all that are
 /// not known.
-fn share(user: &str) -> &str {
+pub(super) fn share(user: &str) -> &str {
     const CONTAINERS: &str = "container-uid:";
     if user.starts_with(CONTAINERS) {
         return CONTAINERS;

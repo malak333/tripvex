@@ -11,6 +11,7 @@
 
 use super::code::{self, Given};
 use super::commands::{self, assigns, base, in_temp, is_interpreter, makes_program, Cmd, AHEAD};
+use super::secrets::names::{self, by_name};
 use super::told::Told;
 use super::{fresh, same_program, sends, starts, without_numbers, Memory};
 use crate::config::Config;
@@ -25,7 +26,7 @@ use tripvex_common::{Finding, Listener, ProcInfo, Severity};
 
 pub const RULE: &str = "proc.app_shell";
 /// The rules that ask which process is an application.
-pub const ASKED_BY: &[&str] = &[RULE];
+pub const ASKED_BY: &[&str] = &[RULE, super::metadata::RULE, super::secrets::RULE];
 
 /// So many days an application is only watched. Weekly jobs are in it.
 const LEARN: u64 = 7;
@@ -366,7 +367,6 @@ pub struct Apps {
 
 impl Apps {
     /// Is this process an application that takes connections itself?
-    #[allow(dead_code)] // integration: cred.metadata and cred.read ask this
     pub fn of(&self, pid: u32, start: u64) -> Option<&App> {
         self.seen.get(&(pid, start))?.as_deref()
     }
@@ -735,56 +735,12 @@ const fn sign(name: &'static str, says: Says, why: &'static str) -> Option<Sign>
     Some(Sign { name, says, why })
 }
 
-// integration: secrets::by_name
-/// Is this the name of a file with secrets? Not certain: only the name says it.
-fn by_name(word: &str) -> Option<&'static str> {
-    if word.contains("://") {
-        return None;
-    }
-    let name = base(word.trim_matches(['"', '\''])).to_ascii_lowercase();
-    if name.starts_with('.') && name.ends_with("_history") || name == "fish_history" {
-        return Some("history");
-    }
-    const NAMES: &[&str] = &[
-        "wp-config.php",
-        "config.inc.php",
-        "configuration.php",
-        "localsettings.php",
-        "settings.php",
-        "config.php",
-        "settings.py",
-        "local_settings.py",
-        "database.yml",
-        "secrets.yml",
-        "master.key",
-        "appsettings.json",
-        "appsettings.production.json",
-        "application.properties",
-        "application.yml",
-        "terraform.tfstate",
-    ];
-    const NOT: &[&str] = &[
-        "example", "sample", "dist", "template", "tpl", "test", "defaults",
-    ];
-    let env = name == ".env"
-        || (name.starts_with(".env.") || name.ends_with(".env"))
-            && !name.split('.').any(|part| NOT.contains(&part));
-    (env || NAMES.contains(&name.as_str())).then_some("app")
-}
-
-// integration: secrets::DISPLAYS
-/// Put what is in a file on the screen or into a pipe.
-const DISPLAYS: &[&str] = &[
-    "cat", "tac", "less", "more", "most", "bat", "view", "head", "tail", "nl", "grep", "egrep",
-    "fgrep", "rg", "ag", "ack", "awk", "gawk", "mawk", "sed", "cut", "sort", "jq", "yq", "strings",
-    "base64", "base32", "xxd", "od", "hexdump", "hd", "rev",
-];
 /// The first word these are given is what to look for or to do, and that can be
 /// what a visitor typed.
 const PATTERN_FIRST: &[&str] = &[
     "grep", "egrep", "fgrep", "rg", "ag", "ack", "awk", "gawk", "mawk", "sed", "jq", "yq",
 ];
-// integration: secrets (programs that use a key rather than show it)
+/// These use a key and do not show it.
 const USES_KEYS: &[&str] = &[
     "ssh",
     "scp",
@@ -871,7 +827,7 @@ fn sends_file(before: &str, a: &str) -> bool {
 /// The names of secret files among what a program is given.
 fn secrets(program: &str, args: &[&str], read: &[&str]) -> Option<(Sign, String)> {
     const WHY: &str = "it reads a file with passwords or keys";
-    let shows = DISPLAYS.contains(&program);
+    let shows = names::displays(program, &args.join(" "));
     let sends = matches!(program, "curl" | "wget");
     let mut skip = PATTERN_FIRST.contains(&program);
     let mut before = "";

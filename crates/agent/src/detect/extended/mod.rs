@@ -15,12 +15,14 @@ mod ask;
 mod campaign;
 mod code;
 mod commands;
+pub mod decoys;
 mod defenses;
 mod encryption;
 pub(super) mod files;
 mod firewall;
 mod fresh;
 mod hooks;
+mod metadata;
 mod orders;
 pub mod places;
 mod programs;
@@ -70,6 +72,8 @@ pub const RULES: &[&str] = &[
     web::RULE,
     encryption::RULE,
     secrets::RULE,
+    metadata::RULE,
+    decoys::RULE,
     hooks::RULE,
     programs::PROGRAM_RULE,
     programs::SETUID_RULE,
@@ -90,6 +94,7 @@ const ONE_PER_START: &[&str] = &[
     campaign::RULE,
     sends::DROP_RULE,
     "cred.metadata",
+    decoys::RULE,
     super::windows::starts::DUMP_RULE,
 ];
 /// ... or an older one that is about the same start.
@@ -206,6 +211,10 @@ pub struct Memory {
     looked: BTreeSet<String>,
     /// The day on which `by_arguments` was last compared with all that runs.
     seen_running: u64,
+    /// What was told about reads of credentials, where `readers` is not it,
+    /// and the day from which on that was kept.
+    told_secrets: Told,
+    told_since: u64,
     /// How much was reported today.
     daily: Daily,
     /// What applications run.
@@ -254,6 +263,22 @@ impl Memory {
         self.changed |= self.held.len() != before;
     }
 
+    /// The rules about secrets have seen by now what jobs and applications do
+    /// with them, also those that run once a week. Until then what is told once
+    /// is medium at most: it may be what this host does every day.
+    fn knows_the_host(&mut self, today: u64) -> bool {
+        const LEARN_DAYS: u64 = 8;
+        // (Not set yet: that must not begin the time anew.)
+        if today < told::SANE_DAY {
+            return false;
+        }
+        if self.told_since == 0 || self.told_since > today {
+            self.told_since = today;
+            self.changed = true;
+        }
+        today - self.told_since >= LEARN_DAYS
+    }
+
     fn take_changed(&mut self) -> bool {
         let mut changed = std::mem::take(&mut self.changed);
         for b in [
@@ -268,6 +293,7 @@ impl Memory {
             changed |= std::mem::take(&mut b.changed);
         }
         changed |= std::mem::take(&mut self.by_arguments.changed);
+        changed |= std::mem::take(&mut self.told_secrets.changed);
         changed |= std::mem::take(&mut self.daily.changed);
         changed |= self.apps.take_changed();
         changed |= std::mem::take(&mut self.told.changed);
@@ -311,6 +337,8 @@ fn shown(cmdline: &str) -> String {
         "pwd",
         "pass",
     ];
+    // (`-H "X-aws-ec2-metadata-token: x"`)
+    let token = |w: &str| w.to_ascii_lowercase().ends_with("-token");
     let named = |w: &str| {
         let w = w.trim_start_matches('-').to_ascii_lowercase();
         NAMES
@@ -365,9 +393,14 @@ fn shown(cmdline: &str) -> String {
             out.push("-p***".into());
             continue;
         }
+        if let Some((name, _)) = w.split_once(':').filter(|(n, v)| token(n) && !v.is_empty()) {
+            out.push(format!("{}:***", name));
+            continue;
+        }
         let header = w.trim_start_matches(['"', '\'']);
         if header.eq_ignore_ascii_case("authorization:")
             || header.eq_ignore_ascii_case("x-api-key:")
+            || header.strip_suffix(':').is_some_and(token)
         {
             (next, keep_first) = (true, true);
         } else if w.starts_with("--") && named(w) || login && matches!(w, "-u" | "--user") {
@@ -584,6 +617,7 @@ pub struct Extended {
     encryption: encryption::Encryption,
     web: web::Web,
     secrets: secrets::Secrets,
+    decoys: decoys::Decoys,
     logs: traces::Logs,
     histories: traces::Histories,
     config: traces::OwnConfig,
@@ -707,6 +741,7 @@ impl Extended {
             encryption: Default::default(),
             web: Default::default(),
             secrets: Default::default(),
+            decoys: Default::default(),
             logs: Default::default(),
             histories: Default::default(),
             config: traces::OwnConfig::new(traces::own_config()),
@@ -735,6 +770,8 @@ impl Extended {
         let active = |r: &str| rule_active(cfg, r);
         let memory = &mut state.extended;
         let now = Instant::now();
+        // (The time to learn begins now, not when there is something to tell.)
+        memory.knows_the_host(today());
         let on = starts::On {
             service: active(starts::SERVICE_RULE),
             upload: active(starts::UPLOAD_RULE),
@@ -763,6 +800,20 @@ impl Extended {
             all,
             memory,
         ));
+        let service = |a: &ProcInfo| {
+            procs::is_service(a, cfg).is_some() || self.apps.of(a.pid, a.start).is_some()
+        };
+        if active(metadata::RULE) {
+            use metadata::Now;
+            let first = learn || self.first;
+            let now = if first { Now::First } else { Now::Later };
+            let all = started.iter().map(|c| (c, now));
+            let ran = if first { Now::Learn } else { Now::Later };
+            for (c, now) in all.chain(fresh.iter().map(|c| (c, ran))) {
+                let here = metadata::here();
+                out.extend(metadata::asked(c, cfg, memory, &service, here, now));
+            }
+        }
         if active(traces::LOG_RULE) {
             self.logs.started(started.iter().chain(&fresh), all);
         }
@@ -843,6 +894,10 @@ impl Extended {
             if let Some(c) = start {
                 o.by = secrets::together(&o.by, &c.p);
             }
+            // (A `cat` is often gone before anybody can ask for its parent.)
+            if o.by.ppid == 0 {
+                o.by.ppid = kevents::started_by(o.by.pid).map_or(0, |(by, _)| by);
+            }
             // (Not at once: a start is not always heard of first.)
             let settled = above.is_some() || o.at.elapsed() >= secrets::LATEST;
             if settled && o.by.exe.is_empty() && o.by.name.is_empty() {
@@ -886,7 +941,8 @@ impl Extended {
         }
         if active(secrets::RULE) && !files::hears_opens() {
             for c in started {
-                for file in secrets::named(&c.p, &self.secret_files) {
+                let dir = || secrets::dir_of(std::iter::once(&c.p).chain(&c.ancestors));
+                for file in secrets::named(&c.p, &self.secret_files, &dir) {
                     let o = secrets::Opened {
                         file,
                         other: String::new(),
@@ -900,7 +956,16 @@ impl Extended {
             }
         }
         if active(secrets::RULE) {
-            out.extend(self.secrets.judged(cfg, now, memory));
+            for c in started {
+                self.secrets.started(c, cfg, &service);
+            }
+            let secrets = &mut self.secrets;
+            out.extend(secrets.judged(cfg, now, memory, &service, self.first));
+        }
+        if active(decoys::RULE) && cfg.honeytokens.enabled {
+            let planted = &mut state.extra_decoys;
+            let decoys = &mut self.decoys;
+            out.extend(decoys.judged(cfg, planted, memory, started, self.first));
         }
         if active(traces::HISTORY_RULE) {
             out.extend(self.histories.settled());
@@ -1093,10 +1158,18 @@ impl Extended {
             });
             state.extended.hold(found);
         }
+        let extra = active(decoys::RULE) && cfg.honeytokens.enabled;
+        if active(web::RULE) || active(starts::SERVICE_RULE) || extra {
+            web::read_roots(&places);
+        }
+        if extra {
+            self.decoys.plant(cfg, state, &places);
+        }
         if active(secrets::RULE) {
             let decoys: BTreeSet<&str> = state
                 .honeytokens
                 .keys()
+                .chain(state.extra_decoys.keys())
                 .map(String::as_str)
                 .chain(state.decoys.iter().map(|d| d.path.as_str()))
                 .collect();
@@ -1104,9 +1177,6 @@ impl Extended {
                 .secrets
                 .look(&self.homes, &places, &|p| decoys.contains(p));
             files::mark_secrets(&self.secret_files);
-        }
-        if active(web::RULE) || active(starts::SERVICE_RULE) {
-            web::read_roots(&places);
         }
         if active(web::RULE) || active(encryption::RULE) || active(programs::SETUID_RULE) {
             let _ = files::mark_file_systems();
@@ -1278,6 +1348,16 @@ fn startup_rules(cfg: &Config) -> startup::On {
     }
 }
 
+/// The memory of an agent that is no longer new.
+#[cfg(test)]
+fn old_memory() -> Memory {
+    Memory {
+        learned: true,
+        told_since: 1,
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 pub fn waiting(f: Finding) -> Memory {
     Memory {
@@ -1431,6 +1511,22 @@ mod tests {
     }
 
     #[test]
+    fn a_week_to_learn_what_a_host_does() {
+        // (Also the state of version 0.8.0.)
+        let mut m: Memory = serde_json::from_str(r#"{"learned":true}"#).unwrap();
+        assert!(!m.knows_the_host(20_000) && m.take_changed());
+        assert!(!m.knows_the_host(20_007) && !m.take_changed());
+        assert!(m.knows_the_host(20_008));
+        // A small computer starts in 1970, until it has asked for the time.
+        assert!(!m.knows_the_host(0) && !m.take_changed());
+        assert!(m.knows_the_host(20_009));
+        assert!(!m.knows_the_host(19_900), "the clock was ahead");
+        assert!(m.knows_the_host(19_908));
+        m.start_over();
+        assert!(!m.knows_the_host(19_909));
+    }
+
+    #[test]
     fn the_same_thing_on_another_day() {
         for (a, b) in [
             ("/opt/app-1.2.3/bin/x", "/opt/app-1.2.14/bin/x"),
@@ -1557,6 +1653,14 @@ mod tests {
                 "openssl enc -pass pass:*** -in x",
             ),
             ("sh -c TOKEN=abc ./run", "sh -c TOKEN=*** ./run"),
+            (
+                "curl -H X-aws-ec2-metadata-token: abc== http://192.0.2.1/",
+                "curl -H X-aws-ec2-metadata-token: *** http://192.0.2.1/",
+            ),
+            (
+                "curl -H X-aws-ec2-metadata-token:abc http://192.0.2.1/",
+                "curl -H X-aws-ec2-metadata-token:*** http://192.0.2.1/",
+            ),
             ("ssh -p 22 ann@example.com", "ssh -p 22 ann@example.com"),
             ("tar cf /x.tar /etc/passwd", "tar cf /x.tar /etc/passwd"),
         ] {

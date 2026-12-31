@@ -4016,7 +4016,6 @@ fn read_proc_only(
 }
 
 /// Parse `/proc/<pid>/stat` into (comm, ppid, starttime).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_stat(stat: &str) -> Option<(String, u32, u64)> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
@@ -4028,8 +4027,7 @@ pub fn parse_stat(stat: &str) -> Option<(String, u32, u64)> {
 }
 
 /// `/proc/<pid>/stat`: does it have a terminal (tty_nr)?
-#[cfg(any(target_os = "linux", test))]
-fn has_terminal(stat: &str) -> bool {
+pub fn has_terminal(stat: &str) -> bool {
     let fields = stat.rfind(')').and_then(|i| stat.get(i + 1..));
     fields.is_some_and(|f| f.split_whitespace().nth(4).is_some_and(|t| t != "0"))
 }
