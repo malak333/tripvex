@@ -1810,13 +1810,25 @@ fn has_tool(bin: &str) -> bool {
         .any(|dir| dir.join(bin).is_file())
 }
 
+/// Does iptables answer right now? (No: another program holds its lock, it
+/// hangs, or it isn't there.)
+#[cfg(target_os = "linux")]
+fn iptables_answers() -> bool {
+    let second = std::time::Duration::from_secs(1);
+    ["iptables", "/sbin/iptables", "/usr/sbin/iptables"]
+        .iter()
+        .find_map(|p| crate::util::run_cmd(p, &["-n", "-L", "INPUT"], second))
+        .is_some_and(|o| o.ok)
+}
+
 /// Cut the host off the network. Returns the methods that were applied
 /// (empty = nothing worked).
 #[cfg(target_os = "linux")]
 fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
     let mut methods = Vec::new();
-    // Another program may be loading its own rules at this moment. (Not when
-    // the tool is slow to fail: the host is online for as long as this takes.)
+    // Another program may be loading its own rules at this moment. (Where that
+    // took long, only if the tool answers by now: the host is online for as
+    // long as this goes on.)
     let started = std::time::Instant::now();
     for n in 0..3 {
         if n > 0 {
@@ -1827,7 +1839,7 @@ fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
         if !methods.is_empty() {
             return methods;
         }
-        if started.elapsed().as_secs() >= 2 {
+        if started.elapsed().as_secs() >= 2 && !iptables_answers() {
             break;
         }
     }
@@ -2312,8 +2324,11 @@ fn carry_over_with(
     mut now: Vec<String>,
     physical: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    // The routes as they were at first: later ones may be anyone's.
-    if before.iter().any(|m| m.starts_with("route:")) {
+    // The routes as they were at first: later ones may be anyone's. (Not once
+    // their interface is up again: then the ones it has now are the host's.)
+    let mut waiting = before.to_vec();
+    forget_routes(&mut waiting);
+    if waiting.iter().any(|m| m.starts_with("route:")) {
         now.retain(|m| !m.starts_with("route:"));
     }
     // Containers keep making interfaces; the first ones are the host's own,
@@ -2669,6 +2684,10 @@ fn maintain_on(host: &Host, cfg: &Config, state: &mut State, refresh: bool, held
         }
         let methods = (host.isolate)(&allow, open);
         if !methods.is_empty() {
+            if took_links_down(&methods) {
+                // They are to come up as soon as the firewall works.
+                state.isolation_retry = None;
+            }
             host.record(state, methods);
         } else if open {
             crate::error!("isolation could NOT be re-applied");
@@ -2731,7 +2750,6 @@ fn took_links_down(methods: &[String]) -> bool {
 }
 
 /// A route is only tried again together with the interface it needs.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn forget_routes(left: &mut Vec<String>) {
     let down: Vec<String> = downed_interfaces(left)
         .into_iter()
@@ -4795,6 +4813,29 @@ mod tests {
         assert_eq!(st.isolation, ["iptables", "ip6tables", ROUTE]);
     }
 
+    /// The pause is for the interface that did not come up, not for the ones
+    /// that are taken down after that.
+    #[test]
+    fn interfaces_taken_down_a_second_time_do_not_wait_for_the_first() {
+        let mut fw = FakeFw::new();
+        fw.missing = vec!["nft"];
+        fw.down.set(true);
+        fw.stuck = vec!["link-down:eth1"];
+        let mut st = isolated_with(&["link-down:eth0", "link-down:eth1"], true);
+        assert_eq!(fw.maintain(&mut st, false, false, "b1"), Upkeep::Fine);
+        assert!(!fw.down.get() && st.isolation_retry.is_some());
+        // The rules are gone, and the tool fails for a moment.
+        fw.flush("iptables");
+        fw.flush("ip6tables");
+        *fw.fails.borrow_mut() = vec![("iptables -I", 99)];
+        fw.maintain(&mut st, false, false, "b1");
+        assert!(fw.down.get());
+        fw.fails.borrow_mut().clear();
+        fw.maintain(&mut st, false, false, "b1");
+        assert!(!fw.down.get() && !fw.open());
+        assert_eq!(fw.connects.get(), 2);
+    }
+
     /// Rules do not outlast a restart, and a tool that is not there any more
     /// must not count for them: that could never be released.
     #[test]
@@ -5544,6 +5585,19 @@ mod tests {
         assert_eq!(
             again,
             v(&["link-down:y", "link-down:x", "route:-4 default dev x"])
+        );
+        // Its interface came up again, only the route did not. The routes the
+        // host has now are its own.
+        let left = v(&["iptables", "route:-6 default dev x", "link-down:z"]);
+        let again = carry_over(&left, v(&["route:-4 default dev x", "link-down:x"]));
+        assert_eq!(
+            again,
+            v(&[
+                "route:-4 default dev x",
+                "link-down:x",
+                "route:-6 default dev x",
+                "link-down:z"
+            ])
         );
     }
 
