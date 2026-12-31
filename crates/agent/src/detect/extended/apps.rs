@@ -1853,11 +1853,15 @@ fn finding(
         Some((_, what, ..)) => format!("ran a command it has not run before: {}", clip(what, 80)),
         None if unread => "started a shell, and its command could not be read".into(),
         None if n.ran.len() == 1 => format!("ran a command it has not run before: {}", ran),
-        None => format!(
-            "ran {} commands it has not run before: {}",
-            n.ran.len(),
-            ran
-        ),
+        None => {
+            let more = if n.ran.len() < MOST_NEW {
+                ""
+            } else {
+                " or more"
+            };
+            let n = n.ran.len();
+            format!("ran {}{} commands it has not run before: {}", n, more, ran)
+        }
     };
     let title = format!("{} {} (pid {})", name, did, p.pid);
     let mut detail = format!(
@@ -2594,6 +2598,8 @@ bash --version
             ("/usr/bin/find", "find / -type f -perm -4000", HIGH),
             ("/usr/bin/sudo", "sudo -l", HIGH),
             ("/usr/bin/bash", "bash --version", None),
+            // (proc.suspicious_path has it.)
+            ("/tmp/x/find", "find / -perm -4000", None),
             // What a visitor typed can have words of its own.
             ("/usr/bin/grep", "grep -r see /etc/shadow /srv/docs", MEDIUM),
             (
@@ -2676,8 +2682,26 @@ bash --version
         // docker exec, a health check, cron.
         let shim = p(6, 1, "/usr/bin/containerd-shim-runc-v2", "containerd-shim");
         assert!(w.starts(&[(line(&shim, "id"), &[&shim])]).is_empty());
+        // `echo id | sh`: a shell in a line, and what it starts.
+        let pipe = |up: &ProcInfo, above: &[&ProcInfo]| Captured {
+            pipe: Some(7),
+            ..captured(&shell(901, up, &["sh"]), above)
+        };
+        let line = line(&app, "echo id | sh");
+        for (c, want) in [(pipe(&line, &[&line, &app]), 0), (pipe(&app, &[&app]), 1)] {
+            let mut w = World::with(&app);
+            let host = Host {
+                home: &|_| None,
+                listens: &|_| Vec::new(),
+                roots: &|_| true,
+            };
+            let f = w
+                .apps
+                .judge(&w.cfg, [&c].into_iter(), &mut w.memory, &host, w.now, w.at);
+            assert_eq!(f.len(), want);
+        }
         // A copy of the shell, on its way to the next program.
-        let sh = line(&app, "id");
+        let sh = shell(900, &app, &["sh", "-c", "id"]);
         let mut copy = sh.clone();
         copy.pid = 901;
         assert!(w.starts(&[(copy, &[&sh, &app])]).is_empty());
@@ -2978,6 +3002,15 @@ bash --version
         assert_eq!(w.severity(&app, "id"), HIGH);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn whose_children_are_waited_for() {
+        WAITS.lock().unwrap().push(u32::MAX);
+        assert!(worth_a_wait("/usr/bin/id", u32::MAX));
+        assert!(!worth_a_wait("/usr/bin/id", u32::MAX - 1));
+        assert!(!worth_a_wait("/usr/lib/jvm/x/lib/jspawnhelper", u32::MAX));
+    }
+
     #[test]
     fn what_other_rules_have() {
         let app = node(10);
@@ -3021,6 +3054,9 @@ bash --version
         assert!(!w.memory.take_changed());
         w.memory.start_over();
         assert!(w.memory.apps.apps.is_empty());
+        w.now = NOW;
+        w.serve(&[(&node(11), container(1))]);
+        assert!((w.memory.apps.apps).contains_key("container node /app/server.js 3000"));
 
         // The clock was not set, or ran ahead.
         let mut known = Known::default();
