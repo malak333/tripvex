@@ -111,7 +111,7 @@ pub struct Guests {
     /// Directories as they were last listed.
     listed: BTreeMap<String, (i64, i64)>,
     dumps_changed: Option<u64>,
-    /// How many processes the kernel has killed for want of memory.
+    /// How many guests' processes the kernel has killed for want of memory.
     killed: Option<u64>,
 }
 
@@ -214,7 +214,9 @@ impl Guests {
             let lines = log.fresh();
             self.note(&lines, now, known);
         }
-        let killed = crate::util::read_lossy(self.root.join("proc/vmstat")).and_then(|s| {
+        // (Of those in this group: anybody can have a process of their own killed.)
+        let events = self.root.join("sys/fs/cgroup/qemu.slice/memory.events");
+        let killed = crate::util::read_lossy(events).and_then(|s| {
             let n = s.lines().find_map(|l| l.strip_prefix("oom_kill "))?;
             n.trim().parse::<u64>().ok()
         });
@@ -531,7 +533,7 @@ impl Guests {
 
     fn stopped(&mut self, now: u64) -> Option<Found> {
         let moved = |n: &u32| {
-            let is = |t: &Task| t.guest == Some(*n) && t.what == What::Move;
+            let is = |t: &Task| t.guest == Some(*n) && t.what == What::Move && t.ok;
             self.tasks.iter().any(is)
         };
         let of = |g: &Guest| g.down.filter(|_| !g.killed);
@@ -895,7 +897,7 @@ mod tests {
                 "etc/pve/lxc",
                 "var/log/pve/tasks",
                 "var/lib/vz/dump",
-                "proc",
+                "sys/fs/cgroup/qemu.slice",
             ] {
                 std::fs::create_dir_all(dir.join(d)).unwrap();
             }
@@ -1252,12 +1254,27 @@ mod tests {
         n.stop(100..104);
         (100..104).for_each(|g| n.task("qmigrate", &g.to_string()));
         assert!(n.wait(700).is_empty());
+        // Not if that failed: whoever stops them could have tried it first.
+        let mut n = Node::new("not-moved", 100..104);
+        for g in 100..104 {
+            n.append(
+                "index",
+                "qmigrate",
+                &g.to_string(),
+                "ann@pve",
+                n.now,
+                "failed",
+            );
+        }
+        n.stop(100..104);
+        assert_eq!(rated(&n.wait(60)), [(RULE, Medium)]);
         // The kernel ended them.
         let mut n = Node::new("memory", 100..104);
-        n.write("proc/vmstat", "nr_free_pages 1\noom_kill 2\n");
+        const EVENTS: &str = "sys/fs/cgroup/qemu.slice/memory.events";
+        n.write(EVENTS, "oom 9\noom_kill 2\noom_group_kill 0\n");
         n.pass();
         n.stop(100..103);
-        n.write("proc/vmstat", "nr_free_pages 1\noom_kill 5\n");
+        n.write(EVENTS, "oom 9\noom_kill 5\noom_group_kill 0\n");
         assert!(n.wait(700).is_empty());
     }
 
