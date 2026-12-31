@@ -7,8 +7,9 @@
 //!
 //! The address of a sign-in to Proxmox VE is only in the log of its web server,
 //! which is not root's and which a visitor could once write to. Such accounts
-//! are `heard` of: however many places they are said to come from, that does
-//! not silence the rule, and they have limits of their own.
+//! are `heard` of: however many places they are said to come from, that makes
+//! the rule about them rare but never silent, and they have limits of their
+//! own.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -24,6 +25,8 @@ const RETURNS: u32 = 3;
 /// time.
 const CHANGES: usize = 3;
 const CHANGES_DAYS: u32 = 45;
+/// One that is only heard of is then still reported this often.
+const HEARD_DAYS: u32 = 30;
 /// A network is forgotten after this long.
 const KEEP_DAYS: u32 = 180;
 /// So is an account that is not one of this host's.
@@ -74,6 +77,8 @@ struct Account {
     /// Where it comes from is known only from a log that is not root's.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     heard: bool,
+    /// The day of the last finding about it.
+    told: u32,
 }
 
 /// All of them, as part of the agent's state. Days are days since 1970.
@@ -103,8 +108,6 @@ pub struct Odd {
     pub days: u32,
     /// Not used for this many days.
     pub unused: Option<u32>,
-    /// It had been used before, on this day.
-    pub last: Option<u32>,
 }
 
 impl Odd {
@@ -128,14 +131,7 @@ impl Odd {
     /// What a finding about it says.
     pub fn detail(&self) -> String {
         if let Some(d) = self.unused {
-            let last = match self.last {
-                Some(_) => format!("It last logged in {} days ago", d),
-                None => format!(
-                    "In the {} days that the agent has been watching it never logged in",
-                    d
-                ),
-            };
-            return format!("{}. Intruders look for accounts that nobody misses: those of people who left, old test and service accounts. A job that runs a few times a year looks the same.", last);
+            return format!("In the {} days before, the agent saw no login with it. Intruders look for accounts that nobody misses: those of people who left, old test and service accounts. A job that runs a few times a year looks the same.", d);
         }
         let from = if self.usual.is_empty() {
             "only at the machine itself, or from places the log does not name".to_string()
@@ -152,14 +148,17 @@ pub fn day(now: u64) -> Option<u32> {
     (now >= super::CLOCK_SANE).then_some((now / 86_400) as u32)
 }
 
+/// Tailscale gives each device any address of these, and one of
+/// fd7a:115c:a1e0::/48 as well.
+const TAILSCALE: &str = "100.64.0.0/10";
+
 /// Where an address belongs: about as much as one site or one home has.
 pub fn network(ip: IpAddr) -> String {
     match ip.to_canonical() {
         IpAddr::V4(a) => {
             let [x, y, z, _] = a.octets();
-            // Tailscale gives each device any address of these.
             if x == 100 && y & 0xc0 == 64 {
-                return "100.64.0.0/10".into();
+                return TAILSCALE.into();
             }
             format!("{}.{}.{}.0/24", x, y, z)
         }
@@ -167,6 +166,9 @@ pub fn network(ip: IpAddr) -> String {
             let s = a.segments();
             if s[0] & 0xffc0 == 0xfe80 {
                 return "fe80::/10".into();
+            }
+            if s[..3] == [0xfd7a, 0x115c, 0xa1e0] {
+                return TAILSCALE.into();
             }
             let n = std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3] & 0xff00, 0, 0, 0, 0);
             format!("{}/56", n)
@@ -218,8 +220,13 @@ impl Account {
     fn settled(&self, today: u32) -> bool {
         let nets = self.nets.iter().filter(|n| n.last + KEEP_DAYS >= today);
         let moved = self.moved.iter().filter(|d| **d + CHANGES_DAYS > today);
-        let changes = self.days < RETURNS * nets.count() as u32 || moved.count() >= CHANGES;
-        today >= self.first + LEARN_DAYS && self.days >= SETTLED_DAYS && (self.heard || !changes)
+        let moves = moved.count() >= CHANGES;
+        let judged = if self.heard {
+            !moves || self.told + HEARD_DAYS <= today
+        } else {
+            !moves && self.days >= RETURNS * nets.count() as u32
+        };
+        today >= self.first + LEARN_DAYS && self.days >= SETTLED_DAYS && judged
     }
 
     fn note(&mut self, net: Option<&str>, today: u32) -> bool {
@@ -244,8 +251,10 @@ impl Account {
         // that changes all the time look settled.
         self.moved.retain(|d| *d + CHANGES_DAYS > today);
         let full = self.moved.len() >= CHANGES;
-        let known = !self.heard && today >= self.first + LEARN_DAYS;
-        if known && !(full && self.moved[0] == today) {
+        let known = today >= self.first + LEARN_DAYS;
+        // (Hearsay: what is made up in a day is one change.)
+        let again = self.heard && self.moved.last() == Some(&today);
+        if known && !again && !(full && self.moved[0] == today) {
             // The latest few. (All of them today's: another adds nothing.)
             if full {
                 self.moved.remove(0);
@@ -304,6 +313,7 @@ impl Usual {
                 a.last = a.last.min(today);
                 a.days = a.days.min(SETTLED_DAYS);
                 a.moved.clear();
+                a.told = 0;
                 a.nets.iter_mut().for_each(|n| {
                     n.first = n.first.min(today);
                     n.last = n.last.min(today);
@@ -361,7 +371,6 @@ impl Usual {
             usual: nets.iter().take(5).map(|n| n.net.clone()).collect(),
             days: a.days,
             unused,
-            last: Some(a.last).filter(|d| *d != 0),
         })
     }
 
@@ -398,14 +407,16 @@ impl Usual {
         }
     }
 
-    /// One more finding: is it the last one for now? None if there were enough
-    /// of them in seven days.
-    pub fn tell(&mut self, today: u32, heard: bool) -> Option<bool> {
+    /// One more finding, about this account: is it the last one for now? None
+    /// if there were enough of them in seven days.
+    pub fn tell(&mut self, account: &str, today: u32) -> Option<bool> {
         self.told.retain(|d| *d <= today && *d + 7 > today);
-        let most = if heard { A_WEEK_HEARD } else { A_WEEK };
+        let a = self.accounts.get_mut(account)?;
+        let most = if a.heard { A_WEEK_HEARD } else { A_WEEK };
         if self.told.len() >= most {
             return None;
         }
+        a.told = today;
         self.told.push(today);
         self.changed = true;
         Some(self.told.len() == most)
@@ -464,6 +475,9 @@ mod tests {
             ("fe80::1", "fe80::/10"),
             ("100.101.102.103", "100.64.0.0/10"),
             ("100.128.0.1", "100.128.0.0/24"),
+            ("fd7a:115c:a1e0:ab12::1", "100.64.0.0/10"),
+            ("fd7a:115c:a1e0::2:3", "100.64.0.0/10"),
+            ("fd7a:115c:a1e1::1", "fd7a:115c:a1e1::/56"),
         ] {
             assert_eq!(n(ip), net);
         }
@@ -634,11 +648,10 @@ mod tests {
         }
         assert_eq!(u.odd("bob", None, D + 59), None);
         let o = u.odd("bob", None, D + 60).unwrap();
-        assert_eq!((o.unused, o.last, &o.network), (Some(60), Some(D), &None));
-        assert!(o.detail().starts_with("It last logged in 60 days ago."));
+        assert_eq!((o.unused, &o.network), (Some(60), &None));
+        assert!(o.detail().starts_with("In the 60 days before"));
         let o = u.odd("old", Some("203.0.113.0/24"), D + 60).unwrap();
-        assert_eq!((o.unused, o.last, &o.network), (Some(60), None, &None));
-        assert!(o.detail().contains("it never logged in."));
+        assert_eq!((o.unused, &o.network), (Some(60), &None));
         u.note("bob", None, D + 60, false);
         assert_eq!(u.odd("bob", None, D + 60), None);
         // The agent was away for three days: it cannot say.
@@ -648,6 +661,11 @@ mod tests {
             u.wake(d);
         }
         assert_eq!(u.odd("bob", None, D + 70), None);
+        // (And later only since when: it was not used for longer than that.)
+        for d in D + 71..=D + 93 {
+            u.wake(d);
+        }
+        assert_eq!(u.odd("bob", None, D + 93).unwrap().unused, Some(60));
     }
 
     #[test]
@@ -663,6 +681,26 @@ mod tests {
         assert!(u.accounts["alice"].nets.iter().all(|n| n.last <= D + 40));
         assert_eq!(day(90), None);
         assert_eq!(day(1_800_000_000), Some(20_833));
+    }
+
+    /// A line that has another address every day, or a build job on machines
+    /// of a cloud: known only from the log of a web server, that is told of
+    /// about once a month, and leaves room for what is told about others.
+    #[test]
+    fn hearsay_about_a_changing_line_is_rare() {
+        let mut u = watching();
+        let mut told = Vec::new();
+        for d in D..D + 365 {
+            u.wake(d);
+            let net = format!("{}.{}.7.0/24", 11 + d % 7, d % 251);
+            if u.new_to_alice(&net, d) {
+                told.push(d);
+                assert!(u.tell("alice", d).is_some());
+            }
+            u.note("alice", Some(&net), d, true);
+        }
+        assert!((12..=15).contains(&told.len()), "{:?}", told);
+        assert!(told.windows(2).all(|t| t[1] - t[0] <= HEARD_DAYS));
     }
 
     /// Also when all places for networks are taken.
@@ -708,16 +746,22 @@ mod tests {
     #[test]
     fn weekly_limit() {
         let mut u = watching();
-        let more = |u: &mut Usual, heard| (0..7).map(|_| u.tell(D, heard)).collect::<Vec<_>>();
+        u.note("heard", None, D, true);
+        u.note("alice", None, D, false);
+        let more = |u: &mut Usual, who| (0..7).map(|_| u.tell(who, D)).collect::<Vec<_>>();
         let some = |n, all| {
             let mut v = vec![Some(false); n];
             v[n - 1] = Some(true);
             v.resize(all, None);
             v
         };
-        assert_eq!(more(&mut u, true), some(3, 7));
-        assert_eq!(more(&mut u, false), some(2, 7), "what is certain has more");
-        assert_eq!(u.tell(D + 7, false), Some(false));
+        assert_eq!(more(&mut u, "heard"), some(3, 7));
+        assert_eq!(
+            more(&mut u, "alice"),
+            some(2, 7),
+            "what is certain has more"
+        );
+        assert_eq!(u.tell("alice", D + 7), Some(false));
     }
 
     #[test]

@@ -353,7 +353,7 @@ impl LoginMon {
                 .extend(ev.into_iter().map(|(k, v)| (k.into(), v)));
             return;
         }
-        let Some(last) = self.usual.tell(today, heard) else {
+        let Some(last) = self.usual.tell(&account, today) else {
             crate::info!(
                 "unusual login not reported, there were several this week: {} from {}",
                 account,
@@ -4562,14 +4562,12 @@ mod unusual_tests {
         let f = pve(&mut m, now, &made_up, Some(ROOT));
         assert_eq!(f.len(), 3);
         assert!(f[2].detail.contains("several such logins"));
-        for u in ["alice", "bob"] {
-            m.usual.locals([u.to_string()].into_iter(), D);
-        }
+        m.usual.note("alice", None, D + 19, false);
         assert!(m
             .usual
             .odd("pve:root@pam", Some("203.0.113.0/24"), D + 19)
             .is_some());
-        assert_eq!(m.usual.tell(D + 19, false), Some(false));
+        assert_eq!(m.usual.tell("alice", D + 19), Some(false));
         // However many wait, the journal is asked once a minute.
         assert!(m.pve.waiting.is_empty() && m.pve.rest.len() <= PveUsers::MAX_REST);
         let many: Vec<String> = (0..500).map(|i| format!("u{}@pve", i)).collect();
