@@ -1370,7 +1370,7 @@ mod tests {
         let before = format!("# old\n{} bob\n{} eve\n", A, B);
         let after = format!("command=\"/bin/sh\" {} bob\nsecret words\n", A);
         let c = of(KEYS_RULE, "x", &before, &after);
-        assert_eq!(c.what.len(), 3, "{:?}", c.what);
+        assert_eq!(c.what.len(), 3);
         assert!(c.what[0].ends_with("(bob) is now with the options command=\"/bin/sh\""));
         assert!(
             c.what[1].starts_with("key removed: ssh-ed25519 SHA256:")
@@ -1401,8 +1401,9 @@ mod tests {
             assert_eq!(c.what.len(), 1);
             assert!(
                 c.what[0].starts_with("the options of key") && !c.what[0].contains("b2"),
-                "{:?}",
-                c.what
+                "from {} to {}",
+                x,
+                y
             );
         }
         let c = of(
@@ -1411,7 +1412,7 @@ mod tests {
             &format!("command=\"TOKEN=/usr/bin/backup; exec $TOKEN\" {}\n", A),
             &format!("command=\"TOKEN=/bin/bash; exec $TOKEN\" {}\n", A),
         );
-        assert!(c.what[0].contains("TOKEN=/bin/bash"), "{:?}", c.what);
+        assert!(c.what[0].contains("TOKEN=/bin/bash"));
         // Only the comment.
         let c = of(
             KEYS_RULE,
@@ -1431,8 +1432,7 @@ mod tests {
         );
         assert!(
             c.what[0].ends_with("is now with the options no-pty"),
-            "{:?}",
-            c.what
+            "the other of the two"
         );
         let c = of(
             KEYS_RULE,
@@ -1442,8 +1442,7 @@ mod tests {
         );
         assert!(
             c.what[0].starts_with("the keys are the same"),
-            "{:?}",
-            c.what
+            "only the order"
         );
     }
 
