@@ -509,7 +509,7 @@ mod linux {
             origin::note(p, ancestors);
         }
         if cfg.detect.file_writers {
-            origin::session_began(&c.ancestors);
+            origin::started(&c.p, &c.ancestors);
         }
         let size = proc_size(&c.p) + c.ancestors.iter().map(proc_size).sum::<usize>();
         let mut q = EXECS.lock().unwrap_or_else(|e| e.into_inner());

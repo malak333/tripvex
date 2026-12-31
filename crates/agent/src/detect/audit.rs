@@ -34,9 +34,6 @@ use tripvex_common::ProcInfo;
 pub const KEY: &str = "tripvex";
 
 // Record types (linux/audit.h).
-const T_USER_START: u16 = 1105;
-const T_USER_END: u16 = 1106;
-const T_USER_LOGIN: u16 = 1112;
 const T_SYSCALL: u16 = 1300;
 const T_PATH: u16 = 1302;
 const T_SOCKETCALL: u16 = 1304;
@@ -53,9 +50,6 @@ const T_ANOM_ABEND: u16 = 1701;
 
 fn type_number(name: &str) -> Option<u16> {
     Some(match name {
-        "USER_START" => T_USER_START,
-        "USER_END" => T_USER_END,
-        "USER_LOGIN" => T_USER_LOGIN,
         "SYSCALL" => T_SYSCALL,
         "PATH" => T_PATH,
         "SOCKETCALL" => T_SOCKETCALL,
@@ -664,8 +658,6 @@ pub struct Who {
     pub uid: u32,
     /// The login uid: who logged in, whatever they became since.
     pub auid: Option<u32>,
-    /// The kernel's number for that login.
-    pub ses: Option<u32>,
     pub comm: String,
     pub exe: String,
 }
@@ -918,84 +910,10 @@ fn described(sys: &Record, group: &[Record]) -> Option<(Who, Call)> {
             .num("auid")
             .filter(|a| *a != u32::MAX as u64)
             .map(|a| a as u32),
-        ses: session(sys),
         comm: sys.text("comm").unwrap_or_default(),
         exe: sys.text("exe").unwrap_or_default(),
     };
     Some((who, call))
-}
-
-/// The kernel's number for the login a record is about.
-fn session(r: &Record) -> Option<u32> {
-    let ses = r.num("ses")? as u32;
-    (ses != u32::MAX).then_some(ses)
-}
-
-/// Where the SSH logins came from, as sshd wrote it into the audit log. The
-/// kernel adds the login's number to that itself, so nobody can say it of
-/// another login. A program can be gone, with all of its session, by the time
-/// the agent reads of it in auditd's log; this is still there.
-#[derive(Default)]
-pub struct Logins(std::collections::VecDeque<Login>);
-
-struct Login {
-    ses: u32,
-    from: std::net::IpAddr,
-    /// When it was over (milliseconds since 1970). What it left running is
-    /// not to be laid at that address for ever: someone else may have taken
-    /// over its terminal (tmux).
-    ended: Option<u64>,
-}
-
-impl Logins {
-    const MAX: usize = 1024;
-
-    pub fn note(&mut self, r: &Record) {
-        let said = r.raw("msg").map(|m| m.trim_matches('\''));
-        let (Some(ses), Some(0), Some(said)) = (session(r), r.num("uid"), said) else {
-            return;
-        };
-        let said = Record {
-            fields: fields(said),
-            ..Record::default()
-        };
-        let sshd = said.text("exe").is_some_and(|e| super::origin::is_sshd(&e));
-        if !sshd || said.raw("res") != Some("success") {
-            return;
-        }
-        let known = self.0.iter_mut().find(|l| l.ses == ses);
-        match (r.rtype, known) {
-            // (Each command and terminal of the connection has an end too.)
-            (T_USER_END, Some(l)) if said.raw("op") == Some("PAM:session_close") => {
-                l.ended = Some(r.ms)
-            }
-            (T_USER_END, _) => {}
-            (_, Some(_)) => {}
-            (_, None) => {
-                let from = said.raw("addr").and_then(|a| a.parse().ok());
-                let Some(from) = from.map(|a: std::net::IpAddr| a.to_canonical()) else {
-                    return;
-                };
-                if from.is_loopback() || from.is_unspecified() {
-                    return;
-                }
-                if self.0.len() >= Self::MAX {
-                    self.0.pop_front();
-                }
-                self.0.push_back(Login {
-                    ses,
-                    from,
-                    ended: None,
-                });
-            }
-        }
-    }
-
-    /// The address of a login that was not over by then.
-    pub fn from(&self, ses: u32, ms: u64) -> Option<std::net::IpAddr> {
-        let l = self.0.iter().find(|l| l.ses == ses)?;
-        l.ended.is_none_or(|e| ms <= e).then_some(l.from)
-    }
 }
 
 /// A crash as the kernel reports it. The record names the user who started
@@ -1899,7 +1817,6 @@ mod linux {
         forward: Option<Forward>,
         /// Crashes passed on in the current second.
         crashes: (Instant, u32),
-        logins: Logins,
         me: u32,
     }
 
@@ -1914,7 +1831,6 @@ mod linux {
                 users_at: Instant::now(),
                 forward: forward.then(Forward::new),
                 crashes: (Instant::now(), 0),
-                logins: Logins::default(),
                 me: std::process::id(),
             }
         }
@@ -1944,18 +1860,6 @@ mod linux {
                     f.send(typ, text);
                 }
                 return;
-            }
-            let of_login = [T_USER_START, T_USER_END, T_USER_LOGIN];
-            if of_login.contains(&typ) && text.contains("sshd") {
-                let r = parse_body(typ, text);
-                // (A container's sshd may take its own host for the client.)
-                let apart = |r: &Record| {
-                    let pid = r.num("pid").unwrap_or(0) as u32;
-                    crate::detect::origin::in_container(pid)
-                };
-                if let Some(r) = r.filter(|r| !apart(r)) {
-                    self.logins.note(&r);
-                }
             }
             let wanted = if typ == T_SYSCALL {
                 // Cheap test first: auditd hosts can log thousands a second.
@@ -2175,15 +2079,13 @@ mod linux {
                         .auid
                         .map(|a| self.users.get(&a).cloned().unwrap_or_else(|| a.to_string()));
                     let ancestors = self.ancestors(who.ppid);
-                    let ms = group.first().map_or(0, |r| r.ms);
                     // Now, while the session is there. A service has none.
-                    let from = login.as_ref().and_then(|_| {
-                        crate::detect::origin::client(&proc, &ancestors)
-                            .or_else(|| self.logins.from(who.ses?, ms))
-                    });
+                    let from = login
+                        .as_ref()
+                        .and_then(|_| crate::detect::origin::client(&proc, &ancestors));
                     push_write(Write {
                         paths: paths.iter().map(|p| canonical(p)).collect(),
-                        ms,
+                        ms: group.first().map_or(0, |r| r.ms),
                         seen: now,
                         proc,
                         ancestors,
@@ -3594,71 +3496,6 @@ mod tests {
             r#"audit(2.5:9): arch=c000003e syscall=2 success=yes exit=3 pid=7 uid=0 key="sudoers""#,
         );
         assert!(interpret(&other).is_none());
-    }
-
-    /// Records of CentOS 7 and 6, which the agent reads from auditd's log.
-    #[test]
-    fn where_a_login_came_from() {
-        let line = |l: &str| parse_log_line(l).unwrap();
-        let sshd = |kind: &str, ms: &str, ses: u32, op: &str, addr: &str| {
-            line(&format!(
-                r#"type={} msg=audit(1798696400.{}:866609): pid=30545 uid=0 auid=1000 ses={} subj=system_u:system_r:sshd_t:s0-s0:c0.c1023 msg='op={} acct="lab" exe="/usr/sbin/sshd" hostname={} addr={} terminal=ssh res=success'"#,
-                kind, ms, ses, op, addr, addr
-            ))
-        };
-        let at = |ms: u64| 1_798_696_400_000 + ms;
-        let a: std::net::IpAddr = "192.0.2.7".parse().unwrap();
-        let mut l = Logins::default();
-        l.note(&sshd(
-            "USER_START",
-            "031",
-            7,
-            "PAM:session_open",
-            "192.0.2.7",
-        ));
-        // Not another address later on, and not what sudo says.
-        l.note(&sshd("USER_LOGIN", "096", 7, "login", "198.51.100.9"));
-        l.note(&line(r#"type=USER_END msg=audit(1798696400.100:9): pid=30551 uid=0 auid=1000 ses=7 msg='op=PAM:session_close acct="root" exe="/usr/bin/sudo" hostname=? addr=? terminal=? res=success'"#));
-        assert_eq!(l.from(7, at(9000)), Some(a));
-        assert_eq!(l.from(8, at(100)), None);
-        // One command is done, the connection is still there.
-        l.note(&sshd("USER_END", "120", 7, "login", "192.0.2.7"));
-        assert_eq!(l.from(7, at(9000)), Some(a));
-        // Over: what was done before is still from there.
-        let close = "PAM:session_close";
-        l.note(&sshd("USER_END", "145", 7, close, "192.0.2.7"));
-        assert_eq!((l.from(7, at(145)), l.from(7, at(146))), (Some(a), None));
-        // CentOS 6. (auditd's enriched format says it again behind the 0x1d.)
-        l.note(&line("type=USER_LOGIN msg=audit(1798696398.847:253482): user pid=11452 uid=0 auid=500 ses=13878 subj=unconfined_u:system_r:sshd_t:s0-s0:c0.c1023 msg='op=login id=500 exe=\"/usr/sbin/sshd\" hostname=example.com addr=2001:db8::7 terminal=ssh res=success'\u{1d}UID=\"root\""));
-        assert_eq!(l.from(13878, at(0)), Some("2001:db8::7".parse().unwrap()));
-        // Only sshd's word for it, and run by root: not another program's, not
-        // without a login, not a failure, and not from this host itself.
-        for (from, to) in [
-            (" uid=0 ", " uid=1000 "),
-            ("/usr/sbin/sshd", "/tmp/sshd-x"),
-            ("ses=9 ", "ses=4294967295 "),
-            ("res=success", "res=failed"),
-            ("addr=192.0.2.7", "addr=127.0.0.1"),
-            ("addr=192.0.2.7", "addr=?"),
-        ] {
-            let good = r#"type=USER_LOGIN msg=audit(1798696400.031:9): pid=5 uid=0 auid=1000 ses=9 msg='op=login id=1000 exe="/usr/sbin/sshd" hostname=x addr=192.0.2.7 terminal=ssh res=success'"#;
-            let mut l = Logins::default();
-            l.note(&line(&good.replace(from, to)));
-            assert!(l.0.is_empty(), "{} for {}", to, from);
-            l.note(&line(good));
-            assert_eq!(l.from(9, at(500)), Some(a));
-        }
-        let mut l = Logins::default();
-        for ses in 0..3000 {
-            l.note(&sshd("USER_LOGIN", "096", ses, "login", "192.0.2.7"));
-        }
-        assert_eq!(l.0.len(), Logins::MAX);
-        // The number of the writer's own login.
-        let g = [rec(
-            T_SYSCALL,
-            r#"audit(2.5:9): arch=c000003e syscall=2 success=yes exit=3 items=2 ppid=1 pid=7 auid=1000 uid=0 ses=59939 comm="vim" exe="/usr/bin/vim" key="tripvex""#,
-        )];
-        assert_eq!(interpret(&g).unwrap().0.ses, Some(59939));
     }
 
     #[test]

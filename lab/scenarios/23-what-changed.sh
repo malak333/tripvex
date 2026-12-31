@@ -19,7 +19,10 @@ shown() { # shown <label> <rule> <line>: the alert has this line
 }
 no_writer() { # only Linux says who; elsewhere the alert must not claim to know
   local w; w="$(first "$1" writer)"
-  if [ -z "$w" ]; then printf '  [PASS] %-26s none, as documented\n' "changed/writer"
+  # (An incident that could not be read has no writer either.)
+  if [ -z "$(first "$1" changed_lines)" ]; then
+    printf '  [FAIL] %-26s the incident could not be read\n' "changed/writer"; R=1
+  elif [ -z "$w" ]; then printf '  [PASS] %-26s none, as documented\n' "changed/writer"
   else printf '  [FAIL] %-26s "%s"\n' "changed/writer" "$w"; R=1; fi
 }
 

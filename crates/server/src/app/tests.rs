@@ -691,7 +691,7 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
     // What the third call says, and what is heard after it (at 1000): when,
     // for how long the agent has run by then, and whether it stops.
     type Beat = (u64, u64, bool);
-    let hosts: [(&str, &str, ResponseKind, &[Beat]); 15] = [
+    let hosts: [(&str, &str, ResponseKind, &[Beat]); 17] = [
         ("isolated", "", ResponseKind::Isolate, &[(1010, 500, false)]),
         (
             "shut-down",
@@ -744,6 +744,20 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
             ResponseKind::Shutdown,
             &[(1010, 510, true)],
         ),
+        // (It locks two accounts first, which takes long. Or it does not go
+        // down after that either.)
+        (
+            "shut-down-after-locks",
+            "locks",
+            ResponseKind::Shutdown,
+            &[(1100, 600, false), (1170, 670, true)],
+        ),
+        (
+            "not-shut-down-after-locks",
+            "locks",
+            ResponseKind::Shutdown,
+            &[(1100, 600, false), (1190, 690, false), (1200, 700, true)],
+        ),
         // It was on the network after the cut, or reports in spite of it: its
         // silence is not from that.
         (
@@ -779,6 +793,10 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
         let a = calls[1].action.as_mut().unwrap();
         a.response = response;
         a.dry_run = how == "dry";
+        a.accounts.clear();
+        if how == "locks" {
+            a.accounts = vec!["bob".into(), "mallory".into()];
+        }
         calls[1].test = how == "test";
         if how == "failed" {
             calls.push(call(Phase::Detected, "2"));
@@ -837,7 +855,8 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
             "still-reports",
             "back-up",
             "isolated-then-stopped",
-            "not-shut-down"
+            "not-shut-down",
+            "not-shut-down-after-locks"
         ]
     );
     // Hosts that are due soon come along, but do not bring an alarm about.

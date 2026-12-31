@@ -539,9 +539,15 @@ pub fn store_event(
                 .iter()
                 .any(|f| f.rule == "agent.isolation_undone");
         if let Some(a) = env.action.as_ref().filter(|_| contained) {
+            // It locks these accounts before it goes down, and each can take
+            // a minute.
+            let locks = match a.response {
+                ResponseKind::Shutdown => 60 * a.accounts.len().min(10) as u64,
+                _ => 0,
+            };
             tx.exec(
                 "UPDATE agents SET cut_ts = $2, cut_by = $3 WHERE id = $1",
-                p![&env.agent.id, now, a.response.as_str()],
+                p![&env.agent.id, now + locks, a.response.as_str()],
             )?;
         } else if undone || crate::routing::not_contained(env) {
             // (Of a host that shuts down, a failure says that an account
