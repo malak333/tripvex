@@ -126,10 +126,7 @@ impl Here<'_> {
         }
         let mut argv = (self.argv)(started);
         if started.exe != p.exe {
-            argv = argv.and_then(|a| {
-                let at = a.iter().position(|w| *w == p.exe)?;
-                Some(a[at..].to_vec())
-            });
+            argv = argv.and_then(|a| Some(a[starts::loaded(&a)?..].to_vec()));
         }
         tunnels::opened(p, argv.as_deref())
     }
@@ -422,6 +419,34 @@ mod tests {
             "[detect]\nprofile = \"extended\"\n[rules.\"proc.attack_tool\"]\nenabled = false";
         let off = Config::parse(text).unwrap();
         assert_eq!(severities(&off, DAY, c(), &mut m), [High]);
+    }
+
+    /// The name of a file can have a space in it.
+    #[test]
+    fn behind_the_dynamic_loader_under_an_odd_name() {
+        let cfg = extended();
+        let argv = [
+            "ld.so",
+            "--argv0",
+            "x",
+            "/tmp/a b",
+            "client",
+            "h.example.com:80",
+            "R:socks",
+        ];
+        let odd = Here {
+            argv: &|_| Some(argv.map(String::from).to_vec()),
+            ..here(&cfg, DAY)
+        };
+        let mut m = Memory::default();
+        judged(&cfg, DAY, &[], &mut m);
+        let c = [start(
+            "/lib64/ld-linux-x86-64.so.2",
+            &argv.join(" "),
+            "root",
+        )];
+        let f = odd.judge(c.iter(), &[], &mut m);
+        assert_eq!((f.len(), f[0].severity), (1, High));
     }
 
     #[test]

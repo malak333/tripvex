@@ -140,11 +140,23 @@ pub(super) fn behind_loader(p: &ProcInfo) -> Option<ProcInfo> {
     if !is_loader(program_name(&p.exe)) {
         return None;
     }
-    let words: Vec<&str> = p.cmdline.split_whitespace().skip(1).collect();
-    let mut at = 0;
-    while let Some(o) = words.get(at).filter(|w| w.starts_with("--")) {
+    let words: Vec<&str> = p.cmdline.split_whitespace().collect();
+    let words = &words[loaded(&words)?..];
+    Some(ProcInfo {
+        name: basename(words[0]).chars().take(15).collect(),
+        exe: words[0].to_string(),
+        cmdline: words.join(" "),
+        shell: None,
+        ..p.clone()
+    })
+}
+
+/// Where in the loader's command line its program is.
+pub(super) fn loaded(words: &[impl AsRef<str>]) -> Option<usize> {
+    let mut at = 1;
+    while let Some(o) = words.get(at).filter(|w| w.as_ref().starts_with("--")) {
         let value = matches!(
-            *o,
+            o.as_ref(),
             "--library-path"
                 | "--preload"
                 | "--audit"
@@ -155,14 +167,7 @@ pub(super) fn behind_loader(p: &ProcInfo) -> Option<ProcInfo> {
         );
         at += 1 + usize::from(value);
     }
-    let program = words.get(at)?;
-    Some(ProcInfo {
-        name: basename(program).chars().take(15).collect(),
-        exe: program.to_string(),
-        cmdline: words[at..].join(" "),
-        shell: None,
-        ..p.clone()
-    })
+    (at < words.len()).then_some(at)
 }
 
 /// Those that start what they are given and wait for it.
