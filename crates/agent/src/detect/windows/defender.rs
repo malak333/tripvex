@@ -402,6 +402,10 @@ impl Seen {
         new
     }
 
+    pub fn is_off(&self, part: &str) -> bool {
+        self.off.get(part).is_some_and(|(_, on)| !on)
+    }
+
     pub fn is_on(&mut self, part: &str) {
         if let Some((_, on)) = self.off.get_mut(part) {
             *on = true;

@@ -1655,8 +1655,7 @@ fn evaluate_on(
             .then(|| commands::encoded(&p.cmdline))
             .flatten();
         // Management tools do this all day on Windows, each time the same way.
-        // (Of a longer one only the beginning is known: that proves nothing.)
-        if windows && !p.cmdline.ends_with("...") {
+        if windows {
             let parent = ancestors.first().map_or("", |a| a.exe.as_str());
             let what = without_numbers(code.as_deref().unwrap_or(&p.cmdline));
             f = f.key(same_key(&[&same_program(parent), &what]));
@@ -5999,9 +5998,6 @@ mod tests {
             of(&format!("powershell -e {}", code), false)[0].key,
             "proc.lolbin|10|1"
         );
-        // Of a very long one only the beginning is known.
-        let long = format!("powershell -e {}...", code.trim_end_matches('=').repeat(50));
-        assert_eq!(of(&long, true)[0].key, "proc.lolbin|10|1");
         for quiet in [
             "powershell Get-Content x -Encoding UTF8",
             "powershell -ExecutionPolicy Bypass -File a.ps1",

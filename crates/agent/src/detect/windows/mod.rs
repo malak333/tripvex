@@ -548,7 +548,9 @@ impl Windows {
         {
             self.protected = None;
             memory.changed = true;
-            if memory.defender.goes_off("service", today) {
+            // (Another product was installed: its log has said that it is off.)
+            let told = memory.defender.is_off("real-time");
+            if memory.defender.goes_off("service", today) && !told {
                 out.push(defender::off(
                     "Microsoft Defender",
                     "service",
@@ -1363,6 +1365,11 @@ mod tests {
         assert_eq!(rules(&f), [(defender::OFF_RULE, Severity::Medium)]);
         assert_eq!(f[0].key, "defense.tool_off|Microsoft Defender|service");
         assert!(w.still_on(&mut memory, &[], at(900), 1).is_empty(), "once");
+        // Another product was installed, and Defender's log said so before.
+        let mut other = extended::Memory::default();
+        assert!(other.of_windows().0.defender.goes_off("real-time", 1));
+        w.still_on(&mut other, std::slice::from_ref(&own), at(1000), 1);
+        assert!(w.still_on(&mut other, &[], at(1100), 1).is_empty(), "one");
         // Whether Windows writes down program starts.
         for (records, n) in [
             (None, 0),
