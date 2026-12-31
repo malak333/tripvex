@@ -35,12 +35,7 @@ pub enum Behind {
 /// A shell without a terminal: a program tells it what to do, a CI runner for
 /// example, and each job has another shell.
 fn fed(shell: &ProcInfo) -> bool {
-    let stat = crate::util::read_lossy(format!("/proc/{}/stat", shell.pid));
-    stat.is_some_and(|s| {
-        // (It is still the same process.)
-        procs::parse_stat(&s).is_some_and(|(_, _, start)| start == shell.start)
-            && !procs::has_terminal(&s)
-    })
+    still_there(shell).is_some_and(|stat| !procs::has_terminal(&stat))
 }
 
 /// `true`: a script stands between them and this program. `service`: is this

@@ -1460,10 +1460,18 @@ pub fn named(
     files.iter().filter(given).cloned().collect()
 }
 
-/// The directory a process runs in, or its parent if it is gone already.
-pub fn dir_of(p: &ProcInfo) -> Option<String> {
-    let dir = |pid: u32| std::fs::read_link(format!("/proc/{}/cwd", pid)).ok();
-    let dir = dir(p.pid).or_else(|| dir(p.ppid))?;
+/// `/proc/<pid>/stat`, if its number has not gone to another process.
+fn still_there(p: &ProcInfo) -> Option<String> {
+    let stat = crate::util::read_lossy(format!("/proc/{}/stat", p.pid))?;
+    let (_, _, start) = procs::parse_stat(&stat)?;
+    (start == p.start).then_some(stat)
+}
+
+/// The directory a process runs in, or the one above it if it is gone already.
+pub fn dir_of<'a>(all: impl IntoIterator<Item = &'a ProcInfo>) -> Option<String> {
+    let there = |p: &&ProcInfo| still_there(p).is_some();
+    let dir = |p: &ProcInfo| std::fs::read_link(format!("/proc/{}/cwd", p.pid)).ok();
+    let dir = all.into_iter().take(2).filter(there).find_map(dir)?;
     dir.into_os_string().into_string().ok()
 }
 
