@@ -244,7 +244,9 @@ pub fn service_program(
         Some(why) => (
             if unsure { Severity::Medium } else { Severity::High },
             format!("{}. An intruder who can run code inside the service does this without ever starting a shell.", why),
-            same_key(&[&known_as, &exe, &without_numbers(&p.cmdline.to_ascii_lowercase()), "remarkable"]),
+            // (Anybody can start a program with this name and be told as
+            // medium: that must not stand for the service itself.)
+            same_key(&[&known_as, &exe, &without_numbers(&p.cmdline.to_ascii_lowercase()), if unsure { "unsure" } else { "sure" }]),
         ),
         None => (
             Severity::Medium,

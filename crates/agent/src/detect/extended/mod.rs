@@ -234,7 +234,8 @@ impl Memory {
         let user = f.evidence.get("user").map_or("", String::as_str);
         let (today, daily) = (today(), &mut self.daily);
         let room = || learn || daily.room(&f.rule, f.severity, user, today);
-        self.told.tell_if(user, &f.key, today, room) && !learn
+        let whose = self.told.whose(user, &f.key);
+        self.told.tell_if(&whose, &f.key, today, room) && !learn
     }
 }
 
@@ -394,7 +395,7 @@ pub(in crate::detect) fn without_numbers(s: &str) -> String {
             b.windows(2)
                 .any(|p| p[0].is_ascii_digit() && p[1].is_ascii_alphabetic())
         };
-        let folder = end == "/"
+        let folder = matches!(end, "/" | "\\")
             && digits > 0
             && ((7..=40).contains(&w.len()) && hex || w.len() >= 6 && mixed());
         if hash || folder {
@@ -1328,6 +1329,7 @@ mod tests {
         }
         assert_ne!(without_numbers("/opt/a/x"), without_numbers("/opt/b/x"));
         assert_eq!(without_numbers("/opt/decade/x"), "/opt/decade/x");
+        assert_eq!(without_numbers(r"C:\ci\8f3kQz\x"), r"C:\ci\#\x");
         assert_eq!(without_numbers("/opt/python3/x"), "/opt/python#/x");
         // Another place, or another program there.
         for other in [

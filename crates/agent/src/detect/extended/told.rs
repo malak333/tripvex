@@ -157,6 +157,21 @@ impl Told {
         self.seen.push_back((what, day));
         tell
     }
+
+    /// Under which user this is noted, if that is not known now, or was not
+    /// then: on Windows the list of processes does not say who runs them, and
+    /// the log of program starts does.
+    pub(super) fn whose(&self, user: &str, key: &str) -> String {
+        let nobody = entry("", key);
+        let noted = |what: &str| self.seen.iter().any(|(w, _)| w == what);
+        if user.is_empty() {
+            let mut all = self.seen.iter().filter_map(|(w, _)| w.split_once('|'));
+            let same = all.find(|(_, k)| *k == &nobody[1..]);
+            return same.map_or("", |(who, _)| who).to_string();
+        }
+        let other = !noted(&entry(user, key)) && noted(&nobody);
+        if other { "" } else { user }.to_string()
+    }
 }
 
 // -------------------------------------------------------- so many in a day
@@ -405,6 +420,18 @@ mod tests {
         assert!(b.learn_of("a", &format!("{}2", long)), "begins alike");
         assert!(!b.learn_of("a", &format!("{}2", long)));
         assert!(b.seen.iter().all(|s| s.chars().count() <= 500));
+    }
+
+    #[test]
+    fn told_once_whether_or_not_it_is_known_who_it_was() {
+        let mut t = Told::default();
+        let mut tell = |user: &str, key: &str| {
+            let user = t.whose(user, key);
+            t.tell(&user, key, DAY)
+        };
+        assert!(tell("", "x") && !tell("ann", "x") && !tell("bob", "x"));
+        assert!(tell("ann", "y|z") && !tell("", "y|z") && !tell("ann", "y|z"));
+        assert!(tell("bob", "y|z") && tell("", "z"));
     }
 
     #[test]

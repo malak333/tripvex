@@ -20,6 +20,7 @@ use crate::config::Config;
 use events::{Aside, Event, Read};
 use serde::{Deserialize, Serialize};
 use starts::Start;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tripvex_common::{Finding, ProcInfo, Severity};
@@ -57,8 +58,6 @@ const MOST_STARTS: usize = 2000;
 const READ_FOR: Duration = Duration::from_secs(1);
 /// A look into the log that takes longer than this is not made at every pass.
 const SLOW: Duration = Duration::from_millis(500);
-/// So many findings of a pass are about programs that have ended.
-const MOST_ENDED: usize = 100;
 const DEFENDER_EVERY: Duration = Duration::from_secs(30);
 /// Defender's own updates start its service again.
 const GONE_FOR: Duration = Duration::from_secs(60);
@@ -359,7 +358,7 @@ impl Windows {
         let host = Host {
             root: &root,
             lsass: all.iter().find(is_lsass).map(|p| p.pid),
-            of_system: &procs::system_started,
+            of_system: &once_each(procs::system_started),
         };
         let me = std::process::id();
         let mut out = Vec::new();
@@ -373,15 +372,6 @@ impl Windows {
                 .get(&c.p.pid)
                 .is_some_and(|l| l.start == c.p.start);
             out.extend(found.into_iter().map(|f| from_the_log(f, c, seen)));
-        }
-        let more = out.len().saturating_sub(MOST_ENDED);
-        if more > 0 {
-            out.sort_by_key(|f| std::cmp::Reverse(f.severity));
-            out.truncate(MOST_ENDED);
-            crate::warn!(
-                "{} more findings about programs that had ended were not reported in this pass",
-                more
-            );
         }
         let by_pid: HashMap<u32, &ProcInfo> = all.iter().map(|p| (p.pid, p)).collect();
         for p in all {
@@ -557,6 +547,16 @@ impl Windows {
     }
 }
 
+/// Asks once for each process: a service can start hundreds of programs in a
+/// pass, and the answer can take a list of all processes.
+fn once_each(ask: impl Fn(&ProcInfo) -> bool) -> impl Fn(&ProcInfo) -> bool {
+    let known = RefCell::new(HashMap::new());
+    move |p| {
+        let mut known = known.borrow_mut();
+        *known.entry((p.pid, p.start)).or_insert_with(|| ask(p))
+    }
+}
+
 /// Its service, where only administrators can put it.
 fn is_defender(p: &ProcInfo) -> bool {
     let e = p.exe.to_ascii_lowercase();
@@ -616,14 +616,15 @@ fn from_the_log(mut f: Finding, c: &Captured, seen: bool) -> Finding {
         .strip_prefix(&f.rule)
         .is_some_and(|k| k.starts_with("|same|"));
     if !same && !seen {
-        // (A loop that starts the same a hundred times a second is one.)
+        // (So it is told once, like all that is the same again: a job that a
+        // site runs every hour, or a loop.)
         let parent = c.ancestors.first().map_or("", |a| a.exe.as_str());
         let what = [
             &same_program(parent),
             &same_program(&c.p.exe),
             &without_numbers(&c.p.cmdline),
         ];
-        f = f.key(format!("ended|{}", same_key(&what.map(|s| s.as_str()))));
+        f = f.key(same_key(&what.map(|s| s.as_str())));
     }
     f.detail.push_str(if seen {
         " Its command line is known only from Windows' own record. It is rated high at most."
@@ -947,7 +948,7 @@ mod tests {
             super::super::apply_rule_overrides(&set, f)[0].severity,
             Severity::Critical
         );
-        // A loop of the same is one finding; another command is another.
+        // The same again is told once; another command is another.
         let key = |w: &mut Windows, pid, cmdline: &str, memory: &mut extended::Memory| {
             let ended = sorted(
                 w,
@@ -957,6 +958,7 @@ mod tests {
             w.judge(&cfg, memory, &ended, &all)[0].key.clone()
         };
         let first = key(&mut w, 71, "cmd /c dir 1", &mut memory);
+        assert!(first.starts_with("proc.service_shell|same|"));
         assert_eq!(first, key(&mut w, 72, "cmd /c dir 2", &mut memory));
         assert_ne!(first, key(&mut w, 73, "cmd /c type x", &mut memory));
         // Installers run from temp folders.
@@ -1275,6 +1277,72 @@ mod tests {
             told_by_check(&Config::default(), true),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn what_was_learned_without_a_user_is_known_with_one() {
+        let cfg = extended();
+        let (mut w, mut memory) = (windows(), extended::Memory::default());
+        let php = r"C:\php\php-cgi.exe";
+        let mut all = vec![
+            proc(2500, 700, W3WP, "", NOON - 9000),
+            proc(90, 2500, php, "php-cgi", NOON - 8000),
+        ];
+        assert!(w.judge(&cfg, &mut memory, &[], &all).is_empty(), "learns");
+        let again = [wrote(91, 2500, php, "php-cgi", W3WP, 1)];
+        let ended = sorted(&mut w, &mut all, &again);
+        let f = w.judge(&cfg, &mut memory, &ended, &all);
+        assert_eq!(f[0].evidence["user"], r"IIS APPPOOL\shop");
+        assert!(told(&cfg, &mut memory, f).is_empty());
+    }
+
+    /// Anybody can start a program with the name of a service, and be told as
+    /// medium. The service itself is told all the same.
+    #[test]
+    fn a_service_of_somebody_hides_nothing() {
+        let (cfg, mut memory) = (extended(), extended::Memory::default());
+        let who = r"C:\Windows\System32\whoami.exe";
+        for (service, of_system, severity) in [
+            (r"C:\x\w3wp.exe", false, Severity::Medium),
+            (W3WP, true, Severity::High),
+        ] {
+            let f = by_service(who, "whoami", service, of_system).unwrap();
+            let f = told(&cfg, &mut memory, vec![f]);
+            assert_eq!(rules(&f), [(starts::SERVICE_RULE, severity)]);
+        }
+    }
+
+    #[test]
+    fn a_loop_of_the_same_does_not_hide_the_rest() {
+        let cfg = extended();
+        let (mut w, mut memory) = (windows(), extended::Memory::default());
+        let mut all = vec![proc(2500, 700, W3WP, "", NOON - 9000)];
+        w.judge(&cfg, &mut memory, &[], &all);
+        let (cmd, reg) = (
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows\System32\reg.exe",
+        );
+        let mut events: Vec<Event> = (0..500)
+            .map(|i| wrote(3000 + 4 * i, 2500, cmd, "cmd /c x", W3WP, 1))
+            .collect();
+        events.push(wrote(9000, 700, reg, r"reg save hklm\sam x", "", 2));
+        let ended = sorted(&mut w, &mut all, &events);
+        let f = w.judge(&cfg, &mut memory, &ended, &all);
+        assert_eq!(
+            rules(&told(&cfg, &mut memory, f)),
+            [
+                ("proc.service_shell", Severity::High),
+                (starts::DUMP_RULE, Severity::High)
+            ]
+        );
+        // And who started the service is asked once.
+        let asked = RefCell::new(0);
+        let ask = once_each(|_| {
+            *asked.borrow_mut() += 1;
+            true
+        });
+        assert!((0..500).all(|_| ask(&all[0])));
+        assert_eq!(*asked.borrow(), 1);
     }
 
     /// (On Windows. Under Wine there is no Security log to read.)
