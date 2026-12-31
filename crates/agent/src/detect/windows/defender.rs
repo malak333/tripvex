@@ -17,7 +17,7 @@ pub const PROVIDER: &str = "Microsoft-Windows-Windows Defender";
 /// (In ranges: Windows refuses a query with more than about 22 conditions.)
 pub const IDS: &str = "(EventID>=1006 and EventID<=1008) or EventID=1015 or (EventID>=1116 and EventID<=1119) or (EventID>=5000 and EventID<=5013)";
 
-/// The share in `Told` and `Daily`: names of files are for others to choose.
+/// Whose share in `Daily` this is: names of files are for others to choose.
 const USER: &str = "(Microsoft Defender)";
 
 /// So many detections wait for their outcome at most.
@@ -51,6 +51,10 @@ pub struct Detection {
     user: String,
     outcome: Outcome,
     did: String,
+    /// It was at work, and not only lying there.
+    ran: bool,
+    /// It lies in an archive, and nowhere else.
+    packed: bool,
     event_id: u32,
     record: u64,
     /// It was there at an earlier look too.
@@ -67,13 +71,17 @@ impl Detection {
         let error = e.get("Error Code").trim().to_ascii_lowercase();
         let failed =
             !error.is_empty() && !error.trim_start_matches("0x").trim_matches('0').is_empty();
+        let paths = || e.get("Path").split(';').map(str::trim);
+        let paths = || paths().filter(|p| !p.is_empty());
+        let packed = paths().next().is_some() && paths().all(in_archive);
+        let not_removed = if packed { STUCK } else { FAILED };
         let (outcome, did) = match (e.id, number("Action ID")) {
             (1008 | 1118 | 1119, _) | (1007 | 1117, _) if NOT_THERE.contains(&error.as_str()) => (
                 Outcome::Gone,
                 "It was gone before Defender could remove it.",
             ),
-            (1008 | 1118 | 1119, _) => (Outcome::Failed, FAILED),
-            (1007 | 1117, _) if failed => (Outcome::Failed, FAILED),
+            (1008 | 1118 | 1119, _) => (Outcome::Failed, not_removed),
+            (1007 | 1117, _) if failed => (Outcome::Failed, not_removed),
             (_, 6) => (Outcome::Allowed, "Somebody allowed it to stay."),
             (1007 | 1117, 1) => (Outcome::Gone, "Defender cleaned the file."),
             (1007 | 1117, 2) => (Outcome::Gone, "Defender put it in quarantine."),
@@ -97,14 +105,9 @@ impl Detection {
             threat: first(&["Threat Name", "Threat ID"]),
             severity: number("Severity ID"),
             category: number("Category ID"),
-            paths: e
-                .get("Path")
-                .split(';')
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .take(MOST_PATHS)
-                .map(|p| clip(p, 300))
-                .collect(),
+            ran: ran(paths()),
+            packed,
+            paths: paths().take(MOST_PATHS).map(|p| clip(p, 300)).collect(),
             process: first(&["Process Name"]),
             user: first(&["Detection User"]),
             outcome,
@@ -127,30 +130,15 @@ impl Detection {
         self.threat.ends_with("EICAR_Test_File")
     }
 
-    /// Was it at work, and not only lying there? (Whoever may upload a file
-    /// or send a request chooses what a scan finds in it, but not this.)
-    fn ran(&self) -> bool {
-        const AT_WORK: &[&str] = &[
-            "process",
-            "behavior",
-            "internalbehavior",
-            "runkey",
-            "startup",
-            "service",
-            "driver",
-            "taskscheduler",
-            "wmi",
-        ];
-        self.paths.iter().any(|p| {
-            let kind = p.split_once(':').map_or("", |(k, _)| k);
-            AT_WORK.iter().any(|k| kind.eq_ignore_ascii_case(k))
-        })
-    }
-
-    /// Medium is what was only lying there, and is gone, or may be.
+    /// Medium is what was only lying there, and is gone, or may be. Nobody can
+    /// start what is still in an archive, and whoever uploads one chooses
+    /// whether Defender can take something out of it.
     fn rated(&self) -> Severity {
-        let bad = self.ran() || self.outcome >= Outcome::Allowed;
-        if bad && !self.minor() {
+        let stayed = match self.outcome {
+            Outcome::Failed => !self.packed,
+            outcome => outcome == Outcome::Allowed,
+        };
+        if (self.ran || stayed) && !self.minor() {
             Severity::High
         } else {
             Severity::Medium
@@ -158,7 +146,45 @@ impl Detection {
     }
 }
 
+/// `file:_C:\a.zip->b.exe`
+fn in_archive(path: &str) -> bool {
+    path.contains("->") || kind(path) == "containerfile"
+}
+
+/// The word in front of a place: `file:_C:\a.exe`.
+fn kind(path: &str) -> String {
+    path.split_once(':')
+        .map_or("", |(k, _)| k)
+        .to_ascii_lowercase()
+}
+
+/// Something at work, and not only lying there.
+fn at_work(path: &str) -> bool {
+    const AT_WORK: &[&str] = &[
+        "process",
+        "behavior",
+        "internalbehavior",
+        "runkey",
+        "startup",
+        "service",
+        "driver",
+        "taskscheduler",
+        "wmi",
+    ];
+    AT_WORK.contains(&&*kind(path))
+}
+
+/// Is one of these surely at work? Names of files have no colon. Those in an
+/// archive may have one, and so may an address or a command: whoever sent it
+/// could write "; process:" there, so what follows proves nothing.
+fn ran<'a>(paths: impl Iterator<Item = &'a str>) -> bool {
+    let anything =
+        |p: &str| p.contains("->") || matches!(&*kind(p), "webfile" | "amsi" | "cmdline");
+    paths.take_while(|p| !anything(p)).any(at_work)
+}
+
 const FAILED: &str = "Defender could not remove it: it may still be running.";
+const STUCK: &str = "Defender could not take it out of the archive it lies in: delete the archive.";
 
 /// What is remembered of Defender's log.
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -190,8 +216,12 @@ impl Tell<'_> {
         let mut new = false;
         for k in keys {
             let ask = || *room.get_or_insert_with(|| (self.room)(rule, severity, USER));
-            let key = format!("{}|{}|{}", rule, severity.as_str(), k.to_lowercase());
-            new |= self.told.tell_if(USER, &key, self.today, ask);
+            // (A share for each: somebody who uploads files all night must not
+            // have it forget what is worse.)
+            let share = format!("{} {}", rule, severity.as_str());
+            new |= self
+                .told
+                .tell_if(&share, &k.to_lowercase(), self.today, ask);
         }
         new
     }
@@ -230,9 +260,6 @@ impl Seen {
             .iter_mut()
             .find(|w| w.id == d.id && !d.id.is_empty());
         let Some(w) = known else {
-            if self.waiting.len() >= MOST {
-                self.waiting.remove(0);
-            }
             self.waiting.push(d);
             return;
         };
@@ -240,8 +267,12 @@ impl Seen {
         let more: Vec<String> = more.collect();
         w.paths.extend(more);
         w.paths.truncate(MOST_PATHS);
+        w.ran |= d.ran;
+        w.packed &= d.packed;
         // (Tried again, it may have worked.)
         if d.outcome != Outcome::Unknown {
+            // The first failure gets one more look, however long it took.
+            w.waited &= d.outcome != Outcome::Failed || w.outcome == Outcome::Failed;
             // Worse than what was told: told again.
             w.told &= d.outcome < Outcome::Allowed;
             (w.outcome, w.did, w.event_id, w.record) = (d.outcome, d.did, d.event_id, d.record);
@@ -249,12 +280,15 @@ impl Seen {
     }
 
     /// Those that are settled, or have waited for one more look. The outcome
-    /// comes a moment later than the detection, and decides how bad it is.
+    /// comes a moment later than the detection, and decides how bad it is; what
+    /// Defender could not remove it often can a moment later. If more wait than
+    /// are kept, the oldest are told as they are.
     fn found(&mut self, tell: &mut Tell) -> Vec<Finding> {
         let mut groups: BTreeMap<(String, Severity, bool), Vec<Detection>> = BTreeMap::new();
-        for d in &mut self.waiting {
-            let due = d.outcome != Outcome::Unknown || d.waited;
-            if due && !d.told {
+        let over = self.waiting.len().saturating_sub(MOST);
+        for (i, d) in self.waiting.iter_mut().enumerate() {
+            let settled = matches!(d.outcome, Outcome::Gone | Outcome::Allowed);
+            if (settled || d.waited || i < over) && !d.told {
                 d.told = true;
                 let id = if d.threat_id.is_empty() {
                     &d.threat
@@ -268,6 +302,7 @@ impl Seen {
                     .push(d.clone());
             }
         }
+        self.waiting.drain(..over);
         // One without an outcome may still get a bad one.
         self.waiting
             .retain(|d| !d.told || d.outcome == Outcome::Unknown);
@@ -398,9 +433,12 @@ fn finding(all: &[Detection], paths: &[&str], severity: Severity, key: &str) -> 
         [one] => format!("It was in {}. ", clean(one)),
         [one, more @ ..] => format!("It was in {} and {} more places. ", clean(one), more.len()),
     };
-    let ran = match all.iter().any(Detection::ran) {
-        true => " It was running, or set to start by itself, when it was found.",
-        false => "",
+    let ran = if all.iter().any(|d| d.ran) {
+        " It was running, or set to start by itself, when it was found."
+    } else if paths.iter().any(|p| at_work(p)) {
+        " It may have been running: `path` in the evidence says so, but whoever sent the file could have written that."
+    } else {
+        ""
     };
     let known = |s: &str| {
         if matches!(s, "Unknown" | "-") {
@@ -592,6 +630,14 @@ mod tests {
         found.into_iter().map(|f| f.0).collect()
     }
 
+    /// What is told of these alone, after one more look.
+    fn alone(events: &[Event]) -> Vec<Severity> {
+        let mut log = Log::default();
+        let mut all = log.reads(events);
+        all.extend(log.reads(&[]));
+        severities(all)
+    }
+
     const PATH: &str = "Path";
     const DID: &str = "Action ID";
 
@@ -618,15 +664,46 @@ mod tests {
             "amsi:_w3wp.exe",
             r"CmdLine:_C:\x",
         ] {
-            let f = Log::default().reads(&[e(1117, 2, &[(PATH, path)])]);
-            assert_eq!(severities(f), [Severity::Medium], "{}", path);
+            assert_eq!(
+                alone(&[e(1117, 2, &[(PATH, path)])]),
+                [Severity::Medium],
+                "{}",
+                path
+            );
         }
         // PHP deletes an upload before Defender can.
         let gone = e(1118, 2, &[("Error Code", "0x80508023")]);
-        assert_eq!(
-            severities(Log::default().reads(&[e(1116, 1, &[]), gone])),
-            [Severity::Medium]
-        );
+        assert_eq!(alone(&[e(1116, 1, &[]), gone]), [Severity::Medium]);
+        // Out of some archives Defender can take nothing.
+        let stuck = [
+            (
+                PATH,
+                r"containerfile:_C:\up\a.iso; file:_C:\up\a.iso->b.exe",
+            ),
+            ("Error Code", "0x80508026"),
+        ];
+        assert_eq!(alone(&[e(1118, 2, &stuck)]), [Severity::Medium]);
+        let mut unpacked = stuck;
+        unpacked[0].1 = r"file:_C:\up\a.iso->b.exe; file:_C:\up\b.exe";
+        assert_eq!(alone(&[e(1118, 2, &unpacked)]), [Severity::High]);
+    }
+
+    /// Whoever sends a file or an address chooses what is written there.
+    #[test]
+    fn a_name_does_not_say_that_it_ran() {
+        for path in [
+            r"containerfile:_C:\up\a.zip; file:_C:\up\a.zip->x;process:_1.txt",
+            r"webfile:_C:\d\a.zip|https://example.com/a?x;process:_1|pid:1",
+            r"CmdLine:_convert x; service:_y",
+        ] {
+            let f = Log::default().full(&[e(1117, 2, &[(PATH, path)])]);
+            assert_eq!(f[0].severity, Severity::Medium, "{}", path);
+            assert!(f[0].detail.contains("may have been running"));
+        }
+        // Many copies do not hide it.
+        let mut path: String = (0..12).map(|i| format!(r"file:_C:\x\{}; ", i)).collect();
+        path.push_str("process:_pid:4711,ProcessStart:1");
+        assert_eq!(alone(&[e(1117, 2, &[(PATH, &path)])]), [Severity::High]);
     }
 
     #[test]
@@ -644,8 +721,12 @@ mod tests {
             e(1117, 2, &[(PATH, r"behavior:_process: C:\a.exe, pid:4711")]),
             e(1117, 2, &[(PATH, r"runkey:_HKLM\Software\a")]),
         ] {
-            let f = Log::default().reads(&[e(1116, 1, &[]), bad.clone()]);
-            assert_eq!(severities(f), [Severity::High], "{:?}", bad);
+            assert_eq!(
+                alone(&[e(1116, 1, &[]), bad.clone()]),
+                [Severity::High],
+                "{:?}",
+                bad
+            );
         }
         // Unwanted software, nothing much, and the test file never are.
         for more in [
@@ -653,8 +734,12 @@ mod tests {
             ("Severity ID", "2"),
             ("Threat Name", "Virus:DOS/EICAR_Test_File"),
         ] {
-            let f = Log::default().reads(&[e(1118, 2, &[more])]);
-            assert_eq!(severities(f), [Severity::Medium], "{:?}", more);
+            assert_eq!(
+                alone(&[e(1118, 2, &[more])]),
+                [Severity::Medium],
+                "{:?}",
+                more
+            );
         }
     }
 
@@ -683,8 +768,57 @@ mod tests {
             ..Log::default()
         };
         assert!(other.reads(&[e(1117, 3, &[])]).is_empty());
-        assert_eq!(severities(log.reads(&[e(1118, 3, &[])])), [Severity::High]);
+        assert!(log.reads(&[e(1118, 3, &[])]).is_empty(), "it tries again");
+        let again = e(1118, 4, &[]);
+        assert_eq!(severities(log.reads(&[again])), [Severity::High]);
         assert!(log.reads(&[]).is_empty());
+        // A file that was in use for a moment.
+        let mut log = Log::default();
+        assert!(log.reads(&[e(1116, 1, &[]), e(1118, 2, &[])]).is_empty());
+        assert_eq!(
+            severities(log.reads(&[e(1117, 3, &[])])),
+            [Severity::Medium]
+        );
+    }
+
+    #[test]
+    fn uploads_do_not_hide_what_is_worse() {
+        let mut log = Log::default();
+        let copies: Vec<Event> = (2..250)
+            .map(|i| {
+                let (id, path) = (format!("{{{}}}", i), format!(r"file:_C:\up\{}", i));
+                e(1117, i, &[("Detection ID", &id), (PATH, &path)])
+            })
+            .collect();
+        let allowed = e(
+            1117,
+            1,
+            &[("Detection ID", "{x}"), ("Threat ID", "7"), (DID, "6")],
+        );
+        // More at once than are kept: the first is told all the same.
+        let mut events = vec![allowed.clone()];
+        events.extend(copies);
+        let mut f = severities(log.reads(&events));
+        f.sort();
+        assert_eq!(f, [Severity::Medium, Severity::High]);
+        assert!(log.reads(&[allowed]).is_empty(), "it was not forgotten");
+        // Nor are those that still wait.
+        let waiting: Vec<Event> = (0..250)
+            .map(|i| {
+                e(
+                    1116,
+                    i,
+                    &[
+                        ("Detection ID", &format!("{{{}}}", i)),
+                        (PATH, &i.to_string()),
+                    ],
+                )
+            })
+            .collect();
+        let mut log = Log::default();
+        assert_eq!(log.full(&waiting)[0].evidence["count"], "50");
+        assert_eq!(log.full(&[])[0].evidence["count"], "200");
+        assert!(log.seen.waiting.len() <= MOST);
     }
 
     #[test]
@@ -709,10 +843,8 @@ mod tests {
                 .len();
         }
         assert_eq!(n, 9, "ten a day, then a summary");
-        assert_eq!(
-            severities(log.reads(&[e(1118, 300, &[])])),
-            [Severity::High]
-        );
+        log.reads(&[e(1118, 300, &[])]);
+        assert_eq!(severities(log.reads(&[])), [Severity::High]);
     }
 
     #[test]
