@@ -101,9 +101,9 @@ pub fn event(xml: &str) -> Option<Event> {
             rest = &field[open..];
             String::new()
         } else {
-            let end = field.find("</Data>")?;
-            rest = &field[end..];
-            plain(&field[open + 1..end])
+            let (value, more) = field[open + 1..].split_once("</Data>")?;
+            rest = more;
+            plain(value)
         };
         if e.data.iter().all(|(n, _)| *n != name) {
             e.data.push((name, value));
@@ -366,6 +366,8 @@ pub mod tests {
             }
         }
         assert_eq!(event("<Event><System><EventID>1</EventID>"), None);
+        let odd = x.replace("<Data Name='Empty'/>", "<Data Name='</Data>'>x</Data>");
+        assert!(event(&odd).is_some_and(|e| !e.get("CommandLine").is_empty()));
         for (s, ms) in [("Z", 0), (".5Z", 500), ("", 0), (".12345", 123)] {
             assert_eq!(time(&format!("1970-01-01T00:00:01{}", s)), Some(1000 + ms));
         }
