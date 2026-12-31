@@ -53,15 +53,16 @@ const START_RULES: &[&str] = &[
     "proc.attack_tool",
 ];
 
-/// So many starts are read in a pass, and for so long.
+/// So many starts are read in a pass.
 const MOST_STARTS: usize = 2000;
-const READ_FOR: Duration = Duration::from_secs(1);
+/// A pass waits so long for what Windows is asked.
+const WAIT: Duration = Duration::from_secs(2);
 /// A look into the log that takes longer than this is not made at every pass.
 const SLOW: Duration = Duration::from_millis(500);
 const DEFENDER_EVERY: Duration = Duration::from_secs(30);
 /// Defender's own updates start its service again.
-const GONE_FOR: Duration = Duration::from_secs(60);
-const HOURLY: Duration = Duration::from_secs(3600);
+const GONE_FOR: Duration = MINUTE;
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// A process as the process list had it when it was judged.
 struct Listed {
@@ -76,7 +77,7 @@ pub struct Windows {
     on: bool,
     last: Option<u64>,
     next_read: Option<Instant>,
-    /// Reads in a row that did not get to the end.
+    /// Looks in a row that did not get to the end.
     behind: u32,
     warned: Option<Instant>,
     /// When it was last seen that the log is still the same.
@@ -158,58 +159,71 @@ impl Windows {
         if !self.on || !due(self.next_read) {
             return Vec::new();
         }
-        if self
-            .asked
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(300))
-        {
+        if self.asked.is_none_or(|t| t.elapsed() > 5 * MINUTE) {
             self.asked = Some(Instant::now());
-            let wait = Duration::from_secs(2);
-            self.records = self.policy.ask(wait, events::records_starts).flatten();
+            let policy = self.policy.ask("", WAIT, events::records_starts);
+            self.records = policy.flatten();
         }
         if self.records == Some(false) {
             self.last = None;
             return Vec::new();
         }
-        let began = Instant::now();
-        let query =
-            |after| events::query("Microsoft-Windows-Security-Auditing", "EventID=4688", after);
-        let mut look = |after: u64, newest: bool, most: usize| {
-            let (query, until) = (query(after), began + READ_FOR);
-            let ask = move || events::read("Security", &query, newest, most, until);
-            self.security.ask(READ_FOR * 3, ask).flatten()
-        };
         let Some(last) = self.last else {
             // What was before is not looked at.
-            match look(0, true, 1) {
-                Some(r) => self.last = Some(r.events.first().map_or(0, |e| e.record)),
-                None => self.next_read = Some(began + Duration::from_secs(60)),
+            if let Some(read) = self.look_for_starts(0, true) {
+                self.last = Some(read.events.first().map_or(0, |e| e.record));
             }
             return Vec::new();
         };
-        let Some(read) = look(last, false, MOST_STARTS) else {
-            self.next_read = Some(began + Duration::from_secs(60));
+        let Some(read) = self.look_for_starts(last, false) else {
             return Vec::new();
         };
         self.last = read.events.iter().map(|e| e.record).max().or(self.last);
-        self.behind = if read.more { self.behind + 1 } else { 0 };
-        if read.events.is_empty() && self.checked.is_none_or(|t| t.elapsed() > HOURLY / 60) {
+        if read.events.is_empty() && self.checked.is_none_or(|t| t.elapsed() > MINUTE) {
             // It may have been cleared, and counts from the beginning again.
-            self.checked = Some(began);
-            let newest = look(0, true, 1).and_then(|r| r.events.first().map(|e| e.record));
+            self.checked = Some(Instant::now());
+            let newest = self.look_for_starts(0, true);
+            let newest = newest.and_then(|r| r.events.first().map(|e| e.record));
             if newest.is_some_and(|n| n < last) {
                 self.last = Some(0);
             }
         }
-        if self.behind >= 3 && self.warned.is_none_or(|t| t.elapsed() > HOURLY) {
-            self.warned = Some(began);
-            crate::warn!("Windows records program starts faster than Tripvex reads them; they are looked at later, and some are lost if the Security log is overwritten first");
-        }
-        let took = began.elapsed();
-        if took > SLOW && !read.more {
-            // (A tenth of the time at most goes into this.)
-            self.next_read = Some(began + took * 10);
-        }
         read.events
+    }
+
+    /// `None`: the log is still being read, which a later pass finds done, or
+    /// cannot be.
+    fn look_for_starts(&mut self, after: u64, newest: bool) -> Option<Read> {
+        let query = events::query("Microsoft-Windows-Security-Auditing", "EventID=4688", after);
+        let most = if newest { 1 } else { MOST_STARTS };
+        let question = format!("{} {}", most, query);
+        let ask = move || events::read("Security", &query, newest, most);
+        let read = self.security.ask(&question, WAIT, ask)?;
+        self.looked(read.as_ref());
+        read
+    }
+
+    /// When to look into the log again, and what the operator has to know.
+    fn looked(&mut self, read: Option<&Read>) {
+        let nothing = read.is_none_or(|r| r.more && r.events.is_empty());
+        let pause = match read {
+            None => MINUTE,
+            // (A tenth of the time at most goes into this.)
+            Some(r) if r.took > SLOW && (nothing || !r.more) => r.took * 10,
+            Some(_) => Duration::ZERO,
+        };
+        self.next_read = Some(Instant::now() + pause);
+        self.behind = match read {
+            Some(r) if !r.more => 0,
+            _ => self.behind + 1,
+        };
+        if self.behind >= 3 && self.warned.is_none_or(|t| t.elapsed() > 60 * MINUTE) {
+            self.warned = Some(Instant::now());
+            crate::warn!("{}", match nothing {
+                true => "Windows' Security log cannot be read, or takes too long: commands that end within a few seconds are not seen",
+                false => "Windows records program starts faster than Tripvex reads them; they are looked at later, and some are lost if the Security log is overwritten first",
+            });
+        }
     }
 
     /// Those of the starts that have ended, with what is known of who started
@@ -277,7 +291,7 @@ impl Windows {
             let ancestors = self.above(&p, &s.parent, all, &at);
             if self.recent.len() >= 4096 {
                 self.recent
-                    .retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(600));
+                    .retain(|_, (t, _)| now.duration_since(*t) < 10 * MINUTE);
                 if self.recent.len() >= 4096 {
                     self.recent.clear();
                 }
@@ -430,8 +444,9 @@ impl Windows {
                 }
             }
         }
+        // (Windows' record of a start can be read some minutes later.)
         self.listed
-            .retain(|_, l| now.duration_since(l.seen) < Duration::from_secs(120));
+            .retain(|_, l| now.duration_since(l.seen) < 10 * MINUTE);
     }
 
     // ----------------------------------------------------------- Defender
@@ -483,9 +498,9 @@ impl Windows {
     fn look(&mut self, last: Option<u64>) -> Option<(Vec<Event>, Option<u64>)> {
         let mut read = |after: u64, newest: bool, most: usize| {
             let query = events::query(defender::PROVIDER, defender::IDS, after);
-            let until = Instant::now() + READ_FOR;
-            let ask = move || events::read(defender::LOG, &query, newest, most, until);
-            self.log.ask(READ_FOR * 3, ask).flatten()
+            let question = format!("{} {}", most, query);
+            let ask = move || events::read(defender::LOG, &query, newest, most);
+            self.log.ask(&question, WAIT, ask).flatten()
         };
         let newest = read(0, true, 1)?.events.first().map_or(0, |e| e.record);
         let from = match last {
@@ -793,6 +808,29 @@ mod tests {
         ] {
             assert!(!super::super::HIGH_CERTAINTY.contains(&r));
         }
+    }
+
+    #[test]
+    fn a_log_that_answers_slowly_is_asked_seldom() {
+        let mut w = windows();
+        let mut looked = |read: Option<(usize, bool, u64)>| {
+            let read = read.map(|(n, more, took)| Read {
+                events: vec![Event::default(); n],
+                more,
+                took: Duration::from_millis(took),
+            });
+            let now = Instant::now();
+            w.looked(read.as_ref());
+            let pause = w.next_read.unwrap().duration_since(now).as_secs();
+            (pause, w.behind, w.warned.is_some())
+        };
+        assert_eq!(looked(Some((9, false, 20))), (0, 0, false));
+        assert_eq!(looked(Some((9, false, 3000))), (30, 0, false));
+        // There is more: at once, however long it takes.
+        assert_eq!(looked(Some((2000, true, 3000))), (0, 1, false));
+        // It took all the time there is, and brought nothing.
+        assert_eq!(looked(Some((0, true, 30_000))), (300, 2, false));
+        assert_eq!(looked(None), (60, 3, true));
     }
 
     #[test]

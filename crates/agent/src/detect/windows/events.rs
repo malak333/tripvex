@@ -4,7 +4,7 @@
 use crate::detect::bans::{civil, utc};
 use crate::detect::logins::xml_tag;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// One event, from its XML.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -128,6 +128,7 @@ pub struct Read {
     pub events: Vec<Event>,
     /// There are more than were asked for, or than there was time for.
     pub more: bool,
+    pub took: Duration,
 }
 
 /// Which events: those of one provider after this record. The provider is
@@ -141,8 +142,9 @@ pub fn query(provider: &str, ids: &str, after: u64) -> String {
 }
 
 /// Asks Windows something in a thread of its own. Whoever holds the service
-/// that is to answer (it can be done) must not hold this agent too.
-pub struct Aside<T>(Option<Receiver<T>>);
+/// that is to answer (it can be done) must not hold this agent too. What is
+/// still to be answered: the question, and where the answer will be.
+pub struct Aside<T>(Option<(String, Receiver<T>)>);
 
 impl<T> Default for Aside<T> {
     fn default() -> Self {
@@ -152,11 +154,22 @@ impl<T> Default for Aside<T> {
 
 impl<T: Send + 'static> Aside<T> {
     /// `None`: no answer in time. While one is still due nothing else is
-    /// asked, so there is never more than one thread.
-    pub fn ask(&mut self, wait: Duration, what: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-        if let Some(late) = &self.0 {
-            if matches!(late.try_recv(), Err(TryRecvError::Empty)) {
-                return None;
+    /// asked, so there is never more than one thread. It is taken up when the
+    /// same is asked again: a large log can take longer than a pass may.
+    pub fn ask(
+        &mut self,
+        question: &str,
+        wait: Duration,
+        what: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        if let Some((asked, late)) = self.0.take() {
+            match late.try_recv() {
+                Ok(answer) if asked == question => return Some(answer),
+                Err(TryRecvError::Empty) => {
+                    self.0 = Some((asked, late));
+                    return None;
+                }
+                _ => {}
             }
         }
         let (tx, rx) = channel();
@@ -164,7 +177,7 @@ impl<T: Send + 'static> Aside<T> {
             let _ = tx.send(what());
         });
         let answer = asked.ok().and_then(|_| rx.recv_timeout(wait).ok());
-        self.0 = answer.is_none().then_some(rx);
+        self.0 = answer.is_none().then(|| (question.to_string(), rx));
         answer
     }
 }
@@ -172,12 +185,17 @@ impl<T: Send + 'static> Aside<T> {
 /// Events of a log that fit a query, the oldest first; with `newest` only the
 /// last one of all. `None`: the log cannot be read, or does not exist.
 #[cfg(windows)]
-pub fn read(log: &str, query: &str, newest: bool, most: usize, until: Instant) -> Option<Read> {
+pub fn read(log: &str, query: &str, newest: bool, most: usize) -> Option<Read> {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NO_MORE_ITEMS};
     use windows_sys::Win32::System::EventLog::{
         EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryForwardDirection,
         EvtQueryReverseDirection, EVT_HANDLE,
     };
+    // (Whoever starts programs with command lines as long as can be must not
+    // fill the memory: the rest is read next time.)
+    const MOST_TEXT: usize = 8 << 20;
+    const MOST_TIME: Duration = Duration::from_secs(30);
+    let (began, mut size) = (std::time::Instant::now(), 0);
     struct Handle(EVT_HANDLE);
     impl Drop for Handle {
         fn drop(&mut self) {
@@ -205,11 +223,13 @@ pub fn read(log: &str, query: &str, newest: bool, most: usize, until: Instant) -
         let mut handles: [EVT_HANDLE; 32] = [0; 32];
         let ask = if newest { 1 } else { handles.len() as u32 };
         let mut n = 0;
+        let left = MOST_TIME.saturating_sub(began.elapsed()).as_millis() as u32;
         // SAFETY: room for `ask` handles, and how many there were.
         let (ok, error) = unsafe {
-            let ok = EvtNext(found.0, ask, handles.as_mut_ptr(), 1000, 0, &mut n);
+            let ok = EvtNext(found.0, ask, handles.as_mut_ptr(), left, 0, &mut n);
             (ok != 0, GetLastError())
         };
+        out.took = began.elapsed();
         if !ok {
             out.more = error != ERROR_NO_MORE_ITEMS;
             return Some(out);
@@ -217,11 +237,13 @@ pub fn read(log: &str, query: &str, newest: bool, most: usize, until: Instant) -
         // (All are closed, also those that are not read.)
         let handles = handles.into_iter().take(n as usize);
         for h in handles.map(Handle).collect::<Vec<_>>() {
-            if out.events.len() >= most || Instant::now() >= until {
-                out.more = true;
+            if out.events.len() >= most || size >= MOST_TEXT || began.elapsed() >= MOST_TIME {
+                (out.more, out.took) = (true, began.elapsed());
                 return Some(out);
             }
-            out.events.extend(as_xml(h.0).and_then(|x| event(&x)));
+            let Some(xml) = as_xml(h.0) else { continue };
+            size += xml.len();
+            out.events.extend(event(&xml));
         }
         if newest || n == 0 {
             return Some(out);
@@ -283,7 +305,7 @@ pub fn records_starts() -> Option<bool> {
 }
 
 #[cfg(not(windows))]
-pub fn read(_: &str, _: &str, _: bool, _: usize, _: Instant) -> Option<Read> {
+pub fn read(_: &str, _: &str, _: bool, _: usize) -> Option<Read> {
     None
 }
 
@@ -295,6 +317,7 @@ pub fn records_starts() -> Option<bool> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// An event as Windows prints it. `data`: name and value, as in the XML.
     pub fn xml(provider: &str, id: u32, record: u64, time: &str, data: &[(&str, &str)]) -> String {
@@ -367,38 +390,44 @@ pub mod tests {
     #[test]
     fn who_does_not_answer_holds_nobody() {
         let mut a = Aside::default();
-        assert_eq!(a.ask(Duration::from_secs(10), || 1), Some(1));
+        let long = Duration::from_secs(10);
+        assert_eq!(a.ask("a", long, || 1), Some(1));
         let (tx, rx) = channel::<()>();
         let began = Instant::now();
         let hangs = move || {
             let _ = rx.recv();
             2
         };
-        assert_eq!(a.ask(Duration::from_millis(20), hangs), None);
-        assert_eq!(a.ask(Duration::from_secs(10), || 3), None, "one at a time");
+        assert_eq!(a.ask("b", Duration::from_millis(20), hangs), None);
+        assert_eq!(a.ask("b", long, || 3), None, "one at a time");
+        assert_eq!(a.ask("c", long, || 3), None);
         assert!(began.elapsed() < Duration::from_secs(5));
         drop(tx);
-        // (The late answer is about another question.)
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if let Some(n) = a.ask(Duration::from_secs(10), || 4) {
-                assert_eq!(n, 4);
-                return;
+        // The late answer is that to the same question, and to no other.
+        let later = |a: &mut Aside<u32>, question: &str| loop {
+            if let Some(n) = a.ask(question, long, || 4) {
+                return n;
             }
+            assert!(began.elapsed() < long);
             std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("never asked again");
+        };
+        assert_eq!(later(&mut a, "b"), 2);
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(50));
+            5
+        };
+        assert_eq!(a.ask("b", Duration::ZERO, slow), None);
+        assert_eq!(later(&mut a, "c"), 4);
     }
 
     /// Under Wine there is little behind these calls: only that they return.
     #[cfg(windows)]
     #[test]
     fn windows_answers() {
-        let until = Instant::now() + Duration::from_secs(20);
-        if let Some(r) = read("System", "*", true, 1, until) {
+        if let Some(r) = read("System", "*", true, 1) {
             assert!(r.events.len() <= 1);
         }
-        assert!(read("No Such Log", "*", true, 1, until).is_none_or(|r| r.events.is_empty()));
+        assert!(read("No Such Log", "*", true, 1).is_none_or(|r| r.events.is_empty()));
         let _ = records_starts();
     }
 }
