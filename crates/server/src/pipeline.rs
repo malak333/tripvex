@@ -17,10 +17,11 @@ use crate::app::AppState;
 use crate::config::Config;
 use crate::correlate::{self, Assignment};
 use crate::outbox::{self, Lane};
+use crate::routing::About;
 use crate::store::Tx;
 use crate::{crowdsec, db, directory, intake};
 use std::sync::Arc;
-use tripvex_common::{Envelope, Phase};
+use tripvex_common::Envelope;
 
 #[derive(Debug, Default, Clone)]
 pub struct Outcome {
@@ -43,6 +44,8 @@ fn server_lane(tx: &mut dyn Tx, cfg: &Config, env: &Envelope, now: u64) -> Resul
         "!new".to_string()
     } else if rule == "agent.offline" {
         "!offline".to_string()
+    } else if rule == "agent.quiet" {
+        "!quiet".to_string()
     } else {
         format!("!a:{}", env.agent.id)
     };
@@ -54,6 +57,7 @@ pub fn notify(
     tx: &mut dyn Tx,
     cfg: &Config,
     env: &Envelope,
+    whom: About,
     raw: &str,
     lane: Option<&Lane>,
     now: u64,
@@ -66,19 +70,7 @@ pub fn notify(
             &own
         }
     };
-    queue(tx, cfg, lane, env, env.phase.as_str(), raw)
-}
-
-/// Whether this call says that Tripvex isolates the host or shuts it down. The
-/// first two calls only announce it: the AI review or the fleet brake may
-/// still hold it.
-fn cut_off(env: &Envelope) -> bool {
-    env.phase == Phase::Action
-        && !env.test
-        && env
-            .action
-            .as_ref()
-            .is_some_and(crate::ai::wants_containment)
+    queue(tx, cfg, lane, env, whom, env.phase.as_str(), raw)
 }
 
 /// `label` is the phase shown for the delivery.
@@ -87,16 +79,13 @@ fn queue(
     cfg: &Config,
     lane: &Lane,
     env: &Envelope,
+    whom: About,
     label: &str,
     raw: &str,
 ) -> Result<usize, String> {
     let ms = crate::clock::now_ms();
     let mut queued = 0;
-    for n in cfg
-        .notifiers
-        .iter()
-        .filter(|n| n.wants(env.severity, env.phase, cut_off(env)))
-    {
+    for n in crate::routing::recipients(&cfg.notifiers, env, whom) {
         let new = outbox::New {
             notifier: &n.name,
             incident_id: &env.incident_id,
@@ -121,22 +110,51 @@ pub fn ingest(
         name: format!("a:{}", env.agent.id),
         server: false,
     });
-    ingest_in_lane(tx, cfg, env, raw, now, lane.as_ref(), false)
+    ingest_in_lane(tx, cfg, env, raw, now, 0, lane.as_ref(), false)
+}
+
+/// An incident of the server's own that is not about the one host it names.
+pub fn ingest_about(
+    tx: &mut dyn Tx,
+    cfg: &Config,
+    env: &Envelope,
+    whom: About,
+    raw: &str,
+    now: u64,
+) -> Result<Outcome, String> {
+    take_in(tx, cfg, env, whom, raw, now, 0, None, false)
 }
 
 /// `lane`: the agent's in the notification queue; none for an incident the
 /// server raises itself. `trusted`: the call was signed with the agent's own
-/// key, and the agent is vouched for.
+/// key, and the agent is vouched for. `late`: as in `store_event`.
+#[allow(clippy::too_many_arguments)]
 pub fn ingest_in_lane(
     tx: &mut dyn Tx,
     cfg: &Config,
     env: &Envelope,
     raw: &str,
     now: u64,
+    late: u64,
     lane: Option<&Lane>,
     trusted: bool,
 ) -> Result<Outcome, String> {
-    let stored = db::store_event(tx, env, raw, now, lane.is_some())?;
+    take_in(tx, cfg, env, About::Itself, raw, now, late, lane, trusted)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn take_in(
+    tx: &mut dyn Tx,
+    cfg: &Config,
+    env: &Envelope,
+    whom: About,
+    raw: &str,
+    now: u64,
+    late: u64,
+    lane: Option<&Lane>,
+    trusted: bool,
+) -> Result<Outcome, String> {
+    let stored = db::store_event(tx, env, raw, now, late, lane.is_some())?;
     if !stored.fresh {
         return Ok(Outcome::default());
     }
@@ -155,12 +173,21 @@ pub fn ingest_in_lane(
     }
     // Grouped or not: what a group contains is up to the agents, so being in
     // one must never keep an incident quiet.
-    out.queued += notify(tx, cfg, env, raw, lane, now)?;
+    out.queued += notify(tx, cfg, env, whom, raw, lane, now)?;
     if let (Some(gid), Some(lane)) = (summary_of, lane) {
         if let Some(senv) = correlate::summary_envelope(tx, &gid, now)? {
             // In the lane of the agent that brought it about.
             let payload = serde_json::to_string(&senv).map_err(|e| e.to_string())?;
-            out.queued += queue(tx, cfg, lane, &senv, "group", &payload)?;
+            let hosts = correlate::hosts_of(tx, &gid)?;
+            out.queued += queue(
+                tx,
+                cfg,
+                lane,
+                &senv,
+                About::Hosts(&hosts),
+                "group",
+                &payload,
+            )?;
         }
     }
     crowdsec::take_turn(tx, cfg, env)?;
@@ -197,15 +224,19 @@ pub fn ingest_in_lane(
     Ok(out)
 }
 
-/// Store and route an incident the server raises itself (dead-man switch,
-/// decoy use).
-pub async fn raise(state: &Arc<AppState>, env: Envelope) -> Result<Outcome, String> {
+/// Store and route an incident the server raises itself about these hosts
+/// (decoy use).
+pub async fn raise(
+    state: &Arc<AppState>,
+    env: Envelope,
+    hosts: Vec<(String, String)>,
+) -> Result<Outcome, String> {
     let raw = serde_json::to_string(&env).map_err(|e| e.to_string())?;
     let env_copy = env.clone();
     let st = state.clone();
     let now = crate::clock::now();
     let out = state
-        .tx(move |tx| ingest(tx, &st.cfg, &env, &raw, now, false))
+        .tx(move |tx| ingest_about(tx, &st.cfg, &env, About::Hosts(&hosts), &raw, now))
         .await?;
     state.wake();
     if out.fresh {
@@ -370,6 +401,7 @@ mod tests {
         let c = cfg();
         for rule in [
             "agent.offline",
+            "agent.quiet",
             "honeytoken.tripped",
             "directory.lockout_failed",
             "crowdsec.ban_failed",

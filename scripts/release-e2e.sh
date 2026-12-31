@@ -83,6 +83,8 @@ wait_for 30 "the decoys" planted
 sleep 3
 echo stolen >> "$(find /srv/honey -type f -name '*passwords*' | head -n 1)"
 wait_for 30 "the isolation" isolated
+# (The rules are there before the agent has them on record.)
+wait_for 30 "the record of the isolation" grep -q '"isolation":\["' $S
 
 # As with a file on a dead network mount: a pass doesn't come to an end while
 # the account list can't be read. When it can, there is an account more, so the

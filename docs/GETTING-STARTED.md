@@ -272,7 +272,12 @@ PagerDuty, Teams, Discord, Opsgenie, webhooks and more are listed in
 
 Alerts below `min_severity` show only on the dashboard, with one exception: when
 Tripvex isolates a host or shuts it down, you get a message whatever the
-severity, as soon as the host's report reaches the server.
+severity, as soon as the host's report reaches the server. You can also choose by
+rule and by host: see
+[Which alerts go where](OPERATIONS.md#which-alerts-go-where).
+
+You also get a critical alert when a host has been silent for 15 minutes. If some
+machines are not always on, such as laptops, [say so](OPERATIONS.md#hosts-that-go-quiet).
 
 ## 9. Watch for at least 14 days
 

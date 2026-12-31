@@ -618,7 +618,12 @@ impl AppState {
                     return;
                 }
             };
-            let doc = crate::ai::incident_document(&events, None, group.as_ref());
+            let doc = crate::ai::incident_document(
+                &events,
+                None,
+                group.as_ref(),
+                st.cfg.ai.send_file_lines,
+            );
             let r2 = r.clone();
             let Ok((out, ms)) = tokio::task::spawn_blocking(move || r2.assess(&doc, false)).await
             else {
@@ -1046,6 +1051,7 @@ async fn ingest_event(
     let from = intake::Sender {
         ip,
         own_key: matches!(who, AgentIdentity::Key(_)),
+        signed: timestamp(&headers).unwrap_or(0),
     };
     let accepted = state
         .tx(move |tx| {
@@ -1342,7 +1348,12 @@ async fn review(
         ));
     }
     let rules: Vec<String> = events[0].findings.iter().map(|f| f.rule.clone()).collect();
-    let doc = crate::ai::incident_document(&events, Some(&req.action), None);
+    let doc = crate::ai::incident_document(
+        &events,
+        Some(&req.action),
+        None,
+        state.cfg.ai.send_file_lines,
+    );
     let r2 = r.clone();
     // The client's own timeout does not cover name resolution; this does.
     let limit = Duration::from_secs(r.cfg.gate_timeout_secs);
@@ -2107,6 +2118,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(tripvex_common::API_REVIEW, post(review))
         .route(tripvex_common::API_COMMAND_RESULT, post(command_result))
         .route("/api/v1/agents/{id}/block", post(admin::block_agent))
+        .route("/api/v1/agents/{id}/quiet", post(admin::allow_quiet))
         .route(
             "/api/v1/agents/{id}/reset-key",
             post(admin::reset_agent_key),

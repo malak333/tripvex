@@ -65,6 +65,10 @@ impl FromStr for Severity {
     }
 }
 
+/// The evidence that holds lines of a changed file. The server keeps it to
+/// itself: a chat or an AI provider gets it only where that is asked for.
+pub const CHANGED_LINES: &str = "changed_lines";
+
 /// One thing a detector noticed.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Finding {
@@ -88,6 +92,11 @@ pub struct Finding {
     /// (allowed configuration management): reported, never contained.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expected: bool,
+    /// The lines of a file that changed. Not in `evidence`, because a server
+    /// that does not know them would pass them on to every notifier; this it
+    /// ignores. The server files them under `CHANGED_LINES` in the evidence.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub changed_lines: String,
 }
 
 impl Finding {
@@ -103,6 +112,7 @@ impl Finding {
             evidence: BTreeMap::new(),
             next_steps: Vec::new(),
             expected: false,
+            changed_lines: String::new(),
         }
     }
     /// Made at this time, by another clock than this machine's.
@@ -329,6 +339,11 @@ pub struct Heartbeat {
     /// agents, which do not say, and before the first pass over the files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partly_watched: Option<PartlyWatched>,
+    /// Planned work on this host (`tripvex-agent disarm --for`): it only
+    /// alerts until this Unix time, and then arms itself again. `None` when
+    /// there is none, and from older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_until: Option<u64>,
 }
 
 /// Watched paths with more entries than an agent looks at. A change to one

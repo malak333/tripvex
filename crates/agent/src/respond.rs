@@ -52,6 +52,8 @@ pub enum Hold {
     ServerHost(Sign),
     /// It is a Proxmox VE node, and `contain_hypervisor` is false.
     Hypervisor,
+    /// Disarmed for planned work until then (see `work.rs`).
+    Work(u64),
 }
 
 impl Hold {
@@ -72,6 +74,10 @@ impl Hold {
             }
             Hold::ServerHost(sign) => sign.reason(),
             Hold::Hypervisor => hypervisor::reason(),
+            Hold::Work(t) => format!(
+                "planned work: this host only alerts until {}, and then arms itself again (or now, with `tripvex-agent arm`)",
+                crate::util::timestamp(t)
+            ),
         }
     }
 
@@ -111,7 +117,10 @@ pub fn review_ends(cfg: &Config, first_seen_ts: u64) -> u64 {
 pub fn arming_hold(cfg: &Config, state: &State, now: u64) -> Hold {
     let until = review_ends(cfg, state.first_seen_ts);
     match state.arming {
-        Some(Arming::Disarmed) => Hold::Disarmed,
+        Some(Arming::Disarmed) => match &state.work {
+            Some(w) => Hold::Work(w.until),
+            None => Hold::Disarmed,
+        },
         Some(Arming::Armed) => Hold::None,
         _ if cfg.response.alert_only_days == 0 => Hold::None,
         Some(Arming::Waiting) if cfg.response.arming == ArmingMode::Manual => Hold::NotArmed,
@@ -159,6 +168,8 @@ pub fn alert_only_until(cfg: &Config, state: &State, hold: Hold, now: u64) -> u6
         _ if cfg.response.action == ResponseKind::Alert => 0,
         Hold::None => 0,
         Hold::Until(t) => t,
+        // (It ends once everything has been looked at.)
+        Hold::Work(t) => t.max(now.saturating_add(60)),
         // No end in sight: at least another day, said again every minute.
         _ => review_ends(cfg, state.first_seen_ts).max(now.saturating_add(86_400)),
     }
@@ -171,6 +182,26 @@ pub fn nothing_to_arm(cfg: &Config) -> Option<String> {
          Set action = \"isolate\" in the agent's config (agent.toml), restart the agent, then run this again"
             .to_string()
     })
+}
+
+/// Have this change of arming reported, and save it.
+pub fn note_arming(state: &mut State, report: ArmingReport) {
+    state.arming_reports.push(report);
+    // Reported within seconds; only a stopped agent collects them.
+    while state.arming_reports.len() > 20 {
+        state.arming_reports.remove(0);
+    }
+    state.touch();
+    state.save();
+}
+
+/// What to add when the state could not be saved.
+pub fn unsaved(state: &State) -> &'static str {
+    if state.unsaved() {
+        "\nBut this could NOT be saved (is the disk full or read-only?): it is forgotten when the agent stops. Make room, then run this again."
+    } else {
+        ""
+    }
 }
 
 /// Carry out `tripvex-agent arm` or `disarm`. Ok: what it means for this
@@ -186,20 +217,13 @@ pub fn set_arming(
         return Err(why);
     }
     let want = if arm { Arming::Armed } else { Arming::Disarmed };
-    let changed = state.arming != Some(want);
+    let changed = state.arming != Some(want) || state.work.is_some();
+    state.work = None;
+    state.work_run = Default::default();
     // Whatever a damaged state file said, this is the answer now.
     state.lost = false;
     if changed {
         state.arming = Some(want);
-        state.arming_reports.push(ArmingReport {
-            armed: arm,
-            by: crate::state::plain(by, 64),
-            ts: now,
-        });
-        // Reported within seconds; only a stopped agent collects them.
-        while state.arming_reports.len() > 20 {
-            state.arming_reports.remove(0);
-        }
     }
     if arm {
         // Reviewed. The next list starts from here.
@@ -207,22 +231,27 @@ pub fn set_arming(
         state.would_have_more = 0;
         state.would_have_since = now;
     }
+    if changed {
+        note_arming(
+            state,
+            ArmingReport {
+                armed: arm,
+                by: crate::state::plain(by, 64),
+                ts: now,
+                ..Default::default()
+            },
+        );
+    }
     state.touch();
     state.save();
     let already = if changed { "" } else { "already " };
-    let unsaved = if state.unsaved() {
-        "\nBut this could NOT be saved (is the disk full or read-only?): it is forgotten when the agent stops. Make room, then run this again."
-    } else {
-        ""
-    };
+    let unsaved = unsaved(state);
     if !arm {
         let mut s = format!(
             "{}disarmed: this host only alerts until someone runs `tripvex-agent arm`.",
             already
         );
-        if !state.isolation.is_empty() {
-            s.push_str("\nIt is still isolated: `tripvex-agent release` reconnects it.");
-        }
+        s.push_str(still_isolated(state));
         s.push_str(unsaved);
         return Ok(s);
     }
@@ -268,6 +297,22 @@ pub fn unheeded<'a>(
         .iter()
         .filter(|f| !f.expected && f.severity >= cfg.response.min_severity)
         .collect()
+}
+
+/// Keep those for whoever arms this host later. Says whether there are any.
+pub fn note_unheeded(
+    cfg: &Config,
+    state: &mut State,
+    s: Situation,
+    findings: &[tripvex_common::Finding],
+) -> bool {
+    let unheeded = unheeded(cfg, s, findings);
+    if unheeded.is_empty() {
+        return false;
+    }
+    state.note_would_have(unheeded.into_iter(), s.now);
+    state.save();
+    true
 }
 
 /// How `isolate` would cut this host off, found without changing anything.
@@ -3013,6 +3058,17 @@ impl Lapses {
     }
 }
 
+/// For somebody who disarms the host: that does not reconnect it.
+pub fn still_isolated(state: &State) -> &'static str {
+    if state.isolation.is_empty() {
+        ""
+    } else if state.isolation_lapsed {
+        "\nIts isolation is on record but not in force right now, so it may be reachable. The agent may still put it back, also while disarmed: `tripvex-agent release` ends that."
+    } else {
+        "\nIt is still isolated: `tripvex-agent release` reconnects it."
+    }
+}
+
 /// Whether `release` left something undone (from its notes).
 pub fn release_incomplete(notes: &[String]) -> bool {
     notes
@@ -3505,6 +3561,14 @@ mod tests {
         let said = set_arming(&c, &mut st, false, "bob", NOW).unwrap();
         assert!(said.contains("still isolated"), "{}", said);
         assert_eq!(st.arming_reports.len(), 2);
+        // Its rules are gone, and could not be put back.
+        st.isolation_lapsed = true;
+        let said = set_arming(&c, &mut st, false, "bob", NOW).unwrap();
+        assert!(
+            said.contains("not in force") && !said.contains("still isolated"),
+            "{}",
+            said
+        );
         // A host that only alerts has nothing to arm, and says so.
         let mut st = host(Some(Arming::Waiting), NOW);
         let e = set_arming(&cfg(ResponseKind::Alert), &mut st, true, "x", NOW).unwrap_err();
@@ -3557,6 +3621,11 @@ mod tests {
         ] {
             assert!(keys(&c, s, &fs).is_empty());
         }
+        // Somebody disarms the host while it is about to act.
+        let mut st = host(None, 0);
+        assert!(!note_unheeded(&c, &mut st, sit(NOW), &fs));
+        assert!(note_unheeded(&c, &mut st, held(Hold::Work(NOW + 9)), &fs));
+        assert_eq!(st.would_have.len(), 1);
     }
 
     #[test]

@@ -183,11 +183,11 @@ mod tests {
                 let mut e = sample(Phase::Detected);
                 e.incident_id = format!("i{}", i);
                 e.findings[0].rule = format!("a{:04}", i);
-                store_event(tx, &e, "{}", 1000, true)?;
+                store_event(tx, &e, "{}", 1000, 0, true)?;
             }
             let mut e = sample(Phase::Detected);
             e.incident_id = "real".into();
-            store_event(tx, &e, "{}", 1000, true)?;
+            store_event(tx, &e, "{}", 1000, 0, true)?;
             set_verdict(tx, "real", "false_positive", "", "alice", 1100)?;
             let (total, rules) = false_alarms(tx, 0)?;
             assert_eq!(total.incidents as i64, MAX_RULES + 51);
@@ -216,7 +216,7 @@ mod tests {
                 let mut e = sample(Phase::Detected);
                 e.incident_id = format!("i{}", i);
                 e.findings[0].rule = rule.to_string();
-                store_event(tx, &e, "{}", 1000, true)?;
+                store_event(tx, &e, "{}", 1000, 0, true)?;
                 if !verdict.is_empty() {
                     set_verdict(tx, &e.incident_id, verdict, "", "alice", 1100)?;
                 }
@@ -224,7 +224,7 @@ mod tests {
             let mut t = sample(Phase::Detected);
             t.incident_id = "test".into();
             t.test = true;
-            store_event(tx, &t, "{}", 1000, true)?;
+            store_event(tx, &t, "{}", 1000, 0, true)?;
 
             let v = report(tx, 2000, 1)?;
             assert_eq!(v["overall"]["incidents"], 4, "tests are excluded");

@@ -26,6 +26,7 @@ use crate::config::Config;
 use crate::intake::NEW_AGENT_SECS;
 use crate::p;
 use crate::pipeline;
+use crate::routing::About;
 use crate::store::Tx;
 use crate::util::{rfc3339, trunc};
 use serde_json::json;
@@ -156,7 +157,7 @@ pub fn check(
     let raw = serde_json::to_string(&report).map_err(|e| e.to_string())?;
     let first = began != report_ts;
     if first {
-        pipeline::ingest_in_lane(tx, cfg, &report, &raw, now, None, false)?;
+        pipeline::ingest_in_lane(tx, cfg, &report, &raw, now, 0, None, false)?;
     } else {
         // The incident always shows the whole list; it is sent again now and
         // then, not for every host.
@@ -169,7 +170,7 @@ pub fn check(
             p![&report.incident_id, &report.summary, now],
         )?;
         if count > before && REPORT_AT.contains(&count) {
-            pipeline::notify(tx, cfg, &report, &raw, None, now)?;
+            pipeline::notify(tx, cfg, &report, About::Everyone, &raw, None, now)?;
         }
     }
     let reason = format!(

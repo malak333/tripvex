@@ -116,7 +116,10 @@ architecture, and the host snapshot of the evidence call: logged-in sessions,
 up to 150 processes (name, user, command line), listening ports, and the
 proposed response; for a grouped attack, the other hosts' names, severities,
 responses and verdicts. Values are truncated. No decoy contents, tokens or
-configuration are sent. If command lines on your hosts can contain secrets,
+configuration are sent. Of a changed file the provider gets what changed in words
+(the number of lines, which SSH key, whose password), not the lines themselves,
+unless you set `send_file_lines = true` under `[ai]`: they say more about whether a
+change is harmless, and more about your hosts. If command lines on your hosts can contain secrets,
 weigh that before enabling the review, or leave it off for those agents'
 severities.
 

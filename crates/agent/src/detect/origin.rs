@@ -35,18 +35,25 @@ pub type Links = HashMap<u32, Vec<Link>>;
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn remember(links: &mut Links, p: &ProcInfo) {
-    let l = Link {
-        ppid: p.ppid,
-        start: p.start,
-        service: super::procs::network_service(p),
-    };
-    if l.ppid == 0 || l.start == 0 {
-        return; // gone before anything could be read
+    if let Some(l) = link_of(p) {
+        add(links, p.pid, l);
     }
-    let known = links.entry(p.pid).or_default();
+}
+
+fn add(links: &mut Links, pid: u32, l: Link) {
+    let known = links.entry(pid).or_default();
     if !known.contains(&l) {
         known.push(l);
     }
+}
+
+/// None if it was gone before anything could be read.
+fn link_of(p: &ProcInfo) -> Option<Link> {
+    (p.ppid != 0 && p.start != 0).then(|| Link {
+        ppid: p.ppid,
+        start: p.start,
+        service: super::procs::network_service(p),
+    })
 }
 
 /// The ancestors of a process, nearest first, as (pid, start). Empty where
@@ -147,7 +154,7 @@ pub use linux::*;
 mod linux {
     use super::*;
     use crate::detect::procs::{self, Captured};
-    use std::collections::VecDeque;
+    use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use tripvex_common::{Finding, Severity};
@@ -308,6 +315,193 @@ mod linux {
         }
     }
 
+    /// A program that a login started in the last seconds. Where auditd
+    /// writes the log that the agent reads, a program is only heard of a moment
+    /// later, and then it can be gone with all of its session.
+    struct Started {
+        /// The kernel's number for the login.
+        ses: u32,
+        /// The program itself, if it could still be read, and those above it.
+        chain: Vec<(u32, Link)>,
+        at: Instant,
+    }
+
+    /// By process id, and in the order in which they are forgotten.
+    type Lately = (BTreeMap<u32, Started>, VecDeque<(u32, Instant)>);
+    static STARTED: Mutex<Lately> = Mutex::new((BTreeMap::new(), VecDeque::new()));
+    const MAX_STARTED: usize = 8192;
+    const STARTED_FOR: Duration = Duration::from_secs(10);
+
+    /// The login a process belongs to. None: it is gone. (`u32::MAX`: none.)
+    fn login_of(pid: u32) -> Option<u32> {
+        let ses = crate::util::read_lossy(format!("/proc/{}/sessionid", pid))?;
+        ses.trim().parse().ok()
+    }
+
+    /// A program has started.
+    pub fn started(p: &ProcInfo, ancestors: &[ProcInfo]) {
+        // (All that a login starts has its number.)
+        let above = || ancestors.first().and_then(|a| login_of(a.pid));
+        if let Some(ses) = login_of(p.pid).or_else(above).filter(|s| *s != u32::MAX) {
+            started_by(ses, p, ancestors);
+        }
+        session_began(ancestors);
+    }
+
+    fn started_by(ses: u32, p: &ProcInfo, ancestors: &[ProcInfo]) {
+        let all = std::iter::once(p).chain(ancestors);
+        let chain = all.filter_map(|a| Some((a.pid, link_of(a)?))).collect();
+        let at = Instant::now();
+        let mut lately = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        let (known, order) = &mut *lately;
+        while let Some((pid, then)) = order.front().copied() {
+            if order.len() < MAX_STARTED && then.elapsed() <= STARTED_FOR {
+                break;
+            }
+            order.pop_front();
+            if known.get(&pid).is_some_and(|s| s.at == then) {
+                known.remove(&pid);
+            }
+        }
+        order.push_back((p.pid, at));
+        known.insert(p.pid, Started { ses, chain, at });
+    }
+
+    /// Where to start looking for the session of a program that is gone: with
+    /// itself, or with its parent. Only by what the same login started: a
+    /// process id alone can have been anybody's a second ago.
+    fn lately(pid: u32, ppid: u32, ses: u32) -> Option<(u32, u64, Links)> {
+        let lately = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        let get = |pid: u32| {
+            let s = lately.0.get(&pid)?;
+            let (first, link) = s.chain.first()?;
+            (s.ses == ses && s.at.elapsed() < STARTED_FOR).then_some((s, *first, *link))
+        };
+        let child = |(_, first, l): &(&Started, u32, Link)| match *first == pid {
+            true => l.ppid == ppid,
+            false => *first == ppid,
+        };
+        let (from, first, link) = get(pid).filter(child).or_else(|| get(ppid))?;
+        let mut links = Links::new();
+        let put = |s: &Started, links: &mut Links| {
+            s.chain.iter().for_each(|(pid, l)| add(links, *pid, *l));
+        };
+        put(from, &mut links);
+        // Only a few of those above a program are looked at when it starts.
+        // Who is above those was seen when one of them was started itself.
+        let (mut pid, mut at) = (first, link);
+        for _ in 0..MAX_STEPS_AT_START {
+            let own = get(pid).filter(|(_, first, l)| *first == pid && l.start == at.start);
+            if let Some((s, _, _)) = own {
+                put(s, &mut links);
+            }
+            let above = at.ppid;
+            let started = get(above).filter(|(_, first, _)| *first == above);
+            let known = links.get(&above).into_iter().flatten().copied();
+            let older = known
+                .chain(started.map(|(_, _, l)| l))
+                .filter(|l| l.start <= at.start);
+            let Some(l) = older.max_by_key(|l| l.start) else {
+                break;
+            };
+            add(&mut links, above, l);
+            (pid, at) = (above, l);
+        }
+        Some((first, link.start, links))
+    }
+
+    /// Sessions that have just begun: the sshd processes above each.
+    static BEGUN: Mutex<VecDeque<Vec<(u32, u64)>>> = Mutex::new(VecDeque::new());
+    const MAX_BEGUN: usize = 64;
+    static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// If a program is the first of an SSH session to start, look up
+    /// its client now: `ssh host 'command'` has closed the connection by the
+    /// time the kernel reports what the command wrote. Not in this thread,
+    /// which has the next starts to read.
+    fn session_began(ancestors: &[ProcInfo]) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let above: Vec<(u32, u64)> = ancestors
+            .iter()
+            .take_while(|a| is_sshd(&a.exe) && a.start != 0)
+            .map(|a| (a.pid, a.start))
+            .collect();
+        if above.is_empty() {
+            return;
+        }
+        let next = || BEGUN.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        {
+            let mut q = BEGUN.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() >= MAX_BEGUN {
+                return;
+            }
+            q.push_back(above);
+        }
+        if LOOKING.swap(true, SeqCst) {
+            return;
+        }
+        let started = std::thread::Builder::new()
+            .name("sessions".into())
+            .spawn(move || loop {
+                while let Some(above) = next() {
+                    // The first of root's: it has the connection.
+                    above.iter().find_map(|(p, s)| client_of(*p, *s));
+                }
+                LOOKING.store(false, SeqCst);
+                // One that came in just now found this thread still here.
+                let more = !BEGUN.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                if !more || LOOKING.swap(true, SeqCst) {
+                    break;
+                }
+            });
+        if started.is_err() {
+            LOOKING.store(false, SeqCst);
+        }
+    }
+
+    /// The SSH client in whose session a process runs that the kernel has
+    /// just reported, with the number of its login. It may have ended since,
+    /// and its parents too.
+    pub fn client(p: &ProcInfo, ancestors: &[ProcInfo], ses: u32) -> Option<IpAddr> {
+        client_in(p, ancestors, ses, |pid| login_of(pid) == Some(ses))
+    }
+
+    pub(super) fn client_in(
+        p: &ProcInfo,
+        ancestors: &[ProcInfo],
+        ses: u32,
+        of_login: impl Fn(u32) -> bool,
+    ) -> Option<IpAddr> {
+        let look = |(pid, start, links): (u32, u64, Links)| {
+            // The process itself is gone, and this is one above it: for root,
+            // whose sessions have one sshd less, the one with the connection.
+            if pid != p.pid {
+                if procs::network_service(p) {
+                    return None;
+                }
+                if let Some(client) = session_client(pid, start) {
+                    return client;
+                }
+            }
+            find(pid, start, &links, MAX_STEPS_AT_START)
+        };
+        // (Another process can have the id of one that is gone by now.)
+        let there = |a: &&ProcInfo| link_of(a).is_some() && of_login(a.pid);
+        let itself = Some(p).filter(there);
+        if let Some(first) = itself.or_else(|| ancestors.first().filter(there)) {
+            let mut links = Links::new();
+            let all = itself.into_iter().chain(ancestors);
+            all.for_each(|a| remember(&mut links, a));
+            let found = look((first.pid, first.start, links));
+            // Where all of them are alive, nothing else is known of them.
+            let whole = ancestors.last().unwrap_or(p).ppid <= 1;
+            if found.is_some() || (itself.is_some() && whole) {
+                return found;
+            }
+        }
+        look(lately(p.pid, p.ppid, ses)?)
+    }
+
     /// What is known of the processes that started since the last pass.
     pub fn links(started: &[Captured]) -> Links {
         let mut out = Links::new();
@@ -367,6 +561,99 @@ mod linux {
             if let Some(ip) = ip {
                 f.evidence.insert("session_source".into(), ip.to_string());
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn proc(name: &str, pid: u32, ppid: u32, start: u64) -> ProcInfo {
+            ProcInfo {
+                pid,
+                ppid,
+                start,
+                name: name.into(),
+                exe: format!("/usr/bin/{}", name),
+                ..Default::default()
+            }
+        }
+
+        /// CentOS 6 and 7: by the time auditd's log says who wrote the file,
+        /// `ssh host 'sudo tee file'` is over. (Process ids that no system
+        /// gives out, so that none of these is alive.)
+        #[test]
+        fn a_session_that_is_over() {
+            const N: u32 = 4_200_000_000;
+            let ip: IpAddr = "192.0.2.7".parse().unwrap();
+            let now = Instant::now();
+            ASKED
+                .lock()
+                .unwrap()
+                .push_back(((N + 1, 10), Some(ip), now));
+            let sshd = [proc("sshd", N + 2, N + 1, 12), proc("sshd", N + 1, 1, 10)];
+            let bash = proc("bash", N + 3, N + 2, 20);
+            let sudo = proc("sudo", N + 4, N + 3, 21);
+            started_by(7, &bash, &sshd);
+            started_by(7, &sudo, std::slice::from_ref(&bash));
+            started_by(7, &proc("tee", N + 5, N + 4, 22), &[]);
+            let gone = |pid: u32, ppid: u32| proc("tee", pid, ppid, 0);
+            let from = |pid: u32, ppid: u32, ses: u32| client(&gone(pid, ppid), &[], ses);
+            assert_eq!(from(N + 5, N + 4, 7), Some(ip));
+            // Gone before it could be looked at: from its parent.
+            assert_eq!(from(N + 6, N + 4, 7), Some(ip));
+            started_by(7, &gone(N + 7, 0), std::slice::from_ref(&sudo));
+            assert_eq!(from(N + 7, N + 4, 7), Some(ip));
+            // As `capture` sees it: three of those above each. The sshd with
+            // the connection is only known from the start of the shell.
+            let (all, top) = (
+                [sudo.clone(), bash.clone(), sshd[0].clone()],
+                sshd[1].clone(),
+            );
+            started_by(7, &proc("tee", N + 30, N + 4, 23), &all);
+            assert_eq!(from(N + 30, N + 4, 7), Some(ip));
+            let shell = proc("bash", N + 31, N + 4, 22);
+            started_by(7, &shell, &all);
+            let above = [shell, sudo.clone(), bash.clone()];
+            started_by(7, &proc("tee", N + 32, N + 31, 24), &above);
+            assert_eq!(from(N + 32, N + 31, 7), Some(ip));
+            assert_eq!(from(N + 32, N + 31, 8), None);
+            started_by(7, &sshd[0], &[top]);
+            assert_eq!(from(N + 32, N + 31, 7), Some(ip));
+            // Somebody else, who had to wait until a process id came round:
+            // that of the program, or that of its parent.
+            assert_eq!(from(N + 5, N + 4, 8), None);
+            assert_eq!(from(N + 6, N + 4, 8), None);
+            assert_eq!(from(N + 5, N + 8, 7), None);
+            // The other way round: the id is somebody else's now.
+            let other = proc("tee", N + 5, N + 8, 30);
+            started_by(8, &other, &[]);
+            assert_eq!(from(N + 5, N + 8, 7), None);
+            let read = |p: &ProcInfo, above: &[ProcInfo]| {
+                client_in(p, above, 8, |pid| (N + 1..=N + 4).contains(&pid))
+            };
+            assert_eq!(read(&other, &[]), None);
+            assert_eq!(from(N + 9, N + 10, 7), None);
+            // A service that was started by hand, and what it starts: whoever
+            // uses it now is somebody else.
+            let redis = proc("redis-server", N + 11, N + 3, 40);
+            started_by(7, &redis, std::slice::from_ref(&bash));
+            started_by(7, &proc("sh", N + 12, N + 11, 41), &[redis]);
+            assert_eq!(from(N + 12, N + 11, 7), None);
+            assert_eq!(from(N + 13, N + 11, 7), None);
+            let redis = proc("redis-server", N + 14, N + 3, 0);
+            assert_eq!(client(&redis, &[], 7), None);
+            // tmux: its server belongs to nobody's session.
+            let tmux = proc("tmux", N + 20, 1, 50);
+            started_by(7, &tmux, &[]);
+            started_by(7, &proc("tee", N + 21, N + 20, 51), &[tmux]);
+            assert_eq!(from(N + 21, N + 20, 7), None);
+            // However many start, no more are kept.
+            for n in 0..3 * MAX_STARTED as u32 {
+                started_by(9, &proc("true", N + 100 + n % 9000, N + 99, 60), &[]);
+            }
+            let kept = STARTED.lock().unwrap();
+            assert!(kept.0.len() <= MAX_STARTED && kept.1.len() <= MAX_STARTED);
         }
     }
 }
@@ -660,6 +947,15 @@ mod tests {
         assert_eq!(
             source(4_194_305, Severity::High, &links),
             Some(me.to_string())
+        );
+        // `ssh root@host 'echo ... >> file'`: only the sshd is still there
+        // when the kernel's report of the write is read.
+        let sshd_of = |pid: u32| crate::detect::procs::read_proc(pid, &HashMap::new()).unwrap();
+        let above = [sshd_of(seen.ppid)];
+        assert_eq!(linux::client_in(&seen, &above, 1, |_| true), Some(me));
+        assert_eq!(
+            linux::client_in(&proc(4_194_305, seen.ppid, 0), &above, 1, |_| true),
+            Some(me)
         );
         // Behind an sshd or a network service that was started by hand in
         // that session: whoever uses those is not who started them.
