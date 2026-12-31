@@ -23,7 +23,7 @@
 //! because of it.
 
 use crate::p;
-use crate::store::Tx;
+use crate::store::{Dialect, Tx};
 use serde_json::{json, Value};
 use tripvex_common::Command;
 
@@ -139,13 +139,39 @@ pub fn version(tx: &mut dyn Tx) -> Result<String, String> {
         .unwrap_or_default())
 }
 
-fn bump(tx: &mut dyn Tx) -> Result<(), String> {
+/// Commands are about to be queued.
+fn queueing(tx: &mut dyn Tx, now: u64) -> Result<(), String> {
     let v = crate::util::random_token()?;
+    // (First: this row makes a second server wait until these are queued.)
     tx.exec(
         "INSERT INTO settings(key, value) VALUES('commands_version', $1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         p![v],
     )?;
+    // A host knows a command by its number, and carries out each only once. So
+    // no number may come twice, also if the database is restored from a backup
+    // in between: they start from the time, in microseconds.
+    let from = now * 1_000_000;
+    match tx.dialect() {
+        Dialect::Sqlite => {
+            let set = tx.exec(
+                "UPDATE sqlite_sequence SET seq = CASE WHEN seq < $1 THEN $1 ELSE seq END WHERE name = 'agent_commands'",
+                p![from],
+            )?;
+            if set == 0 {
+                tx.exec(
+                    "INSERT INTO sqlite_sequence(name, seq) VALUES('agent_commands', $1)",
+                    p![from],
+                )?;
+            }
+        }
+        Dialect::Postgres => {
+            tx.query(
+                "SELECT setval('agent_commands_id_seq', $1) FROM agent_commands_id_seq WHERE last_value < $1",
+                p![from],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -158,7 +184,8 @@ pub fn fan_out(
     arg: &str,
     now: u64,
 ) -> Result<u64, String> {
-    let n = tx.exec(
+    queueing(tx, now)?;
+    tx.exec(
         "INSERT INTO agent_commands(agent_id, kind, arg, incident_id, status, created_ts)
          SELECT a.id, $1, $2, $3, 'pending', $4 FROM agents a WHERE a.id <> $5 AND a.status <> 'blocked'
            -- Only hosts that can take commands; and once, if this is retried.
@@ -166,14 +193,13 @@ pub fn fan_out(
            AND NOT EXISTS (SELECT 1 FROM agent_commands c WHERE c.agent_id = a.id AND c.incident_id = $3
                            AND c.kind = $1 AND c.arg = $2)",
         p![kind, arg, incident, now, exclude],
-    )?;
-    bump(tx)?;
-    Ok(n)
+    )
 }
 
 /// Undo a fleet lockout only where it actually happened.
 pub fn fan_out_unlock(tx: &mut dyn Tx, incident: &str, arg: &str, now: u64) -> Result<u64, String> {
-    let n = tx.exec(
+    queueing(tx, now)?;
+    tx.exec(
         "INSERT INTO agent_commands(agent_id, kind, arg, incident_id, status, created_ts)
          SELECT agent_id, $1, arg, incident_id, 'pending', $2 FROM agent_commands l
          WHERE incident_id = $3 AND kind = $4 AND arg = $5 AND status IN ('done', 'recalled')
@@ -182,9 +208,7 @@ pub fn fan_out_unlock(tx: &mut dyn Tx, incident: &str, arg: &str, now: u64) -> R
                            AND u.incident_id = $3 AND u.kind = $1 AND u.arg = $5
                            AND u.status <> 'failed')",
         p![UNLOCK, now, incident, LOCK, arg],
-    )?;
-    bump(tx)?;
-    Ok(n)
+    )
 }
 
 /// Drop locks that no host has picked up yet (the incident was restored).
@@ -323,12 +347,12 @@ fn queue_release_on(
     } else {
         UNLOCK_ACCOUNTS
     };
+    queueing(tx, now)?;
     tx.exec(
         "INSERT INTO agent_commands(agent_id, kind, arg, incident_id, status, created_ts)
          VALUES($1, $2, $3, $4, 'pending', $5)",
         p![&agent, RELEASE, arg, incident, now],
     )?;
-    bump(tx)?;
     Ok(Ok(agent))
 }
 

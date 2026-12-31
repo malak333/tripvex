@@ -361,13 +361,15 @@ What happened after the backup is forgotten. So after a restore:
 - Do again what was done since then: **revoked API keys, reset agent keys and
   blocked agents.** Until you do, those keys work again.
 - Hosts that joined since then, or got a new key, are refused. New ones ask
-  again and wait in `tripvex-server agent pending`. For one that got a new key,
+  again and wait in `tripvex-server agent pending`, as do hosts whose key had been
+  reset but not approved when the backup was made. For one that got a new key,
   run `tripvex-server agent-key reset <agent id>` and approve it.
 - Incidents since then are gone from the server; agents do not send again what
   was delivered.
 - What was waiting when the backup was made happens now, a second time:
   notifications, account lockouts, address bans, and host releases that were
-  asked for less than an hour ago. (An older release is given up: if the host is
+  asked for less than an hour ago. (An older release is given up. So is one that
+  the host carried out before, if it has been isolated again since. If a host is
   still isolated, release it again.) Check that no account is locked that you
   had restored since. Bans that were taken back
   since the backup show as in force; if CrowdSec bans an address again, end it

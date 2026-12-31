@@ -2233,12 +2233,16 @@ async fn enrollment_on_another_server_is_seen_at_once() {
     )
     .await;
     assert_eq!(r.status, 200, "{}", r.body);
-    // A reset elsewhere: the new key works here at once.
-    state
-        .tx(|tx| crate::agentkeys::reset(tx, "web-77", 2).map(|_| ()))
+    // A reset and an approval elsewhere: the new key works here at once.
+    let generation = state
+        .tx(|tx| {
+            crate::agentkeys::reset(tx, "web-77", 2)?;
+            crate::agentkeys::enroll(tx, "web-77", &Default::default(), &"p".repeat(64), false, 3)?;
+            Ok(crate::agentkeys::approve(tx, "web-77", None, 4)?.0)
+        })
         .await
         .unwrap();
-    let new = crate::agentkeys::derive(&state.agent_secret().await.unwrap(), "web-77", 2);
+    let new = crate::agentkeys::derive(&state.agent_secret().await.unwrap(), "web-77", generation);
     let r = post_as_agent(
         &base,
         API_HEARTBEAT,
@@ -2324,7 +2328,24 @@ async fn a_blocked_agent_stays_out() {
     .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(status().await.unwrap().as_deref(), Some("offline"));
-    enroll_after_reset(&base, "web-66").await;
+    // (Until then no key is good for it.)
+    let (generation, open) = _state.agent_generation("web-66").await.unwrap().unwrap();
+    assert!(open);
+    let next =
+        crate::agentkeys::derive(&_state.agent_secret().await.unwrap(), "web-66", generation);
+    assert_eq!(
+        post_as_agent(&base, API_HEARTBEAT, "web-66", &next, hb())
+            .await
+            .status,
+        401
+    );
+    let k = enroll_after_reset(&base, "web-66").await;
+    assert_eq!(
+        post_as_agent(&base, API_HEARTBEAT, "web-66", &k.key, hb())
+            .await
+            .status,
+        200
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

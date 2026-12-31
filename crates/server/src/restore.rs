@@ -643,6 +643,7 @@ pub fn restore(
 mod tests {
     use super::*;
     use crate::agentkeys::{self, Asker};
+    use crate::commands;
     use crate::p;
     use crate::store::{Dialect, Options};
 
@@ -835,10 +836,75 @@ mod tests {
         let s = open(&db).unwrap();
         assert_eq!(
             s.tx(|tx| agentkeys::generation(tx, "web-01")).unwrap(),
-            Some((2, true))
+            Some((9, true))
         );
         assert!(dump(&s).iter().any(|l| l.contains("after-the-backup")));
         assert!(!dir.names().iter().any(|n| n.contains("restoring")));
+    }
+
+    /// What was handed out after the backup is forgotten, but not by those who
+    /// have it: a number is not used for something else after a restore.
+    #[test]
+    fn numbers_are_not_used_again_after_a_restore() {
+        let dir = Dir::new("restore-numbers");
+        let (db, backup) = (dir.at("t.db"), dir.at("b.db"));
+        let proof = "p".repeat(64);
+        // As an administrator does it.
+        let approve = |s: &Store, id: &str, now: u64| {
+            s.tx(|tx| {
+                agentkeys::enroll(tx, id, &Asker::default(), &proof, true, now)?;
+                Ok(agentkeys::approve(tx, id, None, now)?.0)
+            })
+            .unwrap()
+        };
+        let new_key = |s: &Store, id: &str, now: u64| {
+            s.tx(|tx| agentkeys::reset(tx, id, now)).unwrap();
+            approve(s, id, now)
+        };
+        let command = |s: &Store, now: u64| {
+            s.tx(|tx| {
+                tx.exec(
+                    "INSERT INTO agents(id, first_seen, last_seen) VALUES('web-01', 1, 1) ON CONFLICT(id) DO NOTHING",
+                    p![],
+                )?;
+                tx.exec("UPDATE agent_commands SET status = 'done'", p![])?;
+                commands::queue_release_agent(tx, None, "web-01", false, now)?.unwrap();
+                let taken = commands::take(tx, "web-01", now)?;
+                assert_eq!(taken.len(), 1);
+                Ok(taken[0].0)
+            })
+            .unwrap()
+        };
+        let s = open(&db).unwrap();
+        let mut keys = vec![new_key(&s, "web-01", 1000), new_key(&s, "web-01", 1001)];
+        let mut ids = vec![command(&s, 1002)];
+        new_key(&s, "web-03", 1003);
+        s.tx(|tx| agentkeys::reset(tx, "web-03", 1004)).unwrap();
+        s.backup_to(&backup).unwrap();
+        keys.extend((0..3).map(|n| new_key(&s, "web-01", 1010 + n / 2)));
+        ids.extend((0..3).map(|n| command(&s, 1020 + n / 2)));
+        let late = ["web-02", "web-03"].map(|id| approve(&s, id, 1030));
+        s.tx(|tx| agentkeys::block(tx, "web-01", 1031)).unwrap();
+        drop(s);
+
+        put_back_from(&db, &backup).unwrap();
+        let s = open(&db).unwrap();
+        // (Blocking makes a new one too.)
+        s.tx(|tx| agentkeys::block(tx, "web-01", 2000)).unwrap();
+        let (now, _) = s
+            .tx(|tx| agentkeys::generation(tx, "web-01"))
+            .unwrap()
+            .unwrap();
+        assert!(!keys.contains(&now), "{now} in {keys:?}");
+        keys.push(now);
+        for n in 0..5 {
+            let (key, id) = (new_key(&s, "web-01", 2001), command(&s, 2002 + n / 3));
+            assert!(!keys.contains(&key), "{key} in {keys:?}");
+            assert!(ids.iter().all(|i| *i < id), "{id} after {ids:?}");
+            keys.push(key);
+            ids.push(id);
+        }
+        assert_ne!(["web-02", "web-03"].map(|id| approve(&s, id, 2003)), late);
     }
 
     #[test]

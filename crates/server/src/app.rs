@@ -952,7 +952,10 @@ pub async fn agent_auth(
     }
     let sig = get(sign::HDR_SIGNATURE).ok_or_else(|| reject(state, ip, "missing signature"))?;
     let matches = |g: Option<(i64, bool)>| {
-        g.is_some_and(|(generation, _)| {
+        g.is_some_and(|(generation, open)| {
+            if open {
+                return false;
+            }
             let key = crate::agentkeys::derive(&secret, &id, generation);
             sign::verify(&key, ts, body, sig.trim())
         })
