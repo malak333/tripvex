@@ -8,6 +8,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-31
+
+Only the agent changed: the server does what 0.7.0 does, and the database stays
+as it is.
+
 ### Added
 
 - 14 new detection rules in the extended profile (Linux). They find what an
@@ -884,7 +889,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/malak333/tripvex/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/malak333/tripvex/compare/v0.6.5...v0.7.0
 [0.6.5]: https://github.com/malak333/tripvex/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/malak333/tripvex/compare/v0.6.3...v0.6.4

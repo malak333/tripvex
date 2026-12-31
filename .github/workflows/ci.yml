@@ -153,8 +153,8 @@ jobs:
       # previous minor version with each minor release.
       - name: The previous release's agent with this server
         env:
-          PREVIOUS: v0.6.5
-          PREVIOUS_SHA256: d1884176b06d8ca2659cbbca364843a258997b800c5bd3e4be8a41905ab0870e
+          PREVIOUS: v0.7.0
+          PREVIOUS_SHA256: 86e620fbc270ec406fbbd2b11eb37285ed6ada518eea482a19ded5a8219a676a
         run: |
           mkdir skew
           curl -fsSL -o skew/tripvex-agent "https://github.com/malak333/tripvex/releases/download/$PREVIOUS/tripvex-agent-x86_64-unknown-linux-musl"

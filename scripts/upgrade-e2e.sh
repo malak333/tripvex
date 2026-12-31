@@ -13,7 +13,8 @@
 #   3. the agents are upgraded by running the installer again: config
 #      untouched, armed hosts stay armed, the others wait for `arm`
 #   4. the server goes back to the old release, from the copy it made before
-#      it changed the database (PostgreSQL: from a pg_dump)
+#      it changed the database (PostgreSQL: from a pg_dump). Where both
+#      releases have the same layout: from a backup
 #   5. the agents go back, as docs/RESPONSE.md says
 #
 # Host a is armed and really isolates: its own container, nothing else.
@@ -28,10 +29,10 @@ cd "$(dirname "$0")/.."
 
 # Move these to the last release of the previous minor version with each
 # minor release (docs/COMPATIBILITY.md).
-OLD=v0.6.5
-OLD_SCHEMA=11
-OLD_SUMS=67203cd558d8a3e76148499d84560f4833a8ab430de1c602d14cbc3c84cd094c
-OLD_CONFIG=e7885c7c33c4a2a40fdfdee9d2cec0218756bb17cf07c833b1514312ff16d446
+OLD=v0.7.0
+OLD_SCHEMA=12
+OLD_SUMS=31a4dfebc117b4cbdb9e0db3903739f88842a0df6f9911543fb95e401635db52
+OLD_CONFIG=eb6da68ea89abf2b1888543dff148c917554a855fbeb2162019230c86ffa423c
 # ubuntu:24.04, postgres:17-alpine
 UBUNTU="ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
 POSTGRES="postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325"
@@ -367,7 +368,13 @@ run() {
     if [ "$(docker exec "$N-hook" grep -c "^$WAITING " /log || true)" != 0 ]; then fail "$WAITING was delivered too early"; fi
     use_server new
     start_server
-    if [ "$DB" = sqlite ]; then
+    # Whatever the server says about it: is the layout another one now?
+    if [ "$DB" = sqlite ]; then server_cli backup --to /root/after.db >/dev/null; NOW=$(schema /root/after.db)
+    else NOW=$(pg psql -h 127.0.0.1 -U tripvex -d tripvex -Atc 'select max(version) from schema_migrations'); fi
+    if [ "$NOW" = "$OLD_SCHEMA" ]; then
+        COPY=/root/before.db
+        say "the database has the same layout as with $OLD ($NOW)"
+    elif [ "$DB" = sqlite ]; then
         COPY=$(docker exec "$SRV" sh -c "ls $DATA/tripvex.db.before-v$OLD_SCHEMA-*") || fail "no copy from before the migration"
         [ "$(schema "$COPY")" = "$OLD_SCHEMA" ] || fail "the copy is not of the old layout"
         [ "$(docker exec "$SRV" stat -c '%U %a' "$COPY")" = "tripvex 600" ] || fail "the copy is readable by others"
@@ -437,17 +444,16 @@ run() {
 
     step "the server goes back to $OLD"
     stop_server
-    if [ "$DB" = sqlite ]; then
+    if [ "$NOW" != "$OLD_SCHEMA" ]; then
         docker cp -q "$WORK/bin/old/tripvex-server" "$SRV:/root/tripvex-server-old"
         if docker exec -u root "$SRV" timeout 20 /root/tripvex-server-old run --config /etc/tripvex/server.toml > "$WORK/$DB-refused" 2>&1; then fail "$OLD started on the newer database"; fi
         grep -q "only knows up to" "$WORK/$DB-refused" || fail "$OLD does not say why it refuses the newer database: $(cat "$WORK/$DB-refused")"
+    fi
+    if [ "$DB" = sqlite ]; then
         # docs/OPERATIONS.md, "Rolling back".
         server_cli restore --from "$COPY" > "$WORK/$DB-restore" || fail "restore failed"
         docker exec "$SRV" sh -c "ls $DATA/tripvex.db.replaced-*" >/dev/null || fail "the newer database was not kept"
     else
-        docker cp -q "$WORK/bin/old/tripvex-server" "$SRV:/root/tripvex-server-old"
-        if docker exec "$SRV" timeout 20 /root/tripvex-server-old run --config /etc/tripvex/server.toml > "$WORK/$DB-refused" 2>&1; then fail "$OLD started on the newer database"; fi
-        grep -q "only knows up to" "$WORK/$DB-refused" || fail "$OLD does not say why it refuses the newer database: $(cat "$WORK/$DB-refused")"
         pg dropdb -h 127.0.0.1 -U tripvex tripvex
         pg createdb -h 127.0.0.1 -U tripvex tripvex
         pg pg_restore -h 127.0.0.1 -U tripvex -d tripvex --exit-on-error /tmp/before.dump
