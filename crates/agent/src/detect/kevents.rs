@@ -96,7 +96,7 @@ mod other {
         Vec::new()
     }
     pub fn self_touch(_path: &str) {}
-    pub fn forked_from(_pid: u32) -> Option<u32> {
+    pub fn started_by(_pid: u32) -> Option<(u32, u32)> {
         None
     }
 }
@@ -292,6 +292,11 @@ mod linux {
     static EXEC_FILES: AtomicI32 = AtomicI32::new(-1);
     /// All reports read from it have been dealt with.
     static EXEC_FILES_IDLE: AtomicBool = AtomicBool::new(false);
+
+    /// Does the kernel say which program a process starts (Linux 5.0)?
+    pub fn names_programs() -> bool {
+        EXEC_FILES.load(Ordering::Relaxed) >= 0
+    }
 
     /// The program this process started most recently (last 30 seconds).
     pub(crate) fn exec_path(pid: u32) -> Option<String> {
@@ -725,42 +730,41 @@ mod linux {
         (parent != 0 && child != 0 && child == tgid).then_some((child, parent))
     }
 
-    /// Which process started which, for the last few thousand. (process,
-    /// parent, when); no parent: it runs a program of its own by now.
+    /// The last few thousand processes: (process, who started it, how many
+    /// programs of its own it ran since, when).
     #[derive(Default)]
-    struct Forks(VecDeque<(u32, Option<u32>, Instant)>);
+    struct Forks(VecDeque<(u32, u32, u32, Instant)>);
 
     impl Forks {
         const MOST: usize = 8192;
         const FOR: Duration = Duration::from_secs(60);
 
-        fn note(&mut self, pid: u32, parent: Option<u32>, now: Instant) {
+        fn note(&mut self, pid: u32, parent: u32, now: Instant) {
             if self.0.len() >= Self::MOST {
                 self.0.pop_front();
             }
-            self.0.push_back((pid, parent, now));
+            self.0.push_back((pid, parent, 0, now));
         }
 
-        fn parent(&self, pid: u32, now: Instant) -> Option<u32> {
-            let (_, parent, at) = self.0.iter().rfind(|(p, ..)| *p == pid)?;
-            parent.filter(|_| now.saturating_duration_since(*at) < Self::FOR)
+        fn runs(&mut self, pid: u32) {
+            if let Some(f) = self.0.iter_mut().rfind(|f| f.0 == pid) {
+                f.2 += 1;
+            }
+        }
+
+        fn of(&self, pid: u32, now: Instant) -> Option<(u32, u32)> {
+            let (_, parent, runs, at) = self.0.iter().rfind(|f| f.0 == pid)?;
+            (now.saturating_duration_since(*at) < Self::FOR).then_some((*parent, *runs))
         }
     }
 
     static FORKS: Mutex<Forks> = Mutex::new(Forks(VecDeque::new()));
 
-    /// The process that started this one, if it still ran the program of that
-    /// one when it was last heard of. It may be gone by now.
-    pub fn forked_from(pid: u32) -> Option<u32> {
+    /// The process that started this one, and how many programs this one ran
+    /// since: with none, it is the same program as that one. Both may be gone.
+    pub fn started_by(pid: u32) -> Option<(u32, u32)> {
         let forks = FORKS.lock().unwrap_or_else(|e| e.into_inner());
-        forks.parent(pid, Instant::now())
-    }
-
-    fn note_fork(pid: u32, parent: Option<u32>) {
-        if CONNECTOR_TRUSTED.load(Ordering::Relaxed) {
-            let mut forks = FORKS.lock().unwrap_or_else(|e| e.into_inner());
-            forks.note(pid, parent, Instant::now());
-        }
+        forks.of(pid, Instant::now())
     }
 
     fn exec_thread(fd: i32, cfg: Config) {
@@ -797,13 +801,19 @@ mod linux {
                 users_at = Instant::now();
             }
             for ev in proc_events(&buf[..n as usize]) {
-                if let Some((pid, parent)) = forked(ev) {
-                    note_fork(pid, Some(parent));
+                let (fork, exec) = (forked(ev), execd(ev));
+                if CONNECTOR_TRUSTED.load(Ordering::Relaxed) && (fork.is_some() || exec.is_some()) {
+                    let mut forks = FORKS.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((pid, parent)) = fork {
+                        forks.note(pid, parent, Instant::now());
+                    }
+                    if let Some(pid) = exec {
+                        forks.runs(pid);
+                    }
                 }
-                let Some(pid) = execd(ev) else {
+                let Some(pid) = exec else {
                     continue;
                 };
-                note_fork(pid, None);
                 if !CONNECTOR_TRUSTED.load(Ordering::Relaxed) {
                     let mut seen = CONNECTOR_SEEN.lock().unwrap_or_else(|e| e.into_inner());
                     if seen.len() >= 256 {
@@ -1534,18 +1544,19 @@ mod linux {
             assert_eq!(forked(&[]), None);
 
             let (mut f, t) = (Forks::default(), Instant::now());
-            f.note(200, Some(100), t);
-            f.note(201, Some(200), t);
-            assert_eq!(f.parent(200, t), Some(100));
-            assert_eq!(f.parent(201, t), Some(200));
-            assert_eq!(f.parent(100, t), None);
-            assert_eq!(f.parent(200, t + Forks::FOR), None, "long ago");
-            f.note(200, None, t);
-            assert_eq!(f.parent(200, t), None, "it runs its own program now");
-            f.note(200, Some(300), t);
-            assert_eq!(f.parent(200, t), Some(300), "the number came round");
+            f.note(200, 100, t);
+            f.note(201, 200, t);
+            assert_eq!(f.of(200, t), Some((100, 0)));
+            assert_eq!(f.of(201, t), Some((200, 0)));
+            assert_eq!(f.of(100, t), None);
+            assert_eq!(f.of(200, t + Forks::FOR), None, "long ago");
+            f.runs(200);
+            f.runs(100);
+            assert_eq!(f.of(200, t), Some((100, 1)), "its own program now");
+            f.note(200, 300, t);
+            assert_eq!(f.of(200, t), Some((300, 0)), "the number came round");
             for n in 0..2 * Forks::MOST as u32 {
-                f.note(1000 + n, Some(1), t);
+                f.note(1000 + n, 1, t);
             }
             assert_eq!(f.0.len(), Forks::MOST);
         }

@@ -1035,6 +1035,14 @@ fn hands_over(name: &str, cmdline: &str, file: &Path) -> bool {
     name == "sftp" && !named
 }
 
+/// Programs that others start to look up an account, and that are gone at once.
+pub const ACCOUNT_CHECKS: &[&str] = &["unix_chkpwd", "unix2_chkpwd", "pam_extrausers_chkpwd"];
+
+/// Is it one that logs people in or runs their jobs?
+pub fn looks_up_accounts(p: &ProcInfo) -> bool {
+    is_one_of(p, FOR_HASHES, SYSTEM)
+}
+
 /// Is this what the file is there for?
 pub fn meant_for(by: &ProcInfo, file: &Watched) -> bool {
     let is = |list, dirs| is_one_of(by, list, dirs);

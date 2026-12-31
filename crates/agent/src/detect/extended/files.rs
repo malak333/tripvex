@@ -287,6 +287,9 @@ mod other {
     pub fn program_of(_pid: u32) -> String {
         String::new()
     }
+    pub fn account_check(_pid: u32) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -531,6 +534,43 @@ mod linux {
         kevents::exec_path(pid).unwrap_or_default()
     }
 
+    /// Older kernels do not say which program a process starts, and those that
+    /// look up accounts are gone too soon to be asked. But whoever starts one
+    /// opens its file.
+    fn account_checks() -> Vec<Arc<Watched>> {
+        if kevents::names_programs() {
+            return Vec::new();
+        }
+        let dirs = ["/usr/sbin", "/sbin", "/usr/bin"].iter().map(Path::new);
+        dirs.flat_map(|d| secrets::ACCOUNT_CHECKS.iter().map(|n| d.join(n)))
+            .filter_map(|path| {
+                let real = std::fs::canonicalize(&path).ok()?;
+                let m = std::fs::symlink_metadata(&real).ok()?;
+                let roots = m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0;
+                roots.then(|| {
+                    Arc::new(Watched {
+                        path,
+                        id: (m.dev(), m.ino()),
+                        real,
+                        kind: ACCOUNT_CHECK,
+                    })
+                })
+            })
+            .collect()
+    }
+    const ACCOUNT_CHECK: &str = "account check";
+
+    /// Who opened one of these lately.
+    static CHECKED: Mutex<VecDeque<(u32, String, Instant)>> = Mutex::new(VecDeque::new());
+
+    /// The program for looking up accounts that this process opened just now.
+    pub fn account_check(pid: u32) -> Option<String> {
+        let all = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        let new = |at: &Instant| at.elapsed() < Duration::from_secs(10);
+        let of_it = all.iter().rfind(|(p, _, at)| *p == pid && new(at));
+        of_it.map(|(_, path, _)| path.clone())
+    }
+
     /// The files whose opening is reported, by device and inode.
     static SECRETS: Mutex<Option<Arc<Listed>>> = Mutex::new(None);
     /// Files that left the list and could not be found any more: gone, or only
@@ -553,7 +593,9 @@ mod linux {
         if fd < 0 {
             return;
         }
-        let new: Listed = files.iter().map(|f| (f.id, f.clone())).collect();
+        let checks = account_checks();
+        let files = || files.iter().chain(&checks);
+        let new: Listed = files().map(|f| (f.id, f.clone())).collect();
         let old = listed();
         for (_, f) in old.iter().filter(|(id, _)| !new.contains_key(id)) {
             if !matches!(mark_file(fd, libc::FAN_MARK_REMOVE, f), Ok(true)) {
@@ -577,7 +619,7 @@ mod linux {
             };
         }
         let mut failed: Vec<(&Path, std::io::Error)> = Vec::new();
-        for f in files {
+        for f in files() {
             match mark_file(fd, libc::FAN_MARK_ADD, f) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => failed.push((&f.path, e)),
                 _ => {}
@@ -1217,6 +1259,15 @@ mod linux {
             let Some(f) = files.get(&id).or_else(by_name) else {
                 return;
             };
+            if f.kind == ACCOUNT_CHECK {
+                let mut all = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+                if all.len() >= 1024 {
+                    all.pop_front();
+                }
+                let path = f.path.to_string_lossy().into_owned();
+                all.push_back((pid, path, Instant::now()));
+                return;
+            }
             if second.elapsed() >= Duration::from_secs(1) {
                 second = Instant::now();
                 reads.clear();

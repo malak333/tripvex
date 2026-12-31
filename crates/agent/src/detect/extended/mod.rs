@@ -645,9 +645,12 @@ impl Extended {
                 .find(|c| c.p.pid == o.by.pid && (o.by.start == 0 || c.p.start == o.by.start));
             if let Some(c) = start {
                 o.by = secrets::together(&o.by, &c.p);
-            } else if above.is_some() && o.by.exe.is_empty() && o.by.name.is_empty() {
-                // (Only the second time: a start is not always heard of first.)
-                if let Some(p) = still_its_parent(o.by.pid, kevents::forked_from, all, started) {
+            }
+            // (Only the second time: a start is not always heard of first.)
+            if above.is_some() && o.by.exe.is_empty() && o.by.name.is_empty() {
+                let known = || all.iter().chain(started.iter().map(|c| &c.p));
+                let ran = files::account_check(o.by.pid);
+                if let Some(p) = what_it_was(o.by.pid, kevents::started_by, ran, known) {
                     o.by = p;
                     above = None;
                 }
@@ -1010,29 +1013,46 @@ fn startup_rules(cfg: &Config) -> startup::On {
     }
 }
 
-/// What a process was that is gone and ran no program of its own: the same as
-/// the one that started it. For every job, crond starts a process that looks
-/// up the account, and with a short job that is over in no time.
-fn still_its_parent(
+/// What a process was that is gone and that nobody saw. For every job, crond
+/// starts one that looks up the account, or that runs `unix_chkpwd` to do so
+/// (with SELinux), and with a short job that is over in no time.
+///
+/// `started_by`: who started a process, and how many programs it ran since.
+/// `ran`: the program for looking up accounts that this one opened.
+fn what_it_was<'a, I: Iterator<Item = &'a ProcInfo>>(
     pid: u32,
-    forked_from: impl Fn(u32) -> Option<u32>,
-    all: &[ProcInfo],
-    started: &[Captured],
+    started_by: impl Fn(u32) -> Option<(u32, u32)>,
+    ran: Option<String>,
+    known: impl Fn() -> I,
 ) -> Option<ProcInfo> {
-    let mut at = pid;
-    for _ in 0..4 {
-        at = forked_from(at)?;
-        let of_starts = || started.iter().map(|c| &c.p).rfind(|p| p.pid == at);
-        if let Some(p) = all.iter().find(|p| p.pid == at).or_else(of_starts) {
-            return Some(ProcInfo {
-                pid,
-                ppid: at,
-                start: 0,
-                ..p.clone()
-            });
+    let (mut at, programs) = started_by(pid)?;
+    // Up to the first that is known, past those that were the same program.
+    let mut up = 0;
+    let parent = loop {
+        if let Some(p) = known().filter(|p| p.pid == at).last() {
+            break p;
         }
+        up += 1;
+        at = started_by(at).filter(|(_, n)| *n == 0 && up < 4)?.0;
+    };
+    match (programs, ran) {
+        // It ran no program of its own: so it was the same as its parent.
+        (0, _) => Some(ProcInfo {
+            pid,
+            ppid: at,
+            start: 0,
+            ..parent.clone()
+        }),
+        // Anybody can open that file. What a shell started can be anything.
+        (1, Some(exe)) if secrets::looks_up_accounts(parent) => Some(ProcInfo {
+            pid,
+            ppid: at,
+            name: crate::util::basename(&exe).to_string(),
+            exe,
+            ..Default::default()
+        }),
+        _ => None,
     }
-    None
 }
 
 fn ancestors(p: &ProcInfo, all: &[ProcInfo]) -> Vec<ProcInfo> {
@@ -1246,9 +1266,9 @@ mod tests {
         assert_eq!(without_lines(&cfg, f).changed_lines, "");
     }
 
-    /// crond looks up the account in a process that starts no program itself.
+    /// How crond looks up the account for a job.
     #[test]
-    fn a_process_that_ran_nothing_of_its_own() {
+    fn a_process_that_was_gone_before_anybody_saw_it() {
         let p = |pid: u32, exe: &str| ProcInfo {
             pid,
             ppid: 1,
@@ -1257,16 +1277,33 @@ mod tests {
             name: crate::util::basename(exe).into(),
             ..Default::default()
         };
-        let all = [p(1, "/usr/lib/systemd/systemd"), p(40, "/usr/sbin/crond")];
-        let from = |pid: u32| match pid {
-            50 => Some(40),
-            51 => Some(50),
-            60 => Some(61),
-            61 => Some(60),
+        let all = [
+            p(1, "/usr/lib/systemd/systemd"),
+            p(40, "/usr/sbin/crond"),
+            p(41, "/usr/bin/bash"),
+        ];
+        let by = |pid: u32| match pid {
+            50 => Some((40, 0)),
+            51 => Some((50, 0)),
+            52 => Some((50, 1)),
+            53 => Some((50, 2)),
+            54 => Some((41, 1)),
+            55 => Some((52, 1)),
+            60 => Some((61, 0)),
+            61 => Some((60, 0)),
             _ => None,
         };
-        let is = still_its_parent(50, from, &all, &[]).unwrap();
+        let was = |pid: u32, ran: Option<&str>| {
+            what_it_was(pid, by, ran.map(String::from), || all.iter())
+        };
+        let is = was(50, None).unwrap();
         assert_eq!((is.pid, is.ppid, is.start), (50, 40, 0));
+        assert_eq!(is.exe, "/usr/sbin/crond");
+        assert_eq!(was(51, None).unwrap().exe, "/usr/sbin/crond");
+
+        let check = Some("/usr/sbin/unix_chkpwd");
+        let is = was(52, check).unwrap();
+        assert_eq!((is.name.as_str(), is.ppid), ("unix_chkpwd", 40));
         let hashes = secrets::Watched {
             path: "/etc/shadow".into(),
             real: "/etc/shadow".into(),
@@ -1274,10 +1311,12 @@ mod tests {
             kind: "hashes",
         };
         assert!(secrets::meant_for(&is, &hashes));
-        let is = still_its_parent(51, from, &all, &[]).unwrap();
-        assert_eq!((is.exe.as_str(), is.ppid), ("/usr/sbin/crond", 40));
-        assert!(still_its_parent(60, from, &all, &[]).is_none());
-        assert!(still_its_parent(70, from, &all, &[]).is_none());
+        assert!(was(52, None).is_none(), "the job itself, for all we know");
+        assert!(was(53, check).is_none(), "`sh` and then something else");
+        assert!(was(54, check).is_none(), "a shell started it");
+        assert!(was(55, check).is_none(), "something of the job");
+        assert!(was(60, check).is_none(), "in a circle");
+        assert!(was(70, check).is_none(), "nobody knows it");
     }
 
     #[test]
