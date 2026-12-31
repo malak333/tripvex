@@ -9,7 +9,7 @@
 //! Root may read these: a backup does, and an intruder who is root meets the
 //! other decoys. That needs a kernel that says who opened a file.
 
-use super::places::Places;
+use super::places::{self, Places};
 use super::secrets::{self, LATEST};
 use super::{shown, today, web, Memory};
 use crate::config::{Config, ExtraDecoy};
@@ -139,8 +139,21 @@ fn permit(_f: &std::fs::File, _gid: Option<u32>) -> std::io::Result<()> {
 }
 
 fn write(path: &str, content: &str, gid: Option<u32>) -> Result<Times, String> {
+    use std::io::ErrorKind::AlreadyExists;
     let at = Path::new(path);
-    let f = honey::write_new(at, content.as_bytes()).map_err(|e| e.to_string())?;
+    let f = match honey::write_new(at, content.as_bytes()) {
+        Ok(f) => f,
+        // (It can be ours: an older agent forgets that it is there.)
+        Err(e) if e.kind() == AlreadyExists => Some(at)
+            .filter(|at| places::read(at, 1 << 16).as_deref() == Some(content.as_bytes()))
+            .and_then(|at| std::fs::OpenOptions::new().write(true).open(at).ok())
+            .ok_or("there is a file with this name, which is left as it is")?,
+        // (A full disk: nothing is to stay.)
+        Err(e) => {
+            let _ = std::fs::remove_file(at);
+            return Err(e.to_string());
+        }
+    };
     let changed = tripvex_common::now().saturating_sub(97 * honey::DAY);
     let done = permit(&f, gid).map_err(|e| e.to_string());
     let times =
@@ -160,6 +173,19 @@ pub fn remove(path: &str, planted: Times) {
     if unchanged(path, planted) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// Forget one, and take it away where asking for it cannot take for ever.
+/// `false`: there was none.
+fn give_up(path: &str, state: &mut State, places: &Places) -> bool {
+    let Some(planted) = state.extra_decoys.remove(path) else {
+        return false;
+    };
+    if places.near(Path::new("/"), Path::new(path)) {
+        remove(path, planted);
+    }
+    state.touch();
+    true
 }
 
 fn plant(e: &ExtraDecoy, state: &mut State, places: &Places) -> Result<(), String> {
@@ -185,9 +211,6 @@ fn plant(e: &ExtraDecoy, state: &mut State, places: &Places) -> Result<(), Strin
             done.map_err(|e| e.to_string())?;
         }
         return Ok(());
-    }
-    if path.symlink_metadata().is_ok() {
-        return Err("there is a file with this name, which is left as it is".into());
     }
     if !kevents::names_readers() {
         return Err("this kernel does not tell the agent who opens a file (fanotify), so every backup would look like an intruder".into());
@@ -219,16 +242,19 @@ impl Decoys {
         let listed = &cfg.honeytokens.extra;
         let gone = |p: &&String| !listed.iter().any(|e| e.path == **p);
         let gone: Vec<String> = state.extra_decoys.keys().filter(gone).cloned().collect();
-        for path in gone {
-            if let Some(planted) = state.extra_decoys.remove(&path) {
-                remove(&path, planted);
-                crate::info!("took away the decoy {}: it is no longer listed", path);
-                state.touch();
-            }
+        for path in gone.iter().filter(|p| give_up(p, state, places)) {
+            crate::info!("took away the decoy {}: it is no longer listed", path);
         }
         for e in listed {
             if let Err(why) = plant(e, state, places) {
-                crate::warn!("honeytokens.extra: no decoy at {}: {}", e.path, why);
+                // (One from before is no good there any more either.)
+                let had = give_up(&e.path, state, places);
+                let what = if had {
+                    "the decoy was taken away from"
+                } else {
+                    "no decoy at"
+                };
+                crate::warn!("honeytokens.extra: {} {}: {}", what, e.path, why);
             }
         }
     }
@@ -280,12 +306,13 @@ impl Decoys {
             if root.is_none() && since(at) < LATEST && self.held.len() < 500 {
                 self.held.push((o, at));
             } else if let Some(severity) = rated(&p, root, cfg) {
-                let severity = if first {
-                    severity.min(Severity::Medium)
-                } else {
-                    severity
+                // (A document root can be a new one. Then a visitor does it.)
+                let served = web::served(Path::new(&o.path));
+                let severity = match first || served {
+                    true => severity.min(Severity::Medium),
+                    false => severity,
                 };
-                found.push(read(&o, &p, root, severity));
+                found.push(read(&o, &p, root, served, severity));
             }
         }
         let paths: Vec<String> = planted.keys().cloned().collect();
@@ -417,7 +444,13 @@ fn touched(path: &str, how: &str, severity: Severity, p: &ProcInfo) -> Finding {
         .ev("event", how)
 }
 
-fn read(o: &DecoyOpen, p: &ProcInfo, root: Option<bool>, severity: Severity) -> Finding {
+fn read(
+    o: &DecoyOpen,
+    p: &ProcInfo,
+    root: Option<bool>,
+    served: bool,
+    severity: Severity,
+) -> Finding {
     let by = match p.cmdline.is_empty() {
         true => "Somebody".to_string(),
         false => format!("'{}'", clip(&shown(&p.cmdline), 300)),
@@ -425,6 +458,7 @@ fn read(o: &DecoyOpen, p: &ProcInfo, root: Option<bool>, severity: Severity) -> 
     let who = match root {
         None => " Whoever opened it was gone before it could be looked at. That can have been a backup as well.",
         Some(true) => " This is root inside a container: a backup that runs in one does that.",
+        Some(false) if served => " A web server hands out what lies there now, so a visitor or a search engine may have fetched it. Move the decoy to another directory.",
         Some(false) => " An account that is not root and reads it is most likely looking for passwords, on behalf of an intruder.",
     };
     touched(&o.path, "read", severity, p)
@@ -563,11 +597,16 @@ mod tests {
 
     impl Try {
         fn new(name: &str) -> Try {
+            Try::below(name, "")
+        }
+
+        fn below(name: &str, folder: &str) -> Try {
             let dir =
                 std::env::temp_dir().join(format!("tripvex-extra-{}-{}", name, std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("site.env").to_string_lossy().into_owned();
+            let at = dir.join(folder);
+            std::fs::create_dir_all(&at).unwrap();
+            let path = at.join("site.env").to_string_lossy().into_owned();
             let times = write(&path, "secret", None).unwrap();
             Try {
                 planted: [(path.clone(), times)].into(),
@@ -673,6 +712,40 @@ mod tests {
         std::fs::remove_file(&t.path).unwrap();
         assert_eq!(t.pass(&[], false), one(Severity::Medium, "deleted"));
         assert!(t.planted.is_empty());
+    }
+
+    /// Whoever asks a web server for a file must not be able to have the host
+    /// cut off.
+    #[test]
+    fn a_visitor_makes_nothing_high() {
+        let www = open(Some(by("www-data", "/usr/sbin/nginx", "nginx")), &[33; 4]);
+        for (folder, severity) in [("", Severity::High), ("htdocs", Severity::Medium)] {
+            let mut t = Try::below("served", folder);
+            let got = t.pass(std::slice::from_ref(&www), false);
+            assert_eq!(got, [(severity, "read".to_string())], "{}", folder);
+        }
+    }
+
+    #[test]
+    fn one_that_is_there_already() {
+        let t = Try::new("again");
+        // Ours, and nobody remembers.
+        let times = write(&t.path, "secret", None);
+        assert_eq!(times.map(|t| t.2), Ok(6));
+        assert!(write(&t.path, "another", None).is_err());
+        assert_eq!(std::fs::read_to_string(&t.path).unwrap(), "secret");
+
+        let places = Places::of("/dev/sda1 / ext4 rw 0 0\n");
+        let mut state = State::default();
+        assert!(!give_up(&t.path, &mut state, &places));
+        state.extra_decoys = t.planted.clone();
+        assert!(give_up(&t.path, &mut state, &places));
+        assert!(state.extra_decoys.is_empty() && !Path::new(&t.path).exists());
+        // Nothing is asked for on another machine.
+        write(&t.path, "secret", None).unwrap();
+        let far = Places::of(&format!("nas:/x {} nfs4 rw 0 0\n", t.dir.display()));
+        state.extra_decoys = t.planted.clone();
+        assert!(give_up(&t.path, &mut state, &far) && Path::new(&t.path).exists());
     }
 
     #[test]
