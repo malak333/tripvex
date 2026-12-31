@@ -422,7 +422,9 @@ passwords in addresses and on command lines, private keys, password hashes, and
 long random strings. It goes by names and shapes, so a password that nothing marks
 as one can get through, and now and then something harmless is hidden. A command, a
 path or an address in such a place is shown, because an intruder could hide one there
-(`TOKEN=$(curl ... | sh)`). The agent's own log has the numbers but not the lines. That is why
+(`TOKEN=$(curl ... | sh)`). Where more than one word is hidden, the alert says how many:
+`TOKEN=[hidden, 4 words]` can be a passphrase, but in a script it can also be a command,
+so look at the file itself. The agent's own log has the numbers but not the lines. That is why
 your own files (`watch.files`) are shown only with `show_changes = "all"`, and why
 the lines go no further than the server and its dashboard: a notifier gets only
 their number unless it has `file_lines = true`, and so does the AI review unless

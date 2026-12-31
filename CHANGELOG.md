@@ -40,7 +40,8 @@ Upgrade the server first, then the agents.
   For this the agent keeps a copy of the small text files of the built-in watch list
   in its state directory, readable by root alone, and none of the password hashes.
   What looks like a password, key or token is replaced by `[hidden]` before
-  anything leaves the host. The lines are shown on the dashboard. Notifiers and the
+  anything leaves the host, or by `[hidden, 3 words]` where it is more than one
+  word. The lines are shown on the dashboard. Notifiers and the
   AI review get only their number, unless you set `file_lines = true` at the
   notifier or `send_file_lines = true` under `[ai]`. To switch it off:
   `show_changes = "off"` under `[watch]` and `file_writers = false` under
