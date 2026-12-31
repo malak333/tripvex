@@ -35,10 +35,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- In every profile: a link in a user's home directory, or a program of a user in a
-  namespace of their own, can no longer make the agent wait for a file system that
-  does not answer. Links need Linux 5.6 or later for this; on older kernels the
-  agent looks at them as before. Watch the server for `agent.offline` there.
+- In every profile: the agent no longer waits for a file system that does not
+  answer. Before Linux 5.6 this does not hold for every check: watch the server
+  for `agent.offline` there.
 
 ## [0.6.5] - 2026-12-31
 

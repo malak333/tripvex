@@ -472,9 +472,8 @@ Good to know when a finding is missing or late:
   root is the host's root count together.
 - File systems of other machines (NFS, CIFS, sshfs and other FUSE mounts) are
   not searched, so that one that does not answer does not stop the agent. (Before
-  Linux 5.6 a link in a home directory can still lead the older file checks into
-  one: the server then reports `agent.offline`.) Web roots on one are named in
-  the log once a day.
+  Linux 5.6 this does not hold for every check: watch the server for
+  `agent.offline` there.) Web roots on one are named in the log once a day.
 - `cred.read` watches at most 50 files in one home and 4,000 on a host. In homes
   only files count that belong to the owner of the home or to root. `.npmrc`,
   `.docker/config.json` and `.netrc` are watched only if there is a secret in
