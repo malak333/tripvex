@@ -899,9 +899,7 @@ fn isolate_now(
     );
     let dir = &cfg.agent.state_dir;
     #[cfg(target_os = "linux")]
-    let isolate = |state: &State, before: &[String]| {
-        on_this_host(dir, |h| isolate_on(h, state, &allow, is_under_way(before)))
-    };
+    let isolate = |state: &State, _: &[String]| on_this_host(dir, |h| isolate_on(h, state, &allow));
     #[cfg(not(target_os = "linux"))]
     let isolate = |_: &State, before: &[String]| isolate_again(&allow, dir, before);
     isolate_on_record(cfg, state, cause, failed, isolate)
@@ -941,6 +939,10 @@ pub(crate) fn isolate_on_record(
         );
         let ipv6_open = methods.iter().any(|m| m == IPV6_OPEN);
         state.isolation = methods;
+        if is_under_way(&before.isolation) {
+            // (By an agent that ended then. That is yet to be told.)
+            state.isolation.push(UNDER_WAY.into());
+        }
         state.isolation_lapsed = false;
         #[cfg(target_os = "linux")]
         {
@@ -2076,7 +2078,7 @@ pub fn left_behind(undo: &[String]) -> Vec<String> {
             || m.starts_with("link-down:")
             || m.starts_with("route:")
             // Then a firewall tool that is busy is asked again.
-            || cfg!(target_os = "linux") && m == UNDER_WAY
+            || cfg!(target_os = "linux") && (m == UNDER_WAY || m == MAYBE_MORE)
     });
     #[cfg(target_os = "linux")]
     left.retain(|m| !undone(m));
@@ -3071,9 +3073,9 @@ impl Host<'_> {
 const LINK_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Isolate a host, or renew that. Returns all that is then on record. Empty:
-/// it did not work. `halfway`: an agent had ended in the middle of it before.
+/// it did not work.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn isolate_on(host: &Host, state: &State, allow: &Allow, halfway: bool) -> Vec<String> {
+fn isolate_on(host: &Host, state: &State, allow: &Allow) -> Vec<String> {
     let before = host.before(state);
     // Cut off already: no reason to take its interfaces down, only because
     // the firewall is busy. (A tool that is gone is not busy: nothing says
@@ -3098,11 +3100,7 @@ fn isolate_on(host: &Host, state: &State, allow: &Allow, halfway: bool) -> Vec<S
     if methods.is_empty() {
         return methods;
     }
-    methods = carry_over(&before, keep_held(&before, methods, host.fw));
-    if halfway {
-        host.look_for_more(&mut methods);
-    }
-    methods
+    carry_over(&before, keep_held(&before, methods, host.fw))
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -5380,7 +5378,7 @@ mod tests {
         let mut fw = FakeFw::new();
         fw.isolate();
         let st = isolated_with(BOTH, true);
-        let again = |fw: &FakeFw| fw.on("b1", |h| isolate_on(h, &st, &full(allow()), false));
+        let again = |fw: &FakeFw| fw.on("b1", |h| isolate_on(h, &st, &full(allow())));
         *fw.fails.borrow_mut() = vec![("iptables", 999), ("ip6tables", 999), ("nft", 999)];
         assert_eq!(again(&fw), BOTH, "busy");
         assert!(!fw.down.get());
@@ -5402,7 +5400,7 @@ mod tests {
         let st = isolated_with(BOTH, true);
         fw.flush("iptables");
         fw.missing = vec!["iptables", "ip6tables", "nft"];
-        let now = fw.on("b1", |h| isolate_on(h, &st, &full(allow()), false));
+        let now = fw.on("b1", |h| isolate_on(h, &st, &full(allow())));
         assert!(now.contains(&"link-down:eth0".to_string()), "{now:?}");
         assert!(fw.down.get());
     }
@@ -5489,7 +5487,7 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
         // The same for an incident before the agent has looked.
         let st = isolated_with(&old, true);
-        let now = fw.on("b2", |h| isolate_on(h, &st, &full(allow()), false));
+        let now = fw.on("b2", |h| isolate_on(h, &st, &full(allow())));
         assert_eq!(now, ["nftables"]);
     }
 
@@ -5835,13 +5833,42 @@ mod tests {
             now.sort_by_key(|m| m == MAYBE_MORE);
             assert_eq!(now, more, "{mark}");
         }
-        // The host is isolated for another incident.
-        let allow = full(allow());
-        for (mark, halfway) in [(UNDER_WAY, true), (MAYBE_MORE, false)] {
-            let st = marked(&[], mark);
-            let now = host().on("b1", |h| isolate_on(h, &st, &allow, halfway));
-            assert_eq!(now, more, "{mark}");
+        // The host is isolated for another incident, also while no tool
+        // answers. That does not hide that an agent ended.
+        let mut c = cfg(ResponseKind::Isolate);
+        c.agent.state_dir = tmp("another");
+        let another = Cause {
+            incident: "bbb",
+            title: "t",
+        };
+        for (mark, busy) in [
+            (UNDER_WAY, false),
+            (UNDER_WAY, true),
+            (MAYBE_MORE, false),
+            (MAYBE_MORE, true),
+        ] {
+            let fw = host();
+            fw.isolate();
+            if busy {
+                let all = [("nft", 1000), ("iptables", 1000), ("ip6tables", 1000)];
+                *fw.fails.borrow_mut() = all.to_vec();
+            }
+            let mut st = marked(BOTH, mark);
+            st.isolation_boot = None;
+            isolate_on_record(&c, &mut st, &another, &mut Vec::new(), |st, _| {
+                fw.on("b1", |h| isolate_on(h, st, &full(allow())))
+            });
+            assert_eq!(st.isolation, [BOTH, &[mark]].concat(), "{busy}");
+            *fw.fails.borrow_mut() = vec![("nft", 1000)];
+            st.isolation_boot = Some("b1".into());
+            let found = fw.maintain(&mut st, false, false, "b1");
+            assert_eq!(matches!(found, Upkeep::Finished(_)), mark == UNDER_WAY);
+            assert_eq!(st.isolation, more, "{mark} {busy}");
         }
+        let _ = std::fs::remove_dir_all(&c.agent.state_dir);
+        // An agent that follows a release asks as often as the command did.
+        #[cfg(target_os = "linux")]
+        assert_eq!(left_behind(&strings(&more)), [MAYBE_MORE]);
         // Then a release says that this is not known, and is no failure.
         let mut fw = host();
         fw.maybe = vec!["nftables"];
@@ -5915,7 +5942,7 @@ mod tests {
         let fw = FakeFw::new();
         *fw.fails.borrow_mut() = vec![("nft", 1000), ("iptables", 1000), ("ip6tables", 1000)];
         let st = isolated_with(&[UNDER_WAY], true);
-        let methods = fw.on("b1", |h| isolate_on(h, &st, &full(allow()), false));
+        let methods = fw.on("b1", |h| isolate_on(h, &st, &full(allow())));
         assert_eq!(methods, ["link-down:eth0"]);
         assert!(fw.down.get());
     }
