@@ -95,6 +95,11 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If nobody knows it, look in the service's access log for the request made at that moment, and in its web root and upload directories for new files.",
             "If it turns out harmless but keeps coming back, add the program to allow.process_paths or allow.process_names.",
         ],
+        "proc.app_shell" => &[
+            "Read \"command\" in the evidence and ask who runs the application whether it does this, perhaps since an update, or whether somebody opened a terminal that the application offers in the browser. If so, there is nothing to do: it is not reported again as long as it goes on.",
+            "If nobody knows it, assume that somebody can run commands through the application. Save its log and the access log of the web server in front of it, then take it off the network (\"app\" in the evidence names its systemd unit or container).",
+            "Before it goes back on, update it, and replace every key, token and password it could read: those in its environment and in its configuration files.",
+        ],
         "web.script_written" => &[
             "Look at the file (`path` in the evidence) before you delete it, and keep a copy. Did someone just install or update the application or one of its add-ons?",
             "If not, find the request that wrote it in the web server's access log, and search the log for requests to the file itself: they show what was done with it.",

@@ -584,7 +584,7 @@ pub enum Whose {
 }
 
 #[cfg(unix)]
-fn whose_is(service: &ProcInfo, file: &str) -> Whose {
+pub(super) fn whose_is(service: &ProcInfo, file: &str) -> Whose {
     use std::os::unix::fs::MetadataExt;
     let file = Path::new(file);
     // As the service sees it, unless it has ended by now.
@@ -633,7 +633,7 @@ fn whose_is(service: &ProcInfo, file: &str) -> Whose {
 }
 
 #[cfg(not(unix))]
-fn whose_is(_service: &ProcInfo, _file: &str) -> Whose {
+pub(super) fn whose_is(_service: &ProcInfo, _file: &str) -> Whose {
     Whose::Unknown
 }
 

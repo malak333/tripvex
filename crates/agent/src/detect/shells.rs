@@ -351,6 +351,10 @@ pub const NO_MAILER: &str = "no program, like mail() where no mail program is in
 /// (before Linux 5.0).
 pub const NOT_TOLD: &str = "not reported by this kernel";
 
+/// Stands after a program that was gone before its parent was known. On a busy
+/// host it is mostly someone else's.
+pub const PERHAPS: &str = " (perhaps started by another process)";
+
 /// A program opened to be run, as fanotify reported it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Debug, Default)]
@@ -551,7 +555,8 @@ pub fn explain(p: &mut ProcInfo, t: &Trace, names: &Names) {
         // count on it, as nearly always more is known.
         let lost = || t.lost.iter().map(|o| names.of(o));
         let known = lost().find(|o| names.knows(o));
-        programs.extend(known.or_else(|| lost().next()));
+        let other = || lost().next().map(|o| o + PERHAPS);
+        programs.extend(known.or_else(other));
     }
     p.shell = Some(Box::new(ShellStart {
         ended_after: match programs.is_empty() {
@@ -565,7 +570,7 @@ pub fn explain(p: &mut ProcInfo, t: &Trace, names: &Names) {
 }
 
 /// Directories only the system's administrator writes to.
-fn system_path(path: &str) -> bool {
+pub(super) fn system_path(path: &str) -> bool {
     [
         "/bin/",
         "/sbin/",

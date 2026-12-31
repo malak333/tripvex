@@ -195,6 +195,9 @@ impl Engine {
             self.parents.iter().map(|(p, (pp, _))| (*p, *pp)).collect();
         let links = origin::links(&started);
         let mut plist = procs::list();
+        if self.first {
+            self.say_who_is_covered(&plist);
+        }
         out.extend(
             self.extended
                 .fast(&self.cfg, &mut self.state, &started, &plist),
@@ -204,6 +207,9 @@ impl Engine {
         out.extend(self.procs.scan_crashes(&self.cfg, &heard));
 
         let (listeners, all_listed) = net::list(&plist);
+        #[cfg(target_os = "linux")]
+        self.extended
+            .serving(&self.cfg, &mut self.state, &listeners, &plist);
         // Those audit reported first: they name the process, even if the
         // listener closed again within the pass.
         let mut opened = net::heard(&heard);
@@ -355,6 +361,26 @@ impl Engine {
         };
 
         out
+    }
+
+    /// A shell under one of these may contain the host, and until 0.8.0 it did
+    /// not count.
+    fn say_who_is_covered(&self, all: &[tripvex_common::ProcInfo]) {
+        let mut new = procs::named_by_program(all, &self.cfg);
+        if new.is_empty() || !rule_active(&self.cfg, "proc.service_shell") {
+            return;
+        }
+        let more = new.len().saturating_sub(20);
+        new.truncate(20);
+        let more = match more {
+            0 => String::new(),
+            n => format!(" and {} more", n),
+        };
+        crate::warn!(
+            "detect.service_names also goes by a program's file name, and so covers: {}{}. A shell under one of them is reported as proc.service_shell, critical if the system started it. If the application runs commands as part of its work, allow them ([[allow.service_shells]], see docs/RULES.md)",
+            new.join(", "),
+            more
+        );
     }
 
     /// Is this one reported to the server?
