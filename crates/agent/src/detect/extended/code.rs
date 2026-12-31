@@ -127,6 +127,7 @@ pub fn shell<'a>(args: &[&'a str]) -> Given<'a> {
         match o {
             "-" => return it.next().map_or(Given::Input, |s| Given::Script(s)),
             "-rcfile" | "-init-file" => drop(it.next()),
+            "-version" | "-help" => return Given::Nothing,
             o if o.starts_with('-') => {}
             o => match o.find(['c', 's']) {
                 Some(i) if o[i..].starts_with('c') => return Given::Code(&arg[..i + 2]),
@@ -321,6 +322,19 @@ mod tests {
         assert_eq!(given("php", &words[2..]).unwrap().1, ["/tmp/x.ini"]);
         assert!(given("awk", &["{print}"]).is_none());
         assert!(given("pythonista", &[]).is_none());
+    }
+
+    #[test]
+    fn a_shell_that_only_tells_something() {
+        for (args, want) in [
+            (&["--version"][..], Given::Nothing),
+            (&["--help"], Given::Nothing),
+            (&["--login"], Given::Input),
+            (&["-c", "bash --version"], Given::Code("-c")),
+            (&["/srv/a.sh", "--version"], Given::Script("/srv/a.sh")),
+        ] {
+            assert_eq!(shell(args), want, "{:?}", args);
+        }
     }
 
     /// Whatever stands there, it must not stop the agent.

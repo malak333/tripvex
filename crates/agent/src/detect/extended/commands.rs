@@ -24,7 +24,7 @@ pub fn text_of(b: &[u8]) -> String {
 // ------------------------------------------------------------- shell lines
 
 /// One command of a line, and what stands before it.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Cmd<'a> {
     /// "", ";", "&", "|", "$(", "<(", "`" ...
     pub(super) after: &'static str,
