@@ -549,6 +549,12 @@ pub fn opened(program: &str, pid: u32) {
     roots.push_back(((pid, start), dir));
 }
 
+/// As `opened` does, for a process that a test made up.
+#[cfg(test)]
+pub fn seen_as_roots(p: &ProcInfo) {
+    roots().push_back(((p.pid, p.start), Some("/mnt".into())));
+}
+
 #[cfg(target_os = "linux")]
 fn started_at(pid: u32) -> Option<u64> {
     let stat = crate::util::read_lossy(format!("/proc/{}/stat", pid))?;
@@ -1583,7 +1589,7 @@ mod tests {
         fn run(&mut self, user: &str, cmdline: &str, now: u64) {
             let p = process(user.trim_end_matches('?'), cmdline);
             if user == "root" {
-                roots().push_back(((p.pid, p.start), Some("/mnt".into())));
+                seen_as_roots(&p);
             }
             let c = Captured {
                 p,

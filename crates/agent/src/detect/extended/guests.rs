@@ -917,7 +917,7 @@ impl Guests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::super::places::Places;
-    use super::super::recovery::Recovery;
+    use super::super::recovery::{seen_as_roots, Recovery};
     use super::super::{removed, Memory};
     use super::*;
     use std::io::Write;
@@ -1111,14 +1111,13 @@ mod tests {
         f.iter().map(|f| (f.rule.as_str(), f.severity)).collect()
     }
 
+    /// Of root's.
     fn command(n: u32, cmdline: &str) -> Captured {
         let program = cmdline.split(' ').next().unwrap();
-        Captured {
+        let c = Captured {
             p: ProcInfo {
-                // (Alive, and of root if the test is.)
-                pid: std::process::id(),
-                ppid: n,
-                start: own_start(),
+                pid: 4_300_000 + n,
+                start: 7,
                 name: crate::util::basename(program).into(),
                 exe: program.into(),
                 cmdline: cmdline.into(),
@@ -1132,17 +1131,9 @@ mod tests {
             socket: None,
             pipe: None,
             memory: Default::default(),
-        }
-    }
-
-    fn own_start() -> u64 {
-        let stat = crate::util::read_lossy("/proc/self/stat").unwrap();
-        crate::detect::procs::parse_stat(&stat).unwrap().2
-    }
-
-    fn is_root() -> bool {
-        // SAFETY: a plain call.
-        unsafe { libc::getuid() == 0 }
+        };
+        seen_as_roots(&c.p);
+        c
     }
 
     #[test]
@@ -1355,9 +1346,6 @@ mod tests {
 
     #[test]
     fn stopped_and_then_their_snapshots() {
-        if !is_root() {
-            return;
-        }
         let mut n = Node::new("both", 100..104);
         n.stop(100..104);
         assert_eq!(rated(&n.wait(60)), [(RULE, Medium)]);
@@ -1369,12 +1357,9 @@ mod tests {
 
     #[test]
     fn disks_deleted_past_proxmox() {
-        if !is_root() {
-            return;
-        }
         let zfs = |g: u32| {
             command(
-                1,
+                g,
                 &format!("/usr/sbin/zfs destroy -r rpool/data/vm-{}-disk-0", g),
             )
         };
