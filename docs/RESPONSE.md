@@ -325,7 +325,9 @@ has started:
 - on macOS (where isolation is not restored at all), and on Linux without systemd
   other than CentOS and RHEL, such as Ubuntu 14.04 or Alpine;
 - where only the `tripvex-agent` program was replaced by hand, and not its
-  services: run `tripvex-agent install` again, or install the package;
+  services: run `tripvex-agent install` again, or install the package (an agent that you
+  start yourself has no service: `tripvex-agent install --config <its agent.toml>`, then
+  stop the one you started);
 - where neither `iptables` nor `nft` is installed, so that the agent took the
   network interfaces down;
 - when the network is up before systemd starts its services: a machine whose

@@ -218,6 +218,21 @@ fn known_service(name: &str, cmdline: &str) -> Option<bool> {
     (web || matches_any(name, OTHER_SERVICES)).then_some(web)
 }
 
+/// The name by which `allow.service_shells` knows this service: that of its
+/// process, or of its program where the process has a name of its own. (Samba
+/// 4.22 calls the process of each client `smbd[192.0.2.10]`.)
+fn listed_as(a: &ProcInfo, cfg: &Config) -> String {
+    let name = norm_name(&a.name);
+    let program = norm_name(program_name(&a.exe));
+    let is_one = known_service(&program, "").is_some() && !runs_any_code(&program);
+    let own_name = || shells::expected(&program, cfg) || known_service(&name, &a.cmdline).is_none();
+    if is_one && !shells::expected(&name, cfg) && own_name() {
+        program
+    } else {
+        name
+    }
+}
+
 /// Who started a service: the system, or somebody with an account here?
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StartedBy {
@@ -1330,10 +1345,10 @@ fn dropped_file(p: &ProcInfo) -> Option<String> {
     }
 }
 
-fn service_dropped(p: &ProcInfo, service: &ProcInfo, file: &str) -> Finding {
+fn service_dropped(p: &ProcInfo, service: &ProcInfo, file: &str, known_as: &str) -> Finding {
     base("proc.service_dropped_exe", Severity::High, format!("{} started a program from a temp location: {} (pid {})", service.name, file, p.pid), p)
         // Per file, not per process: it may be started for every request.
-        .key(format!("{}|{}", service.name, file))
+        .key(format!("{}|{}", known_as, file))
         .detail(format!(
             "The service process '{}' (pid {}) started '{}', which lies in a directory anyone can write to. This is how a web shell runs what it dropped without starting a shell. Some applications do unpack a helper there and run it (jave2 does this with ffmpeg).",
             service.name, service.pid, file
@@ -1414,11 +1429,11 @@ fn evaluate_on(
         // process can take any name.
         let mut found: Option<(usize, &ProcInfo, Service)> = None;
         for (i, a) in ancestors.iter().take(3).enumerate() {
-            let an = norm_name(&a.name);
             // Two levels are looked at. Where the service may run commands,
             // the shell it runs them in is not one of them: whether that
             // stays or turns into the command depends on the shell.
-            if i == 2 && !(is_shell(&norm_name(&ancestors[1].name)) && shells::expected(&an, cfg)) {
+            let commands = || shells::expected(&listed_as(a, cfg), cfg);
+            if i == 2 && !(is_shell(&norm_name(&ancestors[1].name)) && commands()) {
                 continue;
             }
             if let Some(s) = service_at(i) {
@@ -1434,7 +1449,7 @@ fn evaluate_on(
         if let Some((i, a, s)) = found {
             // Each shell on its own command: one started by an allowed
             // shell is not allowed because of that.
-            let an = norm_name(&a.name);
+            let an = listed_as(a, cfg);
             let command = shells::command_of(p);
             let allowed = command
                 .as_deref()
@@ -1564,7 +1579,7 @@ fn evaluate_on(
             };
             let dropped = dropped_file(p).filter(|f| !allowed(f));
             if let Some((file, s)) = dropped.and_then(|f| Some((f, service()?))) {
-                out.push(service_dropped(p, s, &file));
+                out.push(service_dropped(p, s, &file, &listed_as(s, cfg)));
             }
         }
     }
@@ -4574,6 +4589,50 @@ mod tests {
             &["sh", "-c", "/usr/bin/convert a b"],
             &named(50, 1, "nginx", "nginx: worker process"),
         );
+    }
+
+    /// Samba names the process of each client after the client's address.
+    #[test]
+    fn an_entry_holds_for_a_service_whose_processes_have_names_of_their_own() {
+        let mut client = named(50, 40, "smbd[192.0.2.10", "smbd: client [192.0.2.10]");
+        client.exe = "/usr/sbin/smbd".into();
+        let mut smbd = named(40, 1, "smbd", "/usr/sbin/smbd --foreground");
+        smbd.exe = client.exe.clone();
+        let sh = started(60, 50, &["sh", "-c", "/usr/bin/install -d /srv/homes/ann"]);
+        let judge = |sh: &ProcInfo, cfg: &Config| {
+            let mut f = evaluate(sh, &[&client, &smbd], cfg);
+            assert_eq!(f.len(), 1, "{f:?}");
+            f.remove(0)
+        };
+        let cfg = allowing("smbd", "/usr/bin/install -d /srv/homes/ann", "exact");
+        assert_eq!(judge(&sh, &cfg).rule, "proc.service_shell_allowed");
+        // Also where its command could not be read, or another shell is between.
+        assert_eq!(
+            judge(&named(60, 50, "sh", ""), &cfg).key,
+            "proc.service_shell|unread|smbd"
+        );
+        let inner = started(70, 60, &["sh", "-c", "/usr/bin/install -d /srv/homes/ann"]);
+        let outer = started(60, 50, &["sh", "-c", "/etc/samba/connect"]);
+        let f = evaluate(&inner, &[&outer, &client, &smbd], &cfg);
+        assert_eq!(rules(&f), ["proc.service_shell_allowed"]);
+        // Any other command is not, and the entry to paste fits every client.
+        let other = judge(&started(60, 50, &["sh", "-c", "/usr/bin/id"]), &cfg);
+        assert_eq!(
+            (other.rule.as_str(), other.severity),
+            ("proc.service_shell", Severity::High)
+        );
+        let first = judge(&sh, &Config::default());
+        assert!(first.evidence["allow_entry"].contains("service = \"smbd\"\n"));
+        assert_eq!(first.evidence["service"], "smbd[192.0.2.10");
+        // An entry for one client's process, from an earlier alert, still holds.
+        let one = allowing("smbd[192.0.2.10", "/usr/bin/id", "exact");
+        let id = started(60, 50, &["sh", "-c", "/usr/bin/id"]);
+        assert_eq!(judge(&id, &one).rule, "proc.service_shell_allowed");
+        // A program of somebody's own gets nothing from calling itself that.
+        let mut fake = named(50, 1, "smbd", "smbd");
+        fake.exe = "/usr/bin/python3.11".into();
+        let f = evaluate(&id, &[&fake], &allowing("smbd", "/usr/bin/true", "exact"));
+        assert_eq!(rules(&f), ["proc.service_shell"]);
     }
 
     /// Over before anyone could look: with commands expected from the

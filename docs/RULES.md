@@ -167,6 +167,8 @@ it, treat it as an intrusion.
 
 How an entry is judged:
 
+- `service` is the name of the service's process or, where the process has a name of its
+  own, of its program: `smbd` also covers Samba's `smbd[192.0.2.10]`.
 - By what the shell was given after `-c`, read from the kernel as the shell
   starts. An interactive shell, a shell with other options and a shell running
   a script file never match.

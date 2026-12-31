@@ -20,6 +20,10 @@ Upgrade the agents. The server needs no upgrade for this.
   was replaced, and if you keep a `tripvex-agent.service` of your own, add what the new
   one says about `tripvex-agent-boot` and deploy that unit as well. (The Ansible and
   Puppet examples do.)
+- An agent that is started by hand, with a configuration of its own such as
+  `/opt/tvx/agent.toml`, has no service and is not running after a restart. To make it
+  one, run `tripvex-agent install --config /opt/tvx/agent.toml` and then stop the one
+  you started. Without `--config` the new service would have an empty configuration.
 - A web application is critical for `proc.service_shell` only if the system starts it. If
   yours runs under an ordinary account, look whether it is started from a login, with
   `su`, in a container without root, or without systemd: a break-in through it would now
@@ -56,6 +60,8 @@ Upgrade the agents. The server needs no upgrade for this.
 - Windows: a release without the saved firewall policy keeps the host on record as isolated
   while Tripvex's rules are still there, and says how to remove them.
 - An alert about the agent itself no longer says that it was found during the start-up scan.
+- An entry in `allow.service_shells` also holds for processes of the service that have a
+  name of their own, as Samba 4.22 gives them (`smbd[192.0.2.10]`).
 - Server: failed containments on two hosts at the same time are no longer announced as one
   attack that spreads.
 
