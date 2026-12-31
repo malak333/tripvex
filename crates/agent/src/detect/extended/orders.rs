@@ -284,6 +284,18 @@ fn plain_line(h: &[u8], at: usize) -> String {
     cut(&parts, at)
 }
 
+/// What a visitor sent, as scripts write it.
+const SENT: &[&str] = &[
+    "$_",
+    "QUERY_STRING",
+    "REQUEST_URI",
+    "PATH_INFO",
+    "HTTP_",
+    "param(",
+    "getParameter",
+    "FieldStorage",
+];
+
 /// Put a line together, at most `SHOWN` characters around what counts, and
 /// without secrets.
 fn cut(parts: &[(usize, String)], at: usize) -> String {
@@ -295,36 +307,30 @@ fn cut(parts: &[(usize, String)], at: usize) -> String {
         out.push_str(s);
     }
     let printable = |c: char| if c.is_control() { ' ' } else { c };
-    let out: String = out.chars().map(printable).collect();
+    // (`mask` looks at no more of it.)
+    let out: String = out.chars().map(printable).take(4000).collect();
     let here = out.char_indices().nth(here).map_or(out.len(), |(i, _)| i);
     // The two sides on their own: what counts must not pass for the value of
     // the name in front of it (`$pass=system($_GET["c"])`). Not in the middle
     // of quotes: that turns those behind it around.
-    let side = |s: &str| mask::lines(std::iter::once(s), mask::Style::Plain).concat();
+    let mut quoted = mask::quotes(&out).into_iter();
+    let quoted = quoted.find(|(a, b)| *a < here && here <= *b);
+    let from = quoted.map_or(here, |(a, _)| a);
+    let mut hide = mask::hidden(&out[..from]);
+    let behind = mask::hidden(&out[from..]).into_iter();
+    hide.extend(behind.map(|((a, b), n)| ((a + from, b + from), n)));
+    // And the whole line, except for what counts: a password behind it can
+    // belong to a command in front, `mysql -e "$(...)" -p...`.
+    let call = out[here..].chars().take_while(|c| !c.is_whitespace());
+    let end = here + call.take(12).map(char::len_utf8).sum::<usize>();
+    let counts =
+        |(a, b): mask::Range| a < end && here < b || SENT.iter().any(|s| out[a..b].contains(s));
+    let whole = mask::hidden(&out).into_iter();
+    hide.extend(whole.filter(|(of, _)| !counts(*of)));
     let long = |s: &str| s.chars().count();
-    // (All of it at once if that leaves what counts: a password behind it can
-    // belong to a command in front, `mysql -e "$(...)" -p...`.)
-    let call: String = out[here..]
-        .chars()
-        .take_while(|c| !c.is_whitespace())
-        .take(12)
-        .collect();
-    let whole = side(&out);
-    let n = |s: &str| s.matches(call.as_str()).count();
-    let kept = (!call.is_empty() && n(&whole) == n(&out))
-        .then(|| whole.match_indices(call.as_str()).nth(n(&out[..here])))
-        .flatten();
-    let (line, place) = match kept {
-        Some((i, _)) => (whole.clone(), long(&whole[..i])),
-        None => {
-            let mut quoted = mask::quotes(&out).into_iter();
-            let quoted = quoted.find(|(a, b)| *a < here && here <= *b);
-            let from = quoted.map_or(here, |(a, _)| a);
-            let before = side(&out[..from]);
-            let place = long(&before) + long(&side(&out[from..here]));
-            (format!("{}{}", before, side(&out[from..])), place)
-        }
-    };
+    let ahead = hide.iter().filter(|((_, b), _)| *b <= here).copied();
+    let place = long(&mask::without(&out[..here], ahead.collect()));
+    let line = mask::without(&out, hide);
     let skip = if long(&line) <= SHOWN {
         0
     } else {
@@ -2190,11 +2196,18 @@ mod tests {
             r#"echo "$(eval $QUERY_STRING)"; password="hunter2""#,
             // It belongs to the command in front.
             "mysql -u app $(eval $QUERY_STRING) -phunter2 shop",
+            // (With the letters of the call in it.)
+            "mysql -u app $(eval $QUERY_STRING) -phunter2eval shop",
             r#"curl -d "$(eval $QUERY_STRING)" -u admin:hunter2 https://example.com/"#,
         ] {
             let s = shown("a.sh", l);
             assert!(!s.is_empty() && !s.contains("hunter2"), "{}", s);
         }
+        let l = "<?php $db=['password'=>'hunter2','out'=>shell_exec('/bin/ls '.$_GET['d'])]; ?>";
+        let s = shown("a.php", l);
+        assert!(s.contains("shell_exec(") && !s.contains("hunter2"), "{}", s);
+        let s = shown("a.sh", "echo `eval $QUERY_STRING` | passwd --stdin root");
+        assert!(s.contains("eval $QUERY_STRING"), "{}", s);
         // In a long text in quotes, which is not where the line is cut.
         for l in [
             format!(

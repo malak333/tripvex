@@ -644,7 +644,7 @@ impl Web {
 
     /// Is there one that was not reported yet?
     pub fn waits(&self) -> bool {
-        self.first.is_some() || !self.unsure.is_empty()
+        self.first.is_some() || !self.unsure.is_empty() || !self.roots.found.is_empty()
     }
 
     pub fn judged(&mut self, now: Instant, memory: &mut Memory) -> Vec<Finding> {
@@ -1992,6 +1992,9 @@ mod tests {
             f[0].title, "php-fpm8.2 wrote a script: /srv/www/s/b.php (+1 more)",
             "who wrote it is worth more"
         );
+        w.roots.found.push((found(1), t));
+        assert!(w.waits());
+        w.roots.found.clear();
         w.note(found(1), t);
         let f = w.judged(t + QUIET, &mut m);
         let title = "New among the web server's files is a script: /srv/www/s/aa.php";

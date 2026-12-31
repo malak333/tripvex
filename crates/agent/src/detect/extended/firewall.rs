@@ -672,6 +672,8 @@ pub struct Firewall {
     took: Duration,
     /// The last look got no answer.
     blind: bool,
+    /// So many looks in a row could not tell.
+    failed: u64,
     open_since: Option<Instant>,
     /// The rules were read since the last pass.
     asked: bool,
@@ -755,8 +757,10 @@ impl Firewall {
 
     /// Is it still to be seen what became of a change?
     pub fn waits(&self) -> bool {
-        // (Where the rules can't be read there is nothing to wait for.)
-        !self.blind && (self.due || self.open_since.is_some()) || self.hints.iter().any(Hint::sure)
+        // (Where the rules can't be read there is nothing to wait for. A single
+        // look can fail.)
+        self.failed < 2 && (self.due || self.open_since.is_some())
+            || self.hints.iter().any(Hint::sure)
     }
 
     /// Did this agent read the rules since this was asked last?
@@ -840,6 +844,7 @@ impl Firewall {
         memory: &mut Memory,
     ) -> Option<Finding> {
         self.blind = is.is_none();
+        self.failed = if self.blind { self.failed + 1 } else { 0 };
         let ripe = self.ripe(now);
         self.hints
             .retain(|h| now.saturating_duration_since(h.at) < KEEP_HINTS);
@@ -1251,9 +1256,11 @@ mod tests {
         f.due = false;
         assert!(f.judge(Some([Nothing, All]), false, at(60), m).is_none());
         assert!(f.waits(), "it may be switched on again");
-        f.blind = true;
+        f.failed = 1;
+        assert!(f.waits(), "the next look can tell");
+        f.failed = 2;
         assert!(!f.waits(), "nobody can tell");
-        f.blind = false;
+        f.failed = 0;
         let one = f.judge(Some([Nothing, All]), false, at(80), m).unwrap();
         assert!(!f.waits());
         assert!(one.title.ends_with("over IPv4"), "{}", one.title);

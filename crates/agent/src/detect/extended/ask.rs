@@ -588,6 +588,26 @@ fn lock(desk: &Mutex<Desk>) -> MutexGuard<'_, Desk> {
     desk.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// As many of these lines as there is room for. What counts can stand at the
+/// start as well as at the end.
+fn both_ends(lines: Vec<String>, mut room: usize) -> Vec<String> {
+    let mut lines = VecDeque::from(lines);
+    let (mut start, mut end) = (Vec::new(), Vec::new());
+    loop {
+        let (next, to) = match start.len() <= end.len() {
+            true => (lines.pop_front(), &mut start),
+            false => (lines.pop_back(), &mut end),
+        };
+        let Some(l) = next.filter(|l| l.chars().count() < room) else {
+            break;
+        };
+        room -= l.chars().count() + 1;
+        to.push(l);
+    }
+    start.extend(end.into_iter().rev());
+    start
+}
+
 /// A file changed again before the first change was reported. The lines of both
 /// have to come out: the second may only be a comment.
 fn with_earlier(last: &mut Finding, first: &Finding) {
@@ -599,34 +619,43 @@ fn with_earlier(last: &mut Finding, first: &Finding) {
     // Compared with the same as the first, the last one has it all: unless the
     // file was gone, or as before, in between.
     let same = first.evidence.get("old_sha256") == last.evidence.get("old_sha256");
-    let has = |l: &str| last.changed_lines.lines().any(|m| m == l);
-    let missing = |l: &&str| !same || l.starts_with(['+', '-']) && !has(l);
-    let one: Vec<&str> = first.changed_lines.lines().filter(missing).collect();
-    if !same || !one.is_empty() {
-        let count = |k: &str| {
-            let sign = if k == "lines_added" { '+' } else { '-' };
-            let n = one.iter().filter(|l| l.starts_with(sign)).count();
-            match same {
-                true => (n > 0).then_some(n),
-                false => first.evidence.get(k)?.parse().ok(),
+    let lines_of = |f: &Finding| -> Vec<String> {
+        let l = f.changed_lines.lines();
+        let l = l.filter(|l| l.starts_with(['+', '-']));
+        l.map(String::from).collect()
+    };
+    let (one, two) = (lines_of(first), lines_of(last));
+    let (both, more): (Vec<_>, Vec<_>) = one.into_iter().partition(|l| same && two.contains(l));
+    if !same || !more.is_empty() {
+        let mut all = 0;
+        for (k, sign) in [("lines_added", '+'), ("lines_removed", '-')] {
+            let shown = |l: &[String]| l.iter().filter(|l| l.starts_with(sign)).count();
+            let said = |f: &Finding| f.evidence.get(k)?.parse::<usize>().ok();
+            let (a, b) = (said(first), said(last));
+            if a.is_none() && b.is_none() {
+                continue;
             }
-        };
-        let counts = ["lines_added", "lines_removed"].map(|k| (k, count(k)));
-        let one = one.join("\n");
-        let (one, two) = (one.as_str(), last.changed_lines.as_str());
-        let (n, m) = (one.chars().count(), two.chars().count());
-        // Neither pushes the other out.
-        let room = |other: usize| super::MOST_LINES - other.min(super::MOST_LINES / 2);
-        let some = |l: &str, room| super::room_for(l.lines().map(String::from).collect(), 0, room);
-        let both = [some(one, room(m)), some(two, room(n))];
-        last.changed_lines = both.join("\n").trim().to_string();
-        for (k, first) in counts {
-            let n = |f: &Finding| f.evidence.get(k)?.parse::<usize>().ok();
-            if let Some(a) = first {
-                let all = a + n(last).unwrap_or(0);
-                last.evidence.insert(k.into(), all.to_string());
+            let b = b.unwrap_or(0).max(shown(&two));
+            let mut n = a.unwrap_or(0).saturating_sub(shown(&both));
+            // (Those that the last one does not show can be the same ones.)
+            if same {
+                n = n.saturating_sub(b - shown(&two));
             }
+            let n = n.max(shown(&more));
+            last.evidence.insert(k.into(), (n + b).to_string());
+            all += n + b;
         }
+        // Neither pushes the other out.
+        let long = |l: &[String]| l.iter().map(|l| l.chars().count() + 1).sum::<usize>();
+        let room = |other: usize| super::MOST_LINES - other.min(super::MOST_LINES / 2);
+        let (n, m) = (long(&more), long(&two));
+        let mut lines = both_ends(more, room(m));
+        lines.extend(both_ends(two, room(n)));
+        let left_out = all.saturating_sub(lines.len());
+        if left_out > 0 && !lines.is_empty() {
+            lines.push(format!("({} more changed lines are not shown)", left_out));
+        }
+        last.changed_lines = lines.join("\n");
     }
     // (Said only where the owner changed.)
     let owner = first.evidence.get("new_owner");
@@ -2245,6 +2274,51 @@ mod tests {
         let f = &h[0].finding;
         assert_eq!(f.changed_lines, "+ run this\n+ #!/bin/sh\n+ # hello");
         assert_eq!(f.evidence["lines_added"], "3");
+
+        // Of a first one that did not show all of its lines this is still said.
+        let many = |n: usize| {
+            (0..n)
+                .map(|i| format!("+ step {}\n", i))
+                .collect::<String>()
+        };
+        let one = many(20) + "(30 more changed lines are not shown)";
+        let mut h = vec![change("a", one, 50), change("a", two.into(), 2)];
+        one_each(&mut h);
+        let f = &h[0].finding;
+        assert_eq!(f.evidence["lines_added"], "52");
+        assert_eq!(f.changed_lines.lines().count(), 23);
+        assert!(f
+            .changed_lines
+            .ends_with("(30 more changed lines are not shown)"));
+        // What both have counts once, shown or not.
+        let one = many(10) + "+ gone\n(40 more changed lines are not shown)";
+        let two = many(10) + "(40 more changed lines are not shown)";
+        let mut h = vec![change("a", one, 51), change("a", two, 50)];
+        one_each(&mut h);
+        let f = &h[0].finding;
+        assert_eq!(f.evidence["lines_added"], "51");
+        assert!(f.changed_lines.starts_with("+ gone\n+ step 0\n"));
+        // Long lines of the one that is gone leave the end of what is there.
+        let long = |c: &str| {
+            (0..19)
+                .map(|_| format!("+ {}\n", c.repeat(160)))
+                .collect::<String>()
+        };
+        let two = long("b") + "+ run this";
+        let mut h = vec![change("a", long("a"), 19), change("a", two, 20)];
+        one_each(&mut h);
+        let f = &h[0].finding;
+        assert_eq!(f.evidence["lines_added"], "39");
+        let shown = f
+            .changed_lines
+            .lines()
+            .filter(|l| l.starts_with('+'))
+            .count();
+        assert!(f.changed_lines.contains("\n+ run this\n") && f.changed_lines.len() < 3600);
+        assert!(f.changed_lines.ends_with(&format!(
+            "({} more changed lines are not shown)",
+            39 - shown
+        )));
 
         // Who owns it is said by the first alone.
         let mut one = change("a", "+ x".into(), 1);

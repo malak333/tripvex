@@ -832,6 +832,7 @@ impl Extended {
             out.extend(self.firewall.look(memory));
         }
         memory.firewall_waits = active(firewall::RULE) && self.firewall.waits();
+        memory.web_waits = active(web::RULE) && self.web.waits();
         if active(traces::DNS_RULE) {
             out.extend(traces::name_servers(memory, &places::Places::now(), all));
         }
