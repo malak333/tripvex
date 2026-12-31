@@ -31,6 +31,34 @@ pub fn parse_passwd(text: &str) -> BTreeMap<String, u32> {
     m
 }
 
+/// The accounts in passwd-format text that have a shell to log in to. (An
+/// empty one is /bin/sh.)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn with_a_shell(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in text.lines().filter(|l| !l.starts_with(['#', '+', '-'])) {
+        let f: Vec<&str> = l.split(':').collect();
+        let [name, _, _, _, _, _, shell] = f[..] else {
+            continue;
+        };
+        let shell = crate::util::basename(shell.trim());
+        let none = ["nologin", "false", "sync", "halt", "shutdown"].contains(&shell);
+        if !none && (1..=64).contains(&name.len()) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// The accounts of this host that somebody can log in to, where a file lists
+/// them.
+pub fn can_log_in() -> Vec<String> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    with_a_shell(&crate::util::read_lossy("/etc/passwd").unwrap_or_default())
+}
+
 /// uid -> name, for labelling processes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn uid_names() -> HashMap<u32, String> {
@@ -338,6 +366,16 @@ mod tests {
 
     fn admin_members(group: &str) -> BTreeSet<String> {
         group_members(group, "", ADMIN_GROUPS)
+    }
+
+    #[test]
+    fn accounts_with_a_shell() {
+        let passwd =
+            "root:x:0:0:root:/root:/bin/bash\n#old:x:5:5::/:/bin/sh\n+nis:x:6:6::/:/bin/sh\n\
+            sync:x:4:65534:sync:/bin:/bin/sync\nwww:x:33:33::/var/www:/usr/sbin/nologin\n\
+            git:x:998:998::/srv/git:/usr/bin/git-shell\nx:x:1:1::/:/bin/false\nempty:x:7:7::/:\n\
+            short:x:8\n:x:9:9::/:/bin/sh\n";
+        assert_eq!(with_a_shell(passwd), ["root", "git", "empty"]);
     }
 
     #[test]

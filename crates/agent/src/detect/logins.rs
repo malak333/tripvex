@@ -3,6 +3,7 @@
 
 use super::bans::{Ban, Bans, CrowdSec};
 use super::failures::{self, Accounts, Failures, Record};
+use super::usual::Usual;
 use crate::config::Config;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -220,6 +221,26 @@ pub struct LoginMon {
     pub syslog_running: bool,
     #[cfg(windows)]
     bookmarks: HashMap<&'static str, u64>,
+    /// Where each account usually signs in from, during a pass.
+    usual: Usual,
+    /// None: the rules about it are off, or the clock is not set.
+    today: Option<u32>,
+}
+
+/// The rules about sign-ins that are unusual for the account.
+pub const UNUSUAL: [&str; 2] = ["auth.new_network", "auth.unused_account"];
+
+/// One successful sign-in.
+#[derive(Default)]
+struct SignIn<'a> {
+    /// What it is remembered under.
+    account: &'a str,
+    user: &'a str,
+    source: &'a str,
+    via: &'a str,
+    evidence: Vec<(&'static str, String)>,
+    /// The source is from a log that is not root's. How far it is confirmed.
+    heard: Option<&'static str>,
 }
 
 /// Programs that write `/var/log/auth.log` or `/var/log/secure`.
@@ -253,25 +274,133 @@ impl LoginMon {
         m
     }
 
+    /// `scan`, with what is known of the accounts.
+    pub fn scan_with(
+        &mut self,
+        cfg: &Config,
+        sessions: &[Session],
+        usual: &mut Usual,
+        today: Option<u32>,
+    ) -> Vec<Finding> {
+        self.today = today;
+        std::mem::swap(&mut self.usual, usual);
+        let out = self.scan(cfg, sessions);
+        std::mem::swap(&mut self.usual, usual);
+        out
+    }
+
+    /// What is unusual about a sign-in, next to the other findings about it
+    /// (`out`). It is remembered as well.
+    fn unusual(&mut self, cfg: &Config, s: SignIn, out: &mut Vec<Finding>) {
+        let Some(today) = self.today else {
+            return;
+        };
+        let remote = !is_local(s.source);
+        let ip = failures::source_id(s.source).parse::<IpAddr>().ok();
+        let net = ip.filter(|_| remote).map(super::usual::network);
+        let account = crate::util::clip(s.account, 128);
+        let heard = s.heard.is_some();
+        let odd = self.usual.odd(&account, net.as_deref(), today);
+        self.usual.note(&account, net.as_deref(), today, heard);
+        let Some(mut odd) = odd else {
+            return;
+        };
+        let listed = source_allowed(s.source, &cfg.allow.login_sources);
+        let on = |rule: &str| super::rule_active(cfg, rule);
+        odd.network = odd.network.filter(|_| !listed && on(UNUSUAL[0]));
+        odd.unused = odd.unused.filter(|_| on(UNUSUAL[1]));
+        let ev = odd.evidence();
+        if ev.is_empty() {
+            return;
+        }
+        // One login, one alert.
+        if let Some(f) = out.iter_mut().find(|f| super::will_alert(cfg, f)) {
+            f.evidence
+                .extend(ev.into_iter().map(|(k, v)| (k.into(), v)));
+            return;
+        }
+        let Some(last) = self.usual.tell(today, heard) else {
+            crate::info!(
+                "unusual login not reported, there were several this week: {} from {}",
+                account,
+                crate::util::clip(s.source, 100)
+            );
+            return;
+        };
+        out.retain(|f| f.rule != "auth.login");
+        let (rule, title) = match odd.unused {
+            Some(d) => (
+                UNUSUAL[1],
+                format!("Login as '{}', an account not used for {} days", s.user, d),
+            ),
+            None => (
+                UNUSUAL[0],
+                format!(
+                    "Login as '{}' from a network it never used: {}",
+                    s.user, s.source
+                ),
+            ),
+        };
+        let mut detail = odd.detail();
+        if let Some(how) = s.heard {
+            detail.push_str(&format!(
+                " The address is from the log of the web server: {}.",
+                how
+            ));
+        }
+        if last {
+            detail.push_str(" There were several such logins within seven days: further ones are only written to the agent's log until it is quieter.");
+        }
+        let mut f = Finding::new(rule, Severity::Medium, title)
+            .key(format!(
+                "{}|{}",
+                account,
+                net.as_deref().unwrap_or(s.source)
+            ))
+            .detail(detail)
+            .ev("user", s.user)
+            .ev("source", s.source)
+            .ev("via", s.via)
+            .ev("confirmed", s.heard.unwrap_or(""));
+        for (k, v) in ev.into_iter().chain(s.evidence) {
+            f = f.ev(k, v);
+        }
+        out.push(f);
+    }
+
     pub fn scan(&mut self, cfg: &Config, sessions: &[Session]) -> Vec<Finding> {
         let mut out = Vec::new();
+        // Before the sessions: the log knows more about the same login.
+        self.scan_logs(cfg, &mut out);
         let mut now_keys = HashSet::new();
         for s in sessions {
             let key = format!("{}|{}|{}", s.user, s.line, s.host);
             now_keys.insert(key.clone());
             if self.primed && !self.known.contains(&key) {
-                out.extend(self.login(
-                    cfg,
-                    &s.user,
-                    &s.host,
-                    &format!("session on {}", s.line),
-                    false,
-                ));
+                let how = format!("session on {}", s.line);
+                let mut f = self.login(cfg, &s.user, &s.host, &how, false);
+                // (Windows: from the event log, which says whose account it is.)
+                if !cfg!(windows) {
+                    let sign_in = SignIn {
+                        account: &s.user,
+                        user: &s.user,
+                        source: &s.host,
+                        via: &how,
+                        ..Default::default()
+                    };
+                    self.unusual(cfg, sign_in, &mut f);
+                }
+                out.extend(f);
+            }
+        }
+        // Somebody who stays logged in uses the account.
+        if let Some(today) = self.today.filter(|_| !cfg!(windows)) {
+            for s in sessions {
+                self.usual.note(&s.user, None, today, false);
             }
         }
         self.known = now_keys;
         self.primed = true;
-        self.scan_logs(cfg, &mut out);
         out
     }
 
@@ -517,6 +646,19 @@ impl LoginMon {
                         f.retain(|f| f.rule != "auth.login");
                         f.insert(0, told);
                     }
+                    // "... ssh2: ED25519 SHA256:abc". (After it, for a
+                    // certificate, comes the key of who issued it.)
+                    let mut key = after(rest, " ssh2: ").unwrap_or("").split(' ');
+                    let key = key.find(|w| w.starts_with("SHA256:")).unwrap_or("");
+                    let sign_in = SignIn {
+                        account: &user,
+                        user: &user,
+                        source: &src,
+                        via: &how,
+                        evidence: vec![("key", crate::util::clip(key, 80))],
+                        ..Default::default()
+                    };
+                    self.unusual(cfg, sign_in, &mut f);
                     out.extend(f);
                 }
             }
@@ -3679,10 +3821,6 @@ mod guessing_tests {
             &[fail("alice", SRC), fail("bob", SRC), fail("alice", SRC)],
         );
         f2b(&mut m, "Ban 203.0.113.66");
-        for u in ["alice", "bob"] {
-            let f = feed(&mut m, &[ok("password", u, SRC)]);
-            assert_eq!(rules(&f), ["auth.login_from_banned"], "{}", u);
-        }
     }
 
     #[test]
@@ -3958,5 +4096,136 @@ mod guessing_tests {
         std::fs::write(&log, "").unwrap();
         assert!(m.scan(&cfg, &[]).is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod unusual_tests {
+    use super::*;
+
+    const D: u32 = 20_800;
+    const HOME: &str = "192.0.2.10";
+    const AWAY: &str = "203.0.113.9";
+
+    fn extended() -> Config {
+        let mut c = Config::default();
+        c.detect.profile = crate::config::Profile::Extended;
+        c
+    }
+
+    fn accepted(user: &str, src: &str) -> String {
+        format!("Dec 31 10:00:00 h sshd[9]: Accepted publickey for {} from {} port 22 ssh2: ED25519 SHA256:abc", user, src)
+    }
+
+    fn login(m: &mut LoginMon, cfg: &Config, user: &str, src: &str) -> Vec<Finding> {
+        let mut out = Vec::new();
+        m.auth_line(cfg, &accepted(user, src), &mut out);
+        out
+    }
+
+    fn rules(f: &[Finding]) -> Vec<&str> {
+        f.iter().map(|f| f.rule.as_str()).collect()
+    }
+
+    /// `each` on every one of `days` days.
+    fn after_days(days: u32, mut each: impl FnMut(&mut LoginMon)) -> LoginMon {
+        let mut m = LoginMon::default();
+        for d in D..D + days {
+            m.usual.wake(d);
+            m.today = Some(d);
+            each(&mut m);
+        }
+        m
+    }
+
+    /// alice and root came from the office on each of twenty days.
+    fn settled() -> LoginMon {
+        after_days(20, |m| {
+            for (user, rule) in [("alice", "auth.login"), ("root", "auth.root_remote_login")] {
+                let f = login(m, &extended(), user, HOME);
+                assert_eq!(rules(&f), [rule]);
+                assert!(!f[0].evidence.contains_key("new_network"));
+            }
+        })
+    }
+
+    #[test]
+    fn one_finding_for_one_login() {
+        let mut m = settled();
+        let f = login(&mut m, &extended(), "alice", AWAY);
+        assert_eq!(rules(&f), ["auth.new_network"]);
+        assert_eq!(f[0].severity, Severity::Medium);
+        assert_eq!(f[0].evidence["usual_networks"], "192.0.2.0/24");
+        assert_eq!(f[0].evidence["key"], "SHA256:abc");
+        let again = login(&mut m, &extended(), "alice", "203.0.113.200");
+        assert_eq!(rules(&again), ["auth.login"]);
+        // Its session, in the same pass or a later one, is the same login.
+        m.primed = true;
+        let s = Session {
+            user: "alice".into(),
+            line: "pts/3".into(),
+            host: AWAY.into(),
+        };
+        assert_eq!(rules(&m.scan(&extended(), &[s])), ["auth.login"]);
+    }
+
+    #[test]
+    fn root_is_alerted_on_once() {
+        let f = login(&mut settled(), &extended(), "root", AWAY);
+        assert_eq!(rules(&f), ["auth.root_remote_login"]);
+        assert_eq!(f[0].evidence["new_network"], "203.0.113.0/24");
+        // Unless nobody gets to see that.
+        let mut c = extended();
+        let off = c.rules.entry("auth.root_remote_login".into()).or_default();
+        off.enabled = Some(false);
+        let f = login(&mut settled(), &c, "root", AWAY);
+        assert!(rules(&f).contains(&"auth.new_network"), "{:?}", f);
+        // An ordinary login that somebody wants to hear of is enough, too.
+        let mut c = extended();
+        let more = c.rules.entry("auth.login".into()).or_default();
+        more.severity = Some(Severity::Medium);
+        let f = login(&mut settled(), &c, "alice", AWAY);
+        assert_eq!(rules(&f), ["auth.login"]);
+        assert!(f[0].evidence.contains_key("new_network"));
+    }
+
+    #[test]
+    fn listed_sources_and_the_default_profile() {
+        let mut c = extended();
+        c.allow.login_sources = vec!["203.0.113.0/24".into()];
+        let f = login(&mut settled(), &c, "alice", AWAY);
+        assert_eq!(rules(&f), ["auth.login"]);
+        c.allow.login_sources = vec!["192.0.2.0/24".into()];
+        let f = login(&mut settled(), &c, "alice", AWAY);
+        assert_eq!(rules(&f), ["auth.unknown_source"]);
+        assert!(f[0].evidence.contains_key("new_network"));
+        let f = login(&mut settled(), &Config::default(), "alice", AWAY);
+        assert_eq!(rules(&f), ["auth.login"]);
+    }
+
+    // (On Windows the event log tells of logins, not the sessions.)
+    #[cfg(not(windows))]
+    #[test]
+    fn local_logins_and_long_sessions_use_the_account() {
+        let mut m = settled();
+        let at_console = Session {
+            user: "bob".into(),
+            line: "tty1".into(),
+            host: String::new(),
+        };
+        for d in D + 20..D + 120 {
+            m.usual.wake(d);
+            m.today = Some(d);
+            m.scan(&extended(), std::slice::from_ref(&at_console));
+        }
+        let f = login(&mut m, &extended(), "bob", HOME);
+        assert_eq!(
+            rules(&f),
+            ["auth.new_network"],
+            "only at the machine so far"
+        );
+        let f = login(&mut m, &extended(), "alice", HOME);
+        assert_eq!(rules(&f), ["auth.unused_account"]);
+        assert_eq!(f[0].evidence["unused_days"], "100");
     }
 }

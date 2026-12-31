@@ -75,6 +75,16 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If it was not them, change the password, end the account's sessions and review what they did.",
             "If many people share the address (an office, a VPN), check which of them the failed attempts belong to.",
         ],
+        "auth.new_network" => &[
+            "Ask the owner by phone or in person, not by a message to this account: were they travelling, on a VPN, or with a new internet provider?",
+            "If it was not them, end the session, change the password, remove SSH keys nobody knows (on Proxmox VE also API tokens), and look at what was done since the login.",
+            "If it was them, there is nothing to do: this network is now known. Where the addresses are fixed, list them in allow.login_sources: a login from anywhere else is then high.",
+        ],
+        "auth.unused_account" => &[
+            "Find out whose account this is and whether it is still needed. Ask that person, not the account.",
+            "If nobody can say, lock it (Linux: `usermod -L -e 1 NAME`, Windows: `net user NAME /active:no`), end its sessions, and look at what it did.",
+            "Lock the other accounts that nobody uses.",
+        ],
         "auth.bruteforce_success" | "auth.unknown_user" | "auth.unknown_source" | "auth.root_remote_login" => &[
             "Contact the account owner: was this login them?",
             "If not, change the password, remove unknown SSH keys, and review what the session did.",
@@ -191,7 +201,8 @@ mod tests {
 
     #[test]
     fn every_finding_gets_steps() {
-        for rule in super::super::extended::RULES {
+        let unusual = &super::super::logins::UNUSUAL;
+        for rule in super::super::extended::RULES.iter().chain(unusual) {
             let f = Finding::new(rule, Severity::High, "x");
             assert_ne!(steps(&f.rule), steps("something.unknown"), "{}", rule);
         }
