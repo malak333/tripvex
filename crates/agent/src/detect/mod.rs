@@ -20,6 +20,7 @@ pub mod playbook;
 pub mod procs;
 pub mod shells;
 pub mod updates;
+pub mod windows;
 
 use crate::config::{Config, Profile};
 use crate::state::State;
@@ -199,7 +200,9 @@ impl Engine {
             self.extended
                 .fast(&self.cfg, &mut self.state, &started, &plist),
         );
-        out.extend(self.procs.scan(&self.cfg, &mut plist, started));
+        let mut found = self.procs.scan(&self.cfg, &mut plist, started);
+        self.tell_once(&mut found);
+        out.extend(found);
         out.extend(procs::scan_ptrace(&self.cfg, &heard, &parents));
         out.extend(self.procs.scan_crashes(&self.cfg, &heard));
 
@@ -224,6 +227,7 @@ impl Engine {
         self.logins.syslog_running = logins::syslog_daemon(&plist);
         self.logins.fail2ban_seen |= bans::fail2ban_running(&plist);
         out.extend(self.logins.scan(&self.cfg, &sessions));
+        out.extend(self.extended.rest(&mut self.state));
 
         out.extend(self.fim.scan_canaries(&mut self.state));
         out.extend(honeytokens::scan(&self.cfg, &mut self.state));
@@ -355,6 +359,20 @@ impl Engine {
         };
 
         out
+    }
+
+    /// Drop what was reported before and is the same again (`same_key`).
+    fn tell_once(&mut self, found: &mut Vec<Finding>) {
+        let (cfg, memory) = (&self.cfg, &mut self.state.extended);
+        found.retain(|f| {
+            let same = f
+                .key
+                .strip_prefix(&f.rule)
+                .and_then(|k| k.strip_prefix('|'));
+            // (Of a rule that is off nothing is noted: it may be on tomorrow.)
+            !same.is_some_and(|k| k.starts_with(SAME))
+                || rule_active(cfg, &f.rule) && memory.tell(f, false)
+        });
     }
 
     /// Is this one reported to the server?
@@ -899,6 +917,16 @@ pub const HIGH_CERTAINTY: &[&str] = &[
     "test.alert",
 ];
 
+/// The key of a finding that is not to be reported again for the same thing
+/// (`Engine::tell_once`): a nightly backup, a monitoring job. A hash, because
+/// two long commands can begin alike.
+pub(super) fn same_key(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(parts.join("\0").as_bytes());
+    format!("{}{}", SAME, tripvex_common::hex(&hash[..16]))
+}
+const SAME: &str = "same|";
+
 /// Is this rule reported at all, by the profile and its override?
 pub(super) fn rule_active(cfg: &Config, rule: &str) -> bool {
     let set = cfg.rules.get(rule).and_then(|r| r.enabled);
@@ -964,6 +992,40 @@ mod tests {
         assert_eq!(q.push(6, 5000, 4, 1000), 0, "one always fits");
         assert_eq!(q.push(7, 1, 4, 1000), 1);
         assert_eq!((q.take(), q.bytes), (vec![7], 0));
+    }
+
+    #[test]
+    fn the_same_thing_is_told_once_for_each_user() {
+        let scan = |user: &str| {
+            Finding::new("proc.attack_tool", Severity::Medium, "x")
+                .key(same_key(&["scanner", "nmap"]))
+                .ev("user", user)
+        };
+        let mut e = Engine::new(Config::default(), State::default());
+        let told = |e: &mut Engine, f: Finding| {
+            let mut found = vec![f];
+            e.tell_once(&mut found);
+            found.len()
+        };
+        // Switched off: it is not noted, and comes when it is on.
+        assert_eq!(told(&mut e, scan("a")), 0);
+        e.cfg.detect.profile = Profile::Extended;
+        let all = ["a", "a", "b", "b"].map(|u| told(&mut e, scan(u)));
+        assert_eq!(all, [1, 0, 1, 0]);
+        let other = Finding::new("proc.attack_tool", Severity::High, "x").key("1|2");
+        assert_eq!(told(&mut e, other.clone()) + told(&mut e, other), 2);
+        // Somebody who makes up a new one every time: ten a day, and that
+        // there were more.
+        let n: usize = (0..50)
+            .map(|i| told(&mut e, scan("c").key(same_key(&[&i.to_string()]))))
+            .sum();
+        assert_eq!(n, 10);
+        e.extended = extended::Extended::new(&Config::default());
+        assert_eq!(e.extended.rest(&mut e.state).len(), 1);
+        assert!(e.extended.rest(&mut e.state).is_empty());
+        e.state.reset_baseline();
+        assert_eq!(told(&mut e, scan("a")), 1, "a new baseline forgets it");
+        assert_ne!(same_key(&["a", "b"]), same_key(&["ab"]));
     }
 
     #[test]

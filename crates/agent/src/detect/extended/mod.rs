@@ -49,7 +49,6 @@ pub use hooks::watches;
 pub use starts::is_loader;
 #[cfg(target_os = "linux")]
 pub use startup::changed_at_home;
-#[allow(unused_imports)] // (so far only the rules in here use them)
 pub use told::{today, Daily, Told};
 
 pub const NEW_PROGRAM_RULE: &str = "proc.new_program";
@@ -164,6 +163,8 @@ pub struct Memory {
     config_moved: bool,
     /// How much was reported today.
     daily: Daily,
+    /// Findings that are not reported again for the same thing (`same_key`).
+    told: Told,
     /// It is still to be seen whether the firewall stays open.
     #[serde(skip)]
     firewall_waits: bool,
@@ -211,7 +212,17 @@ impl Memory {
             changed |= std::mem::take(&mut b.changed);
         }
         changed |= std::mem::take(&mut self.daily.changed);
+        changed |= std::mem::take(&mut self.told.changed);
         changed
+    }
+
+    /// Is this to be reported, or was the same thing before? `learn`: it is
+    /// only noted. (For findings with a `same_key`.)
+    pub(super) fn tell(&mut self, f: &Finding, learn: bool) -> bool {
+        let user = f.evidence.get("user").map_or("", String::as_str);
+        let (today, daily) = (today(), &mut self.daily);
+        let room = || learn || daily.room(&f.rule, f.severity, user, today);
+        self.told.tell_if(user, &f.key, today, room) && !learn
     }
 }
 
@@ -353,7 +364,7 @@ fn tidy(mut f: Finding) -> Finding {
 }
 
 /// The same text for the same thing in another version, or on another day.
-pub(super) fn without_numbers(s: &str) -> String {
+pub(in crate::detect) fn without_numbers(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     // (And for names with a hash in them.)
     for word in s.split_inclusive(|c: char| !c.is_ascii_alphanumeric()) {
@@ -394,8 +405,7 @@ pub(super) fn without_numbers(s: &str) -> String {
 /// hash in front of it in a Nix or Guix store, and whatever else changes with
 /// each build. Good for knowing it again. It proves nothing: anybody can give
 /// a file such a name.
-#[allow(dead_code)] // proc.app_shell, proc.tunnel, defense.tool_off, windows
-pub(super) fn same_program(path: &str) -> String {
+pub(in crate::detect) fn same_program(path: &str) -> String {
     let path = path.trim_end_matches(" (deleted)");
     let of_store = ["/nix/store/", "/gnu/store/"].iter().find_map(|store| {
         let (hash, rest) = path.strip_prefix(store)?.split_once('-')?;
@@ -587,6 +597,20 @@ fn homes_in(passwd: &str) -> Vec<PathBuf> {
 }
 
 impl Extended {
+    /// Where none of these rules is on (they are for Linux), somebody else has
+    /// to say what is left of `Memory`: the daily summaries, and that it
+    /// changed.
+    pub fn rest(&self, state: &mut State) -> Vec<Finding> {
+        if self.on {
+            return Vec::new();
+        }
+        let out = state.extended.daily.summaries();
+        if state.extended.take_changed() {
+            state.touch();
+        }
+        out
+    }
+
     pub fn new(cfg: &Config) -> Extended {
         let mut rules = RULES.iter().chain(&[hooks::PROFILE_RULE]);
         let on = cfg!(target_os = "linux") && rules.any(|r| rule_active(cfg, r));

@@ -20,7 +20,6 @@ const A_DAY: u32 = 10;
 const SANE_DAY: u64 = 19_675;
 
 /// Days since 1970.
-#[allow(dead_code)] // (for the callers of `Told` and `Daily`)
 pub fn today() -> u64 {
     tripvex_common::now() / 86_400
 }
@@ -121,10 +120,10 @@ pub struct Told {
     pub(super) changed: bool,
 }
 
-#[allow(dead_code)] // proc.tunnel, proc.attack_tool, malware.found, backup.destroyed ...
 impl Told {
     /// Is this to be told? It is noted that it was seen today, so whoever only
     /// learns calls this too, and tells nothing.
+    #[allow(dead_code)] // proc.tunnel, backup.destroyed ...
     pub(in crate::detect) fn tell(&mut self, user: &str, key: &str, today: u64) -> bool {
         self.tell_if(user, key, today, || true)
     }
@@ -190,7 +189,6 @@ impl Daily {
     ///
     /// Each severity has its own number: what somebody can do as often as they
     /// like must not take the room of what is worse.
-    #[allow(dead_code)] // proc.tunnel, net.drop_site, cred.metadata
     pub(in crate::detect) fn room(
         &mut self,
         rule: &str,
@@ -202,7 +200,6 @@ impl Daily {
     }
 
     /// The same with another number than ten.
-    #[allow(dead_code)] // proc.app_shell
     pub(in crate::detect) fn room_of(
         &mut self,
         most: u32,

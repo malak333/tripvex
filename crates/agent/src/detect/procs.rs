@@ -2,7 +2,9 @@
 //! like an intruder (reverse shells, shells spawned by services, attack
 //! tools, execution from world-writable or deleted paths, ...).
 
-use super::{memory, shells};
+use super::extended::{same_program, without_numbers};
+use super::windows::commands;
+use super::{memory, same_key, shells};
 use crate::config::Config;
 use crate::util::basename;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -99,6 +101,54 @@ const TOOLS_HIGH: &[&str] = &[
     "crackmapexec",
     "nxc",
     "sliver",
+    // From a service's account to SYSTEM
+    "printspoofer",
+    "godpotato",
+    "juicypotato",
+    "sweetpotato",
+    "roguepotato",
+    "rottenpotato",
+    "badpotato",
+    "efspotato",
+    "sharpefspotato",
+    "localpotato",
+    "coercedpotato",
+    "petitpotato",
+    "sigmapotato",
+    "deadpotato",
+    "dcompotato",
+    "printnotifypotato",
+    "genericpotato",
+    "remotepotato",
+    "petitpotam",
+    "adaptix",
+    "neoreg",
+    "impacket-",
+];
+/// The same, for names that other words begin with: a letter after it makes
+/// it another one.
+const TOOLS_HIGH_WORD: &[&str] = &["fscan"];
+/// Administrators and monitoring use these as well.
+const TOOLS_MEDIUM: &[&str] = &["nmap", "nuclei", "ffuf"];
+/// Scripts of Impacket and the like that Python runs. The names of the first
+/// mean nothing else.
+const SCRIPTS_HIGH: &[&str] = &[
+    "secretsdump.py",
+    "wmiexec.py",
+    "smbexec.py",
+    "ntlmrelayx.py",
+    "getuserspns.py",
+    "getnpusers.py",
+    "petitpotam.py",
+    "neoreg.py",
+];
+/// Somebody's own script may be called this.
+const SCRIPTS_MEDIUM: &[&str] = &[
+    "psexec.py",
+    "atexec.py",
+    "dcomexec.py",
+    "ticketer.py",
+    "mssqlclient.py",
 ];
 
 /// Programs in places ordinary users can write to are not system services.
@@ -131,6 +181,13 @@ pub(super) fn norm_name(name: &str) -> String {
 pub(super) fn matches_any(name: &str, list: &[&str]) -> bool {
     list.iter()
         .any(|s| name == *s || (s.len() >= 5 && name.starts_with(s)))
+}
+
+fn called_like(name: &str, list: &[&str]) -> bool {
+    list.iter().any(|s| {
+        name.strip_prefix(s)
+            .is_some_and(|rest| !rest.starts_with(char::is_alphabetic))
+    })
 }
 
 pub(super) fn is_shell(name: &str) -> bool {
@@ -1185,13 +1242,10 @@ pub fn lolbin(name: &str, cmdline: &str) -> Option<&'static str> {
     let has = |s: &str| c.contains(s);
     match name {
         "powershell" | "pwsh" => {
-            if has(" -enc") || has("-encodedcommand") || has("frombase64string") {
+            if has("frombase64string") || commands::encoded(cmdline).is_some() {
                 return Some("PowerShell running an encoded command");
             }
-            if has("downloadstring")
-                || has("downloadfile")
-                || (has("invoke-webrequest") && has("iex"))
-            {
+            if has("downloadstring") || has("downloadfile") || commands::cradle(cmdline) {
                 return Some("PowerShell download cradle");
             }
         }
@@ -1284,18 +1338,24 @@ fn clears_event_log(name: &str, c: &str) -> bool {
     }
 }
 
+/// A folder of Windows where everybody can put files.
+pub(super) fn open_place(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    [
+        "\\users\\public\\",
+        "\\windows\\temp\\",
+        "\\$recycle.bin\\",
+        "\\perflogs\\",
+    ]
+    .iter()
+    .any(|d| p.contains(d))
+}
+
 fn suspicious_path(exe: &str) -> Option<Severity> {
     let e = exe.to_ascii_lowercase();
     if cfg!(windows) {
-        for p in [
-            "\\users\\public\\",
-            "\\windows\\temp\\",
-            "\\$recycle.bin\\",
-            "\\perflogs\\",
-        ] {
-            if e.contains(p) {
-                return Some(Severity::High);
-            }
+        if open_place(exe) {
+            return Some(Severity::High);
         }
         if e.contains("\\appdata\\local\\temp\\") {
             return Some(Severity::Medium);
@@ -1485,7 +1545,10 @@ fn evaluate_on(
             base("proc.attack_tool", Severity::Critical, format!("Known malicious tool running: {} (pid {})", p.name, p.pid), p)
                 .detail("The process name or command line matches a known cryptominer, credential dumper or implant."),
         );
-    } else if matches_any(&name, TOOLS_HIGH) || matches_any(&tool_name, TOOLS_HIGH) {
+    } else if [&name, &tool_name]
+        .into_iter()
+        .any(|n| matches_any(n, TOOLS_HIGH) || called_like(n, TOOLS_HIGH_WORD))
+    {
         out.push(
             base(
                 "proc.attack_tool",
@@ -1497,6 +1560,14 @@ fn evaluate_on(
                 p,
             )
             .detail("The process name matches a well-known offensive security tool."),
+        );
+    } else if let Some(f) = tool_script(p) {
+        out.push(f);
+    } else if called_like(&name, TOOLS_MEDIUM) || called_like(&tool_name, TOOLS_MEDIUM) {
+        out.push(
+            base("proc.attack_tool", Severity::Medium, format!("Network scanner running: {} (pid {})", p.name, p.pid), p)
+                .key(same_key(&["scanner", &name, &same_program(&p.exe)]))
+                .detail("The program looks for open ports or weak spots on other machines. Administrators and monitoring use it too, so the same program of the same user is reported once. An intruder uses it to find out where to go next."),
         );
     }
 
@@ -1533,18 +1604,30 @@ fn evaluate_on(
         );
     }
     if let Some(why) = lolbin(&name, &p.cmdline) {
-        out.push(
-            base(
-                "proc.lolbin",
-                Severity::High,
-                format!("Suspicious use of {} (pid {})", p.name, p.pid),
-                p,
-            )
-            .detail(format!(
-                "{}. Built-in tools are abused this way to fetch and run attacker code.",
-                why
-            )),
-        );
+        let mut f = base(
+            "proc.lolbin",
+            Severity::High,
+            format!("Suspicious use of {} (pid {})", p.name, p.pid),
+            p,
+        )
+        .detail(format!(
+            "{}. Built-in tools are abused this way to fetch and run attacker code.",
+            why
+        ));
+        let code = matches!(name.as_str(), "powershell" | "pwsh")
+            .then(|| commands::encoded(&p.cmdline))
+            .flatten();
+        // Management tools do this all day on Windows, each time the same way.
+        // (Of a longer one only the beginning is known: that proves nothing.)
+        if windows && !p.cmdline.ends_with("...") {
+            let parent = ancestors.first().map_or("", |a| a.exe.as_str());
+            let what = without_numbers(code.as_deref().unwrap_or(&p.cmdline));
+            f = f.key(same_key(&[&same_program(parent), &what]));
+        }
+        out.push(f.ev(
+            "decoded",
+            crate::util::clip(&code.unwrap_or_default(), 1000),
+        ));
     }
 
     if !p.exe.is_empty() {
@@ -1586,6 +1669,49 @@ fn evaluate_on(
         }
     }
     out
+}
+
+/// An attack tool that is a script, given to Python.
+fn tool_script(p: &ProcInfo) -> Option<Finding> {
+    // (Started by itself, a script gives the process its name.)
+    let python = |n: &str| match n {
+        "py" => "python".to_string(),
+        n => n.to_string(),
+    };
+    let args = arguments(p);
+    let names = [&*p.name, program_name(&p.exe)].map(|n| python(&norm_name(n)));
+    let file = names
+        .iter()
+        .filter(|n| shells::versioned(n, "python"))
+        .find_map(|n| match runs(n, &args) {
+            Some(Runs::Script(s)) => Some(s),
+            _ => None,
+        })?;
+    let script = basename(file).to_ascii_lowercase();
+    // `user:password@host`, or a hash in place of the password.
+    let fits = args.iter().any(|a| {
+        a.eq_ignore_ascii_case("-hashes")
+            || !a.contains("://")
+                && a.split_once('@')
+                    .is_some_and(|(who, host)| who.contains(':') && !host.is_empty())
+    });
+    let sure = SCRIPTS_HIGH.contains(&script.as_str());
+    if !sure && !SCRIPTS_MEDIUM.contains(&script.as_str()) {
+        return None;
+    }
+    let title = format!(
+        "Offensive security tool running: {} (pid {})",
+        script, p.pid
+    );
+    let f = if sure || fits {
+        base("proc.attack_tool", Severity::High, title, p)
+            .detail("Python runs a script with the name of a well-known offensive security tool. It is used to take over other machines with passwords or hashes that were stolen.")
+    } else {
+        base("proc.attack_tool", Severity::Medium, title, p)
+            .key(same_key(&["script", &same_program(file)]))
+            .detail("Python runs a script with the name of an offensive security tool. It may also be a script of your own: the same file of the same user is reported once.")
+    };
+    Some(f.ev("script", file))
 }
 
 fn service_shell(
@@ -5519,6 +5645,142 @@ mod tests {
         assert_eq!(f[0].severity, Severity::Critical);
     }
 
+    #[test]
+    fn newer_attack_tools_by_name() {
+        let cfg = Config::default();
+        let rated = |name: &str, exe: &str, cmd: &str| {
+            let f = evaluate(&p(10, 1, name, exe, cmd), &[], &cfg);
+            assert!(f.len() <= 1, "{} {:?}", name, rules(&f));
+            f.first()
+                .map(|f| (f.rule == "proc.attack_tool", f.severity))
+        };
+        for name in [
+            "PrintSpoofer64.exe",
+            "GodPotato-NET4.exe",
+            "JuicyPotatoNG.exe",
+            "EfsPotato",
+            "AdaptixServer",
+            "neoreg.py",
+            // (Linux cuts names here.)
+            "impacket-secret",
+            "fscan",
+            "fscan64.exe",
+            "fscan_amd64",
+        ] {
+            assert_eq!(
+                rated(name, "", ""),
+                Some((true, Severity::High)),
+                "{}",
+                name
+            );
+        }
+        for name in ["nmap", "nmap.exe", "nuclei", "ffuf"] {
+            assert_eq!(
+                rated(name, "", ""),
+                Some((true, Severity::Medium)),
+                "{}",
+                name
+            );
+        }
+        for name in [
+            "fscanner",
+            "nucleic-acid",
+            "nmapfe",
+            "voicemeeterpotato.exe",
+            "potato.exe",
+            "vshell",
+            "frpc",
+            "agent",
+        ] {
+            assert_eq!(rated(name, "", ""), None, "{}", name);
+        }
+        let python = "/usr/bin/python3.11";
+        for (name, cmd, sev) in [
+            (
+                "python3",
+                "python3 /opt/x/secretsdump.py shop/a@192.0.2.1",
+                Some(Severity::High),
+            ),
+            // Started by itself.
+            (
+                "GetUserSPNs.py",
+                "/usr/bin/python3 /home/a/.local/bin/GetUserSPNs.py x",
+                Some(Severity::High),
+            ),
+            (
+                "python3",
+                "python3 psexec.py a:b@192.0.2.1",
+                Some(Severity::High),
+            ),
+            (
+                "python3",
+                "python3 -u mssqlclient.py -hashes :aa sa@192.0.2.1",
+                Some(Severity::High),
+            ),
+            // Anybody may call a script of their own this.
+            (
+                "python3",
+                "python3 /srv/tickets/ticketer.py --daily",
+                Some(Severity::Medium),
+            ),
+            (
+                "python3",
+                "python3 mssqlclient.py https://a:b@db.example.com/",
+                Some(Severity::Medium),
+            ),
+            ("python3", "python3 psexec_report.py", None),
+            ("python3", "python3 report.py secretsdump.py", None),
+            ("python3", "python3 -c x secretsdump.py", None),
+        ] {
+            assert_eq!(rated(name, python, cmd).map(|r| r.1), sev, "{}", cmd);
+        }
+        assert_eq!(
+            rated("py.exe", r"C:\Windows\py.exe", r"py -3 C:\x\wmiexec.py a").map(|r| r.1),
+            Some(Severity::High)
+        );
+        let key = |user: &str| {
+            let mut q = p(10, 1, "nmap", "/usr/bin/nmap", "nmap 192.0.2.0/24");
+            (q.start, q.user) = (99, user.into());
+            evaluate(&q, &[], &cfg).remove(0).key
+        };
+        assert_eq!(key("a"), key("b"), "the user is not part of the key");
+        assert!(key("a").starts_with("proc.attack_tool|same|"));
+    }
+
+    #[test]
+    fn encoded_commands_show_their_text_and_are_told_once_on_windows() {
+        let cfg = Config::default();
+        let code = "RwBlAHQALQBEAGEAdABlAA=="; // Get-Date
+        let of = |cmd: &str, windows| {
+            let q = p(10, 1, "powershell.exe", "", cmd);
+            evaluate_on(&q, &[], &[], &cfg, windows)
+        };
+        let f = of(&format!("powershell -w 1 -e {}", code), true);
+        assert_eq!(rules(&f), ["proc.lolbin"]);
+        assert_eq!(f[0].evidence["decoded"], "Get-Date");
+        assert!(f[0].key.starts_with("proc.lolbin|same|"));
+        assert_eq!(
+            f[0].key,
+            of(&format!("powershell -NoP -Enc {}", code), true)[0].key
+        );
+        assert_eq!(
+            of(&format!("powershell -e {}", code), false)[0].key,
+            "proc.lolbin|10|1"
+        );
+        // Of a very long one only the beginning is known.
+        let long = format!("powershell -e {}...", code.trim_end_matches('=').repeat(50));
+        assert_eq!(of(&long, true)[0].key, "proc.lolbin|10|1");
+        for quiet in [
+            "powershell Get-Content x -Encoding UTF8",
+            "powershell -ExecutionPolicy Bypass -File a.ps1",
+            "powershell Invoke-WebRequest https://example.com/complex.zip -OutFile a.zip",
+        ] {
+            assert!(of(quiet, true).is_empty(), "{}", quiet);
+        }
+    }
+
+    /// Parents by their number, in the default profile: Windows gives it to
+    /// somebody else when they are gone.
     #[test]
     fn extra_service_names_count_as_web_services() {
         let mut cfg = Config::default();
