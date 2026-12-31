@@ -227,6 +227,9 @@ const BRIEF: &[&str] = &[
     "firewall-cmd",
     "rc-service",
     "telnet",
+    "setenforce",
+    "auditctl",
+    "aa-teardown",
 ];
 
 /// Is it worth a moment's wait to read the arguments of what is starting?

@@ -13,6 +13,7 @@ mod apps;
 mod ask;
 mod code;
 mod commands;
+mod defenses;
 mod encryption;
 pub(super) mod files;
 mod firewall;
@@ -38,13 +39,15 @@ use crate::config::{Config, ShowChanges};
 use crate::packages::Packages;
 use crate::state::{plain, State};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tripvex_common::{Finding, ProcInfo};
 
 pub use ask::{Held, NOTICED};
+#[allow(unused_imports)] // (for Microsoft Defender)
+pub use defenses::switched_off;
 pub use hooks::watches;
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 pub use starts::is_loader;
@@ -73,6 +76,7 @@ pub const RULES: &[&str] = &[
     traces::HISTORY_RULE,
     traces::DNS_RULE,
     traces::CONFIG_RULE,
+    defenses::RULE,
 ];
 
 /// Of these rules only one reports a start (see `told::one_per_start`)...
@@ -164,6 +168,8 @@ pub struct Memory {
     pub(in crate::detect) sign_ins: super::usual::Usual,
     /// What the firewall kept out.
     keeps_out: Option<firewall::Both>,
+    /// What protected this host.
+    defenses: BTreeMap<String, defenses::Known>,
     /// The settings an agent left in the usual state directory were looked at.
     config_moved: bool,
     /// How much was reported today.
@@ -173,6 +179,9 @@ pub struct Memory {
     /// It is still to be seen whether the firewall stays open.
     #[serde(skip)]
     firewall_waits: bool,
+    /// The same for something else that protects this host.
+    #[serde(skip)]
+    defenses_wait: bool,
     /// Scripts that the web server wrote, until no more follow.
     #[serde(skip)]
     web_waits: bool,
@@ -183,7 +192,10 @@ pub struct Memory {
 impl Memory {
     /// Is something that was seen still being looked into?
     pub fn waits(&self) -> bool {
-        self.firewall_waits || self.web_waits || self.held.iter().any(|h| !h.told)
+        self.firewall_waits
+            || self.defenses_wait
+            || self.web_waits
+            || self.held.iter().any(|h| !h.told)
     }
 
     /// A new baseline: all of it is learned again. How the agent was set
@@ -520,6 +532,7 @@ pub struct Extended {
     config: traces::OwnConfig,
     startup: startup::Startup,
     firewall: firewall::Firewall,
+    defenses: defenses::Defenses,
     homes: Vec<PathBuf>,
     /// Those with credentials in them.
     secret_files: Vec<std::sync::Arc<secrets::Watched>>,
@@ -545,7 +558,7 @@ fn user_homes() -> Vec<PathBuf> {
 
 /// One entry for each directory, with the names of all.
 fn merged(dirs: Dirs) -> Dirs {
-    let mut m: std::collections::BTreeMap<PathBuf, Option<BTreeSet<String>>> = Default::default();
+    let mut m: BTreeMap<PathBuf, Option<BTreeSet<String>>> = Default::default();
     for (dir, names) in dirs {
         let have = m.entry(dir).or_insert_with(|| Some(BTreeSet::new()));
         match names {
@@ -628,6 +641,7 @@ impl Extended {
             config: traces::OwnConfig::new(traces::own_config()),
             startup: Default::default(),
             firewall: Default::default(),
+            defenses: Default::default(),
             homes: Vec::new(),
             secret_files: Vec::new(),
             logins: VecDeque::new(),
@@ -693,6 +707,11 @@ impl Extended {
         if active(firewall::RULE) {
             out.extend(self.firewall.answer(now, memory));
             memory.firewall_waits = self.firewall.waits();
+        }
+        if active(defenses::RULE) {
+            self.defenses.heard(started.iter().chain(&fresh), now);
+            out.extend(self.defenses.look(cfg, now, memory, all));
+            memory.defenses_wait = self.defenses.waits(now);
         }
         if active(NEW_PROGRAM_RULE) {
             let known = started.iter().chain(fresh.iter().filter(|_| !self.first));
