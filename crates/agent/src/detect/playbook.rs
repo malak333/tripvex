@@ -158,6 +158,7 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "Check on the host that it is cut off now: `iptables -S FORWARD`, `INPUT` and `OUTPUT` each start with the jump to TRIPVEX_ISOLATE, or `nft list tables` shows tripvex_isolate.",
             "Look at what the host did while it was reachable: new connections, logins and downloads since the time in this alert.",
             "Find out what changed the firewall: a restart of the host, of Docker or of the firewall service explains it. If nothing does, someone who is root on the host may have done it.",
+            "If the alert says that the agent ended while it was isolating the host, find out what ended it instead.",
         ],
         "response.failed" => &[
             "Treat the host as still on the network: cut it off by hand now, at the switch, in the hypervisor or by pulling the cable.",

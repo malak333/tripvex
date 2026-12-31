@@ -438,6 +438,7 @@ pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
             let m = match at.metadata() {
                 // (Before 3.6 it could not be looked at: opened as elsewhere.)
                 Err(e) if e.raw_os_error() == Some(libc::EBADF) => break,
+                Err(e) if e.raw_os_error() == Some(libc::ESTALE) && !by_name && again => continue,
                 m => m?,
             };
             static PROC: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -450,7 +451,8 @@ pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
             match open_checked(Path::new(&format!("/proc/self/fd/{}", at.as_raw_fd()))) {
                 Err(e) if gone(&e) => break, // no /proc
                 // On a network file system: replaced on the server, and the
-                // name still led to the old file. Looking again finds the new.
+                // name still led to the old file. Looking again finds the new,
+                // or does so in a minute (see `not_opened`).
                 Err(e) if e.raw_os_error() == Some(libc::ESTALE) && by_name => break,
                 Err(e) if e.raw_os_error() == Some(libc::ESTALE) && again => {}
                 r => return r,
@@ -535,6 +537,8 @@ fn hold_by_hand(from: i32, path: &Path, more: i32) -> std::io::Result<std::fs::F
     use super::extended::places::Held;
     use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
     const MAX_LINKS: usize = 40;
+    // (The kernel has no such limit, but does not need as long for one.)
+    const MAX_NAMES: usize = 500;
     let error = |e: i32| Err(std::io::Error::from_raw_os_error(e));
     // The names in it, the first one last.
     let names = |p: &[u8]| -> Vec<Vec<u8>> {
@@ -552,6 +556,9 @@ fn hold_by_hand(from: i32, path: &Path, more: i32) -> std::io::Result<std::fs::F
     if path.is_empty() {
         return error(libc::ENOENT);
     }
+    if path.len() >= libc::PATH_MAX as usize {
+        return error(libc::ENAMETOOLONG);
+    }
     let mut at = match begin(path)? {
         Some(top) => top,
         None => hold(from, Path::new("."), libc::O_DIRECTORY)?,
@@ -559,8 +566,12 @@ fn hold_by_hand(from: i32, path: &Path, more: i32) -> std::io::Result<std::fs::F
     let mut left = names(path);
     let mut last_is_dir = slash(path) || more & libc::O_DIRECTORY != 0;
     let mut follow_last = slash(path) || more & libc::O_NOFOLLOW == 0;
-    let mut links = 0;
+    let (mut links, mut count) = (0, 0);
     while let Some(name) = left.pop() {
+        count += 1;
+        if count > MAX_NAMES {
+            return error(libc::ELOOP);
+        }
         let name = Path::new(std::ffi::OsStr::from_bytes(&name));
         let dir = !left.is_empty() || last_is_dir;
         let follow = !left.is_empty() || follow_last;
@@ -577,19 +588,27 @@ fn hold_by_hand(from: i32, path: &Path, more: i32) -> std::io::Result<std::fs::F
                 Err(e) => return Err(e),
             }
         }
-        let next = Held::of(hold(at.as_raw_fd(), name, libc::O_NOFOLLOW)?);
+        let next = hold(at.as_raw_fd(), name, libc::O_NOFOLLOW)?;
+        if !follow {
+            return Ok(next);
+        }
+        let next = Held::of(next);
         let to = match next.leads_to() {
-            Ok(to) if follow => to,
-            // No link.
-            Err(e) if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) => {
-                return Err(e)
-            }
-            Err(_) if dir => return error(libc::ENOTDIR),
-            _ => {
-                return next
-                    .into_file()
-                    .ok_or_else(|| std::io::ErrorKind::Other.into())
-            }
+            Ok(to) => to,
+            Err(e) => match e.raw_os_error() {
+                // No link.
+                Some(libc::EINVAL | libc::ENOENT) if dir => return error(libc::ENOTDIR),
+                Some(libc::EINVAL | libc::ENOENT) => {
+                    return next
+                        .into_file()
+                        .ok_or_else(|| std::io::ErrorKind::Other.into())
+                }
+                // Where a process stands, too deep for the kernel to say.
+                Some(libc::ENAMETOOLONG) if leads_through_a_process(&at, Path::new("/"))? => {
+                    return error(libc::ELOOP)
+                }
+                _ => return Err(e),
+            },
         };
         links += 1;
         if links > MAX_LINKS || leads_through_a_process(&at, &to)? {
@@ -754,10 +773,15 @@ pub fn fingerprint_and(path: &Path, each: &mut dyn FnMut(&[u8])) -> String {
 
 /// The fingerprint of a file that is there but could not be opened. When the
 /// agent has too many files open, which the listeners of the extended profile
-/// can bring about, that says nothing about this one.
+/// can bring about, that says nothing about this one. Nor does it if the file
+/// is on a network file system and was replaced on the server: the next look
+/// finds the new one.
 fn not_opened(e: &std::io::Error, listening: bool) -> String {
     #[cfg(unix)]
-    if listening && matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+    if match e.raw_os_error() {
+        Some(libc::EMFILE | libc::ENFILE) => listening,
+        code => code == Some(libc::ESTALE),
+    } {
         return UNKNOWN.to_string();
     }
     let _ = listening;
@@ -2635,6 +2659,9 @@ mod tests {
     #[test]
     fn walking_by_hand_leads_to_the_same() {
         use std::os::{fd::AsRawFd, unix::fs::symlink, unix::fs::MetadataExt};
+        if !crate::detect::extended::places::user_namespaces() {
+            return; // Not used there, and does not work before 2.6.39.
+        }
         let d = tmpdir("by-hand").canonicalize().unwrap();
         std::fs::create_dir_all(d.join("a/b")).unwrap();
         std::fs::write(d.join("a/b/file"), "k").unwrap();
@@ -2763,6 +2790,41 @@ mod tests {
             assert_eq!(m.ino(), d.join("a/b/file").metadata().unwrap().ino());
         }
         assert!(by_hand("self").is_ok() && by_hand("net").is_ok() && by_hand("mounts").is_ok());
+        // Longer than the kernel takes, and longer than it is worth: without
+        // walking there.
+        let code = |p: &str| by_hand(p).unwrap_err().raw_os_error();
+        assert_eq!(code(&"a/../".repeat(820)), Some(libc::ENAMETOOLONG));
+        assert_eq!(code(&"a/../".repeat(800)), Some(libc::ELOOP));
+        assert!(by_hand(&"a/../".repeat(200)).is_ok());
+        // A process that stands so deep that the kernel cannot say where.
+        let name = "x".repeat(250);
+        let make = format!(
+            "n={name}; i=0; while [ $i -lt 20 ]; do mkdir $n && cd -P $n || exit; i=$((i+1)); done; echo k > keys; echo; read x"
+        );
+        use std::io::Read;
+        let pipe = std::process::Stdio::piped;
+        let mut deep = std::process::Command::new("/bin/sh");
+        let deep = deep.args(["-c", &make]).current_dir(&d);
+        let mut deep = deep.stdin(pipe()).stdout(pipe()).spawn().unwrap();
+        let ready = deep.stdout.take().unwrap().read(&mut [0]).unwrap();
+        if ready == 1 {
+            let cwd = format!("/proc/{}/cwd", deep.id());
+            symlink(format!("{cwd}/keys"), d.join("deep")).unwrap();
+            for (p, more) in [("deep", 0), (cwd.as_str(), 0), (cwd.as_str(), NOFOLLOW)] {
+                let got = told(hold_by_hand(dir.as_raw_fd(), Path::new(p), more));
+                let link = more == NOFOLLOW;
+                assert!(
+                    got.is_ok() == link && (link || got == Err(Some(libc::ELOOP))),
+                    "{got:?}"
+                );
+                if known {
+                    let want = told(hold_outside(dir.as_raw_fd(), Path::new(p), more).unwrap());
+                    assert_eq!(got, want, "{p} {more:o}");
+                }
+            }
+        }
+        drop(deep.stdin.take());
+        deep.wait().unwrap();
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -2870,6 +2932,8 @@ mod tests {
                 not_opened(&e(libc::EACCES), on),
                 "unreadable:PermissionDenied"
             );
+            // Replaced on the server.
+            assert_eq!(not_opened(&e(libc::ESTALE), on), UNKNOWN);
         }
     }
 

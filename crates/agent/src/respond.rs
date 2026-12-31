@@ -790,9 +790,8 @@ pub fn execute(
     lock: &[String],
     cause: &Cause,
 ) -> Vec<String> {
-    let mut failed = Vec::new();
     if action.response == ResponseKind::Alert {
-        return failed;
+        return Vec::new();
     }
     if action.dry_run {
         crate::warn!(
@@ -800,8 +799,31 @@ pub fn execute(
             action.response,
             action.mode
         );
-        return failed;
+        return Vec::new();
     }
+    // (This saves the state at once.)
+    let isolate =
+        |state: &mut State, failed: &mut Vec<String>| isolate_now(cfg, state, keep, cause, failed);
+    let (failed, go_down) = contain(cfg, state, action, lock, cause, isolate, lock_account);
+    if go_down {
+        crate::warn!("SHUTTING DOWN HOST ({})", action.mode);
+        shutdown(&action.mode);
+    }
+    failed
+}
+
+/// All of a response but the shutdown. Returns what could not be done, and
+/// whether the host is to be shut down now.
+fn contain(
+    cfg: &Config,
+    state: &mut State,
+    action: &Action,
+    lock: &[String],
+    cause: &Cause,
+    isolate: impl FnOnce(&mut State, &mut Vec<String>) -> bool,
+    lock_one: impl FnMut(&mut State, &str, &str) -> bool,
+) -> (Vec<String>, bool) {
+    let mut failed = Vec::new();
     // (Before this is saved: see there.)
     release::follow_notes(cfg, state);
     state.last_response_ts = tripvex_common::now();
@@ -809,27 +831,20 @@ pub fn execute(
     // someone holds the password file), and an attacker can add accounts.
     let mut over = false;
     if action.response == ResponseKind::Isolate {
-        // (This saves the state at once.)
-        over = isolate_now(cfg, state, keep, cause, &mut failed);
+        over = isolate(state, &mut failed);
     } else {
         state.touch();
         state.save();
     }
-    over = over || lock_all(cfg, state, cause, lock, &mut failed, lock_account);
+    // (Not asked again: the release is not known any more once it is followed.)
+    over = over || lock_all(cfg, state, cause, lock, &mut failed, lock_one);
     state.touch();
     state.save();
-    match action.response {
-        ResponseKind::Isolate => {}
-        ResponseKind::Shutdown if over || release::released(cfg, cause, false) => {
-            crate::warn!("not shutting down: this host was released meanwhile");
-        }
-        ResponseKind::Shutdown => {
-            crate::warn!("SHUTTING DOWN HOST ({})", action.mode);
-            shutdown(&action.mode);
-        }
-        ResponseKind::Alert => {}
+    let go_down = action.response == ResponseKind::Shutdown;
+    if go_down && over {
+        crate::warn!("not shutting down: this host was released meanwhile");
     }
-    failed
+    (failed, go_down && !over)
 }
 
 /// Lock the accounts of an incident. Returns whether somebody has released this
@@ -898,11 +913,15 @@ pub(crate) fn isolate_on_record(
     failed: &mut Vec<String>,
     isolate: impl FnOnce(&State, &[String]) -> Vec<String>,
 ) -> bool {
-    let before = Before::isolating(state, cause);
+    let before = Before::isolating(state, &cfg.agent.state_dir, cause);
     let methods = isolate(state, &before.isolation);
-    // (Not known any more once the notes are followed.)
+    // That can have taken long: somebody may have released this host
+    // meanwhile. (Not known any more once the notes are followed.)
     let released = release::released(cfg, cause, false);
     let over = release::released(cfg, cause, true);
+    if released {
+        use_kept_backup(&cfg.agent.state_dir);
+    }
     if methods.is_empty() {
         crate::error!(
             "network isolation FAILED: no supported firewall and interfaces could not be disabled"
@@ -920,16 +939,13 @@ pub(crate) fn isolate_on_record(
         );
         let ipv6_open = methods.iter().any(|m| m == IPV6_OPEN);
         state.isolation = methods;
+        state.isolation_lapsed = false;
         #[cfg(target_os = "linux")]
         {
             state.isolation_boot = boot_id();
             state.isolation_retry = None;
         }
-        // That can have taken long: somebody may have released this host
-        // meanwhile. (Before this is saved.)
-        if released {
-            use_kept_backup(&cfg.agent.state_dir);
-        }
+        // (Before this is saved.)
         release::follow_notes(cfg, state);
         // (If so, it is not to be isolated any more.)
         let wanted = state.isolation_managed;
@@ -975,7 +991,7 @@ struct Before {
 
 impl Before {
     /// Put an isolation on record that is about to begin.
-    fn isolating(state: &mut State, cause: &Cause) -> Before {
+    fn isolating(state: &mut State, dir: &std::path::Path, cause: &Cause) -> Before {
         let before = Before {
             isolation: state.isolation.clone(),
             managed: state.isolation_managed,
@@ -985,8 +1001,10 @@ impl Before {
         };
         release::note_isolated(state, cause, tripvex_common::now());
         #[cfg(target_os = "linux")]
+        in_this_boot(state, boot_id(), &undone);
         if state.isolation.is_empty() {
-            state.isolation_boot = boot_id();
+            // One that is found next to this mark is from this isolation.
+            set_aside(dir, WFW_BACKUP);
         }
         if !is_under_way(&state.isolation) {
             state.isolation.push(UNDER_WAY.into());
@@ -1010,6 +1028,24 @@ impl Before {
 
 fn is_under_way(methods: &[String]) -> bool {
     methods.iter().any(|m| m == UNDER_WAY)
+}
+
+/// Something is about to be put on record that is done after a restart of the
+/// host. What was on record from before it is undone, and must not make that
+/// look as old. Whether there was a restart.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn in_this_boot(state: &mut State, boot: Option<String>, undone: &dyn Fn(&str) -> bool) -> bool {
+    let restarted = restarted(state, &boot);
+    if restarted {
+        state
+            .isolation
+            .retain(|m| m == UNDER_WAY || m == "ipv6-disabled" && !undone(m));
+    }
+    if restarted || state.isolation.is_empty() {
+        state.isolation_boot = boot;
+        state.touch();
+    }
+    restarted
 }
 
 /// Isolate a host that may be isolated already (`before`).
@@ -1697,11 +1733,15 @@ fn nft_release_args() -> Vec<String> {
     strings(&["delete", "table", "inet", NFT_TABLE])
 }
 
+/// Tells the isolation's packet filter rules from others.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const PF_LABEL: &str = "label \"tripvex\"";
+
 /// pf ruleset: loopback untouched, the allowed addresses pass (pf is
 /// last-match-wins, so they are `quick`), everything else is dropped.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn pf_rules(allow: &Allow) -> String {
-    let mut rules = String::from("set skip on lo0\nblock drop all\n");
+    let mut rules = format!("set skip on lo0\nblock drop all {}\n", PF_LABEL);
     if !allow.full.is_empty() {
         let table = allow.full.join(", ");
         rules.push_str(&format!(
@@ -1835,7 +1875,13 @@ fn netsh_isolate(
     netsh: &mut dyn FnMut(&[String]) -> bool,
 ) -> Vec<String> {
     let backup = state_dir.join(WFW_BACKUP);
-    let plan = wfw_backup(netsh_ours(netsh), already, backup.exists());
+    let aside = state_dir.join(WFW_OLD);
+    let ours = netsh_ours(netsh);
+    if ours && !backup.exists() {
+        // The host is isolated, though that was not on record.
+        let _ = std::fs::rename(&aside, &backup);
+    }
+    let plan = wfw_backup(ours, already, backup.exists());
     match plan {
         WfwBackup::Save => {
             // Under a temp name: an export that is cut short must not pass
@@ -1844,9 +1890,11 @@ fn netsh_isolate(
             let _ = std::fs::remove_file(&tmp);
             if !netsh(&netsh_file("export", &tmp)) || std::fs::rename(&tmp, &backup).is_err() {
                 let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::rename(&aside, &backup);
                 crate::error!("could not back up the firewall policy; refusing to modify it");
                 return Vec::new();
             }
+            let _ = std::fs::remove_file(&aside);
         }
         WfwBackup::Keep => {}
         WfwBackup::Lost => crate::error!(
@@ -1892,19 +1940,31 @@ fn netsh_release(
 ) -> (String, bool) {
     let backup = state_dir.join(WFW_BACKUP);
     if !backup.exists() {
-        if netsh_ours(netsh) {
+        let ours = netsh_ours(netsh);
+        // Released before, and isolated again by an agent that hung then. (It
+        // may still hang, and need the copy as well.)
+        if ours && copy_policy(&state_dir.join(WFW_KEPT), &backup).is_ok() {
+            return netsh_release(state_dir, recorded, netsh);
+        }
+        if ours {
             return (
                 "no saved firewall policy could be restored, and Tripvex's rules are still there: this host is still cut off. Import a backup of your own, or run `netsh advfirewall reset` as Administrator (Windows defaults; your own rules are lost), then release it again".into(),
                 true,
             );
         }
-        if !recorded {
-            return ("Windows Firewall has no isolation to undo".into(), false);
+        let mut note = match recorded {
+            true => "no saved firewall policy could be restored; review Windows Firewall manually",
+            false => "Windows Firewall has no isolation to undo",
         }
-        return (
-            "no saved firewall policy could be restored; review Windows Firewall manually".into(),
-            false,
-        );
+        .to_string();
+        let old = state_dir.join(WFW_OLD);
+        if old.exists() {
+            note.push_str(&format!(
+                " (the policy from before the last isolation is in {})",
+                old.display()
+            ));
+        }
+        return (note, false);
     }
     if !netsh(&netsh_file("import", &backup)) {
         return (
@@ -1930,16 +1990,38 @@ fn netsh_release(
 /// A copy of `WFW_BACKUP`, for an agent that hangs.
 const WFW_KEPT: &str = "firewall-backup.kept.wfw";
 
+/// The policy from before an earlier isolation, as far as is known. Kept until
+/// the next one has saved what is in force then.
+const WFW_OLD: &str = "firewall-backup.old.wfw";
+
+fn set_aside(state_dir: &std::path::Path, name: &str) {
+    // (On other systems than Windows there is no such file.)
+    let _ = std::fs::rename(state_dir.join(name), state_dir.join(WFW_OLD));
+}
+
+/// (A second name for the file needs no space, and is never half written.)
+fn copy_policy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ()))
+}
+
 /// The command is about to release this host, which uses up the backup. The
 /// agent hangs, perhaps while it isolates the host. Then it goes on with that
 /// afterwards, and has to undo it once more.
 pub fn keep_firewall_backup(state_dir: &std::path::Path) {
-    let backup = state_dir.join(WFW_BACKUP);
+    let (backup, kept) = (state_dir.join(WFW_BACKUP), state_dir.join(WFW_KEPT));
     if backup.exists() {
-        if let Err(e) = std::fs::copy(&backup, state_dir.join(WFW_KEPT)) {
+        // (One from an earlier release must not pass for this one.)
+        let _ = std::fs::remove_file(&kept);
+        if let Err(e) = copy_policy(&backup, &kept) {
             crate::warn!("could not copy {}: {}", backup.display(), e);
+            let _ = std::fs::remove_file(&kept);
         }
     }
+}
+
+/// Nobody is going to follow that release any more.
+pub fn forget_kept_backup(state_dir: &std::path::Path) {
+    set_aside(state_dir, WFW_KEPT);
 }
 
 /// The agent has isolated the host once more after such a release: the policy
@@ -1958,14 +2040,35 @@ pub fn firewall_backup_again(state_dir: &std::path::Path) {
     let _ = state_dir;
 }
 
-/// The copy is only of use if the isolation is there again.
+/// The copy is only of use if the isolation is there again. (If that is not
+/// known: it is what the user had, so putting it back does no harm.)
 #[cfg_attr(not(windows), allow(dead_code))]
 fn kept_backup(state_dir: &std::path::Path, netsh: &mut dyn FnMut(&[String]) -> bool) {
-    let kept = state_dir.join(WFW_KEPT);
-    if kept.exists() && netsh_ours(netsh) {
+    if !state_dir.join(WFW_KEPT).exists() {
+        return;
+    }
+    if netsh_ours(netsh) || !netsh(&strings(&["advfirewall", "show", "allprofiles"])) {
         use_kept_backup(state_dir);
     }
-    let _ = std::fs::remove_file(&kept);
+    forget_kept_backup(state_dir);
+}
+
+/// What an agent left that went on isolating the host after a release and then
+/// ended, so that nothing is on record: the part that can be recognised.
+/// `undo`: what was on record at the release.
+pub fn left_behind(undo: &[String]) -> Vec<String> {
+    let mut left = undo.to_vec();
+    left.retain(|m| m == "ipv6-disabled" || m.starts_with("link-down:") || m.starts_with("route:"));
+    #[cfg(target_os = "linux")]
+    left.retain(|m| !undone(m));
+    forget_routes(&mut left);
+    #[cfg(target_os = "macos")]
+    if crate::util::cmd_stdout("/sbin/pfctl", &["-s", "rules"])
+        .is_some_and(|r| r.contains(PF_LABEL))
+    {
+        left.push("pf".into());
+    }
+    left
 }
 
 /// Interfaces that isolation took down ("link-down:<dev>" methods).
@@ -2105,6 +2208,11 @@ fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 fn note_to_undo(state_dir: &std::path::Path, methods: &[String]) {
     let mut state = State::load(state_dir);
+    #[cfg(target_os = "linux")]
+    if in_this_boot(&mut state, boot_id(), &undone) && !is_under_way(&state.isolation) {
+        // (Nothing cuts it off yet.)
+        state.isolation.push(UNDER_WAY.into());
+    }
     for m in methods {
         if !state.isolation.contains(m) {
             state.isolation.push(m.clone());
@@ -2651,8 +2759,12 @@ pub enum Upkeep {
         /// The rules were gone. (Not: others came before them.)
         gone: bool,
     },
+    /// An agent ended while it isolated the host. This one has finished that.
+    Finished(String),
     /// The host may be reachable.
     Failed(String),
+    /// The same, and an agent ended while it isolated the host.
+    NotFinished(String),
     /// The firewall tool has given no answer for a while. (It held before.)
     Unsure,
 }
@@ -2676,8 +2788,19 @@ pub fn maintain(cfg: &Config, state: &mut State, refresh: bool, held: bool) -> U
     #[cfg(not(target_os = "linux"))]
     {
         let _ = refresh;
-        let wanted = should_maintain(cfg, state) && !release::requested(cfg);
-        if held || !wanted || !is_under_way(&state.isolation) {
+        if state.isolation.is_empty() {
+            state.isolation_lapsed = false;
+        }
+        if !is_under_way(&state.isolation) {
+            return Upkeep::Fine;
+        }
+        if held || !should_maintain(cfg, state) {
+            // (Unless it was isolated before that, or something is on record
+            // that was done.)
+            state.isolation_lapsed = state.isolation.len() == 1;
+            return Upkeep::Fine;
+        }
+        if release::requested(cfg) {
             return Upkeep::Fine;
         }
         finish(cfg, state, |allow, before| {
@@ -2696,18 +2819,19 @@ fn finish(
 ) -> Upkeep {
     let allow = Allow::new(state.server_ips.clone(), cfg);
     let methods = isolate(&allow, &state.isolation);
+    if release::requested(cfg) {
+        // Released meanwhile, as in `isolate_on_record`.
+        use_kept_backup(&cfg.agent.state_dir);
+    }
     state.isolation_lapsed = methods.is_empty();
     if methods.is_empty() {
         crate::error!("isolation could NOT be applied: {}", ENDED_HALFWAY);
-        return Upkeep::Failed(ENDED_HALFWAY.into());
+        return Upkeep::NotFinished(ENDED_HALFWAY.into());
     }
     state.isolation = methods;
     state.touch();
     state.save();
-    Upkeep::PutBack {
-        why: ENDED_HALFWAY.into(),
-        gone: true,
-    }
+    Upkeep::Finished(ENDED_HALFWAY.into())
 }
 
 #[cfg(target_os = "linux")]
@@ -2894,6 +3018,11 @@ fn maintain_on(host: &Host, cfg: &Config, state: &mut State, refresh: bool, held
         return Upkeep::Fine;
     }
     let gone = |f: &Force| matches!(f, Force::Gone(_));
+    let halfway = is_under_way(&state.isolation);
+    let failed = match halfway {
+        true => Upkeep::NotFinished,
+        false => Upkeep::Failed,
+    };
     let restarted = restarted(state, &host.boot);
     if !held && should_maintain(cfg, state) && !restarted && took_links_down(&state.isolation) {
         host.reconnect(cfg, state);
@@ -2988,7 +3117,7 @@ fn maintain_on(host: &Host, cfg: &Config, state: &mut State, refresh: bool, held
             // (On disk it may say what that was about to do.)
             state.touch();
             let why = found.open().unwrap_or("the firewall tool failed");
-            return Upkeep::Failed(why.to_string());
+            return failed(why.to_string());
         }
     } else {
         for (m, f) in &parts {
@@ -3016,8 +3145,9 @@ fn maintain_on(host: &Host, cfg: &Config, state: &mut State, refresh: bool, held
     match (now.open(), found.open()) {
         (Some(why), _) => {
             crate::error!("isolation could NOT be put back: {}", why);
-            Upkeep::Failed(why.to_string())
+            failed(why.to_string())
         }
+        (None, Some(why)) if halfway => Upkeep::Finished(why.to_string()),
         (None, Some(why)) => Upkeep::PutBack {
             why: if took_links_down(&state.isolation) {
                 format!("{} (its network interfaces were taken down then, because the firewall tool failed)", why)
@@ -3241,9 +3371,11 @@ fn until_it_holds(
 #[derive(Default)]
 pub struct Lapses {
     /// When it was last told, and how often it happened since: put back after
-    /// it was gone, or after others came first; not put back; no answer.
+    /// it was gone, or after others came first; finished; not put back; no
+    /// answer.
     gone: (Option<std::time::Instant>, u64),
     behind: (Option<std::time::Instant>, u64),
+    finished: (Option<std::time::Instant>, u64),
     failed: (Option<std::time::Instant>, u64),
     unsure: (Option<std::time::Instant>, u64),
 }
@@ -3254,7 +3386,8 @@ impl Lapses {
             Upkeep::Fine => return None,
             Upkeep::PutBack { gone: true, .. } => &mut self.gone,
             Upkeep::PutBack { .. } => &mut self.behind,
-            Upkeep::Failed(_) => &mut self.failed,
+            Upkeep::Finished(_) => &mut self.finished,
+            Upkeep::Failed(_) | Upkeep::NotFinished(_) => &mut self.failed,
             Upkeep::Unsure => &mut self.unsure,
         };
         *times += 1;
@@ -3278,6 +3411,20 @@ impl Lapses {
                 "Another firewall rule came before this host's isolation",
             )
             .detail("A program put its own firewall rules before the isolation of this host, as Docker does when it starts, and they may have let traffic through, to and from containers for example. The agent has put the isolation first again.")
+            .ev("found", why),
+            Upkeep::Finished(why) => Finding::new(
+                "agent.isolation_undone",
+                Severity::High,
+                "The agent ended while it was isolating this host, and has finished that now",
+            )
+            .detail("Tripvex was cutting this host off the network when its agent ended, so the host may have been reachable until now. The isolation is complete. If nobody restarted the agent or the host, find out what ended the agent: anyone who is root here can.")
+            .ev("found", why),
+            Upkeep::NotFinished(why) => Finding::new(
+                "response.failed",
+                Severity::Critical,
+                "The agent ended while it was isolating this host, and that could not be finished",
+            )
+            .detail("Tripvex was cutting this host off the network when its agent ended. The agent that started since could not complete that, and keeps trying. Until then the host may be reachable: act by hand.")
             .ev("found", why),
             Upkeep::Failed(why) => Finding::new(
                 "response.failed",
@@ -3318,11 +3465,12 @@ pub fn release_incomplete(notes: &[String]) -> bool {
 
 /// Take Tripvex's firewall rules out, and look whether they are gone. Returns
 /// what to tell, and the methods that still hold the host. A busy firewall
-/// gets three tries, with a `pause` between them. (`maybe`: this tool can have
-/// rules that are not on record.)
+/// gets three tries, with a `pause` between them. `halfway`: the host was just
+/// being isolated. `maybe`: this tool can have rules that are not on record.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn firewall_release(
     methods: &[String],
+    halfway: bool,
     maybe: &dyn Fn(&str) -> bool,
     fw: Fw,
     pause: &dyn Fn(),
@@ -3345,7 +3493,7 @@ fn firewall_release(
             // The chain, or the table, can only be removed once nothing uses
             // it. (No answer: not installed, unless it was used to isolate.)
             silent = !removed && still.is_none();
-            gone = removed || !still.unwrap_or_else(|| used || maybe(tool));
+            gone = removed || !still.unwrap_or_else(|| used || halfway && maybe(tool));
             if gone {
                 if removed {
                     notes.push(match tool {
@@ -3356,7 +3504,7 @@ fn firewall_release(
                 break;
             }
         }
-        if gone {
+        if gone && !(silent && maybe(tool)) {
             continue;
         }
         let by_hand = match tool {
@@ -3367,6 +3515,15 @@ fn firewall_release(
                 .collect::<Vec<_>>()
                 .join("; "),
         };
+        if gone {
+            // (No failure: most likely there is nothing. But whoever released
+            // the host halfway through an isolation is told to do it again.)
+            notes.push(format!(
+                "{} gives no answer, so it is not known whether it has isolation rules. If this host is cut off, run on its console: {}",
+                tool, by_hand
+            ));
+            continue;
+        }
         if silent && !used {
             // (Not on record as isolated: it may never have had any.)
             notes.push(format!(
@@ -3482,14 +3639,14 @@ pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bo
         // Halfway through an isolation, it is not known what it has used yet.
         let halfway = !old && is_under_way(&methods);
         let maybe = |tool: &str| {
-            halfway
+            (halfway || methods.is_empty())
                 && match tool {
                     "nftables" => has_tool("nft"),
                     "ip6tables" => has_ipv6() && has_tool(tool),
                     _ => has_tool(tool),
                 }
         };
-        let (told, mut left) = firewall_release(&used, &maybe, &fw_stdout, &pause);
+        let (told, mut left) = firewall_release(&used, halfway, &maybe, &fw_stdout, &pause);
         notes.extend(told);
         if methods.iter().any(|m| m == "ipv6-disabled") {
             if std::fs::write(IPV6_OFF, "0").is_ok() {
@@ -3510,7 +3667,8 @@ pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bo
     #[cfg(target_os = "macos")]
     {
         let ours = methods.iter().any(|m| m == "pf" || m == UNDER_WAY);
-        if ours || methods.is_empty() {
+        // (Never on the machine that runs the tests.)
+        if !cfg!(test) && (ours || methods.is_empty()) {
             if cmd_ok("/sbin/pfctl", &["-f", "/etc/pf.conf"]) {
                 notes.push("restored /etc/pf.conf packet filter rules".to_string());
             } else if ours {
@@ -3538,9 +3696,9 @@ pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bo
         let recorded = methods.iter().any(|m| m != UNDER_WAY);
         let (note, still) = netsh_release(state_dir, recorded, &mut |a| run_args("netsh", a));
         notes.push(note);
-        if still && !methods.is_empty() {
+        if still {
             state.isolation = vec!["windows-firewall".to_string()];
-            state.isolation_managed = true;
+            state.isolation_managed = !methods.is_empty();
         }
     }
     // After the network: this saves the state, which must not say that the host
@@ -4609,6 +4767,7 @@ mod tests {
         connects: std::cell::Cell<usize>,
         no_ipv6_off: bool,
         /// See `firewall_release`.
+        halfway: bool,
         maybe: Vec<&'static str>,
     }
 
@@ -4836,7 +4995,8 @@ mod tests {
         fn release(&self, methods: &[&str]) -> (Vec<String>, Vec<String>) {
             let pause = || self.pauses.set(self.pauses.get() + 1);
             let maybe = |tool: &str| self.maybe.contains(&tool);
-            firewall_release(&strings(methods), &maybe, &|b, a| self.run(b, a), &pause)
+            let fw: Fw = &|b, a| self.run(b, a);
+            firewall_release(&strings(methods), self.halfway, &maybe, fw, &pause)
         }
     }
 
@@ -5322,7 +5482,7 @@ mod tests {
 
     /// An agent was killed while it isolated the host.
     #[test]
-    fn the_next_agent_brings_an_isolation_to_an_end() {
+    fn the_next_agent_finishes_an_isolation() {
         for refresh in [true, false] {
             // Nothing done yet; halfway; and with no firewall that works.
             for (halfway, works) in [(false, true), (true, true), (false, false)] {
@@ -5337,10 +5497,7 @@ mod tests {
                 }
                 let mut st = isolated_with(&[UNDER_WAY], true);
                 let found = fw.maintain(&mut st, refresh, false, "b1");
-                assert!(
-                    matches!(found, Upkeep::PutBack { gone: true, .. }),
-                    "{found:?}"
-                );
+                assert!(matches!(found, Upkeep::Finished(_)), "{found:?}");
                 assert!(!fw.open() || fw.down.get());
                 let want = if works { ALL } else { &["link-down:eth0"] };
                 assert_eq!(st.isolation, want);
@@ -5362,15 +5519,84 @@ mod tests {
         let mut st = isolated_with(&[UNDER_WAY], true);
         assert!(matches!(
             finish(&c, &mut st, |_, _| vec![]),
-            Upkeep::Failed(_)
+            Upkeep::NotFinished(_)
         ));
         assert!(st.isolation_lapsed && is_under_way(&st.isolation));
         let found = finish(&c, &mut st, |_, before| {
             assert_eq!(before.len(), 1, "a backup is from before it began");
             strings(&["pf"])
         });
-        assert!(matches!(found, Upkeep::PutBack { .. }));
+        assert!(matches!(found, Upkeep::Finished(_)));
         assert!(!st.isolation_lapsed && st.isolation == ["pf"]);
+        // Nothing works, not even the last resort.
+        let mut fw = FakeFw::new();
+        fw.missing = vec!["nft", "iptables", "ip6tables"];
+        let mut st = isolated_with(&[UNDER_WAY], true);
+        let host = |h: &Host, st: &mut State| {
+            let none = |_: &Allow, _| vec![];
+            let h = Host {
+                isolate: &none,
+                fw: h.fw,
+                links: h.links,
+                nft: h.nft,
+                undone: h.undone,
+                has: h.has,
+                connect: h.connect,
+                boot: h.boot.clone(),
+            };
+            maintain_on(&h, &c, st, false, false)
+        };
+        let found = fw.on("b1", |h| host(h, &mut st));
+        assert!(matches!(found, Upkeep::NotFinished(_)), "{found:?}");
+        assert!(st.isolation_lapsed && is_under_way(&st.isolation));
+    }
+
+    /// It is not to be cut off any more: nobody knows whether it is.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn an_isolation_that_is_not_finished_does_not_count() {
+        let c = cfg(ResponseKind::Isolate);
+        for (methods, lapsed) in [
+            (&[UNDER_WAY][..], true),
+            (&["pf", UNDER_WAY], false),
+            (&["pf"], false),
+            (&[], false),
+        ] {
+            let mut st = isolated_with(methods, true);
+            assert_eq!(maintain(&c, &mut st, true, true), Upkeep::Fine);
+            assert_eq!(st.isolation_lapsed, lapsed, "{methods:?}");
+        }
+        // Nor for a later one.
+        let mut st = isolated_with(&[], false);
+        st.isolation_lapsed = true;
+        assert_eq!(maintain(&c, &mut st, false, false), Upkeep::Fine);
+        assert!(!st.isolation_lapsed);
+    }
+
+    /// What is done after a restart is not taken for undone by it.
+    #[test]
+    fn what_is_noted_belongs_to_this_start_of_the_host() {
+        let old = [ALL, &["link-down:eth0", "ipv6-disabled", UNDER_WAY]].concat();
+        let run = |methods: &[&str], boot: &str, undone: bool| {
+            let mut st = isolated_with(methods, true);
+            let r = in_this_boot(&mut st, Some(boot.into()), &|_| undone);
+            assert_eq!(st.isolation_boot.as_deref(), Some(boot));
+            (r, st.isolation)
+        };
+        assert_eq!(run(&old, "b1", true), (false, strings(&old)));
+        let left = strings(&["ipv6-disabled", UNDER_WAY]);
+        assert_eq!(run(&old, "b2", false), (true, left));
+        assert_eq!(run(&old, "b2", true), (true, strings(&[UNDER_WAY])));
+        assert_eq!(run(&[], "b1", true), (false, vec![]));
+        // An agent took the interfaces down after a restart, and ended before
+        // it had that on record: they come up with the firewall.
+        let fw = FakeFw::new();
+        fw.down.set(true);
+        let mut st = isolated_with(&[UNDER_WAY, "link-down:eth0"], true);
+        st.isolation_boot = Some("b2".into());
+        fw.maintain(&mut st, true, false, "b2");
+        assert!(!fw.open() && !fw.down.get());
+        assert_eq!(st.isolation, ALL);
     }
 
     /// What is on record while the host is being isolated does not count as
@@ -5437,6 +5663,61 @@ mod tests {
         }
     }
 
+    /// What an incident brings about when the host is released meanwhile.
+    #[test]
+    fn a_released_host_is_not_shut_down() {
+        use ResponseKind::{Isolate, Shutdown};
+        // (When it is released: before any of it, while the first account is
+        // locked, or never.)
+        for (response, released, locks, down) in [
+            (Isolate, "at once", 0, false),
+            (Isolate, "never", 2, false),
+            (Shutdown, "at a lock", 1, false),
+            (Shutdown, "at a lock, but not the accounts", 2, true),
+            (Shutdown, "never", 2, true),
+        ] {
+            let mut c = cfg(response);
+            c.agent.state_dir = tmp("shutdown");
+            let notes = c.agent.state_dir.join("release.already");
+            std::fs::create_dir_all(&notes).unwrap();
+            let action = Action {
+                response,
+                mode: "graceful".into(),
+                accounts: vec![],
+                dry_run: false,
+                blocked: Default::default(),
+                reason: Default::default(),
+            };
+            let cause = Cause {
+                incident: "aaa",
+                title: "t",
+            };
+            let users = strings(&["tvx-a", "tvx-b"]);
+            let mut locked = 0;
+            let isolate = |st: &mut State, _: &mut Vec<String>| {
+                assert_eq!(response, Isolate);
+                // (The note is followed there, and gone after that.)
+                st.isolation_managed = released != "at once";
+                released == "at once"
+            };
+            let lock = |_: &mut State, _: &str, _: &str| {
+                locked += 1;
+                if locked == 1 && released.starts_with("at a lock") {
+                    let keep = released.ends_with("accounts");
+                    let items = if keep { "" } else { r#""account:tvx-a:aaa""# };
+                    let note = format!(r#"{{"keep_accounts":{keep},"items":[{items}]}}"#);
+                    std::fs::write(notes.join("1.json"), note).unwrap();
+                }
+                true
+            };
+            let mut st = State::default();
+            let got = contain(&c, &mut st, &action, &users, &cause, isolate, lock);
+            assert_eq!(got, (vec![], down), "{response} {released}");
+            assert_eq!(locked, locks, "{response} {released}");
+            let _ = std::fs::remove_dir_all(&c.agent.state_dir);
+        }
+    }
+
     /// Halfway through an isolation, a tool can have rules that nobody noted.
     #[test]
     fn a_release_says_so_if_it_cannot_look_for_rules() {
@@ -5444,7 +5725,15 @@ mod tests {
         fw.missing = vec!["iptables"];
         assert_eq!(fw.release(&[]), (vec![], vec![]), "not installed");
         fw.maybe = vec!["iptables", "ip6tables", "nftables"];
+        // Nothing on record: no failure, but whoever was told to release the
+        // host again hears that it is still not known. (Without waiting.)
         let (notes, left) = fw.release(&[]);
+        assert!(left.is_empty() && !release_incomplete(&notes));
+        assert!(notes.len() == 1 && notes[0].starts_with("iptables gives no answer"));
+        assert_eq!(fw.pauses.get(), 0);
+        fw.halfway = true;
+        let (notes, left) = fw.release(&[]);
+        assert!(release_incomplete(&notes));
         assert!(left.is_empty(), "it may never have had any");
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("could not be checked whether iptables"));
@@ -5570,6 +5859,22 @@ mod tests {
             ("response.failed", Severity::Critical)
         );
         assert!(!f.evidence.contains_key("times"));
+        // An agent that ended halfway is told as such, and not said to have
+        // been reachable because of somebody else.
+        let f = l.note(&Upkeep::Finished("z".into()), at(10)).unwrap();
+        assert_eq!(
+            (f.rule.as_str(), f.severity),
+            ("agent.isolation_undone", Severity::High)
+        );
+        assert!(f.title.contains("agent ended"), "{}", f.title);
+        let mut new = Lapses::default();
+        let f = new.note(&Upkeep::NotFinished("z".into()), t).unwrap();
+        assert_eq!(
+            (f.rule.as_str(), f.severity),
+            ("response.failed", Severity::Critical)
+        );
+        assert!(f.title.contains("agent ended"), "{}", f.title);
+        assert!(new.note(&Upkeep::Failed("z".into()), at(5)).is_none());
         let f = l.note(&Upkeep::Unsure, at(11)).unwrap();
         assert_eq!(
             (f.rule.as_str(), f.severity),
@@ -5713,14 +6018,14 @@ mod tests {
             lines,
             vec![
                 "set skip on lo0",
-                "block drop all",
+                "block drop all label \"tripvex\"",
                 &format!("pass out quick to {} keep state", t),
                 &format!("pass in quick from {} keep state", t),
             ]
         );
         // pf mixes families in one table, so IPv6 servers stay reachable.
         let none = pf_rules(&Allow::default());
-        assert_eq!(none, "set skip on lo0\nblock drop all\n");
+        assert_eq!(none, "set skip on lo0\nblock drop all label \"tripvex\"\n");
     }
 
     #[test]
@@ -5769,6 +6074,8 @@ mod tests {
                 true
             } else if line.contains("show rule") {
                 self.policy.contains(a.last().unwrap().as_str())
+            } else if line.contains("show allprofiles") {
+                true
             } else {
                 self.policy.push_str(&format!("\n{}", line));
                 true
@@ -5867,6 +6174,7 @@ mod tests {
             kept_backup(&d, &mut |a| fw.run(a));
             assert!(!d.join(WFW_KEPT).exists());
             assert_eq!(d.join(WFW_BACKUP).exists(), goes_on);
+            assert_eq!(d.join(WFW_OLD).exists(), !goes_on, "in case it is wrong");
             let (note, still) = netsh_release(&d, goes_on, &mut |a| fw.run(a));
             assert!(!still, "{note}");
             assert_eq!(fw.policy, "the user's own rules");
@@ -5884,6 +6192,111 @@ mod tests {
         let (note, still) = netsh_release(&d, true, &mut |a| fw.run(a));
         assert!(!still, "{note}");
         assert_eq!(fw.policy, "the user's own rules");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The same with the next agent, which finishes an isolation.
+    #[test]
+    fn windows_is_released_while_the_next_agent_isolates_it() {
+        for at in ["enable=no", "TripvexIsolateIn", "firewallpolicy"] {
+            let (d, _, mut fw) = wfw("next-agent");
+            let mut c = cfg(ResponseKind::Isolate);
+            c.agent.state_dir = d.clone();
+            let mut released = false;
+            let mut netsh = |a: &[String]| {
+                if !released && a.join(" ").contains(at) && !a.contains(&"show".to_string()) {
+                    released = true;
+                    std::fs::create_dir_all(d.join("release.already")).unwrap();
+                    std::fs::write(d.join("release.already/1.json"), "{}").unwrap();
+                    keep_firewall_backup(&d);
+                    assert!(!netsh_release(&d, true, &mut |a| fw.run(a)).1);
+                    assert_eq!(fw.policy, "the user's own rules");
+                }
+                fw.run(a)
+            };
+            let mut st = isolated_with(&[UNDER_WAY], true);
+            let found = finish(&c, &mut st, |allow, _| {
+                netsh_isolate(allow, &d, true, &mut netsh)
+            });
+            assert!(matches!(found, Upkeep::Finished(_)));
+            assert!(fw.policy.contains("blockoutbound"), "{at}");
+            kept_backup(&d, &mut |a| fw.run(a));
+            assert!(!netsh_release(&d, true, &mut |a| fw.run(a)).1);
+            assert_eq!(fw.policy, "the user's own rules", "{at}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The agent went on after a release, and ended before it noted that.
+    #[test]
+    fn windows_finds_the_policy_again_after_a_release() {
+        let (d, allow, mut fw) = wfw("again");
+        let released_and_isolated = |fw: &mut FakeWfw| {
+            netsh_isolate(&allow, &d, false, &mut |a| fw.run(a));
+            let isolated = fw.policy.clone();
+            keep_firewall_backup(&d);
+            netsh_release(&d, true, &mut |a| fw.run(a));
+            assert_eq!(fw.policy, "the user's own rules");
+            fw.policy = isolated;
+        };
+        // netsh gives no answer when the next agent starts.
+        released_and_isolated(&mut fw);
+        fw.fail = "show";
+        kept_backup(&d, &mut |a| fw.run(a));
+        fw.fail = "";
+        assert!(!netsh_release(&d, false, &mut |a| fw.run(a)).1);
+        assert_eq!(fw.policy, "the user's own rules");
+        // The command is run again, whether the agent still hangs or not.
+        released_and_isolated(&mut fw);
+        let isolated = fw.policy.clone();
+        for _ in 0..2 {
+            fw.policy = isolated.clone();
+            keep_firewall_backup(&d);
+            let (note, still) = netsh_release(&d, false, &mut |a| fw.run(a));
+            assert!(!still && note.starts_with("restored"), "{note}");
+            assert_eq!(fw.policy, "the user's own rules");
+        }
+        // A copy from then is not taken for one of a later release.
+        fw.policy = "newer rules".into();
+        netsh_isolate(&allow, &d, false, &mut |a| fw.run(a));
+        keep_firewall_backup(&d);
+        assert_eq!(
+            std::fs::read_to_string(d.join(WFW_KEPT)).unwrap(),
+            "newer rules"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A backup is left from an isolation long ago.
+    #[test]
+    fn windows_does_not_restore_a_policy_from_an_earlier_isolation() {
+        let cause = Cause {
+            incident: "aaa",
+            title: "t",
+        };
+        let begin = |d: &std::path::Path| {
+            std::fs::write(d.join(WFW_BACKUP), "a stale policy").unwrap();
+            Before::isolating(&mut State::default(), d, &cause);
+            assert!(!d.join(WFW_BACKUP).exists());
+        };
+        // The agent ended before it had saved the policy. The next one does.
+        let (d, allow, mut fw) = wfw("stale");
+        begin(&d);
+        assert!(!netsh_isolate(&allow, &d, true, &mut |a| fw.run(a)).is_empty());
+        assert!(!d.join(WFW_OLD).exists());
+        assert!(!netsh_release(&d, true, &mut |a| fw.run(a)).1);
+        assert_eq!(fw.policy, "the user's own rules");
+        // It was isolated, and only the record is gone: then it is not old.
+        netsh_isolate(&allow, &d, false, &mut |a| fw.run(a));
+        begin(&d);
+        assert!(!netsh_isolate(&allow, &d, false, &mut |a| fw.run(a)).is_empty());
+        assert!(!netsh_release(&d, true, &mut |a| fw.run(a)).1);
+        assert_eq!(fw.policy, "a stale policy");
+        // The policy in force cannot be saved: nothing is lost.
+        begin(&d);
+        fw.fail = "export";
+        assert!(netsh_isolate(&allow, &d, false, &mut |a| fw.run(a)).is_empty());
+        assert!(d.join(WFW_BACKUP).exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

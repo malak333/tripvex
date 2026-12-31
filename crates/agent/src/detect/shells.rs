@@ -758,9 +758,13 @@ fn environment(raw: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Files and directories looked up for one shell.
+/// Files and directories asked about for one shell.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const MAX_LOOKUPS: usize = 1000;
+/// How often the file system is asked for that: once for each directory on the
+/// way to one of them.
+#[cfg(target_os = "linux")]
+const MAX_LOOKS: usize = 4000;
 
 /// Variables that can turn a harmless command into any other: web shells set
 /// LD_PRELOAD and call `mail()`. One the service itself has is its
@@ -792,11 +796,12 @@ fn changed_environment(
         } else if k == "PATH" {
             v.split(':').any(|d| {
                 !d.starts_with('/')
-                    || writable(d)
                     || d.split('/').any(|c| c == "..")
                     || ["/tmp", "/var", "/dev", "/home", "/run", "/proc"]
                         .iter()
                         .any(|w| d == *w || d.starts_with(&format!("{}/", w)))
+                    // (Last: any user can make that take long.)
+                    || writable(d)
             })
         } else if CODE_PATHS.contains(&k.as_str()) {
             // A bare library name is looked for in the system's directories.
@@ -891,9 +896,14 @@ impl Files {
 }
 
 /// May this user change the file, or put another in its place? True if any
-/// part of the path is theirs to write.
+/// part of the path is theirs to write, or after more than `left` looks.
 #[cfg(target_os = "linux")]
-fn writable_by(files: &Files, (uid, groups): &(u32, Vec<u32>), path: &str) -> bool {
+fn writable_by(
+    files: &Files,
+    (uid, groups): &(u32, Vec<u32>),
+    path: &str,
+    left: &std::cell::Cell<usize>,
+) -> bool {
     use std::os::unix::fs::MetadataExt;
     let root = match files {
         Files::Below(root) => root,
@@ -904,10 +914,12 @@ fn writable_by(files: &Files, (uid, groups): &(u32, Vec<u32>), path: &str) -> bo
     *uid != 0
         && path.starts_with('/')
         && std::path::Path::new(path).ancestors().any(|a| {
-            Files::look(root, &a.to_string_lossy(), true).is_some_and(|m| {
-                let mode = |bit| !m.file_type().is_symlink() && m.mode() & bit != 0;
-                m.uid() == *uid || mode(0o002) || (mode(0o020) && groups.contains(&m.gid()))
-            })
+            left.set(left.get().saturating_sub(1));
+            left.get() == 0
+                || Files::look(root, &a.to_string_lossy(), true).is_some_and(|m| {
+                    let mode = |bit| !m.file_type().is_symlink() && m.mode() & bit != 0;
+                    m.uid() == *uid || mode(0o002) || (mode(0o020) && groups.contains(&m.gid()))
+                })
         })
 }
 
@@ -1006,7 +1018,8 @@ pub fn environment_changed(pid: u32, service: u32) -> Vec<String> {
         return Vec::new();
     };
     let files = Files::of(&format!("/proc/{}", pid));
-    changed_environment(&env, &theirs, |path| writable_by(&files, &who, path))
+    let left = std::cell::Cell::new(MAX_LOOKS);
+    changed_environment(&env, &theirs, |path| writable_by(&files, &who, path, &left))
 }
 
 /// Read how process `pid`, a child of `ppid`, was started. `None` if it has
@@ -1049,11 +1062,14 @@ pub fn read_start(pid: u32, ppid: u32, start: u64) -> Option<ShellStart> {
         let parent = read_capped(format!("/proc/{}/environ", ppid), MAX_ENV).unwrap_or_default();
         let who = owner(&read_lossy(format!("{}/status", dir))?)?;
         let asked = std::cell::Cell::new(false);
+        let left = std::cell::Cell::new(MAX_LOOKS);
         let writable = |path: &str| {
             asked.set(true);
-            writable_by(files(), &who, path)
+            writable_by(files(), &who, path, &left)
         };
         let mut changed = changed_environment(&env, &parent, writable);
+        // (A program can have many libraries.)
+        left.set(MAX_LOOKS);
         if env.len() as u64 >= MAX_ENV {
             changed.push("an environment too large to read".into());
         }
@@ -1822,6 +1838,10 @@ mod tests {
         assert_eq!(found, ["PATH"], "too much to check is not fine");
         assert!(asked.get() <= 1000, "{}", asked.get());
         assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        // What its text tells already is not looked up.
+        let up = format!("PATH=/usr{}\0", "/../usr".repeat(10_000));
+        let found = changed_environment(up.as_bytes(), b"", |_| unreachable!());
+        assert_eq!(found, ["PATH"]);
     }
 
     #[test]
@@ -1910,11 +1930,20 @@ mod tests {
         let www = (33, vec![33]);
         let here = Files::of("/proc/self");
         assert!(matches!(here, Files::Below(_)));
+        let writable_by = |files: &Files, who: &(u32, Vec<u32>), path: &str| {
+            super::writable_by(files, who, path, &std::cell::Cell::new(MAX_LOOKS))
+        };
         // Everybody may write to the temporary directory.
         assert!(writable_by(&here, &www, &bin));
         assert!(writable_by(&here, &www, "/tmp/not-there"));
         assert!(!writable_by(&here, &www, "/usr/bin/id"));
         assert!(!writable_by(&here, &www, "/usr/not-there/x"));
+        // However long the path is, and what is not looked at is not fine.
+        let left = std::cell::Cell::new(100);
+        let long = "/usr".to_string() + &"/x".repeat(90);
+        assert!(!super::writable_by(&here, &www, &long, &left));
+        assert_eq!(left.get(), 100 - 92);
+        assert!(super::writable_by(&here, &www, &long, &left));
         assert!(
             !writable_by(&here, &(0, vec![0]), "/tmp"),
             "root can anyway"

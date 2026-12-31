@@ -51,6 +51,7 @@ pub fn drop_old_notes(cfg: &Config) {
                 util::timestamp(at)
             );
             let _ = std::fs::remove_file(&file);
+            respond::forget_kept_backup(&cfg.agent.state_dir);
         }
     }
 }
@@ -80,6 +81,9 @@ struct Released {
     /// Accounts the command did unlock. Whoever locked one of them since did
     /// it by hand.
     unlocked: Vec<String>,
+    /// `State::isolation` at that time. The agent may have been about to do
+    /// some of it.
+    undo: Vec<String>,
     at: u64,
 }
 
@@ -362,22 +366,32 @@ fn forget_reasons(state: &mut State, user: &str, released: &[String]) {
 fn catch_up(state: &mut State, state_dir: &Path, done: &Released) -> Vec<String> {
     let keep_accounts = done.keep_accounts;
     let known = &done.items;
-    let items = held(state, keep_accounts, tripvex_common::now()).items;
+    let listed = known.iter().any(|i| i.starts_with("isolated:"));
+    let mut items = held(state, keep_accounts, tripvex_common::now()).items;
+    // An isolation that began since has its incident on record. One without is
+    // what an agent noted that went on with the old one, and ended before it
+    // could follow this (`respond::note_to_undo`).
+    if listed && !state.isolation_managed && !state.containments.iter().any(|c| c.isolated) {
+        items.retain(|i| i != "isolated:");
+    }
     let new = |of: &str| {
         let below = format!("{}:", of);
         items
             .iter()
             .any(|i| (i == of || i.starts_with(&below)) && !known.contains(i))
     };
-    // Also if nothing is on record: an agent that was isolating the host then
-    // can have gone on with that, and ended before it noted it. (On macOS a
-    // release does more than look for that.)
-    let was_isolated =
-        !cfg!(target_os = "macos") && known.iter().any(|i| i.starts_with("isolated:"));
     let mut notes = Vec::new();
-    if new("isolated") {
+    let again = new("isolated");
+    // Also if nothing is on record: an agent that was isolating the host then
+    // can have gone on with that, and ended before it noted it.
+    if !again && listed && state.isolation.is_empty() {
+        state.isolation = respond::left_behind(&done.undo);
+    }
+    // (On macOS a release does more than look for that.)
+    let look = listed && !cfg!(target_os = "macos");
+    if again {
         notes.push("the host stays isolated: it isolated itself again since".to_string());
-    } else if !state.isolation.is_empty() || was_isolated {
+    } else if !state.isolation.is_empty() || look {
         respond::firewall_backup_again(state_dir);
         notes = respond::release(state, state_dir, true);
         notes.retain(|n| !n.ends_with("stays locked") && !n.starts_with(respond::NOT_ON_RECORD));
@@ -641,6 +655,7 @@ fn attempt(
         let note = Released {
             keep_accounts,
             items: shown.map_or(h.items, <[String]>::to_vec),
+            undo: state.isolation.clone(),
             at: now,
             ..Default::default()
         };
@@ -1013,6 +1028,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The agent hung while it isolated the host, went on after the release,
+    /// and ended before it followed that. The next one finds what it noted.
+    #[test]
+    fn the_next_agent_follows_a_release_that_the_last_one_did_not() {
+        let cfg = setup("next-agent");
+        let dir = &cfg.agent.state_dir;
+        let note = |undo: &[&str]| {
+            let note = Released {
+                items: vec!["isolated:bbb".into()],
+                undo: undo.iter().map(|u| u.to_string()).collect(),
+                at: tripvex_common::now(),
+                ..Default::default()
+            };
+            leave_note(&cfg, &note).unwrap();
+        };
+        // (There is no such interface, so bringing it up fails.)
+        let link = "link-down:tvx-none0";
+        note(&[]);
+        let mut st = State::load(dir);
+        st.isolation = vec![link.into()];
+        let did = take_notes(&cfg, &mut st).concat();
+        assert!(did.contains("interface tvx-none0"), "{did}");
+        assert!(st.isolation.is_empty());
+        // The host was isolated for something else since.
+        note(&[link]);
+        isolate(&mut st, "ccc", "t", NOW);
+        let did = take_notes(&cfg, &mut st).concat();
+        assert!(did.contains("stays isolated"), "{did}");
+        assert_eq!(st.isolation, ["test-only"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Nobody releases it then.
     #[test]
     fn an_isolation_is_on_record_from_its_start() {
@@ -1038,7 +1085,9 @@ mod tests {
             assert!(!st.isolation_managed);
             assert_eq!(held(st, false, NOW).items, ["isolated:aaa"]);
         }
+        st.isolation_lapsed = true;
         assert!(!run(&mut st, "ccc", &["test-only"]));
+        assert!(!st.isolation_lapsed, "of the one before");
         for st in [&st, &State::load(dir)] {
             assert_eq!(st.isolation, ["test-only"]);
             assert!(st.isolation_managed);

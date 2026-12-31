@@ -7,7 +7,7 @@
 # still has the isolation in memory, so it must follow the note before it does
 # or saves anything else. And an account that somebody locks by hand after the
 # release stays locked. The same if it hangs in the middle of isolating. And if
-# it is killed there, the next agent brings the isolation to an end.
+# it is killed there, the next agent finishes isolating the host.
 #
 #   scripts/release-e2e.sh <dir with a Linux tripvex-agent>
 #
