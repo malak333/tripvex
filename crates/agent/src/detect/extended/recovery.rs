@@ -493,7 +493,8 @@ fn takes(name: &str, args: &[&str]) -> Vec<Loss> {
         _ => Vec::new(),
     };
     for l in &mut out {
-        l.of = clip(&l.of, MAX_NAME);
+        // (A repository can have a password in it, and this is written down.)
+        l.of = clip(&shown(&l.of), MAX_NAME);
         l.name = clip(&l.name, MAX_NAME);
     }
     out
@@ -1115,9 +1116,9 @@ impl Recovery {
 
 fn names(new: &[Took]) -> String {
     let name = |l: &Loss| {
-        let of = shown(&l.of);
+        let of = &l.of;
         match (l.kind, l.name.as_str()) {
-            (_, "") => of,
+            (_, "") => of.clone(),
             (Kind::Snapshots, n) if !of.starts_with('/') => format!("{}@{}", of, n),
             (_, n) if of.is_empty() => n.to_string(),
             (_, n) => format!("{} {}", of, n),
@@ -1169,9 +1170,9 @@ fn none_left(loss: &Loss, by: &Arc<Actor>, new: &[Took]) -> Found {
 
 /// `gone`: that was checked.
 fn all_of(loss: &Loss, by: &Arc<Actor>, gone: bool) -> Found {
-    let of = match shown(&loss.of) {
-        of if of.trim().is_empty() => "its repository".to_string(),
-        of => clip(&of, 80),
+    let of = match loss.of.trim() {
+        "" => "its repository".to_string(),
+        of => clip(of, 80),
     };
     let high = gone && by.root;
     let what = if loss.kind == Kind::Snapshots {
@@ -1604,7 +1605,10 @@ mod tests {
         assert_eq!((f.len(), f[0].severity), (1, Medium));
         assert!(f[0].title.starts_with("borg was told"), "{}", f[0].title);
         assert!(f[0].detail.contains("could not check"));
-        assert!(!format!("{} {}", f[0].title, f[0].evidence["what"]).contains("abc"));
+        // (The command line is cleaned with those of all other rules.)
+        let texts = [&f[0].title, &f[0].key, &f[0].evidence["what"]];
+        assert!(texts.iter().all(|t| !t.contains("abc")), "{:?}", texts);
+        assert!(!serde_json::to_string(&h.m).unwrap().contains("abc"));
         // Four are nothing, wherever they were.
         let mut h = Host::new(SOME);
         h.run("root", "zfs destroy tank/data@a,b,c,d", T);
