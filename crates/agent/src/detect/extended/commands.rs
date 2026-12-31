@@ -850,7 +850,7 @@ fn tmpfile_counts(l: &str) -> bool {
         .copied()
         .unwrap_or("-")
         .trim_start_matches(['~', ':', '0']);
-    let setuid = mode.len() == 4 && matches!(mode.as_bytes()[0], b'4' | b'6' | b'5' | b'7');
+    let setuid = mode.len() == 4 && matches!(mode.as_bytes()[0], b'4'..=b'7');
     let matters = [
         "/etc",
         "/usr",
