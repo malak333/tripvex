@@ -1407,7 +1407,12 @@ pub fn starter(by: &ProcInfo, above: &[ProcInfo]) -> (String, bool) {
 
 /// Which of these files a program that shows, copies or packs files was given
 /// by name: all there is to go by where the kernel does not tell of opens.
-pub fn named(p: &ProcInfo, files: &[Arc<Watched>]) -> Vec<Arc<Watched>> {
+/// `dir`: the directory it runs in, asked for only where a name could be meant.
+pub fn named(
+    p: &ProcInfo,
+    files: &[Arc<Watched>],
+    dir: &dyn Fn() -> Option<String>,
+) -> Vec<Arc<Watched>> {
     let name = called(p);
     let lists = [TAKES, SWEEPS, SHOWS];
     if !lists.iter().any(|l| l.contains(&name.as_str()))
@@ -1417,13 +1422,33 @@ pub fn named(p: &ProcInfo, files: &[Arc<Watched>]) -> Vec<Arc<Watched>> {
         return Vec::new();
     }
     let words = p.cmdline.split_whitespace().skip(1);
-    let paths: BTreeSet<&str> = words
-        .map(|w| w.trim_matches(['"', '\'']))
-        .map(|w| w.find('/').map_or("", |i| &w[i..]))
-        .filter(|w| !w.is_empty())
+    let words: Vec<&str> = words.map(|w| w.trim_matches(['"', '\''])).collect();
+    let mut paths: BTreeSet<String> = words
+        .iter()
+        .filter_map(|w| w.find('/').map(|i| w[i..].to_string()))
         .collect();
+    // (`cat config` in any directory is not the one in `~/.kube`.)
+    let last = |w: &str| w.rsplit('/').next().unwrap_or("").to_string();
+    let names: BTreeSet<_> = files
+        .iter()
+        .filter_map(|f| f.path.file_name()?.to_str())
+        .collect();
+    let near = |w: &&&str| !w.starts_with('/') && names.contains(last(w).as_str());
+    let near: Vec<_> = words.iter().filter(near).collect();
+    let dir = if near.is_empty() { None } else { dir() };
+    if let Some(dir) = dir {
+        let whole = |w: &&&str| names::path_of(&format!("{}/{}", dir, w));
+        paths.extend(near.iter().filter_map(whole));
+    }
     let given = |f: &&Arc<Watched>| f.path.to_str().is_some_and(|f| paths.contains(f));
     files.iter().filter(given).cloned().collect()
+}
+
+/// The directory a process runs in, or its parent if it is gone already.
+pub fn dir_of(p: &ProcInfo) -> Option<String> {
+    let dir = |pid: u32| std::fs::read_link(format!("/proc/{}/cwd", pid)).ok();
+    let dir = dir(p.pid).or_else(|| dir(p.ppid))?;
+    dir.into_os_string().into_string().ok()
 }
 
 #[derive(Clone, Debug)]
@@ -1962,7 +1987,7 @@ mod tests {
     #[test]
     fn told_by_the_command_line_alone() {
         let files: Vec<_> = ["/etc/shadow", "/root/.ssh/id_ed25519"].map(file).into();
-        let n = |cmd: &str, exe: &str| named(&by(cmd, exe), &files).len();
+        let n = |cmd: &str, exe: &str| named(&by(cmd, exe), &files, &|| None).len();
         assert_eq!(n("cp /etc/shadow /root/.s", "/bin/cp"), 1);
         assert_eq!(n("dd if=/etc/shadow of=/root/.s", "/bin/dd"), 1);
         assert_eq!(
@@ -1979,6 +2004,40 @@ mod tests {
             n("ssh -i /root/.ssh/id_ed25519 192.0.2.1", "/usr/bin/ssh"),
             0
         );
+    }
+
+    #[test]
+    fn told_by_a_relative_name() {
+        let files: Vec<_> = [AWS, KUBE].map(file).into();
+        let n = |cmd: &str, dir: Option<&str>| {
+            let exe = format!("/bin/{}", cmd.split(' ').next().unwrap());
+            let found = named(&by(cmd, &exe), &files, &|| dir.map(String::from));
+            found.iter().map(|f| f.kind).collect::<Vec<_>>().join(" ")
+        };
+        for (cmd, dir) in [
+            ("cat credentials", "/home/ann/.aws"),
+            ("cat ./credentials", "/home/ann/.aws"),
+            ("cat .aws/credentials", "/home/ann"),
+            ("cat ../.aws/credentials", "/home/ann/.kube"),
+            ("cp -r .aws/credentials /tmp/x", "/home/ann"),
+        ] {
+            assert_eq!(n(cmd, Some(dir)), "aws", "{}", cmd);
+        }
+        for (cmd, dir) in [
+            ("cat credentials", Some("/srv/x")),
+            ("cat config", Some("/home/ann/.aws")),
+            ("cat credentials", None),
+            ("ls credentials", Some("/home/ann/.aws")),
+        ] {
+            assert_eq!(n(cmd, dir), "", "{}", cmd);
+        }
+        assert_eq!(
+            n("cat config credentials", Some("/home/ann/.kube")),
+            "kubernetes"
+        );
+        // Not asked for where nothing could be meant.
+        let p = by("cat notes.txt", "/bin/cat");
+        assert!(named(&p, &files, &|| unreachable!()).is_empty());
     }
 
     #[test]

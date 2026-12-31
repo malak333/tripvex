@@ -806,7 +806,8 @@ impl Extended {
         }
         if active(secrets::RULE) && !files::hears_opens() {
             for c in started {
-                for file in secrets::named(&c.p, &self.secret_files) {
+                let dir = || secrets::dir_of(&c.p);
+                for file in secrets::named(&c.p, &self.secret_files, &dir) {
                     let o = secrets::Opened {
                         file,
                         other: String::new(),
