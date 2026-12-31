@@ -658,6 +658,8 @@ pub struct Who {
     pub uid: u32,
     /// The login uid: who logged in, whatever they became since.
     pub auid: Option<u32>,
+    /// The kernel's number for that login.
+    pub ses: Option<u32>,
     pub comm: String,
     pub exe: String,
 }
@@ -910,6 +912,10 @@ fn described(sys: &Record, group: &[Record]) -> Option<(Who, Call)> {
             .num("auid")
             .filter(|a| *a != u32::MAX as u64)
             .map(|a| a as u32),
+        ses: sys
+            .num("ses")
+            .filter(|s| *s != u32::MAX as u64)
+            .map(|s| s as u32),
         comm: sys.text("comm").unwrap_or_default(),
         exe: sys.text("exe").unwrap_or_default(),
     };
@@ -2080,9 +2086,12 @@ mod linux {
                         .map(|a| self.users.get(&a).cloned().unwrap_or_else(|| a.to_string()));
                     let ancestors = self.ancestors(who.ppid);
                     // Now, while the session is there. A service has none.
+                    // (Process ids of another namespace say nothing here.)
+                    let ses = who.ses.filter(|_| TRUSTED.load(Ordering::Relaxed));
                     let from = login
                         .as_ref()
-                        .and_then(|_| crate::detect::origin::client(&proc, &ancestors));
+                        .and(ses)
+                        .and_then(|ses| crate::detect::origin::client(&proc, &ancestors, ses));
                     push_write(Write {
                         paths: paths.iter().map(|p| canonical(p)).collect(),
                         ms: group.first().map_or(0, |r| r.ms),
@@ -3127,6 +3136,7 @@ mod tests {
         assert_eq!(who.pid, 200);
         assert_eq!(who.ppid, 100);
         assert_eq!(who.auid, Some(1000));
+        assert_eq!(who.ses, None);
         assert_eq!(who.exe, "/tmp/x");
         assert_eq!(
             call,

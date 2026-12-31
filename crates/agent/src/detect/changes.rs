@@ -124,10 +124,21 @@ fn holds(rule: &str, path: &str) -> Holds {
         "fim.passwd" => Holds::Text(Style::Accounts),
         "fim.sudoers" => Holds::Text(Style::Sudoers),
         "fim.pam" => Holds::Text(Style::Pam),
+        // (/etc/environment is read by PAM, line by line.)
+        "fim.cron" | "fim.init" | "fim.shell_profile" if name != "environment" => {
+            Holds::Text(Style::Shell)
+        }
         _ if path.contains("/sudoers") => Holds::Text(Style::Sudoers),
         _ if path.contains("/pam.d/") => Holds::Text(Style::Pam),
         _ => Holds::Text(Style::Plain),
     }
+}
+
+/// By its first line.
+fn is_shell_script(lines: &[&str]) -> bool {
+    let first = lines.first().and_then(|l| l.strip_prefix("#!"));
+    let mut words = first.unwrap_or("").split(['/', ' ', '\t']);
+    words.any(|w| matches!(w, "sh" | "ash" | "bash" | "dash" | "ksh" | "mksh" | "zsh"))
 }
 
 /// The part of a path that a pattern leaves open, usually a home directory:
@@ -599,6 +610,7 @@ fn describe(of: Holds, rule: &str, before: &str, after: &str) -> Change {
         return c;
     }
     let style = match of {
+        Holds::Text(Style::Plain) if is_shell_script(&a) || is_shell_script(&b) => Style::Shell,
         Holds::Text(style) => style,
         _ => {
             c.what = keys(&a, &b);
@@ -800,7 +812,7 @@ impl Key<'_> {
 
     /// Without their secrets.
     fn shown_options(&self) -> String {
-        let all = mask::command(&String::from_utf8_lossy(self.options));
+        let all = mask::key_options(&String::from_utf8_lossy(self.options));
         plain(&all, MAX_CHARS)
     }
 
@@ -1397,6 +1409,21 @@ mod tests {
                 Box::new(|_| "password=\\\"".repeat(360)),
             ),
             ("fim.cron", "short lines", Box::new(|n| format!("{:x}", n))),
+            (
+                KEYS_RULE,
+                "names in quotes",
+                Box::new(|n| format!("x='{}' ssh-rsa {:x}", r#"\\pw::\"::pw:\"$("#.repeat(220), n)),
+            ),
+            (
+                "fim.cron",
+                "names in quotes",
+                Box::new(|_| format!("#'{}'", r#"\\pw:::pw:\""#.repeat(300))),
+            ),
+            (
+                "fim.cron",
+                "values in brackets",
+                Box::new(|_| "x['pw']='\\'".repeat(330)),
+            ),
         ];
         for (rule, what, line) in cases {
             let before = full(&line);

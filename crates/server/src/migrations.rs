@@ -419,6 +419,8 @@ ALTER TABLE agents ADD COLUMN started_ts {int} NOT NULL DEFAULT 0;
 -- When Tripvex cut the host off, and how ('isolate' or 'shutdown'): 0 as soon
 -- as it is heard of again.
 ALTER TABLE agents ADD COLUMN cut_ts {int} NOT NULL DEFAULT 0;
+-- How many seconds its agent had things to do before a shutdown.
+ALTER TABLE agents ADD COLUMN cut_takes {int} NOT NULL DEFAULT 0;
 ALTER TABLE agents ADD COLUMN cut_by TEXT NOT NULL DEFAULT '';
 -- Those that have been quiet since before the upgrade are not told of.
 UPDATE agents SET quiet_seen = last_seen WHERE status <> 'online';
@@ -542,7 +544,7 @@ mod tests {
         s.tx(|tx| {
             tx.batch("DROP TABLE ip_bans; DROP TABLE known_addresses; ALTER TABLE agents DROP COLUMN partly_watched;
                       ALTER TABLE agents DROP COLUMN quiet_seen; ALTER TABLE agents DROP COLUMN quiet_ok_until; ALTER TABLE agents DROP COLUMN work_until;
-                      ALTER TABLE agents DROP COLUMN started_ts; ALTER TABLE agents DROP COLUMN cut_ts; ALTER TABLE agents DROP COLUMN cut_by;
+                      ALTER TABLE agents DROP COLUMN started_ts; ALTER TABLE agents DROP COLUMN cut_ts; ALTER TABLE agents DROP COLUMN cut_takes; ALTER TABLE agents DROP COLUMN cut_by;
                       INSERT INTO agents(id, first_seen, last_seen, status) VALUES('off', 1, 77, 'stopped'), ('on', 1, 77, 'online'); DELETE FROM schema_migrations WHERE version >= 10;")?;
             tx.exec("INSERT INTO incidents(incident_id, agent_id, hostname, first_ts, last_ts, severity, sev_rank, summary, test, phases, source) VALUES('i', 'a', 'h', 1, 1, 'high', 3, 's', $1, 'detected', 'agent')", p![false])
         })

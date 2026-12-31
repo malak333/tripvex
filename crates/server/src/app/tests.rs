@@ -691,7 +691,7 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
     // What the third call says, and what is heard after it (at 1000): when,
     // for how long the agent has run by then, and whether it stops.
     type Beat = (u64, u64, bool);
-    let hosts: [(&str, &str, ResponseKind, &[Beat]); 17] = [
+    let hosts: [(&str, &str, ResponseKind, &[Beat]); 19] = [
         ("isolated", "", ResponseKind::Isolate, &[(1010, 500, false)]),
         (
             "shut-down",
@@ -758,6 +758,20 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
             ResponseKind::Shutdown,
             &[(1100, 600, false), (1190, 690, false), (1200, 700, true)],
         ),
+        // (Somebody switched it on again within that time.)
+        (
+            "back-up-after-locks",
+            "locks",
+            ResponseKind::Shutdown,
+            &[(1005, 505, true), (1050, 5, false), (1090, 45, true)],
+        ),
+        // (The call was delivered after the restart.)
+        (
+            "told-late",
+            "late",
+            ResponseKind::Shutdown,
+            &[(1010, 60, false), (1070, 120, false), (1080, 130, true)],
+        ),
         // It was on the network after the cut, or reports in spite of it: its
         // silence is not from that.
         (
@@ -794,9 +808,10 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
         a.response = response;
         a.dry_run = how == "dry";
         a.accounts.clear();
-        if how == "locks" {
+        if how == "locks" || how == "late" {
             a.accounts = vec!["bob".into(), "mallory".into()];
         }
+        calls[1].ts = if how == "late" { 900 } else { 1000 };
         calls[1].test = how == "test";
         if how == "failed" {
             calls.push(call(Phase::Detected, "2"));
@@ -855,6 +870,8 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
             "still-reports",
             "back-up",
             "isolated-then-stopped",
+            "told-late",
+            "back-up-after-locks",
             "not-shut-down",
             "not-shut-down-after-locks"
         ]

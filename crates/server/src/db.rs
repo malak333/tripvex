@@ -80,7 +80,7 @@ pub fn bump_by(tx: &mut dyn Tx, parts: &[&str], by: i64) -> Result<(), String> {
 /// Only a key reset ends "blocked".
 ///
 /// A host that was cut off is back when its agent was started since, or goes on
-/// reporting for longer than a shutdown takes.
+/// reporting for longer than a shutdown takes, and what comes before it.
 const ON_AGENT_CONFLICT: &str =
     "ON CONFLICT(id) DO UPDATE SET hostname = excluded.hostname, os = excluded.os,
        os_version = excluded.os_version, arch = excluded.arch, version = excluded.version,
@@ -92,7 +92,7 @@ const ON_AGENT_CONFLICT: &str =
        work_until = CASE WHEN excluded.work_until < 0 THEN agents.work_until ELSE excluded.work_until END,
        started_ts = CASE WHEN excluded.started_ts = 0 THEN agents.started_ts ELSE excluded.started_ts END,
        cut_ts = CASE WHEN excluded.started_ts > agents.cut_ts
-                       OR (excluded.status <> 'stopped' AND excluded.last_seen > agents.cut_ts + 60)
+                       OR (excluded.status <> 'stopped' AND excluded.last_seen > agents.cut_ts + agents.cut_takes + 60)
                      THEN 0 ELSE agents.cut_ts END,
        status = CASE WHEN agents.status = 'blocked' THEN 'blocked'
                      WHEN agents.last_seen > excluded.last_seen + 600 THEN excluded.status
@@ -382,7 +382,7 @@ pub fn mark_quiet(
     tx.exec(
         &format!(
             "UPDATE agents SET quiet_seen = last_seen WHERE {} AND cut_ts > 0
-               AND last_seen <= cut_ts + CASE WHEN cut_by = 'shutdown' THEN $3 ELSE $4 END",
+               AND last_seen <= cut_ts + cut_takes + CASE WHEN cut_by = 'shutdown' THEN $3 ELSE $4 END",
             DUE
         ),
         p![now, soon, SHUT_DOWN_QUIET, CUT_OFF_QUIET],
@@ -540,14 +540,19 @@ pub fn store_event(
                 .any(|f| f.rule == "agent.isolation_undone");
         if let Some(a) = env.action.as_ref().filter(|_| contained) {
             // It locks these accounts before it goes down, and each can take
-            // a minute.
+            // a minute. (Not when the call was late: then that is over.)
             let locks = match a.response {
-                ResponseKind::Shutdown => 60 * a.accounts.len().min(10) as u64,
+                ResponseKind::Shutdown if now.saturating_sub(env.ts) <= 60 => a.accounts.len(),
                 _ => 0,
             };
             tx.exec(
-                "UPDATE agents SET cut_ts = $2, cut_by = $3 WHERE id = $1",
-                p![&env.agent.id, now + locks, a.response.as_str()],
+                "UPDATE agents SET cut_ts = $2, cut_takes = $3, cut_by = $4 WHERE id = $1",
+                p![
+                    &env.agent.id,
+                    now,
+                    60 * locks.min(10) as u64,
+                    a.response.as_str()
+                ],
             )?;
         } else if undone || crate::routing::not_contained(env) {
             // (Of a host that shuts down, a failure says that an account
