@@ -162,6 +162,10 @@ pub struct Memory {
     keeps_out: Option<firewall::Both>,
     /// The settings an agent left in the usual state directory were looked at.
     config_moved: bool,
+    /// What was told about reads of credentials, where `readers` is not it,
+    /// and the day from which on that was kept.
+    told_secrets: Told,
+    told_since: u64,
     /// How much was reported today.
     daily: Daily,
     /// It is still to be seen whether the firewall stays open.
@@ -197,6 +201,18 @@ impl Memory {
         self.changed |= self.held.len() != before;
     }
 
+    /// The rules about secrets have seen by now what jobs and applications do
+    /// with them, also those that run once a week. Until then what is told once
+    /// is medium at most: it may be what this host does every day.
+    fn knows_the_host(&mut self, today: u64) -> bool {
+        const LEARN_DAYS: u64 = 8;
+        if self.told_since == 0 || self.told_since > today {
+            self.told_since = today;
+            self.changed = true;
+        }
+        today - self.told_since >= LEARN_DAYS
+    }
+
     fn take_changed(&mut self) -> bool {
         let mut changed = std::mem::take(&mut self.changed);
         for b in [
@@ -210,6 +226,7 @@ impl Memory {
         ] {
             changed |= std::mem::take(&mut b.changed);
         }
+        changed |= std::mem::take(&mut self.told_secrets.changed);
         changed |= std::mem::take(&mut self.daily.changed);
         changed
     }
@@ -633,6 +650,10 @@ impl Extended {
         let active = |r: &str| rule_active(cfg, r);
         let memory = &mut state.extended;
         let now = Instant::now();
+        // (The time to learn begins now, not when there is something to tell.)
+        memory.knows_the_host(today());
+        // (integration: or `Apps::of(pid, start)` knows it as an application.)
+        let service = |a: &ProcInfo| procs::is_service(a, cfg).is_some();
         let on = starts::On {
             service: active(starts::SERVICE_RULE),
             upload: active(starts::UPLOAD_RULE),
@@ -779,7 +800,11 @@ impl Extended {
             }
         }
         if active(secrets::RULE) {
-            out.extend(self.secrets.judged(cfg, now, memory));
+            for c in started {
+                self.secrets.started(c, cfg, &service);
+            }
+            let secrets = &mut self.secrets;
+            out.extend(secrets.judged(cfg, now, memory, &service, self.first));
         }
         if active(traces::HISTORY_RULE) {
             out.extend(self.histories.settled());
@@ -1113,6 +1138,16 @@ fn startup_rules(cfg: &Config) -> startup::On {
     }
 }
 
+/// The memory of an agent that is no longer new.
+#[cfg(test)]
+fn old_memory() -> Memory {
+    Memory {
+        learned: true,
+        told_since: 1,
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 pub fn waiting(f: Finding) -> Memory {
     Memory {
@@ -1263,6 +1298,19 @@ mod tests {
         let one = Config::parse("[rules.\"cred.read\"]\nenabled = true").unwrap();
         assert_eq!(Extended::new(&one).on, cfg!(target_os = "linux"));
         assert!(rule_active(&one, secrets::RULE) && !rule_active(&one, web::RULE));
+    }
+
+    #[test]
+    fn a_week_to_learn_what_a_host_does() {
+        // (Also the state of version 0.8.0.)
+        let mut m: Memory = serde_json::from_str(r#"{"learned":true}"#).unwrap();
+        assert!(!m.knows_the_host(20_000) && m.take_changed());
+        assert!(!m.knows_the_host(20_007) && !m.take_changed());
+        assert!(m.knows_the_host(20_008));
+        assert!(!m.knows_the_host(19_000), "the clock was wrong");
+        assert!(m.knows_the_host(19_008));
+        m.start_over();
+        assert!(!m.knows_the_host(19_009));
     }
 
     #[test]

@@ -6,6 +6,9 @@
 //! A file is known by its inode and not by its name: a bind mount, a hard link
 //! or a chroot give it another one.
 
+mod joined;
+pub mod names;
+
 use super::code::{self, Given as Runs};
 use super::places::{self, Places};
 use super::starts::name_of;
@@ -18,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tripvex_common::{Finding, ProcInfo, Severity};
+
+pub use joined::behind;
 
 pub const RULE: &str = "cred.read";
 /// Files that are watched: in all, in one home, and among the TLS keys.
@@ -900,6 +905,10 @@ fn lies_in(path: &str, dirs: &[&str]) -> bool {
     dirs.iter().any(|d| path.starts_with(d)) && !path.contains("/../")
 }
 
+/// One program for everything. Without its arguments nobody knows what it was
+/// asked to do.
+const MANY: &[&str] = &["busybox", "toybox", "coreutils", "uutils"];
+
 /// The program's name; one file can be all of the coreutils
 /// (`coreutils --coreutils-prog-shebang=cat /usr/bin/cat ...`).
 fn called(p: &ProcInfo) -> String {
@@ -955,6 +964,19 @@ fn worker(cmdline: &str) -> bool {
     .iter()
     .filter_map(|c| cmdline.split_once(c))
     .any(|(_, rest)| !rest.contains([';', '"']) && !rest.contains("open"))
+}
+
+/// `runs` for this process, below these. What Python and Ansible start for
+/// themselves is a script like others, whatever its command line looks like.
+fn what_runs<'a>(name: &str, p: &'a ProcInfo, above: &[ProcInfo]) -> Runs<'a> {
+    if worker(&p.cmdline) {
+        return Runs::Script("multiprocessing");
+    }
+    let ansible = |a: &ProcInfo| a.cmdline.contains("python") && a.cmdline.ends_with("&& sleep 0");
+    match runs(name, &p.cmdline) {
+        Runs::Input if above.iter().take(2).any(ansible) => Runs::Script("ansible"),
+        given => given,
+    }
 }
 
 /// The script that a shell or another interpreter runs. (Any program can be
@@ -1199,6 +1221,14 @@ fn names_one(r: &Reader, files: &[&Arc<Watched>]) -> bool {
         })
 }
 
+/// `cat` is often gone before its command line can be read: it was given what
+/// it opened. (Without a parent it could be anybody's, also that of a security
+/// check.) A `cp -a /etc` takes longer than that, and opens more than one.
+fn given(r: &Reader, name: &str) -> bool {
+    let one = matches!(name, "cp" | "install") && r.files.len() == 1;
+    r.by.cmdline.is_empty() && !r.above.is_empty() && (GIVEN.contains(&name) || one)
+}
+
 /// Has it an option with one of these letters, or one of these long ones?
 fn has(cmdline: &str, letters: &[char], long: &[&str]) -> bool {
     cmdline.split_whitespace().skip(1).any(|w| {
@@ -1326,23 +1356,18 @@ fn audit<'a>(all: impl Iterator<Item = &'a ProcInfo>) -> Option<&'static str> {
     })
 }
 
+/// They start what they are told to.
+const THROUGH: &[&str] = &[
+    "sudo", "sudo-rs", "su", "doas", "runuser", "env", "nice", "ionice", "timeout", "time",
+    "xargs", "find", "setsid", "nohup", "flock", "strace", "watch",
+];
+const SSH: &[&str] = &["sshd", "sshd-session", "dropbear"];
+/// Below these somebody types.
+const PEOPLE: &[&str] = &["login", "tmux", "screen", "telnetd", "in.telnetd"];
+
 /// What had this program look at the file: a script, a service, or somebody
 /// at a prompt. With `true` it is that session, and the next one is another.
-fn starter(by: &ProcInfo, above: &[ProcInfo]) -> (String, bool) {
-    const THROUGH: &[&str] = &[
-        "sudo", "sudo-rs", "su", "doas", "runuser", "env", "nice", "ionice", "timeout", "time",
-        "xargs", "find", "setsid", "nohup", "flock", "strace", "watch",
-    ];
-    const PEOPLE: &[&str] = &[
-        "sshd",
-        "sshd-session",
-        "dropbear",
-        "login",
-        "tmux",
-        "screen",
-        "telnetd",
-        "in.telnetd",
-    ];
+pub fn starter(by: &ProcInfo, above: &[ProcInfo]) -> (String, bool) {
     let mut asked = String::new();
     for a in above {
         let name = called(a);
@@ -1367,7 +1392,9 @@ fn starter(by: &ProcInfo, above: &[ProcInfo]) -> (String, bool) {
                     (session, true)
                 };
             }
-            Runs::Nothing if PEOPLE.contains(&name.as_str()) || shell(&name) => {
+            Runs::Nothing
+                if [SSH, PEOPLE].iter().any(|l| l.contains(&name.as_str())) || shell(&name) =>
+            {
                 return (session, true)
             }
             Runs::Nothing => return (format!("{}{}", asked, without_numbers(&a.exe)), false),
@@ -1424,6 +1451,7 @@ pub struct Secrets {
     /// What was reported for a session that may still be there.
     sessions: VecDeque<String>,
     held: Vec<(Opened, Option<Vec<ProcInfo>>)>,
+    joined: joined::Joined,
 }
 
 struct Reader {
@@ -1554,7 +1582,29 @@ impl Secrets {
         }
     }
 
-    pub fn judged(&mut self, cfg: &Config, now: Instant, memory: &mut Memory) -> Vec<Finding> {
+    /// A program has started that may show a file with secrets that only its
+    /// name tells.
+    pub fn started(
+        &mut self,
+        c: &procs::Captured,
+        cfg: &Config,
+        service: &dyn Fn(&ProcInfo) -> bool,
+    ) {
+        if !procs::allowed(&c.p, cfg) {
+            self.joined.named(c, service);
+        }
+    }
+
+    /// `service`: is this process a network service or an application?
+    /// `first`: this is the first pass of the agent.
+    pub fn judged(
+        &mut self,
+        cfg: &Config,
+        now: Instant,
+        memory: &mut Memory,
+        service: &dyn Fn(&ProcInfo) -> bool,
+        first: bool,
+    ) -> Vec<Finding> {
         let mut out = Vec::new();
         for r in self.open.values_mut() {
             if r.files.len() == r.judged {
@@ -1590,11 +1640,18 @@ impl Secrets {
                     new
                 }),
             };
+            if f.severity > Severity::Low {
+                if let (Some(who), _) = behind(&r.above, &r.by, service) {
+                    let told = (kinds.len() >= 3).then_some(f.severity);
+                    self.joined.note(who, r, new, told);
+                }
+            }
             if new && !old {
                 r.told = Some((f.severity, kinds));
                 out.push(f);
             }
         }
+        out.extend(self.joined.judged(memory, now, first));
         self.open
             .retain(|_, r| now.duration_since(r.last) < Duration::from_secs(60));
         out
@@ -1609,20 +1666,11 @@ fn judge(
     let (by, above) = (&r.by, &r.above[..]);
     let name = called(by);
     let is = |list: &[&str]| list.contains(&name.as_str());
-    // One program for everything, and nobody knows what it was asked to do.
-    let any = ["busybox", "toybox", "coreutils", "uutils"].contains(&name.as_str());
-    let (takes, shows) = (is(TAKES) || any, is(SHOWS));
+    let (takes, shows) = (is(TAKES) || is(MANY), is(SHOWS));
     let backup = is_one_of(by, SWEEPS, INSTALLED);
     let sweeps = is(SWEEPS) || backup;
     let tool = takes || shows || sweeps;
-    let mut runs = runs(&name, &by.cmdline);
-    if worker(&by.cmdline) {
-        runs = Runs::Script("multiprocessing");
-    }
-    let ansible = |a: &ProcInfo| a.cmdline.contains("python") && a.cmdline.ends_with("&& sleep 0");
-    if runs == Runs::Input && above.iter().take(2).any(ansible) {
-        runs = Runs::Script("ansible");
-    }
+    let runs = what_runs(&name, by, above);
     let inline = matches!(runs, Runs::Code(_) | Runs::Input) && !tool;
     // Nobody knows what this interpreter was running.
     let unknown = runs == Runs::Nothing && interprets(&name);
@@ -1645,12 +1693,7 @@ fn judge(
         return None;
     }
 
-    // (`cat` is often gone before its command line can be read. Without a
-    // parent it could be anybody's, also that of a security check.)
-    // A `cp -a /etc` takes longer than that, and opens more than one.
-    let one = matches!(name.as_str(), "cp" | "install") && r.files.len() == 1;
-    let given = by.cmdline.is_empty() && !above.is_empty() && (is(GIVEN) || one);
-    let named = given || names_one(r, &odd);
+    let named = given(r, &name) || names_one(r, &odd);
     let copies_all = matches!(name.as_str(), "cp" | "scp")
         && has(&by.cmdline, &['r', 'R', 'a'], &["--recursive", "--archive"]);
     let all = || std::iter::once(by).chain(above);
@@ -1844,7 +1887,7 @@ mod tests {
     use super::*;
     use crate::detect::extended::anything;
 
-    fn by(cmdline: &str, exe: &str) -> ProcInfo {
+    pub(super) fn by(cmdline: &str, exe: &str) -> ProcInfo {
         ProcInfo {
             pid: 10,
             ppid: 9,
@@ -1857,7 +1900,7 @@ mod tests {
         }
     }
 
-    fn file(path: &str) -> Arc<Watched> {
+    pub(super) fn file(path: &str) -> Arc<Watched> {
         let kind = if HASHES.contains(&path) {
             "hashes"
         } else if path.starts_with("/etc/ssl") || path.starts_with("/etc/letsencrypt") {
@@ -1887,7 +1930,7 @@ mod tests {
         }
     }
 
-    fn opened(by: ProcInfo, path: &str) -> Opened {
+    pub(super) fn opened(by: ProcInfo, path: &str) -> Opened {
         Opened {
             file: file(path),
             other: String::new(),
@@ -2484,7 +2527,11 @@ mod tests {
         for (o, above) in all {
             s.note(o, |_| above);
         }
-        s.judged(&Config::default(), Instant::now(), m).len()
+        judged(s, m, Instant::now()).len()
+    }
+
+    fn judged(s: &mut Secrets, m: &mut Memory, now: Instant) -> Vec<Finding> {
+        s.judged(&Config::default(), now, m, &|_| false, false)
     }
 
     #[test]
@@ -2596,11 +2643,7 @@ mod tests {
                 1
             );
         }
-        s.judged(
-            &Config::default(),
-            Instant::now() + Duration::from_secs(61),
-            &mut m,
-        );
+        judged(&mut s, &mut m, Instant::now() + Duration::from_secs(61));
         assert!(s.open.is_empty());
     }
 
@@ -2850,6 +2893,9 @@ mod tests {
             script(&p);
             renews_certificates(&p);
             starter(&p, std::slice::from_ref(&p));
+            behind(&[p.clone(), p.clone()], &p, &|_| t.len() % 2 == 0);
+            names::by_name(t);
+            names::surely(t);
             searches(name, &p, std::slice::from_ref(&p), true);
         });
     }

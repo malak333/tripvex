@@ -3,8 +3,9 @@
 use super::code::{self, Given};
 #[cfg(unix)]
 use super::places::{self, Places};
+use super::secrets::names;
 use super::sends::{self, PACKERS, PASSERS, SENDERS};
-use super::{without_numbers, Memory};
+use super::{today, without_numbers, Memory};
 use crate::config::Config;
 use crate::detect::procs::{self, norm_name, program_name, Captured};
 use crate::util::{basename, clip};
@@ -782,13 +783,19 @@ fn service_program(
             || exe.contains("/cgi-bin/");
         own && p.exe == service.exe || named && roots()
     };
+    let mut most = Severity::High;
     let why = match lies_open(service, exe, whose) {
         Some(why) => Some(why),
         None if excused() => return None,
         None if looks.is_some() => looks.map(|s| {
             format!("'{}' was told to start '{}', which tells an intruder where they are, or gets them further", name, clip(s, 100))
         }),
-        None => alarming(c, &told, service, whose),
+        None => alarming(c, &told, service, whose)
+            .or_else(|| {
+                let (severity, why) = shows_secrets(&told, p, service, whose, memory)?;
+                most = severity;
+                Some(why)
+            }),
     };
     if why.is_none() && (!web || c.script_told) {
         return None;
@@ -834,7 +841,7 @@ fn service_program(
         return None;
     }
     let (sev, detail) = match (&why, new_words) {
-        (Some(why), _) => (Severity::High, format!("{}. An intruder who can run code inside the service does this without ever starting a shell.", why)),
+        (Some(why), _) => (most, format!("{}. An intruder who can run code inside the service does this without ever starting a shell.", why)),
         (None, Some(word)) => (Severity::Medium, format!("It has started this program before, but not with something like '{}'. If this is not the application's own work (an update, an import), an intruder may be using it to bring files onto this host.", clip(word, 150))),
         (None, None) => (Severity::Medium, "It has not been seen to do that before. Some applications call other programs for their work (to resize pictures, to write a PDF); each of them is reported once. An intruder who can run code inside the service does the same.".to_string()),
     };
@@ -1095,6 +1102,54 @@ fn alarming(
         )),
         _ => None,
     }
+}
+
+/// It shows a file that has secrets in it, going by the name. Some applications
+/// look into their own settings like this: once for each file.
+fn shows_secrets(
+    told: &Told,
+    p: &ProcInfo,
+    service: &ProcInfo,
+    whose: &dyn Fn(&ProcInfo, &str) -> Whose,
+    memory: &mut Memory,
+) -> Option<(Severity, String)> {
+    if told.given.is_some() || !names::displays(&told.name, &p.cmdline) {
+        return None;
+    }
+    // A visitor can choose the name of a file, and have the application show
+    // it. So one that may have come in from outside does not count.
+    let own = |path: &str| match path.strip_prefix('/') {
+        Some(_) if temp(path) || in_uploads(service, path, whose) => false,
+        Some(_) => {
+            super::web::served(Path::new(path))
+                || matches!(whose(service, path), Whose::Roots | Whose::Others)
+        }
+        // (From where is not known. What is uploaded lies below, not above.)
+        None => path.starts_with("../") && !path.trim_start_matches("../").contains('/'),
+    };
+    let file = told.args.iter().find_map(|a| {
+        let path = names::path_of(a)?;
+        let is = path.starts_with("/proc/") && path.ends_with("/environ")
+            || names::surely(a) && own(&path);
+        is.then_some(path)
+    })?;
+    let key = format!(
+        "shows|{}|{}",
+        norm_name(&service.name),
+        without_numbers(&file)
+    );
+    let severity = match memory.knows_the_host(today()) {
+        true => Severity::High,
+        false => Severity::Medium,
+    };
+    let new = memory.told_secrets.tell(&p.user, &key, today());
+    let why = || {
+        format!(
+            "It shows {}, a file with passwords, keys or what somebody typed",
+            clip(&file, 100)
+        )
+    };
+    new.then(|| (severity, why()))
 }
 
 // ---------------------------------------------------------------- firewall
@@ -1499,7 +1554,7 @@ impl Polled {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::detect::extended::anything;
+    use crate::detect::extended::{anything, old_memory};
 
     pub fn p(pid: u32, ppid: u32, exe: &str, cmdline: &str) -> ProcInfo {
         ProcInfo {
@@ -1514,7 +1569,7 @@ pub mod tests {
         }
     }
 
-    fn captured(p: ProcInfo, above: &[ProcInfo]) -> Captured {
+    pub fn captured(p: ProcInfo, above: &[ProcInfo]) -> Captured {
         Captured {
             started_by: Vec::new(),
             opened: false,
@@ -1574,7 +1629,7 @@ pub mod tests {
 
     /// What Apache starts, with a memory of its own each time.
     fn severity(exe: &str, cmd: &str) -> Option<Severity> {
-        let f = judged(exe, cmd, &[apache()], &mut Memory::default());
+        let f = judged(exe, cmd, &[apache()], &mut old_memory());
         assert!(
             f.len() < 2 && f.iter().all(|(r, _)| r == SERVICE_RULE),
             "{}",
@@ -1626,6 +1681,54 @@ pub mod tests {
         }
         let core = "coreutils --coreutils-prog-shebang=cat /usr/bin/cat x";
         assert_eq!(args("/usr/bin/coreutils", core), "x");
+    }
+
+    #[test]
+    fn files_with_secrets_that_a_service_shows() {
+        for (exe, cmd) in [
+            ("/usr/bin/cat", "cat ../wp-config.php"),
+            ("/usr/bin/cat", "cat /var/www/html/uploads/../wp-config.php"),
+            ("/usr/bin/grep", "grep DB_ /var/www/shop/.env"),
+            ("/usr/bin/tail", "tail /home/ann/.bash_history"),
+            ("/usr/bin/head", "head -5 /proc/1234/environ"),
+            ("/usr/bin/cat", "cat /home/ann/.kube/config"),
+            ("/bin/busybox", "cat /home/ann/.claude/.credentials.json"),
+        ] {
+            assert_eq!(severity(exe, cmd), HIGH, "{}", cmd);
+        }
+        // Names that a visitor can have chosen, and those that say little.
+        for (exe, cmd) in [
+            ("/usr/bin/head", "head -c 512 /var/www/html/uploads/.env"),
+            ("/usr/bin/cat", "cat /var/www/html/uploads/x/wp-config.php"),
+            ("/usr/bin/cat", "cat /srv/shop/var/4711/.env"),
+            ("/usr/bin/cat", "cat /gone/.bash_history"),
+            ("/usr/bin/cat", "cat /tmp/up/.env"),
+            ("/usr/bin/cat", "cat .env"),
+            ("/usr/bin/cat", "cat files/ann/.env"),
+            ("/usr/bin/cat", "cat /var/www/html/config.php"),
+            ("/usr/bin/grep", "grep x /srv/app/settings.py"),
+            ("/usr/bin/cat", "cat page.html"),
+            ("/usr/bin/zip", "zip b.zip /var/www/html/wp-config.php"),
+            ("/usr/bin/php8.4", "php /var/www/html/config.php"),
+            ("/usr/bin/sed", "sed -i s/a/b/ /var/www/shop/.env"),
+        ] {
+            assert_eq!(severity(exe, cmd), MEDIUM, "{}", cmd);
+        }
+        // What an application does all the time is told once.
+        let mut m = old_memory();
+        let mut once = |cmd: &str| judged("/usr/bin/grep", cmd, &[apache()], &mut m).pop();
+        let env = "grep KEY /var/www/shop/.env";
+        assert_eq!(once(env).map(|f| f.1), HIGH);
+        assert_eq!(once(env).map(|f| f.1), MEDIUM, "the program itself");
+        assert_eq!(once(env), None);
+        assert_eq!(once("grep KEY /var/www/other/.env").map(|f| f.1), HIGH);
+        // It may have done that before anybody looked.
+        let mut m: Memory = serde_json::from_str(r#"{"learned":true}"#).unwrap();
+        let first = judged("/usr/bin/grep", env, &[apache()], &mut m).pop();
+        assert_eq!(first.map(|f| f.1), MEDIUM);
+        m.told_since = 1;
+        judged("/usr/bin/grep", env, &[apache()], &mut m);
+        assert!(judged("/usr/bin/grep", env, &[apache()], &mut m).is_empty());
     }
 
     #[test]
