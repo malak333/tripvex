@@ -14,14 +14,51 @@ use std::collections::HashMap;
 /// What stands in for a secret.
 pub const HIDDEN: &str = "[hidden]";
 
-/// The same for this text. Words are what a shell takes for some.
-fn hidden(text: &str) -> String {
-    let words = text.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|'));
-    match words.filter(|w| !w.is_empty()).count() {
-        // (Every line of a private key is one thing.)
-        n if n > 1 && !text.contains("-----") => format!("[hidden, {} words]", n),
-        _ => HIDDEN.to_string(),
+/// How many words this is, as a shell might take it. One word for certain is
+/// what has nothing in it that ends one: a command can hide behind that.
+/// (`echo -e "TOKEN=1\\nprogram"`; in a crontab `%` is a new line as well.)
+fn word_count(text: &str, crontab: bool) -> usize {
+    let ends = |c: char| {
+        c.is_whitespace()
+            || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '\\')
+            || (c == '%' && crontab)
+    };
+    // `-----BEGIN RSA PRIVATE KEY-----` is one thing with the key behind it.
+    let key = |t: &str| {
+        let of = t
+            .strip_prefix("BEGIN ")
+            .or(t.strip_prefix("END "))
+            .and_then(|t| t.strip_suffix("PRIVATE KEY"));
+        of.is_some_and(|of| of.chars().all(|c| c.is_ascii_uppercase() || c == ' '))
+    };
+    let mut n = 0;
+    let mut keys = false;
+    for t in text.split("-----") {
+        match key(t) {
+            true => keys = true,
+            false => n += t.split(ends).filter(|w| !w.is_empty()).count(),
+        }
     }
+    // `TOKEN=;program`
+    let text = text.trim_start();
+    let empty = text.starts_with(ends) && !text.starts_with('\\');
+    // (A lone `\\` at the end of a line, and the program below it.)
+    let lines = text.lines().filter(|l| !l.trim().is_empty()).count();
+    n.max(usize::from(keys)).max(lines) + usize::from(empty)
+}
+
+/// Ranges that overlap, as one.
+fn merged(mut all: Vec<Range>) -> Vec<Range> {
+    all.retain(|(a, b)| a < b);
+    all.sort_unstable();
+    let mut out: Vec<Range> = Vec::new();
+    for (a, b) in all {
+        match out.last_mut().filter(|(_, end)| a < *end) {
+            Some((_, end)) => *end = b.max(*end),
+            None => out.push((a, b)),
+        }
+    }
+    out
 }
 
 /// Characters of one line that are looked at. The rest is not shown.
@@ -32,6 +69,8 @@ const MAX_JOINED: usize = 4000;
 
 /// From one byte of a text to another.
 type Range = (usize, usize);
+/// A range to hide, and how many words it is part of.
+type Hide = (Range, usize);
 
 /// How a file is written, as far as that decides what a secret looks like.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +95,7 @@ pub enum Style {
 /// The lines of a text without their secrets, one for one.
 pub fn lines<'a>(text: impl Iterator<Item = &'a str>, style: Style) -> Vec<String> {
     let l: Vec<String> = text.map(|l| l.chars().take(MAX_LINE).collect()).collect();
-    let mut hide: Vec<Vec<Range>> = vec![Vec::new(); l.len()];
+    let mut hide: Vec<Vec<Hide>> = vec![Vec::new(); l.len()];
     let written = match style {
         Style::Shell => here_documents(&l),
         _ => Vec::new(),
@@ -64,8 +103,11 @@ pub fn lines<'a>(text: impl Iterator<Item = &'a str>, style: Style) -> Vec<Strin
     let mut i = 0;
     while i < l.len() {
         let (mut n, mut size) = (1, l[i].len());
-        // (To a shell, a comment ends with its line.)
-        let ends = style == Style::Shell && l[i].trim_start().starts_with('#');
+        // (To a shell, a comment ends with its line. To cron every line does.)
+        let ends = match style {
+            Style::Shell => l[i].trim_start().starts_with('#'),
+            _ => style == Style::Crontab,
+        };
         while l[i + n - 1].ends_with('\\') && !ends && i + n < l.len() && size < MAX_JOINED {
             size += l[i + n].len();
             n += 1;
@@ -84,8 +126,9 @@ pub fn lines<'a>(text: impl Iterator<Item = &'a str>, style: Style) -> Vec<Strin
             Some(true) => Style::Written,
             _ => style,
         };
-        let found = secrets(&joined.join("\n"), of_line);
-        spread(of, &found, &mut hide[i..i + n]);
+        let joined = joined.join("\n");
+        let found = secrets(&joined, of_line);
+        spread(&joined, of, found, style, &mut hide[i..i + n]);
         i += n;
     }
     private_keys(&l, &mut hide);
@@ -94,8 +137,9 @@ pub fn lines<'a>(text: impl Iterator<Item = &'a str>, style: Style) -> Vec<Strin
     }
     if l.iter().any(|l| l.contains("<string>")) {
         let mut found = Vec::new();
-        property_list(&l.join("\n"), &mut found);
-        spread(&l, &found, &mut hide);
+        let joined = l.join("\n");
+        property_list(&joined, &mut found);
+        spread(&joined, &l, found, style, &mut hide);
     }
     l.iter().zip(hide).map(|(l, h)| without(l, h)).collect()
 }
@@ -104,7 +148,7 @@ pub fn lines<'a>(text: impl Iterator<Item = &'a str>, style: Style) -> Vec<Strin
 pub fn command(cmdline: &str) -> String {
     let l: String = cmdline.chars().take(MAX_LINE).collect();
     let found = secrets(&l, Style::Plain);
-    without(&l, found)
+    without(&l, counted(&l, found))
 }
 
 /// The options in front of an SSH key, without their secrets. The one escape
@@ -146,7 +190,7 @@ pub fn key_options(options: &str) -> String {
         };
         found.extend(inner.iter().map(|(a, b)| (at[*a], at[*b])));
     }
-    without(&l, found)
+    without(&l, counted(&l, found))
 }
 
 /// Which lines of a script it only writes somewhere, it seems: those of
@@ -188,38 +232,42 @@ fn here_documents(l: &[String]) -> Vec<bool> {
 }
 
 /// Ranges of a text that `lines` make up, one below the other, as ranges of
-/// each line.
-fn spread(lines: &[String], found: &[Range], hide: &mut [Vec<Range>]) {
+/// each line. Each part says how many words all of it is.
+fn spread(text: &str, lines: &[String], found: Vec<Range>, style: Style, hide: &mut [Vec<Hide>]) {
+    let found: Vec<Hide> = merged(found)
+        .into_iter()
+        .map(|(a, b)| ((a, b), word_count(&text[a..b], style == Style::Crontab)))
+        .collect();
     let mut start = 0;
     for (l, hide) in lines.iter().zip(hide) {
         let end = start + l.len();
-        for (a, b) in found.iter().filter(|(a, b)| *a < end && *b > start) {
+        for ((a, b), words) in found.iter().filter(|((a, b), _)| *a < end && *b > start) {
             let (a, b) = (a.max(&start) - start, b.min(&end) - start);
             let blank = l[a..b].len() - l[a..b].trim_start().len();
             if !l[a..b].trim().is_empty() {
-                hide.push((a + blank, b));
+                hide.push(((a + blank, b), *words));
             }
         }
         start = end + 1;
     }
 }
 
-fn without(l: &str, mut hide: Vec<Range>) -> String {
-    hide.retain(|(a, b)| a < b);
-    hide.sort_unstable();
-    // (What overlaps is one.)
-    let mut all: Vec<Range> = Vec::new();
-    for (a, b) in hide {
-        match all.last_mut().filter(|(_, end)| a < *end) {
-            Some((_, end)) => *end = b.max(*end),
-            None => all.push((a, b)),
-        }
-    }
+fn counted(l: &str, found: Vec<Range>) -> Vec<Hide> {
+    let words = |(a, b): Range| ((a, b), word_count(&l[a..b], false));
+    merged(found).into_iter().map(words).collect()
+}
+
+fn without(l: &str, hide: Vec<Hide>) -> String {
     let mut out = String::new();
     let mut at = 0;
-    for (a, b) in all {
+    for (a, b) in merged(hide.iter().map(|(of, _)| *of).collect()) {
+        let parts = hide.iter().filter(|((from, to), _)| *from < b && *to > a);
+        let words = parts.map(|(_, words)| *words).max().unwrap_or(1);
         out.push_str(&l[at..a]);
-        out.push_str(&hidden(&l[a..b]));
+        match words {
+            0 | 1 => out.push_str(HIDDEN),
+            n => out.push_str(&format!("[hidden, {} words]", n)),
+        }
         at = b;
     }
     out.push_str(&l[at..]);
@@ -273,7 +321,7 @@ fn secrets(l: &str, style: Style) -> Vec<Range> {
 
 /// Private keys, in one line or many. Only what can be part of a key: a line
 /// that says "BEGIN PRIVATE KEY" must not hide what stands below it.
-fn private_keys(l: &[String], hide: &mut [Vec<Range>]) {
+fn private_keys(l: &[String], hide: &mut [Vec<Hide>]) {
     let of_key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=');
     let begins = |l: &str| {
         let i = l.find("-----BEGIN ")?;
@@ -292,7 +340,7 @@ fn private_keys(l: &[String], hide: &mut [Vec<Range>]) {
                     .find("-----")
                     .map_or(l.len(), |e| to + 9 + e + 5);
             }
-            hide.push((from, to));
+            hide.push(((from, to), word_count(&l[from..to], false)));
             inside = l[end..].trim_matches(['"', '\'', '\\', 'n']).is_empty();
             continue;
         }
@@ -308,13 +356,13 @@ fn private_keys(l: &[String], hide: &mut [Vec<Range>]) {
                 || header.iter().any(|h| t.starts_with(h))
                 || (t.trim_end_matches("\\n").chars().all(of_key) && !words && !is_path(t)));
         if inside || last {
-            hide.push((0, l.len()));
+            hide.push(((0, l.len()), word_count(l, false)));
         }
     }
 }
 
 /// YAML: `password: |` and the value in the lines below, further in.
-fn block_values(l: &[String], hide: &mut [Vec<Range>]) {
+fn block_values(l: &[String], hide: &mut [Vec<Hide>]) {
     let depth = |l: &str| l.len() - l.trim_start().len();
     let mut below = None;
     for (l, hide) in l.iter().zip(hide) {
@@ -323,7 +371,7 @@ fn block_values(l: &[String], hide: &mut [Vec<Range>]) {
         }
         if below.is_some_and(|d| depth(l) > d) {
             if !is_command(l.trim()) {
-                hide.push((depth(l), l.len()));
+                hide.push(((depth(l), l.len()), word_count(l, false)));
             }
             continue;
         }
@@ -1041,11 +1089,12 @@ fn quoted_as(l: &str, style: Style, open: usize, close: usize) -> Quoted {
             words[i + 1..].iter().all(set)
         })
     };
+    let unit = matches!(style, Style::Plain | Style::Written);
     let setting = SETTERS.contains(&bare.unwrap_or(last))
         // `curl -sH`
         || short.is_some_and(|o| o.len() > 1 && o.ends_with(['H', 'd', 'b', 'F']))
         || is_option(l[open..].trim_start_matches(QUOTES))
-        || (apart && style == Style::Plain && l.trim_start().starts_with("Environment="))
+        || (apart && unit && l.trim_start().starts_with("Environment="))
         || (apart && of_all());
     match setting {
         true => Quoted::Setting,
@@ -1154,8 +1203,8 @@ fn named_values(l: &str, style: Style, reader: Reader, hide: &mut Vec<Range>) {
         let lines = reader == Reader::Lines;
         // (`PASSWORD = two words` is nothing that a shell could run either.)
         let words_only = || {
-            let end = l[i..].find('\n').map_or(l.len(), |e| i + e);
-            spaced && !l[i + 1..end].contains([';', '&', '|', '<', '>', '(', '`', '"', '\''])
+            let ends = [';', '&', '|', '<', '>', '(', '`', '"', '\'', '\n'];
+            spaced && !l[i + 1..].contains(ends)
         };
         let first =
             (lines || words_only()) && ahead.trim_matches([' ', '\t', '"', '\'', '-']).is_empty();
@@ -1233,7 +1282,8 @@ fn named_values(l: &str, style: Style, reader: Reader, hide: &mut Vec<Range>) {
                     .find(char::is_whitespace)
                     .map_or(l.len(), |e| from + e);
                 let rest = l.get(word.1 + 1..end).unwrap_or("");
-                let unit = style == Style::Plain && ahead.trim_start().starts_with("Environment=");
+                let unit = matches!(style, Style::Plain | Style::Written)
+                    && ahead.trim_start().starts_with("Environment=");
                 // (Not what a shell would run: `PASSWORD=x;curl${IFS}...|sh`.)
                 let odd = end == l.len()
                     && !rest.contains(['$', '`', '<', '>', '('])
@@ -1289,7 +1339,8 @@ fn named_values(l: &str, style: Style, reader: Reader, hide: &mut Vec<Range>) {
             let command = COMMANDS.contains(&name);
             if name.chars().all(part) && !command && secret_name(name) {
                 let from = end - rest.trim_start().len();
-                // (In a script such a line is a command with an argument.)
+                // (In a script such a line is a command with an argument. One
+                // word of it is hidden all the same: `requirepass ...`.)
                 let one = !l[from..end].trim_end().contains(ends_word);
                 if !l[from..end].starts_with(['=', ':']) && (settings || one) {
                     let (a, b) = value(&l[..end], from, true);
@@ -1791,8 +1842,63 @@ mod tests {
         ] {
             assert_eq!(super::command(l), want);
         }
-        let key = "-----BEGIN PRIVATE KEY-----";
-        assert_eq!(super::lines([key].into_iter(), Style::Plain), [HIDDEN]);
+        for (l, want) in [
+            // What ends a word, with nothing in front of it or none behind.
+            (
+                "{ echo 'TOKEN=;evil'; } >x",
+                "{ echo 'TOKEN=[hidden, 2 words]'; } >x",
+            ),
+            (
+                "{ echo 'TOKEN=1<(Evil2)'; } >x",
+                "{ echo 'TOKEN=[hidden, 2 words]'; } >x",
+            ),
+            (
+                r"echo -e 'TOKEN=1\nevil' >x",
+                "echo -e 'TOKEN=[hidden, 2 words]' >x",
+            ),
+            (
+                "echo 'TOKEN=1 evil #-----' >x",
+                "echo 'TOKEN=[hidden, 3 words]' >x",
+            ),
+            (": '\n# TOKEN= '&evil", ": '\n# TOKEN= '[hidden, 2 words]"),
+            // The number is that of all of it, not of the line.
+            (
+                "echo \"TOKEN=1 \\\nevil\" >x",
+                "echo \"TOKEN=[hidden, 2 words]\n[hidden, 2 words]\" >x",
+            ),
+            ("password = Winter2026 \\\n x", "password = [hidden] \\\n x"),
+            ("TOKEN = x \\\n& evil", "TOKEN = [hidden] \\\n& evil"),
+            // A key is one thing, and nothing else is one.
+            ("-----BEGIN PRIVATE KEY-----", HIDDEN),
+            (
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEvQ==\n-----END RSA PRIVATE KEY-----",
+                "[hidden]\n[hidden]\n[hidden]",
+            ),
+            ("-----BEGIN ;evil; PRIVATE KEY-----", "[hidden, 4 words]"),
+            (
+                "-----BEGIN PRIVATE KEY-----\nComment: ;evil",
+                "[hidden]\n[hidden, 2 words]",
+            ),
+        ] {
+            assert_eq!(super::lines(l.split('\n'), Style::Shell).join("\n"), want);
+        }
+        for (l, want) in [
+            (
+                "* * * * * bob sh%TOKEN=1%evil",
+                "* * * * * bob sh%TOKEN=[hidden, 2 words]",
+            ),
+            (
+                "TOKEN = x \\\n* * * * * bob evil",
+                "TOKEN = [hidden]\n* * * * * bob evil",
+            ),
+        ] {
+            assert_eq!(super::lines(l.split('\n'), Style::Crontab).join("\n"), want);
+        }
+        // A lone `\\`, and the program below it.
+        assert_eq!(super::word_count("\\\nevil", false), 2);
+        let unit = "cat >x <<E\nEnvironment=DB_PASSWORD=Winter&2026\nE";
+        let shown = super::lines(unit.lines(), Style::Shell);
+        assert_eq!(shown[1], "Environment=DB_PASSWORD=[hidden, 2 words]");
     }
 
     fn one(l: &str, style: Style) -> String {
