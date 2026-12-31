@@ -205,6 +205,10 @@ const FOR_PEOPLE: &[&str] = &[
     "jupyter-lab",
     "jupyter-notebook",
     "jupyterhub",
+    "notebook",
+    "ipykernel_launcher",
+    ".vscode-server",
+    ".cursor-server",
     "ttyd",
     "wetty",
     "gotty",
@@ -224,7 +228,9 @@ const FOR_PEOPLE: &[&str] = &[
     "nomad",
 ];
 /// So do these, or they run commands for whoever watches the host. Only where
-/// root put the program there: anybody can call theirs `sshd`.
+/// root put the program there: anybody can call theirs `sshd`. (Then also next
+/// to an application. Who is root in its container gains nothing by it: a
+/// program that takes no connections is not looked at either.)
 const DAEMONS: &[&str] = &[
     "sshd",
     "sshd-session",
@@ -263,6 +269,14 @@ fn for_people(a: &ProcInfo) -> bool {
             .flat_map(|w| w.split('/').map(norm_name)),
     );
     names.iter().any(|n| FOR_PEOPLE.contains(&n.as_str()))
+}
+
+/// Building, installing, starting services or handing out shells is what it is
+/// there for.
+fn runs_what_it_is_told(a: &ProcInfo) -> bool {
+    fresh::builds(a)
+        || (fresh::names(a).iter()).any(|n| procs::starts_services(n, &a.exe))
+        || for_people(a)
 }
 
 /// Its script, module or archive, with the first word that it was given:
@@ -451,13 +465,17 @@ impl Apps {
             if !runtime(a) && !outside {
                 return Some(None);
             }
+            let program = norm_name(program_name(&a.exe));
+            if DAEMONS.contains(&program.as_str()) && (host.roots)(a) {
+                return Some(None);
+            }
             // Next to an application whoever broke into it can start one under
             // any name.
             let near = match home {
                 Home::System(_) => None,
                 _ => self.seen.values().flatten().find(|o| o.home == home),
             };
-            if near.is_none() && self.runs_what_it_is_told(a, host) {
+            if near.is_none() && runs_what_it_is_told(a) {
                 return Some(None);
             }
             let mut on = ports();
@@ -483,17 +501,6 @@ impl Apps {
         let is = is()?;
         self.seen.insert((a.pid, a.start), is.clone());
         is
-    }
-
-    /// Building, installing, starting services or handing out shells is what
-    /// it is there for.
-    fn runs_what_it_is_told(&self, a: &ProcInfo, host: &Host) -> bool {
-        let program = norm_name(program_name(&a.exe));
-        fresh::builds(a)
-            || fresh::manages_packages(a)
-            || (fresh::names(a).iter()).any(|n| procs::starts_services(n, &a.exe))
-            || for_people(a)
-            || DAEMONS.contains(&program.as_str()) && (host.roots)(a)
     }
 }
 
@@ -2740,6 +2747,18 @@ bash --version
             ),
             ("/usr/local/bin/node", "npm run build", container(1), false),
             (
+                "/opt/conda/bin/python3.11",
+                "/opt/conda/bin/python -m ipykernel_launcher -f /root/k.json",
+                container(1),
+                false,
+            ),
+            (
+                "/root/.vscode-server/bin/a1/node",
+                "/root/.vscode-server/bin/a1/node server-main.js",
+                container(1),
+                false,
+            ),
+            (
                 "/usr/bin/python3",
                 "/usr/bin/python3 /usr/bin/supervisord",
                 container(1),
@@ -2792,6 +2811,13 @@ bash --version
         w.memory.apps.ran = Told::default();
         w.serve(&[(&app, container(1)), (&other, container(1))]);
         assert_eq!(w.severity(&other, "id"), HIGH);
+        // The SSH server that came with the image hands out shells there too.
+        let sshd = |exe| p(30, 1, exe, "sshd -D");
+        for (exe, want) in [("/usr/sbin/sshd", false), ("/srv/sshd", true)] {
+            w.serve(&[(&app, container(1)), (&sshd(exe), container(1))]);
+            assert_eq!(w.apps.of(30, 30).is_some(), want, "{}", exe);
+            w.serve(&[(&app, container(1))]);
+        }
         // (Alone it is taken at its word.)
         let mut w = World::new();
         w.serve(&[(&other, container(1))]);
