@@ -28,6 +28,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
   uptime checks pass.
 - GCP deployment: `deploy/gcp/monitoring.sh` says so when nobody is mailed about
   its alerts, or when a policy looks at another VM or bucket than the one named.
+- GCP deployment: the alert "notification deliveries failed" missed the first
+  failed delivery of each notifier. If you have this alert, delete it and run
+  `deploy/gcp/monitoring.sh` again, with `ALERT_EMAIL`.
 
 ## [0.8.0] - 2026-12-31
 

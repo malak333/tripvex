@@ -204,6 +204,7 @@ and notifications that do not get out:
 | the server's disk is 80% full | less than 20% is free for 10 minutes, or no reading comes for an hour | `df -h /`, the Ops Agent |
 | no new backup for 12 hours | nothing arrived in the bucket for 12 hours, whatever the reason | `journalctl -u tripvex-backup` |
 | database backup failed | a backup run failed (at once) | the same |
+| notification deliveries failed | the server gave up on an alert to a notifier (phone, Slack), usually after more than an hour of trying. It does not send that alert again: read it in the dashboard | `journalctl -u tripvex-server` (names the notifier and the incident), `sudo tripvex-server test-notify --config /etc/tripvex/server.toml` |
 
 The first, third and fourth are mailed again every day while they last. The
 backup warning looks at what arrives in the bucket, so it also comes when the VM

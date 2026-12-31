@@ -68,6 +68,12 @@ has("Tripvex: agent endpoint unreachable", "old-check")
 has("Tripvex: the server cannot store alerts", "new-check")
 has("Tripvex: the server's disk is 80% full", "id-of-vm-1", "vector(0)")
 has("Tripvex: no new backup for 12 hours", "bucket-1", "vector(0)")
+# The first failure of a notifier brings a new series, which Google stores as 0:
+# increase() alone does not see it.
+failed = 'tripvex_notifications_total{status="failed"}'
+query = live["Tripvex: notification deliveries failed"]["conditions"][0]["conditionPrometheusQueryLanguage"]["query"]
+assert query == (f"sum(increase({failed}[15m])) > 0 or count(max by (notifier) ({failed}) unless "
+                 f"max by (notifier) (present_over_time({failed}[6h] offset 15m))) > 0"), query
 PY
 }
 
