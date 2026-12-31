@@ -369,14 +369,14 @@ What happened after the backup is forgotten. So after a restore:
   run `tripvex-server agent-key reset <agent id>` and approve it.
 - Incidents since then are gone from the server; agents do not send again what
   was delivered.
-- What was waiting when the backup was made happens now, a second time:
-  notifications, account lockouts, address bans, and host releases that were
-  asked for less than an hour ago. (An older release is given up. So is one that
-  the host carried out before, if it has been isolated again since. If a host is
-  still isolated, release it again.) Check that no account is locked that you
-  had restored since. Bans that were taken back
-  since the backup show as in force; if CrowdSec bans an address again, end it
-  with **Unban** in the incident.
+- Releases of hosts that were waiting when the backup was made are given up,
+  because the hosts may have been released since. `restore` says how many there
+  were. If a host is still isolated, release it again.
+- Whatever else was waiting then happens now, a second time: notifications,
+  account lockouts and address bans. Check that no account is locked that you
+  had restored since. Bans that were taken back since the backup show as in
+  force; if CrowdSec bans an address again, end it with **Unban** in the
+  incident.
 
 In a container, run `restore` with the same mounts while the server's
 container is stopped:
@@ -394,7 +394,11 @@ The backup must be readable by uid 65532 there.
 
 Use `pg_dump` and `pg_restore`, or your provider's snapshots, with every
 `tripvex-server` stopped during a restore. The list above of what to do
-afterwards applies as well.
+afterwards applies as well, with one difference: a release that was waiting goes
+out if it was asked for less than an hour ago. If the host had carried it out
+before and is isolated again, an agent up to 0.8.0 only says that it is done. So
+look whether the host is `online` a minute later, and release it again if it is
+still `contained`.
 
 ### On a new machine
 

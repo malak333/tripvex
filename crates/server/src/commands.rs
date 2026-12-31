@@ -124,6 +124,25 @@ fn mend_times(tx: &mut dyn Tx, agent: Option<&str>, now: u64) -> Result<(), Stri
 /// The result of a release that waited too long for its host.
 const EXPIRED: &str = "not sent: no report from this host reached the server within an hour after this release was asked for. If it is still isolated when it reports again, release it again";
 
+/// The result of a release that waited when the database was backed up.
+const RESTORED: &str = "not sent: the server's database was restored from a backup, and the host may have carried out this release before. If it is still isolated, release it again";
+
+/// The database was restored from a backup. A release that would go out now
+/// was asked for before that: the host may have carried it out, and have been
+/// isolated again since. Returns how many are given up.
+pub fn give_up_releases(tx: &mut dyn Tx, now: u64) -> Result<u64, String> {
+    tx.exec(
+        "UPDATE agent_commands SET status = 'skipped', done_ts = $2, result = $3
+         WHERE kind = $1 AND (status = 'pending' OR (status IN ('sent', 'recalled') AND sent_ts > $4))",
+        p![
+            RELEASE,
+            now,
+            RESTORED,
+            now.saturating_sub(RELEASE_ANSWER_SECS)
+        ],
+    )
+}
+
 /// Shown for a release that the host was sent and did not answer.
 pub const UNANSWERED: &str = "unanswered";
 
@@ -148,27 +167,26 @@ fn queueing(tx: &mut dyn Tx, now: u64) -> Result<(), String> {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         p![v],
     )?;
-    // A host knows a command by its number, and carries out each only once. So
-    // no number may come twice, also if the database is restored from a backup
-    // in between: they start from the time, in microseconds.
-    let from = now * 1_000_000;
+    // A host knows a command by its number, and carries out each only once.
+    let n = crate::util::fresh(now)?;
     match tx.dialect() {
         Dialect::Sqlite => {
             let set = tx.exec(
-                "UPDATE sqlite_sequence SET seq = CASE WHEN seq < $1 THEN $1 ELSE seq END WHERE name = 'agent_commands'",
-                p![from],
+                "UPDATE sqlite_sequence SET seq = CASE WHEN seq < $1 THEN $1 ELSE seq END + $2 WHERE name = 'agent_commands'",
+                p![n.from, n.step],
             )?;
             if set == 0 {
                 tx.exec(
                     "INSERT INTO sqlite_sequence(name, seq) VALUES('agent_commands', $1)",
-                    p![from],
+                    p![n.from + n.step],
                 )?;
             }
         }
         Dialect::Postgres => {
             tx.query(
-                "SELECT setval('agent_commands_id_seq', $1) FROM agent_commands_id_seq WHERE last_value < $1",
-                p![from],
+                "SELECT setval('agent_commands_id_seq', CASE WHEN last_value < $1 THEN $1 ELSE last_value END + $2)
+                 FROM agent_commands_id_seq",
+                p![n.from, n.step],
             )?;
         }
     }
@@ -624,6 +642,42 @@ mod tests {
     use crate::db::upsert_agent;
     use crate::store::Store;
     use tripvex_common::AgentInfo;
+
+    /// A restored database counts on from where it was when the backup was made.
+    #[test]
+    fn a_number_does_not_come_twice_if_the_database_is_set_back() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            let a = AgentInfo {
+                id: "web-01".into(),
+                ..Default::default()
+            };
+            upsert_agent(tx, &a, 100, "online", None)?;
+            crate::agentkeys::enroll(tx, "web-01", &Default::default(), "", false, 100)?;
+            let set_back = match tx.dialect() {
+                Dialect::Sqlite => {
+                    "UPDATE sqlite_sequence SET seq = $1 WHERE name = 'agent_commands'"
+                }
+                Dialect::Postgres => "SELECT setval('agent_commands_id_seq', $1)",
+            };
+            // The clock is right; or it was ahead for a while before that.
+            let ahead = 900_000 * 1_000_000_i64;
+            for (seq, from) in [(1, 2000 * 1_000_000), (ahead, ahead)] {
+                let mut ids = std::collections::BTreeSet::new();
+                for n in 0..5 {
+                    tx.query(set_back, p![seq])?;
+                    tx.exec("UPDATE agent_commands SET status = 'done'", p![])?;
+                    let incident = format!("inc-{seq}-{n}");
+                    assert_eq!(fan_out(tx, &incident, "", LOCK, "deploy", 2000)?, 1);
+                    let id = take(tx, "web-01", 2000)?[0].0;
+                    assert!(id > from, "{id}");
+                    assert!(ids.insert(id), "{id} in {ids:?}");
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn fan_out_deliver_finish_and_undo() {

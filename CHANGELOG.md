@@ -39,7 +39,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
   host could be shown as done while the host stayed cut off, if it had also been
   released since that backup. The server now gives every command a number that it
   has never used, so the host carries the release out, whatever version its agent
-  has. And an agent no longer answers "done" to a release that it carried out
+  has. A release that was still waiting in the backup is given up, and `restore`
+  says so. And an agent no longer answers "done" to a release that it carried out
   before while its host is isolated again: it says that, and asks for another one.
 - After a restore, the server is stricter about agent keys that were handed out
   since the backup. The database stays as it is.

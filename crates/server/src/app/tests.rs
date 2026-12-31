@@ -2217,13 +2217,14 @@ async fn enrollment_on_another_server_is_seen_at_once() {
     let (base, state) = spawn_server("").await;
     assert_eq!(state.agent_generation("web-77").await.unwrap(), None);
     // "The other server" enrolls it straight in the database.
-    state
+    let generation = state
         .tx(|tx| {
-            crate::agentkeys::enroll(tx, "web-77", &Default::default(), "", false, 1).map(|_| ())
+            crate::agentkeys::enroll(tx, "web-77", &Default::default(), "", false, 1)?;
+            Ok(crate::agentkeys::generation(tx, "web-77")?.unwrap().0)
         })
         .await
         .unwrap();
-    let key = crate::agentkeys::derive(&state.agent_secret().await.unwrap(), "web-77", 1);
+    let key = crate::agentkeys::derive(&state.agent_secret().await.unwrap(), "web-77", generation);
     let r = post_as_agent(
         &base,
         API_HEARTBEAT,
