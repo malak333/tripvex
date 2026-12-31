@@ -70,6 +70,8 @@ const SEVERITIES: &[(Severity, &[&str])] = &[
             "web.script_written",
             "fs.mass_encryption",
             "cred.read",
+            "backup.destroyed",
+            "vm.mass_removed",
             "log.clear_attempt",
             "log.truncated",
             "agent.config_changed",

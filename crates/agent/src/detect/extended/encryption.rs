@@ -554,7 +554,7 @@ impl Disk for Here {
 /// When a process started, by the clock on the wall. `start`: in ticks since
 /// the host did.
 #[cfg(target_os = "linux")]
-fn began(start: u64) -> Option<SystemTime> {
+pub(super) fn began(start: u64) -> Option<SystemTime> {
     let clock = |id| {
         // SAFETY: an all-zero timespec is valid, and the call only writes it.
         let mut t: libc::timespec = unsafe { std::mem::zeroed() };
@@ -573,7 +573,7 @@ fn began(start: u64) -> Option<SystemTime> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn began(_start: u64) -> Option<SystemTime> {
+pub(super) fn began(_start: u64) -> Option<SystemTime> {
     None
 }
 

@@ -18,6 +18,7 @@ pub mod net;
 pub mod origin;
 pub mod playbook;
 pub mod procs;
+mod pve_tasks;
 pub mod shells;
 pub mod updates;
 

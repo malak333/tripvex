@@ -16,10 +16,12 @@ mod encryption;
 pub(super) mod files;
 mod firewall;
 mod fresh;
+mod guests;
 mod hooks;
 mod orders;
 pub mod places;
 mod programs;
+mod recovery;
 mod secrets;
 mod sends;
 mod starts;
@@ -71,6 +73,8 @@ pub const RULES: &[&str] = &[
     traces::HISTORY_RULE,
     traces::DNS_RULE,
     traces::CONFIG_RULE,
+    recovery::RULE,
+    guests::RULE,
 ];
 
 /// Of these rules only one reports a start (see `told::one_per_start`)...
@@ -162,6 +166,8 @@ pub struct Memory {
     keeps_out: Option<firewall::Both>,
     /// The settings an agent left in the usual state directory were looked at.
     config_moved: bool,
+    /// Snapshots, backups and guests that were removed.
+    removals: recovery::Removals,
     /// How much was reported today.
     daily: Daily,
     /// It is still to be seen whether the firewall stays open.
@@ -170,6 +176,9 @@ pub struct Memory {
     /// Scripts that the web server wrote, until no more follow.
     #[serde(skip)]
     web_waits: bool,
+    /// Snapshots or guests that were removed, until no more follow.
+    #[serde(skip)]
+    removals_wait: bool,
     #[serde(skip)]
     changed: bool,
 }
@@ -177,7 +186,10 @@ pub struct Memory {
 impl Memory {
     /// Is something that was seen still being looked into?
     pub fn waits(&self) -> bool {
-        self.firewall_waits || self.web_waits || self.held.iter().any(|h| !h.told)
+        self.firewall_waits
+            || self.web_waits
+            || self.removals_wait
+            || self.held.iter().any(|h| !h.told)
     }
 
     /// A new baseline: all of it is learned again. How the agent was set
@@ -211,6 +223,7 @@ impl Memory {
             changed |= std::mem::take(&mut b.changed);
         }
         changed |= std::mem::take(&mut self.daily.changed);
+        changed |= self.removals.take_changed();
         changed
     }
 }
@@ -418,7 +431,7 @@ static LISTENING: OnceLock<Config> = OnceLock::new();
 /// Is it worth waiting a moment for the arguments of the program that is
 /// starting?
 #[cfg(target_os = "linux")]
-pub fn wants_arguments(program: &str, ppid: u32) -> bool {
+pub fn wants_arguments(program: &str, ppid: u32, user: &str) -> bool {
     let Some(cfg) = LISTENING.get() else {
         return false;
     };
@@ -449,7 +462,9 @@ pub fn wants_arguments(program: &str, ppid: u32) -> bool {
         }
         Some(p)
     };
-    traces::worth_a_wait(program) || starts::worth_a_wait(program, parent, cfg)
+    traces::worth_a_wait(program)
+        || starts::worth_a_wait_for_root(program, user)
+        || starts::worth_a_wait(program, parent, cfg)
 }
 
 /// Are any of these rules on?
@@ -482,6 +497,7 @@ pub fn starting(c: &Captured) {
         let _hangs = crate::util::at_work();
         programs::note_start(c.p.pid, &c.p.exe);
         sends::note(c);
+        recovery::note(c);
     }
 }
 
@@ -504,6 +520,8 @@ pub struct Extended {
     config: traces::OwnConfig,
     startup: startup::Startup,
     firewall: firewall::Firewall,
+    recovery: recovery::Recovery,
+    guests: guests::Guests,
     homes: Vec<PathBuf>,
     /// Those with credentials in them.
     secret_files: Vec<std::sync::Arc<secrets::Watched>>,
@@ -611,6 +629,8 @@ impl Extended {
             config: traces::OwnConfig::new(traces::own_config()),
             startup: Default::default(),
             firewall: Default::default(),
+            recovery: Default::default(),
+            guests: Default::default(),
             homes: Vec::new(),
             secret_files: Vec::new(),
             logins: VecDeque::new(),
@@ -668,6 +688,18 @@ impl Extended {
         if active(firewall::RULE) {
             out.extend(self.firewall.answer(now, memory));
             memory.firewall_waits = self.firewall.waits();
+        }
+        let new = fresh.iter().filter(|_| !self.first);
+        let new = started.iter().chain(new);
+        let new = new.filter(|c| !procs::allowed(&c.p, cfg));
+        let on = (active(recovery::RULE), active(guests::RULE));
+        if on.0 || on.1 {
+            let (r, g) = (&mut self.recovery, &mut self.guests);
+            let found = removed(r, g, new, all, tripvex_common::now(), memory);
+            out.extend(found.into_iter().filter(|f| match f.rule == guests::RULE {
+                true => on.1,
+                false => on.0,
+            }));
         }
         if active(NEW_PROGRAM_RULE) {
             let known = started.iter().chain(fresh.iter().filter(|_| !self.first));
@@ -950,6 +982,11 @@ impl Extended {
                 .look(&self.homes, &places, &|p| decoys.contains(p));
             files::mark_secrets(&self.secret_files);
         }
+        #[cfg(target_os = "linux")]
+        if active(recovery::RULE) || active(guests::RULE) {
+            let node = &mut state.extended.removals.node;
+            self.guests.look(&places, tripvex_common::now(), node);
+        }
         if active(web::RULE) || active(starts::SERVICE_RULE) {
             web::read_roots(&places);
         }
@@ -1102,6 +1139,31 @@ impl Extended {
             state.touch();
         }
     }
+}
+
+/// Snapshots, backups and guests that were removed. Both rules look at the same
+/// things: what one of them finds makes the other's worse.
+fn removed<'a>(
+    recovery: &mut recovery::Recovery,
+    guests: &mut guests::Guests,
+    new: impl Iterator<Item = &'a Captured>,
+    all: &[ProcInfo],
+    now: u64,
+    memory: &mut Memory,
+) -> Vec<Finding> {
+    for c in new {
+        recovery.started(c, now);
+        guests.started(c, now);
+    }
+    guests.pass(all, now, &mut memory.removals.node);
+    let disks = match guests.is_node() {
+        true => recovery.guests_disks(now, &guests.explains(now)),
+        false => Vec::new(),
+    };
+    let mut found = recovery.judged(now, guests.is_node());
+    found.extend(guests.judged(disks, now, &mut memory.removals.node));
+    memory.removals_wait = recovery.waits() || guests.waits();
+    recovery.tell(found, memory, now)
 }
 
 /// The rules about start-up files that are on.

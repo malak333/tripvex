@@ -228,6 +228,30 @@ const BRIEF: &[&str] = &[
     "rc-service",
     "telnet",
 ];
+/// The same, but only where root starts them: an ordinary user could keep the
+/// thread that waits busy with these, and does no harm with them.
+const BRIEF_OF_ROOT: &[&str] = &[
+    "zfs",
+    "zpool",
+    "btrfs",
+    "lvm",
+    "lvremove",
+    "vgremove",
+    "snapper",
+    "timeshift",
+    "restic",
+    "borg",
+    "proxmox-backup-client",
+    "proxmox-backup-manager",
+    "qm",
+    "pct",
+];
+
+/// Is root starting one of those?
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn worth_a_wait_for_root(program: &str, user: &str) -> bool {
+    BRIEF_OF_ROOT.contains(&basename(program)) && user == "root"
+}
 
 /// Is it worth a moment's wait to read the arguments of what is starting?
 /// Asked in the thread that has to keep up with the kernel. `parent`: who
@@ -2277,6 +2301,18 @@ pub mod tests {
             "zip -r a.zip a",
         ] {
             assert!(!of(no), "{}", no);
+        }
+    }
+
+    #[test]
+    fn what_is_waited_for_only_when_root_starts_it() {
+        for yes in ["/usr/sbin/zfs", "btrfs", "/usr/sbin/lvm", "/usr/bin/borg"] {
+            assert!(worth_a_wait_for_root(yes, "root"), "{}", yes);
+            assert!(!worth_a_wait_for_root(yes, "ann"), "{}", yes);
+        }
+        // Started far too often, by root as well.
+        for no in ["cat", "ls", "kill", "sh", "bash", "python3", "sleep", "rm"] {
+            assert!(!worth_a_wait_for_root(no, "root"), "{}", no);
         }
     }
 

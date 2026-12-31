@@ -2756,7 +2756,7 @@ pub fn capture_opened(
             }
         }
     } else if matches!(basename(path), "pkill" | "pgrep" | "killall")
-        || super::extended::wants_arguments(path, ppid)
+        || super::extended::wants_arguments(path, ppid, &p.user)
     {
         // Whom it kills is in its command line only, and it is gone long
         // before the next pass. (On Debian pkill is a link to pgrep.)
