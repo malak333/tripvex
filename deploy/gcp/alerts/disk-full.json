@@ -1,0 +1,27 @@
+{
+  "displayName": "Tripvex: the server's disk is 80% full",
+  "combiner": "OR",
+  "severity": "ERROR",
+  "conditions": [
+    {
+      "displayName": "Tripvex: the server's disk is 80% full",
+      "conditionPrometheusQueryLanguage": {
+        "query": "(min(last_over_time({\"agent.googleapis.com/disk/percent_used\",monitored_resource=\"gce_instance\",instance_id=\"@VM_ID@\",state=\"free\"}[1h])) or vector(0)) < 20",
+        "duration": "600s",
+        "evaluationInterval": "60s"
+      }
+    }
+  ],
+  "documentation": {
+    "subject": "Tripvex: the server's disk is 80% full",
+    "content": "Less than 20% of the disk of @VM@ is free. It holds the database, its backups and the logs: when it is full, the server cannot store alerts.\n\nOn the VM:\n\n- `df -h /` shows how full it is. If there is plenty of room, no reading has come for an hour: look at `systemctl status google-cloud-ops-agent`. If the VM was built anew, run `deploy/gcp/monitoring.sh` again.\n- `sudo du -xah / | sort -h | tail -30` shows what takes the room.\n\nWhat may go: `/var/lib/tripvex-server/tripvex.db.replaced-*`, the old database that a restore set aside, once the restored one is good. Nothing removes it by itself. Leave `tripvex.db`, `tripvex.db-wal` and `tripvex.db-shm` alone, and the `tripvex.db.before-v*` files if you may have to roll an upgrade back (the last three are kept).\n\nIf the database itself has grown, enlarge the disk: `gcloud compute disks resize @VM@ --size 40GB`, then restart the VM once, which makes the file system larger. Agents keep their alerts meanwhile.",
+    "mimeType": "text/markdown"
+  },
+  "alertStrategy": {
+    "autoClose": "1800s"
+  },
+  "repeatEvery": "86400s",
+  "userLabels": {
+    "app": "tripvex"
+  }
+}

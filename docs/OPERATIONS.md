@@ -360,6 +360,9 @@ What happened after the backup is forgotten. So after a restore:
 
 - Do again what was done since then: **revoked API keys, reset agent keys and
   blocked agents.** Until you do, those keys work again.
+- Allow again what you had allowed since then with `tripvex-server agent quiet`
+  (or "If it goes quiet..." in the dashboard). Until you do, such a host raises
+  an alarm when it is off.
 - Hosts that joined since then, or got a new key, are refused. New ones ask
   again and wait in `tripvex-server agent pending`, as do hosts whose key had been
   reset but not approved when the backup was made. For one that got a new key,
@@ -393,9 +396,79 @@ Use `pg_dump` and `pg_restore`, or your provider's snapshots, with every
 `tripvex-server` stopped during a restore. The list above of what to do
 afterwards applies as well.
 
-Try a restore on a spare machine before you need one, with the `[[notifier]]`
-and `[[directory]]` sections taken out of its config: it would otherwise send
-what was waiting in the backup.
+### On a new machine
+
+When the server's machine is lost, the agents come back by themselves, with the
+keys they have, if the new one has all of these:
+
+- the name or address in the agents' `urls`. Keep the IP address too if you can:
+  a host that is cut off has no DNS and reaches only the address it knew. With
+  another address it stays away, and has to be released on the host itself
+  (`tripvex-agent release`);
+- the old certificate, or a new one that the agents trust (with a private CA:
+  from the same CA);
+- the old config and secrets: `agent_key_secret`, `agent_tokens` and `audit_key`;
+- the database from the backup.
+
+Keep the agents away until the last one is in place, for example by leaving the
+port closed in the firewall: a server with an empty database knows none of them.
+They keep their calls meanwhile.
+
+1. Install the server first, with the port closed: the package makes the
+   `tripvex` account. Then put back `/etc/tripvex` and the certificate. That
+   account must be able to read them (`root:tripvex`, mode 0640).
+2. Stop the server if it runs, and restore the backup as above.
+3. Start it with `sudo systemctl enable --now tripvex-server`: a new package does
+   not start it at boot by itself. Check it on the machine, as the port is
+   closed. (With a private CA, add `--cacert <your ca.pem>` to `curl`.)
+   `audit verify` must say `"ok": true`, and `entries` must not be just a few: an
+   empty database verifies as well.
+
+   ```bash
+   curl --resolve tripvex.example.com:8443:127.0.0.1 https://tripvex.example.com:8443/readyz
+   sudo tripvex-server audit verify
+   ```
+
+   From this start on, a clock runs: half a minute after
+   `server.offline_after_secs` (180), the server reports every agent it has not
+   heard from, and those that have been silent for longer than
+   `server.quiet_after_secs` as critical. If you need longer until step 5, restart
+   it before three minutes are over, and again every three minutes: each start
+   counts anew.
+4. While the port is closed, do again what was changed since the backup:
+   - `tripvex-server api-key revoke` for API keys that were revoked;
+   - `tripvex-server agent-key reset` for agents whose key was reset or that were
+     blocked: once is enough (with a server up to 0.8.0, once for each time). An
+     agent that you had blocked stays out as long as you do not approve it when it
+     asks for a new key. If the command says
+     `no enrolled agent`, that agent joined after the backup: set
+     `enrollment = "approval"`, so that it has to wait for you as well;
+   - `tripvex-server agent quiet` for hosts that may be quiet, and for those whose
+     key you have just reset.
+5. Restart the server and open the port right after that, within two minutes:
+   agents try only once per `heartbeat_secs` (60).
+6. See in the dashboard that every host is back. One that is cut off shows as
+   `contained`, also if that happened after the backup. Release it as usual, and
+   look again a minute later that it is `online`. Then go through the rest of the
+   list above.
+
+In a container, publish the port only on the machine itself until step 5
+(`-p 127.0.0.1:8443:8443`), and then make the container again with the port open:
+Docker passes published ports by the host's own firewall. Where the steps say
+`systemctl` and `sudo tripvex-server`, use `docker start` and
+`docker exec <container> /usr/bin/tripvex-server`.
+
+### Try it before you need it
+
+Restore a backup on a spare machine now and then. It holds the real keys and
+everything the server knows, so:
+
+- take the `[[notifier]]`, `[[directory]]` and `[crowdsec]` sections out of its
+  config, or it sends what was waiting in the backup, locks accounts and bans
+  addresses for real, and reports every host as silent;
+- leave its backup job off: its copies must not end up among the real ones;
+- put it where the agents cannot reach it, and block its way out;
+- delete the machine and its disk afterwards.
 
 ## 6. Upgrades
 

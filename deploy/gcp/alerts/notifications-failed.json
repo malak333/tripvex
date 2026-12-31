@@ -6,7 +6,7 @@
     {
       "displayName": "Tripvex: notification deliveries failed",
       "conditionPrometheusQueryLanguage": {
-        "query": "sum(increase(tripvex_notifications_total{status=\"failed\"}[15m])) > 0",
+        "query": "sum(increase(tripvex_notifications_total{status=\"failed\"}[15m])) > 0 or count(max by (notifier) (tripvex_notifications_total{status=\"failed\"}) unless max by (notifier) (present_over_time(tripvex_notifications_total{status=\"failed\"}[6h] offset 15m))) > 0",
         "duration": "0s",
         "evaluationInterval": "60s"
       }
