@@ -200,6 +200,13 @@ impl Engine {
                 .fast(&self.cfg, &mut self.state, &started, &plist),
         );
         out.extend(self.procs.scan(&self.cfg, &mut plist, started));
+        // (After that: it fills in command lines.) integration: windows, the
+        // starts from the event log instead of `&[]`
+        #[cfg(not(target_os = "linux"))]
+        out.extend(
+            self.extended
+                .elsewhere(&self.cfg, &mut self.state, &[], &plist),
+        );
         out.extend(procs::scan_ptrace(&self.cfg, &heard, &parents));
         out.extend(self.procs.scan_crashes(&self.cfg, &heard));
 
@@ -914,6 +921,7 @@ pub fn apply_rule_overrides(cfg: &Config, findings: Vec<Finding>) -> Vec<Finding
             if !rule_active(cfg, &f.rule) {
                 return None;
             }
+            extended::mark_campaign(cfg, &mut f);
             if let Some(s) = cfg.rules.get(&f.rule).and_then(|r| r.severity) {
                 // What the rules of the extended profile rate low is harmless
                 // most of the time: a package that was installed, a backup.

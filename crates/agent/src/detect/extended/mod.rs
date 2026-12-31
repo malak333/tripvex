@@ -9,7 +9,9 @@
 
 #[cfg(test)]
 mod anything;
+mod arguments;
 mod ask;
+mod campaign;
 mod code;
 mod commands;
 mod encryption;
@@ -71,13 +73,14 @@ pub const RULES: &[&str] = &[
     traces::HISTORY_RULE,
     traces::DNS_RULE,
     traces::CONFIG_RULE,
+    campaign::RULE,
 ];
 
 /// Of these rules only one reports a start (see `told::one_per_start`)...
 const ONE_PER_START: &[&str] = &[
     "proc.app_shell",
     "proc.tunnel",
-    "proc.campaign_name",
+    campaign::RULE,
     "net.drop_site",
     "cred.metadata",
 ];
@@ -162,6 +165,9 @@ pub struct Memory {
     keeps_out: Option<firewall::Both>,
     /// The settings an agent left in the usual state directory were looked at.
     config_moved: bool,
+    /// What `arguments` told, and the rules in there whose first pass is over.
+    by_arguments: Told,
+    looked: BTreeSet<String>,
     /// How much was reported today.
     daily: Daily,
     /// It is still to be seen whether the firewall stays open.
@@ -210,6 +216,7 @@ impl Memory {
         ] {
             changed |= std::mem::take(&mut b.changed);
         }
+        changed |= std::mem::take(&mut self.by_arguments.changed);
         changed |= std::mem::take(&mut self.daily.changed);
         changed
     }
@@ -647,6 +654,7 @@ impl Extended {
             self.starts
                 .judge(cfg, on, &fresh, memory, learn || self.first),
         );
+        out.extend(arguments::judge(cfg, started.iter().chain(&fresh), memory));
         if active(traces::LOG_RULE) {
             self.logs.started(started.iter().chain(&fresh), all);
         }
@@ -800,6 +808,29 @@ impl Extended {
             .into_iter()
             .map(|f| without_lines(cfg, tidy(f)))
             .collect()
+    }
+
+    /// The same where the kernel does not report starts: of all rules here
+    /// only those that go by the arguments. `ended`: starts that something else
+    /// told of, such as the event log. They are in no other list.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn elsewhere(
+        &mut self,
+        cfg: &Config,
+        state: &mut State,
+        ended: &[Captured],
+        all: &[ProcInfo],
+    ) -> Vec<Finding> {
+        let memory = &mut state.extended;
+        let fresh = self.polled.fresh(all, ended);
+        let mut out = arguments::judge(cfg, ended.iter().chain(&fresh), memory);
+        out.extend(memory.daily.summaries());
+        let seen = ended.iter().chain(&fresh).map(|c| (c.p.pid, c.p.start));
+        let out = told::one_per_start(out, ONE_PER_START, TOGETHER_WITH, seen);
+        if memory.take_changed() {
+            state.touch();
+        }
+        out.into_iter().map(tidy).collect()
     }
 
     /// Files that run something by themselves, on top of what the integrity
@@ -1101,6 +1132,16 @@ impl Extended {
             state.extended.held.clear();
             state.touch();
         }
+    }
+}
+
+/// Say so where a finding is about something the attack tool ARTEX leaves
+/// behind: `proc.campaign_name` for what the other rules find.
+pub fn mark_campaign(cfg: &Config, f: &mut Finding) {
+    if rule_active(cfg, campaign::RULE) {
+        let set = cfg.rules.get(campaign::RULE).and_then(|r| r.severity);
+        let by_root = |p: &str| campaign::by_root(&places::Places::now(), p);
+        campaign::mark(f, set.unwrap_or(tripvex_common::Severity::High), &by_root);
     }
 }
 

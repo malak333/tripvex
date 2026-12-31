@@ -216,6 +216,18 @@ pub fn given<'a>(name: &str, args: &[&'a str]) -> Option<(Given<'a>, Vec<&'a str
     Some((Given::Input, values))
 }
 
+/// The file, or the module, that an interpreter or a shell was given to run.
+pub fn script<'a>(name: &str, args: &[&'a str]) -> Option<&'a str> {
+    let given = match crate::detect::procs::is_shell(name) {
+        true => shell(args),
+        false => given(name, args)?.0,
+    };
+    match given {
+        Given::Script(s) | Given::Module(s) => Some(s),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
