@@ -27,8 +27,13 @@ pub const RULE: &str = "proc.app_shell";
 /// The rules that ask which process is an application.
 pub const ASKED_BY: &[&str] = &[RULE];
 
-/// So long an application is only watched. Weekly jobs are in it.
-const LEARN: u64 = 7 * 86_400;
+/// So many days an application is only watched. Weekly jobs are in it.
+const LEARN: u64 = 7;
+/// After so many days without it that begins again: what it ran before is
+/// about to be forgotten (`Told`).
+const AWAY: u64 = 14;
+/// What the applications share that there was no more room for.
+const OTHERS: &str = "others";
 /// Somebody at work, and not two jobs of the same day.
 const TOGETHER: Duration = Duration::from_secs(600);
 /// So many findings that are not high a day, for one application.
@@ -47,12 +52,22 @@ const CLOCK_SANE: u64 = 1_700_000_000;
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 #[serde(default)]
 pub struct Known {
-    /// When each was first seen, in seconds since 1970 (0: the clock did not
-    /// say), and the last day it was.
-    apps: BTreeMap<String, (u64, u64)>,
+    apps: BTreeMap<String, Watched>,
     ran: Told,
     #[serde(skip)]
     changed: bool,
+}
+
+/// How long an application is known.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(default)]
+struct Watched {
+    /// In seconds since 1970. 0: the clock did not say.
+    since: u64,
+    /// The last day it ran, and on how many it did. (A host can be off for a
+    /// week, and its clock can jump.)
+    last: u64,
+    days: u64,
 }
 
 impl Known {
@@ -62,32 +77,39 @@ impl Known {
 
     /// Note that this one runs. Returns what it is remembered by.
     fn meet(&mut self, id: String, now: u64) -> String {
-        if !self.apps.contains_key(&id) && self.apps.len() >= MAX_APPS {
-            let gone = |(_, last): &(u64, u64)| now / 86_400 > last + 30;
-            self.apps.retain(|_, a| !gone(a));
+        let today = now / 86_400;
+        let full = |known: &Known| !known.apps.contains_key(&id) && known.apps.len() >= MAX_APPS;
+        if full(self) {
+            self.apps.retain(|_, a| today <= a.last + 30);
         }
         // (No application pushes out what is known of another.)
-        let full = !self.apps.contains_key(&id) && self.apps.len() >= MAX_APPS;
-        let id = if full { "others".to_string() } else { id };
-        let seen = self.apps.entry(id.clone()).or_default();
-        let before = *seen;
+        let id = if full(self) { OTHERS.into() } else { id };
+        let before = self.apps.get(&id).cloned();
+        let mut a = before.clone().unwrap_or_default();
         if now >= CLOCK_SANE {
-            if seen.0 < CLOCK_SANE || seen.0 > now {
-                seen.0 = now;
+            if a.since == 0 || a.since > now || today > a.last + AWAY {
+                a = Watched {
+                    since: now,
+                    ..Watched::default()
+                };
             }
-            seen.1 = now / 86_400;
+            a.days += u64::from(a.last != today);
+            a.last = today;
         }
-        self.changed |= *seen != before || before.0 == 0;
+        if before.as_ref() != Some(&a) {
+            self.changed = true;
+            self.apps.insert(id.clone(), a);
+        }
         id
     }
 
-    /// Seconds since it was first seen.
-    fn known_for(&self, id: &str, now: u64) -> u64 {
-        let since = self.apps.get(id).map_or(0, |a| a.0);
-        match since {
-            0 => 0,
-            s => now.saturating_sub(s),
-        }
+    /// For how many days it has been watched. (Of the `OTHERS` nobody knows.)
+    fn days(&self, id: &str, now: u64) -> u64 {
+        let a = self.apps.get(id).filter(|a| a.since != 0 && id != OTHERS);
+        a.map_or(0, |a| {
+            let since = now.saturating_sub(a.since) / 86_400;
+            since.min(a.days.saturating_sub(1))
+        })
     }
 }
 
@@ -1506,7 +1528,7 @@ impl Apps {
         let mut out = Vec::new();
         for (id, mut n) in new {
             let Memory { apps, daily, .. } = &mut *memory;
-            let known_for = apps.known_for(&id, now);
+            let known_for = apps.days(&id, now);
             let learns = now < CLOCK_SANE || known_for < LEARN;
             // (`tell_if` without room: asked, and not noted yet.)
             let mut is_new = |key: &str| {
@@ -1768,8 +1790,8 @@ fn called(a: &ProcInfo) -> String {
     )
 }
 
-fn days(secs: u64) -> String {
-    match secs / 86_400 {
+fn days(n: u64) -> String {
+    match n {
         0 => "less than a day".into(),
         1 => "1 day".into(),
         n => format!("{} days", n),
@@ -1867,7 +1889,7 @@ fn finding(
         detail.push_str(&format!("It had not done that in the {} that Tripvex has known it. Few applications need this; somebody who has just found a way to run commands through one nearly always does it.", since));
     }
     if learns {
-        detail.push_str(" This is rated medium, not high: Tripvex has known the application for less than 7 days, and this may be its normal work.");
+        detail.push_str(" This is rated medium, not high: Tripvex has watched the application for less than 7 days so far, and this may be its normal work.");
     }
     let key = sign.map_or_else(|| n.ran[0].0.clone(), |(s, ..)| format!("!{}", s.name));
     let home = match &n.app.home {
@@ -2363,11 +2385,19 @@ bash --version
             f.first().map(|f| f.severity)
         }
 
+        /// It runs for so many days.
+        fn lives(&mut self, app: &ProcInfo, days: u64) {
+            for _ in 0..days {
+                self.now += DAY;
+                self.serve(&[(app, container(1))]);
+            }
+        }
+
         /// It has been known for eight days.
         fn with(app: &ProcInfo) -> World {
             let mut w = World::new();
             w.serve(&[(app, container(1))]);
-            w.now += 8 * DAY;
+            w.lives(app, 8);
             w
         }
     }
@@ -2406,11 +2436,11 @@ bash --version
         assert!(f.detail.contains("8 days"), "{}", f.detail);
         assert_eq!(w.severity(&app, "uname -r"), None);
         // Seen all the time, and then not for longer than a month.
-        w.now += 20 * DAY;
+        w.lives(&app, 20);
         assert_eq!(w.severity(&app, "uname -a"), None);
-        w.now += 20 * DAY;
+        w.lives(&app, 20);
         assert_eq!(w.severity(&app, "uname -a"), None);
-        w.now += 31 * DAY;
+        w.lives(&app, 31);
         assert_eq!(w.severity(&app, "uname -a"), MEDIUM);
         assert_eq!(w.severity(&app, "id -u"), MEDIUM);
         assert_eq!(w.severity(&app, "id"), HIGH);
@@ -2423,16 +2453,49 @@ bash --version
         let mut w = World::new();
         w.serve(&[(&app, container(1))]);
         assert_eq!(w.severity(&app, "df -h"), None);
-        w.now += 6 * DAY;
+        w.lives(&app, 6);
         let f = w.runs(&app, "id; cat /etc/shadow").remove(0);
         assert_eq!(f.severity, Severity::Medium);
         assert!(f.detail.contains("less than 7 days"), "{}", f.detail);
-        w.now += 2 * DAY;
+        w.lives(&app, 2);
         for l in ["df -h", "id", "cat /etc/shadow"] {
             assert_eq!(w.severity(&app, l), None, "{}", l);
         }
         assert_eq!(w.severity(&app, "cat ~/.ssh/id_rsa"), None, "the same sign");
         assert_eq!(w.severity(&app, "sudo -l"), HIGH);
+    }
+
+    /// What counts is how long it was watched, and not what the clock says.
+    #[test]
+    fn days_without_it_teach_nothing() {
+        let app = node(10);
+        // The host was off for ten days.
+        let mut w = World::new();
+        w.serve(&[(&app, container(1))]);
+        w.now += 9 * DAY;
+        w.lives(&app, 1);
+        assert_eq!(w.severity(&app, "id"), MEDIUM);
+        // It started with a clock that was a year behind.
+        let mut w = World::new();
+        w.now -= 365 * DAY;
+        w.serve(&[(&app, container(1))]);
+        w.now = NOW;
+        w.serve(&[(&app, container(1))]);
+        assert_eq!(w.severity(&app, "id"), MEDIUM);
+        // Its daily work was forgotten while it was gone.
+        let mut w = World::new();
+        for _ in 0..20 {
+            w.lives(&app, 1);
+            w.runs(&app, "id");
+        }
+        w.now += 40 * DAY;
+        w.serve(&[(&app, container(1))]);
+        assert_eq!(w.severity(&app, "id"), MEDIUM);
+        // After a week off it is still known.
+        let mut w = World::with(&app);
+        w.now += 7 * DAY;
+        w.serve(&[(&app, container(1))]);
+        assert_eq!(w.severity(&app, "id"), HIGH);
     }
 
     #[test]
@@ -2734,7 +2797,10 @@ bash --version
         for l in ["df -h", "id"] {
             w.runs(&app, l);
         }
-        w.now += 8 * DAY;
+        for _ in 0..8 {
+            w.now += DAY;
+            w.serve(&[(&app, home())]);
+        }
         let app = p(11, 1, new, "node /srv/app/dist/main.js");
         w.serve(&[(&app, home())]);
         for l in ["df -h", "id"] {
@@ -2837,7 +2903,7 @@ bash --version
         // One that fetches from anywhere.
         let mut w = World::with(&app);
         for n in 0..12u8 {
-            w.now += DAY;
+            w.lives(&app, 1);
             let line = format!("curl https://{}.example.com/", char::from(b'a' + n));
             let want = if n < 10 { MEDIUM } else { None };
             assert_eq!(w.severity(&app, &line), want, "{}", n);
@@ -2850,6 +2916,13 @@ bash --version
             known.meet(format!("x{}", n), NOW);
         }
         assert!(known.apps.len() <= MAX_APPS + 1 && known.apps.contains_key("first"));
+        // Those there is no room for are never known for long.
+        for n in 0..20 {
+            known.meet("last".into(), NOW + n * DAY);
+            known.meet("first".into(), NOW + n * DAY);
+        }
+        let days = |id| known.days(id, NOW + 19 * DAY);
+        assert_eq!((days("first"), days("last"), days(OTHERS)), (19, 0, 0));
     }
 
     #[test]
@@ -2889,15 +2962,23 @@ bash --version
         w.memory.take_changed();
         w.look(std::slice::from_ref(&app));
         assert!(!w.memory.take_changed());
+        // (And not at all while the clock is not set.)
+        w.now = 1000;
+        w.look(std::slice::from_ref(&app));
+        assert!(!w.memory.take_changed());
         w.memory.start_over();
         assert!(w.memory.apps.apps.is_empty());
 
         // The clock was not set, or ran ahead.
         let mut known = Known::default();
-        let id = known.meet("a".into(), 1000);
-        assert_eq!(known.known_for(&id, NOW), 0);
+        known.meet("a".into(), 1000);
+        assert!(known.take_changed());
+        known.meet("a".into(), 1000);
+        assert!(!known.take_changed());
         known.meet("a".into(), NOW + 900 * DAY);
-        known.meet("a".into(), NOW);
-        assert_eq!(known.known_for(&id, NOW + DAY), DAY);
+        for n in 0..3 {
+            known.meet("a".into(), NOW + n * DAY);
+        }
+        assert_eq!(known.days("a", NOW + 2 * DAY), 2);
     }
 }
