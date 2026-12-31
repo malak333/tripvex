@@ -4043,6 +4043,10 @@ mod guessing_tests {
             &[fail("alice", SRC), fail("bob", SRC), fail("alice", SRC)],
         );
         f2b(&mut m, "Ban 203.0.113.66");
+        for u in ["alice", "bob"] {
+            let f = feed(&mut m, &[ok("password", u, SRC)]);
+            assert_eq!(rules(&f), ["auth.login_from_banned"], "{}", u);
+        }
     }
 
     #[test]
@@ -4423,6 +4427,35 @@ mod unusual_tests {
         assert!(f[0].evidence.contains_key("new_network"));
         let f = login(&mut settled(), &Config::default(), "alice", AWAY);
         assert_eq!(rules(&f), ["auth.login"]);
+    }
+
+    /// Also in the default profile the log is read before the sessions. Both
+    /// findings have one key, so there is one alert, and it names the method.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_log_speaks_before_the_session() {
+        let d = std::env::temp_dir().join(format!("tripvex-order-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("auth.log");
+        std::fs::write(&log, "").unwrap();
+        let mut m = LoginMon {
+            tails: vec![Tail::new(log.to_str().unwrap())],
+            syslog_running: true,
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        assert!(m.scan(&cfg, &[]).is_empty());
+        std::fs::write(&log, accepted("root", AWAY) + "\n").unwrap();
+        let session = Session {
+            user: "root".into(),
+            line: "pts/0".into(),
+            host: AWAY.into(),
+        };
+        let f = m.scan(&cfg, &[session]);
+        assert_eq!(rules(&f), ["auth.root_remote_login"; 2]);
+        assert_eq!(f[0].key, f[1].key);
+        assert_eq!(f[0].evidence["via"], "ssh (publickey)");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     // (On Windows the event log tells of logins, not the sessions.)
