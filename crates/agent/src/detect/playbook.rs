@@ -145,6 +145,11 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If nobody is, load the rules again and look for listeners that were not reachable before.",
             "Look at the user and the parent process in the evidence: whoever did this has root here.",
         ],
+        "defense.tool_off" => &[
+            "Ask whoever looks after this host whether they switched it off, or installed another product in its place. `cmdline` and `started_by` in the evidence say how it was done, if the agent saw it.",
+            "If nobody did, switch it on again and check that it stays on. On Linux, `systemctl status` with its name says whether it failed, was stopped or is masked; SELinux comes back with `setenforce 1`.",
+            "Whoever did this had full rights here. Look closely at what was started or changed while it was off: new accounts, keys, jobs and services.",
+        ],
         "agent.config_changed" => &[
             "`effect` in the evidence says what the change does. Was it made by you, or by your configuration management?",
             "If not, put the file back from your copy, then run `tripvex-agent check` and restart the agent.",

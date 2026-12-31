@@ -85,6 +85,7 @@ const SEVERITIES: &[(Severity, &[&str])] = &[
             "net.new_listener",
             "net.firewall_off",
             "net.dns_changed",
+            "defense.tool_off",
             "auth.login_from_banned",
             "auth.root_remote_login",
             "auth.sudo_denied",
