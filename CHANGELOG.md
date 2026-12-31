@@ -8,6 +8,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-31
+
 Upgrade the agents. The server needs no upgrade for this.
 
 **When you upgrade**
@@ -778,7 +780,8 @@ The first published release.
   ([#7](https://github.com/malak333/tripvex/pull/7),
   [#9](https://github.com/malak333/tripvex/pull/9)).
 
-[Unreleased]: https://github.com/malak333/tripvex/compare/v0.6.4...HEAD
+[Unreleased]: https://github.com/malak333/tripvex/compare/v0.6.5...HEAD
+[0.6.5]: https://github.com/malak333/tripvex/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/malak333/tripvex/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/malak333/tripvex/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/malak333/tripvex/compare/v0.6.1...v0.6.2
