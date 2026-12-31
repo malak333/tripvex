@@ -28,7 +28,7 @@ pub fn today() -> u64 {
 /// Whose share something counts in. Of numbers without an account whoever has
 /// a container has thousands: those are one user here, and so are all that are
 /// not known.
-fn share(user: &str) -> &str {
+pub(super) fn share(user: &str) -> &str {
     const CONTAINERS: &str = "container-uid:";
     if user.starts_with(CONTAINERS) {
         return CONTAINERS;

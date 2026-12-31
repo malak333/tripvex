@@ -5,6 +5,7 @@
 //! Jobs, timers and installed programs are not joined: for those a finding for
 //! each file says all there is to say.
 
+use super::super::told::share;
 use super::super::{same_program, today};
 use super::names;
 use super::*;
@@ -29,6 +30,17 @@ pub enum Behind {
     /// Code from a command line or a pipe, or a program that lies where no
     /// software is installed, that runs commands.
     Program(String),
+}
+
+/// A shell without a terminal: a program tells it what to do, a CI runner for
+/// example, and each job has another shell.
+fn fed(shell: &ProcInfo) -> bool {
+    let stat = crate::util::read_lossy(format!("/proc/{}/stat", shell.pid));
+    stat.is_some_and(|s| {
+        // (It is still the same process.)
+        procs::parse_stat(&s).is_some_and(|(_, _, start)| start == shell.start)
+            && !procs::has_terminal(&s)
+    })
 }
 
 /// `true`: a script stands between them and this program. `service`: is this
@@ -65,7 +77,9 @@ pub fn behind(
                 // What a shell runs in its first moments is in its start-up
                 // files, or comes through a pipe. (In 1/100 s.)
                 let age = by.start.checked_sub(a.start).filter(|_| a.start > 0);
-                if age.is_none_or(|t| t >= 200) {
+                if fed(a) {
+                    program.get_or_insert_with(|| format!("{} without a terminal", name));
+                } else if age.is_none_or(|t| t >= 200) {
                     return (Some(Behind::Session(id())), script);
                 }
             }
@@ -132,8 +146,8 @@ fn rate(kinds: &BTreeSet<&str>, people: bool) -> Option<Severity> {
     })
 }
 
-/// The files that somebody asked for, and did not only come across: `cat a b`
-/// and `cp -r ~/.ssh x`, but not `cp -a /home` or `tar`.
+/// The files that somebody asked for, and did not only come across: `cat a b`,
+/// but not `tar`, `cp -r`, or `grep -r` for some other word in `~/.[a-z]*`.
 fn asked_for(r: &Reader) -> Vec<&Arc<Watched>> {
     let name = called(&r.by);
     let is = |list: &[&str]| list.contains(&name.as_str());
@@ -142,7 +156,8 @@ fn asked_for(r: &Reader) -> Vec<&Arc<Watched>> {
         what_runs(&name, &r.by, &r.above),
         Runs::Code(_) | Runs::Input
     );
-    if is(EDITORS) || !tool && !inline {
+    let sweeps = copies_all(&name, &r.by) || searches(&name, &r.by, &r.above, false);
+    if is(EDITORS) || sweeps || !tool && !inline {
         return Vec::new();
     }
     let files = r.files.iter().filter(|f| !meant_for(&r.by, f));
@@ -168,6 +183,8 @@ struct Read {
     at: Instant,
     /// Nobody had seen this one before.
     new: bool,
+    /// No script did it.
+    typed: bool,
     files: String,
     command: String,
 }
@@ -179,15 +196,22 @@ pub struct Joined {
 
 impl Joined {
     /// Note what a reader was asked to open. `new`: it is not known from
-    /// before. `told`: how bad it was said to be, if it has three kinds itself.
-    pub(super) fn note(&mut self, who: Behind, r: &Reader, new: bool, told: Option<Severity>) {
+    /// before. `typed`: not by a script. `told`: how bad it was said to be, if
+    /// it has three kinds itself.
+    pub(super) fn note(
+        &mut self,
+        who: Behind,
+        r: &Reader,
+        (new, typed): (bool, bool),
+        told: Option<Severity>,
+    ) {
         let mut kinds: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
         for f in asked_for(r) {
             let files = kinds.entry(counts_as(f)).or_default();
             files.push(f.path.display().to_string());
         }
         for (kind, files) in kinds {
-            self.add(&who, &r.by, (kind, &files.join(", ")), new, told);
+            self.add(&who, &r.by, (kind, &files.join(", ")), (new, typed), told);
         }
     }
 
@@ -203,7 +227,7 @@ impl Joined {
         };
         // (A script for an application has business with its settings.)
         if let (Some(who), false) = behind(&c.ancestors, &c.p, service) {
-            self.add(&who, &c.p, file, false, None);
+            self.add(&who, &c.p, file, (false, true), None);
         }
     }
 
@@ -212,7 +236,7 @@ impl Joined {
         who: &Behind,
         by: &ProcInfo,
         (kind, files): (&'static str, &str),
-        new: bool,
+        (new, typed): (bool, bool),
         told: Option<Severity>,
     ) {
         // (`cat x` and `sudo cat y` in one session belong together.)
@@ -242,6 +266,7 @@ impl Joined {
         let read = Read {
             at,
             new,
+            typed,
             files: clip(files, 200),
             command: clip(&shown(&by.cmdline), 200),
         };
@@ -254,14 +279,13 @@ impl Joined {
         if self.groups.len() < MAX_GROUPS {
             return;
         }
-        // ("container-uid:1000" and all the others are one.)
-        let of = |g: &Group| g.by.user.split(':').next().unwrap_or("").to_string();
-        let mut users: BTreeMap<String, usize> = BTreeMap::new();
+        let mut users: BTreeMap<&str, usize> = BTreeMap::new();
         for g in self.groups.values() {
-            *users.entry(of(g)).or_default() += 1;
+            *users.entry(share(&g.by.user)).or_default() += 1;
         }
         let most = users.into_iter().max_by_key(|(_, n)| *n).map(|(u, _)| u);
-        let theirs = self.groups.iter().filter(|(_, g)| Some(of(g)) == most);
+        let theirs = self.groups.iter();
+        let theirs = theirs.filter(|(_, g)| Some(share(&g.by.user)) == most);
         let last = |g: &Group| g.reads.values().map(|r| r.at).max();
         let oldest = theirs.min_by_key(|(_, g)| last(g)).map(|(k, _)| k.clone());
         if let Some(k) = oldest {
@@ -297,8 +321,10 @@ impl Joined {
             // What comes back in every login or run of a program is told once.
             let all: Vec<&str> = kinds.into_iter().collect();
             let what = format!("together|{}|{}|{}", key, all.join(","), severity);
-            // (It can be what this host does all the time.)
-            let told = match people || known {
+            // (It can be what this host does all the time, also a script that
+            // somebody starts by hand.)
+            let typed = people && g.reads.values().all(|r| r.typed);
+            let told = match typed || known {
                 true => severity,
                 false => Severity::Medium,
             };
@@ -484,16 +510,13 @@ mod tests {
         assert_eq!(h.cat(&login(5), &[MYSQL, KEY]), None);
         assert_eq!(h.cat(&login(6), &[KEY, AWS, KUBE]), HIGH);
 
-        // One command, by name or gone before that could be read.
-        for (above, cmd) in [
-            (login(5), format!("cat {} {} {}", KEY, AWS, KUBE)),
-            (
-                login(5),
-                "cp -r /home/ann/.aws /home/ann/.ssh /home/ann/.kube /tmp/x".into(),
-            ),
+        // One command.
+        for cmd in [
+            format!("cat {} {} {}", KEY, AWS, KUBE),
+            "grep -r secret /home/ann/.aws /home/ann/.ssh /home/ann/.kube".into(),
         ] {
             let mut h = Host::default();
-            h.run(&above, &cmd, &[KEY, AWS, KUBE]);
+            h.run(&login(5), &cmd, &[KEY, AWS, KUBE]);
             assert_eq!(h.found.len(), 1, "{}", cmd);
         }
         // With `sudo` it is another user, and the same session.
@@ -550,7 +573,10 @@ mod tests {
             "vim x y z",
             "tar czf x.tgz /home/ann/.aws /home/ann/.ssh /home/ann/.kube",
             "cp -a /home/ann /b",
+            // Who moves house, and who looks for a setting.
+            "cp -a /home/ann/.aws /home/ann/.bashrc /home/ann/.kube /home/ann/.ssh /b",
             "grep -r word /home",
+            "grep -rn proxy /home/ann/.aws /home/ann/.bashrc /home/ann/.kube /home/ann/.ssh",
         ] {
             let mut h = Host::default();
             h.run(&login(5), cmd, &[KEY, AWS, KUBE]);
@@ -663,6 +689,32 @@ mod tests {
         assert_eq!(who, (Some(Behind::Session("4:100".into())), false));
     }
 
+    /// A CI runner feeds each job to a shell of its own: that is told once.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_shell_that_a_program_feeds() {
+        use std::os::unix::process::CommandExt;
+        let mut h = Host::default();
+        for want in [HIGH, None, None] {
+            let mut job = std::process::Command::new("/bin/sh");
+            job.stdin(std::process::Stdio::piped());
+            // SAFETY: a plain system call, which a child may make.
+            unsafe {
+                job.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                })
+            };
+            let mut job = job.spawn().unwrap();
+            let sh = procs::read_proc(job.id(), &Default::default()).unwrap();
+            let runner = up(7, "gitlab-runner run", "/usr/bin/gitlab-runner");
+            let got = h.cat(&[sh, runner], &[KEY, AWS, KUBE]);
+            job.kill().unwrap();
+            job.wait().unwrap();
+            assert_eq!(got, want);
+        }
+    }
+
     #[test]
     fn a_script_that_somebody_starts_every_week() {
         let mut h = Host::default();
@@ -673,6 +725,13 @@ mod tests {
         };
         assert_eq!(h.cat(&script(5), &[KEY, AWS, KUBE]), HIGH, "the first time");
         assert_eq!(h.cat(&script(6), &[KEY, AWS, KUBE]), None);
+        // Just after the agent came, it can be one that is years old.
+        let mut new = Host {
+            memory: Memory::default(),
+            ..Host::default()
+        };
+        assert_eq!(new.cat(&script(5), &[KEY, AWS, KUBE]), MEDIUM);
+        assert_eq!(new.cat(&login(6), &[KEY, AWS, KUBE]), HIGH, "typed");
         // The same with what version 0.8.0 knew of it.
         let mut old = Host::default();
         old.memory.readers = h.memory.readers.clone();
@@ -719,6 +778,14 @@ mod tests {
         assert_eq!(h.secrets.joined.groups.len(), MAX_GROUPS);
         h.user = None;
         assert_eq!(h.cat(&login(5), &[KUBE]), HIGH);
+        // Nor does somebody who has thousands of accounts.
+        assert_eq!(h.cat(&login(7), &[KEY, AWS]), None);
+        for n in 0..400 {
+            h.user = Some((100_000 + n).to_string().leak());
+            h.run(&login(20_000 + n), "cat .env", &[]);
+        }
+        h.user = None;
+        assert_eq!(h.cat(&login(7), &[KUBE]), HIGH);
         // Many sessions of one user: no more than ten a day, and one that says
         // that there are more.
         h.user = Some("eve");

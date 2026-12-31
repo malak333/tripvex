@@ -1236,6 +1236,12 @@ fn has(cmdline: &str, letters: &[char], long: &[&str]) -> bool {
     })
 }
 
+/// Whole directories, as a backup and somebody who moves house do it.
+fn copies_all(name: &str, by: &ProcInfo) -> bool {
+    matches!(name, "cp" | "scp")
+        && has(&by.cmdline, &['r', 'R', 'a'], &["--recursive", "--archive"])
+}
+
 /// Looks through directories, for something else than secrets. `named`: one of
 /// the files is on the command line.
 fn searches(name: &str, by: &ProcInfo, above: &[ProcInfo], named: bool) -> bool {
@@ -1676,9 +1682,9 @@ impl Secrets {
                 }),
             };
             if f.severity > Severity::Low {
-                if let (Some(who), _) = behind(&r.above, &r.by, service) {
+                if let (Some(who), script) = behind(&r.above, &r.by, service) {
                     let told = (kinds.len() >= 3).then_some(f.severity);
-                    self.joined.note(who, r, new, told);
+                    self.joined.note(who, r, (new, !script), told);
                 }
             }
             if new && !old {
@@ -1729,8 +1735,7 @@ fn judge(
     }
 
     let named = given(r, &name) || names_one(r, &odd);
-    let copies_all = matches!(name.as_str(), "cp" | "scp")
-        && has(&by.cmdline, &['r', 'R', 'a'], &["--recursive", "--archive"]);
+    let copies_all = copies_all(&name, by);
     let all = || std::iter::once(by).chain(above);
     // Debian's own daily copy to /var/backups.
     let own_backup = above
