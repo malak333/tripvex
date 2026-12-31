@@ -262,16 +262,17 @@ pub fn asked(
     let (title, why) = match of_service {
         Some(s) => {
             let s = if s.exe.is_empty() { &s.name } else { basename(&s.exe) };
-            (format!("The service {}", clip(s, 60)), format!(" Applications get them through their provider's library, not with {}. This is what an intruder does who can run commands inside the service, or a visitor who can have it fetch an address of their choice.{}", name, match cloud {
-                Some(c) if c == at => "",
-                _ => " Nothing shows that this machine is in that cloud. If it is not, there was nothing to be had, and somebody only tried.",
-            }))
+            (format!("The service {}", clip(s, 60)), format!(" Applications get them through their provider's library, not with {}. This is what an intruder does who can run commands inside the service, or a visitor who can have it fetch an address of their choice.", name))
         }
         None => (name, " Some scripts do this to reach storage or a registry: each is reported once. If this is none of yours, take the keys as stolen.".into()),
     };
+    let elsewhere = match cloud {
+        Some(c) if c == at => "",
+        _ => " Nothing shows that this machine is in that cloud. If it is not, there was nothing to be had, and somebody only tried.",
+    };
     let f = procs::base(RULE, told, format!("{} asked for this machine's cloud credentials ({})", title, at), p)
         .key(&key)
-        .detail(format!("'{}' fetches the temporary keys of the role that this machine has at {}. With them everything that role may do can be done from anywhere, without this machine.{}", clip(&shown(&p.cmdline), 300), at, why))
+        .detail(format!("'{}' fetches the temporary keys of the role that this machine has at {}. With them everything that role may do can be done from anywhere, without this machine.{}{}", clip(&shown(&p.cmdline), 300), at, why, elsewhere))
         .ev("cloud", at)
         .ev("this_machine", cloud.unwrap_or("not known to be in a cloud"))
         .ev("started_by", c.ancestors.first().map(|a| clip(&a.cmdline, 300)).unwrap_or_default());
@@ -476,13 +477,15 @@ mod tests {
             f.title,
             "The service php-fpm8.4 asked for this machine's cloud credentials (AWS)"
         );
-        assert!(f
-            .detail
-            .contains("Nothing shows that this machine is in that cloud"));
+        let nothing_there = "Nothing shows that this machine is in that cloud";
+        assert!(f.detail.contains(nothing_there));
         assert!(!format!("{:?}", f).contains("AQAE"), "{:?}", f);
         assert_eq!(f.evidence["service_pid"], "40");
         let f = judged(&cmd, login(5), Some(AWS), &mut old_memory(), Now::Later).unwrap();
         assert!(f.title.starts_with("curl asked"), "{}", f.title);
+        assert!(!f.detail.contains(nothing_there));
+        let f = judged(&cmd, login(5), None, &mut old_memory(), Now::Later).unwrap();
+        assert!(f.detail.contains(nothing_there));
     }
 
     #[test]

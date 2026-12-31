@@ -73,7 +73,7 @@ pub fn behind(
                 // files, or comes through a pipe. (In 1/100 s.)
                 let age = by.start.checked_sub(a.start).filter(|_| a.start > 0);
                 if fed(a) {
-                    program.get_or_insert_with(|| format!("{} without a terminal", name));
+                    program.get_or_insert_with(|| format!("{} (without a terminal)", name));
                 } else if age.is_none_or(|t| t >= 200) {
                     return (Some(Behind::Session(id())), script);
                 }
