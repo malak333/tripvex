@@ -37,11 +37,14 @@ and versions follow [Semantic Versioning](https://semver.org/).
   the server reports `agent.offline`.
 - After the server's database was restored from a backup, the first release of a
   host could be shown as done while the host stayed cut off, if it had also been
-  released since that backup. The server now gives every command a number that it
-  has never used, so the host carries the release out, whatever version its agent
-  has. A release that was still waiting in the backup is given up, and `restore`
-  says so. And an agent no longer answers "done" to a release that it carried out
-  before while its host is isolated again: it says that, and asks for another one.
+  released since that backup. The server now gives every command a number that
+  it has never used, so the host carries the release out, whatever version its
+  agent has. A release that was still waiting in the backup is given up, and
+  `restore` says so. (On PostgreSQL, which has its own tools for this, it still
+  goes out: see [OPERATIONS.md](docs/OPERATIONS.md#postgresql-1) for what to
+  check.) And an agent no longer answers "done" to a release that it carried out
+  before while its host is isolated again: it says that, and asks for another
+  one.
 - After a restore, the server is stricter about agent keys that were handed out
   since the backup. The database stays as it is.
 - GCP deployment: the uptime check that `deploy/gcp/monitoring.sh` made always

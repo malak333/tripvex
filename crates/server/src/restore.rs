@@ -379,6 +379,19 @@ fn check(db: &Path, called: &Path) -> Result<i64, String> {
     Ok(version)
 }
 
+/// See `commands::give_up_releases`. Before the backup is put in place: no
+/// server may start with one that still has them.
+fn give_up_releases(db: &Path) -> Result<u64, String> {
+    Store::from_sqlite(store::connect_as_is(db)?).tx(|tx| {
+        // (A database from an old version may not have this table yet.)
+        let table = "SELECT 1 FROM sqlite_master WHERE name = 'agent_commands'";
+        match tx.one(table, p![])? {
+            Some(_) => commands::give_up_releases(tx, crate::clock::now()),
+            None => Ok(0),
+        }
+    })
+}
+
 /// Give the new file the old one's owner and mode (0600 or 0640).
 fn like_old(file: &File, path: &Path, db: &Path) -> Result<(), String> {
     #[cfg(unix)]
@@ -586,6 +599,8 @@ pub fn restore(
     let new = Scratch(with(&db, ".restoring"));
     let file = fetch(&from, &new.0)?;
     let schema = check(&new.0, &from)?;
+    let releases = give_up_releases(&new.0)
+        .map_err(|e| format!("cannot prepare the backup, nothing was changed: {}", e))?;
     like_old(&file, &new.0, &db)?;
     drop(file);
 
@@ -621,17 +636,6 @@ pub fn restore(
     if s.tx(store::schema_version).map_err(after)? != Some(schema) {
         return Err(after("its schema version changed".into()));
     }
-    let now = crate::clock::now();
-    let releases = s
-        .tx(|tx| {
-            // (A database from an old version may not have this table yet.)
-            let table = "SELECT 1 FROM sqlite_master WHERE name = 'agent_commands'";
-            match tx.one(table, p![])? {
-                Some(_) => commands::give_up_releases(tx, now),
-                None => Ok(0),
-            }
-        })
-        .map_err(after)?;
     let entry = audit::Entry::new(actor, "cli", "database.restore", &from.to_string_lossy())
         .details(serde_json::json!({
             "schema": schema,
@@ -642,7 +646,7 @@ pub fn restore(
         .and_then(|key| {
             s.tx(|tx| {
                 let key = key.as_deref().map(str::as_bytes);
-                audit::append(tx, key, &entry, now).map(|_| ())
+                audit::append(tx, key, &entry, crate::clock::now()).map(|_| ())
             })
         })
         .err();
@@ -975,8 +979,28 @@ mod tests {
         })
         .unwrap();
         drop(s);
-        // Nothing waits in one from an old version.
+        // One that is over does not come back if the clock is set back later.
         let old = store::connect_as_is(&backup).unwrap();
+        old.execute_batch(&format!(
+            "UPDATE agent_commands SET status = 'recalled', sent_ts = {} WHERE agent_id = 'web-03' AND kind = 'release_host'",
+            now - 100
+        ))
+        .unwrap();
+        drop(old);
+        assert_eq!(put_back_from(&db, &backup).unwrap().releases, 2);
+        let s = open(&db).unwrap();
+        let got = s.tx(|tx| commands::take(tx, "web-03", now - 60)).unwrap();
+        assert!(got.iter().all(|c| c.1 == commands::LOCK), "{got:?}");
+        drop(s);
+        // If they can't be given up, the backup is not put in place.
+        let old = store::connect_as_is(&backup).unwrap();
+        old.execute_batch("CREATE TRIGGER full BEFORE UPDATE ON agent_commands BEGIN SELECT RAISE(ABORT, 'disk is full'); END").unwrap();
+        let was = fs::read(&db).unwrap();
+        let e = put_back_from(&db, &backup).unwrap_err();
+        assert!(e.contains("nothing was changed") && e.contains("disk is full"));
+        assert!(fs::read(&db).unwrap() == was);
+        assert!(!dir.names().iter().any(|n| n.contains("restoring")));
+        // Nothing waits in one from an old version.
         old.execute_batch("DROP TABLE agent_commands").unwrap();
         drop(old);
         assert_eq!(put_back_from(&db, &backup).unwrap().releases, 0);

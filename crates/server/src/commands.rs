@@ -125,12 +125,14 @@ fn mend_times(tx: &mut dyn Tx, agent: Option<&str>, now: u64) -> Result<(), Stri
 const EXPIRED: &str = "not sent: no report from this host reached the server within an hour after this release was asked for. If it is still isolated when it reports again, release it again";
 
 /// The result of a release that waited when the database was backed up.
-const RESTORED: &str = "not sent: the server's database was restored from a backup, and the host may have carried out this release before. If it is still isolated, release it again";
+const RESTORED: &str = "given up: the server's database was restored from a backup, and the host may have carried out this release before. If it is still isolated, release it again";
 
 /// The database was restored from a backup. A release that would go out now
 /// was asked for before that: the host may have carried it out, and have been
 /// isolated again since. Returns how many are given up.
 pub fn give_up_releases(tx: &mut dyn Tx, now: u64) -> Result<u64, String> {
+    // (One that is over stays so.)
+    mend_times(tx, None, now)?;
     tx.exec(
         "UPDATE agent_commands SET status = 'skipped', done_ts = $2, result = $3
          WHERE kind = $1 AND (status = 'pending' OR (status IN ('sent', 'recalled') AND sent_ts > $4))",
@@ -666,7 +668,8 @@ mod tests {
                 let mut ids = std::collections::BTreeSet::new();
                 for n in 0..5 {
                     tx.query(set_back, p![seq])?;
-                    tx.exec("UPDATE agent_commands SET status = 'done'", p![])?;
+                    // (SQLite also counts on from the last row.)
+                    tx.exec("DELETE FROM agent_commands", p![])?;
                     let incident = format!("inc-{seq}-{n}");
                     assert_eq!(fan_out(tx, &incident, "", LOCK, "deploy", 2000)?, 1);
                     let id = take(tx, "web-01", 2000)?[0].0;

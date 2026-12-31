@@ -478,6 +478,41 @@ mod tests {
         }
     }
 
+    /// A restored database counts on from where it was when the backup was made.
+    #[test]
+    fn a_key_does_not_come_twice_if_the_database_is_set_back() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            let proof = "p".repeat(64);
+            let ask =
+                |tx: &mut dyn Tx, now| enroll(tx, "web-01", &Asker::default(), &proof, false, now);
+            // The clock is right; or it was ahead for a while before that.
+            for then in [1000, 900_000] {
+                tx.exec("DELETE FROM agent_keys", p![])?;
+                ask(tx, then)?;
+                let (backup, _) = generation(tx, "web-01")?.unwrap();
+                let mut seen = std::collections::BTreeSet::from([backup]);
+                for n in 0..6 {
+                    tx.exec("UPDATE agent_keys SET generation = $1", p![backup])?;
+                    if n % 2 == 0 {
+                        reset(tx, "web-01", 2000)?;
+                    } else {
+                        block(tx, "web-01", 2000)?;
+                    }
+                    let (g, _) = generation(tx, "web-01")?.unwrap();
+                    assert!(g > backup && seen.insert(g), "{g} in {seen:?}");
+                    if n % 2 == 0 {
+                        ask(tx, 2000)?;
+                        let (g, _) = approve(tx, "web-01", None, 2000)?;
+                        assert!(g > backup && seen.insert(g), "{g} in {seen:?}");
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn first_come_first_served_until_reset() {
         let s = Store::memory();
