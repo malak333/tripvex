@@ -2771,8 +2771,10 @@ mod tests {
             "a temp directory"
         );
         std::fs::remove_file(&f).unwrap();
-        // (Of root's, with nothing above it that others can write to.)
-        assert!(version_of("/usr/bin/env").is_some());
+        // (Of root's, with nothing above it that others can write to. A link to
+        // the program itself on some systems.)
+        let env = std::fs::canonicalize("/usr/bin/env").unwrap();
+        assert!(version_of(env.to_str().unwrap()).is_some());
     }
 
     /// Whatever stands there, it must not stop the agent.

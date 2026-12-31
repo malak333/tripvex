@@ -561,6 +561,7 @@ mod tests {
         assert!(!fits(&"*a".repeat(200), &"a".repeat(150)));
     }
 
+    #[cfg(unix)] // ("/var/log" is not an absolute path on Windows.)
     #[test]
     fn what_logrotate_is_told() {
         let text = "weekly\nrotate 4\ninclude /etc/logrotate.d\n# /var/log/not {\n\

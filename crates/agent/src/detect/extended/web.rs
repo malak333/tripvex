@@ -2119,6 +2119,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // ("/srv" is not an absolute path on Windows.)
     #[test]
     fn document_roots_from_the_configuration() {
         let read = |s: &str| {
