@@ -1001,6 +1001,9 @@ mod tests {
             let f = pass(&cfg, &mut state, "192.0.2.1", day(d));
             assert_eq!(f, ["auth.login"]);
         }
+        // Those who never came are known, too.
+        #[cfg(target_os = "linux")]
+        assert!(kept(&state).contains("\"root\":"));
         let learned = serde_json::to_string(&state).unwrap();
         let f = pass(&cfg, &mut state, "203.0.113.9", day(20));
         assert_eq!(f, ["auth.new_network"]);

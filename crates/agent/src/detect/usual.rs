@@ -54,7 +54,6 @@ const MAX_NETS: usize = 12;
 struct Net {
     /// "192.0.2.0/24"
     net: String,
-    first: u32,
     last: u32,
     days: u32,
 }
@@ -269,7 +268,6 @@ impl Account {
         if let (Some(n), Some(w)) = (self.nets.iter_mut().find(same), &wide) {
             *n = Net {
                 net: w.clone(),
-                first: n.first,
                 last: today,
                 days: n.days + u32::from(n.last != today),
             };
@@ -285,7 +283,6 @@ impl Account {
         }
         self.nets.push(Net {
             net: net.into(),
-            first: today,
             last: today,
             days: 1,
         });
@@ -314,10 +311,7 @@ impl Usual {
                 a.days = a.days.min(SETTLED_DAYS);
                 a.moved.clear();
                 a.told = 0;
-                a.nets.iter_mut().for_each(|n| {
-                    n.first = n.first.min(today);
-                    n.last = n.last.min(today);
-                });
+                a.nets.iter_mut().for_each(|n| n.last = n.last.min(today));
             }
         } else if gap > GAP_DAYS || self.steady > today {
             self.steady = today;
@@ -505,6 +499,8 @@ mod tests {
         assert_eq!((o.usual, o.days), (vec!["192.0.2.0/24".to_string()], 15));
         u.came("alice", &other, D + 14);
         assert!(!u.new_to_alice(&n("203.0.113.77"), D + 14));
+        assert!(!u.new_to_alice(&other, D + 14 + KEEP_DAYS));
+        assert!(u.new_to_alice(&other, D + 15 + KEEP_DAYS), "forgotten");
         assert_eq!(u.odd("bob", Some(&other), D + 14), None, "not known at all");
         assert_eq!(Usual::default().odd("alice", Some(&other), D), None);
     }
@@ -615,6 +611,11 @@ mod tests {
             assert!(u.accounts.len() <= MAX_HEARD + 1);
             u.note("bob", None, D + 29, false);
             assert!(u.accounts.contains_key("bob") && u.accounts.contains_key("alice"));
+            // Not on the next day either, when bob is one of the newest.
+            for i in 0..1000 {
+                u.note(&format!("y{}", i), None, D + 30, true);
+            }
+            assert!(u.accounts.contains_key("bob") && u.accounts.contains_key("y1"));
         }
     }
 

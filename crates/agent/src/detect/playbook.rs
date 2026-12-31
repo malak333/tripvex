@@ -78,11 +78,11 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
         "auth.new_network" => &[
             "Ask the owner by phone or in person, not by a message to this account: were they travelling, on a VPN, or with a new internet provider?",
             "If it was not them, end the session, change the password, remove SSH keys nobody knows (on Proxmox VE also API tokens), and look at what was done since the login.",
-            "If it was them, there is nothing to do: this network is now known. Where the addresses are fixed, list them in allow.login_sources: a login from anywhere else is then high.",
+            "If it was them, there is nothing to do: this network is now known. Only if everybody logs in from fixed addresses, list those in allow.login_sources: from anywhere else it is then high, and a host that isolates itself on high goes offline.",
         ],
         "auth.unused_account" => &[
             "Find out whose account this is and whether it is still needed. Ask that person, not the account.",
-            "If nobody can say, lock it (Linux: `usermod -L -e 1 NAME`, Windows: `net user NAME /active:no`), end its sessions, and look at what it did.",
+            "If nobody can say, lock it (Linux: `usermod -L -e 1 NAME`, Windows: `net user NAME /active:no`, Proxmox VE: `pveum user modify NAME --enable 0`), end its sessions, and look at what it did.",
             "Lock the other accounts that nobody uses.",
         ],
         "auth.bruteforce_success" | "auth.unknown_user" | "auth.unknown_source" | "auth.root_remote_login" => &[

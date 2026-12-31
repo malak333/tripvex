@@ -1059,8 +1059,7 @@ impl LoginMon {
 }
 
 /// What is read of the Windows event logs: the log, who writes it, the events.
-/// An account that may write to a log can put any event there, but not under
-/// the name of the system itself.
+/// Others that may write to a log can use the same numbers.
 #[cfg(any(windows, test))]
 const WINDOWS_EVENTS: [(&str, [&str; 2], &[u32]); 2] = [
     (
@@ -4501,6 +4500,12 @@ mod unusual_tests {
         let f = login(&mut m, &extended(), "alice", HOME);
         assert_eq!(rules(&f), ["auth.unused_account"]);
         assert_eq!(f[0].evidence["unused_days"], "100");
+        // Each of the two can be switched off alone.
+        let mut c = extended();
+        let off = c.rules.entry("auth.unused_account".into()).or_default();
+        off.enabled = Some(false);
+        m.today = Some(D + 180);
+        assert_eq!(rules(&login(&mut m, &c, "alice", HOME)), ["auth.login"]);
     }
 
     // ------------------------------------------------------- Proxmox VE
