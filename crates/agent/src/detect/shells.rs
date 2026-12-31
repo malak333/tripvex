@@ -843,24 +843,87 @@ fn image(stat: &str) -> Option<(u64, u64, u64)> {
     (code > 1).then_some((start, code, stack))
 }
 
-/// May this user change the file, or put another in its place? True if any
-/// part of the path is theirs to write. `root`: where the process's "/" is.
+/// Where the files of a process are looked up.
 #[cfg(target_os = "linux")]
-fn writable_by(root: &str, (uid, groups): &(u32, Vec<u32>), path: &str) -> bool {
+enum Files {
+    /// Below its "/".
+    Below(std::fs::File),
+    /// In a user namespace of its own any user can have a file system that
+    /// never answers: nothing is looked up. The user who is root in there.
+    Foreign(Option<u32>),
+}
+
+#[cfg(target_os = "linux")]
+impl Files {
+    fn of(dir: &str) -> Files {
+        let ns = |p: &str| std::fs::read_link(format!("{}/ns/user", p)).ok();
+        let root = super::fim::hold(libc::AT_FDCWD, format!("{}/root/", dir).as_ref(), 0);
+        // (Asked for afterwards: no process gets back into this one.)
+        match root {
+            Ok(root) if ns(dir) == ns("/proc/self") => Files::Below(root),
+            _ => {
+                let map = crate::util::read_lossy(format!("{}/uid_map", dir)).unwrap_or_default();
+                Files::Foreign(map.lines().find_map(|l| {
+                    let mut n = l.split_whitespace();
+                    n.next().filter(|inside| *inside == "0")?;
+                    n.next()?.parse().ok()
+                }))
+            }
+        }
+    }
+
+    /// A file there; `link`: a link itself, not what it leads to.
+    fn look(root: &std::fs::File, path: &str, link: bool) -> Option<std::fs::Metadata> {
+        use std::os::fd::AsRawFd;
+        let below = path.trim_start_matches('/');
+        let below = if below.is_empty() { "." } else { below };
+        let more = if link { libc::O_NOFOLLOW } else { 0 };
+        if let Some(at) = super::fim::hold_outside(root.as_raw_fd(), below.as_ref(), more) {
+            return at.ok()?.metadata().ok();
+        }
+        let p = format!("/proc/self/fd/{}/{}", root.as_raw_fd(), below);
+        if link {
+            std::fs::symlink_metadata(p).ok()
+        } else {
+            std::fs::metadata(p).ok()
+        }
+    }
+}
+
+/// May this user change the file, or put another in its place? True if any
+/// part of the path is theirs to write.
+#[cfg(target_os = "linux")]
+fn writable_by(files: &Files, (uid, groups): &(u32, Vec<u32>), path: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
+    let root = match files {
+        Files::Below(root) => root,
+        Files::Foreign(root) => {
+            return *uid != 0 && (root == &Some(*uid) || !of_the_system(path));
+        }
+    };
     *uid != 0
         && path.starts_with('/')
         && std::path::Path::new(path).ancestors().any(|a| {
-            std::fs::symlink_metadata(format!("{}{}", root, a.display())).is_ok_and(|m| {
+            Files::look(root, &a.to_string_lossy(), true).is_some_and(|m| {
                 let mode = |bit| !m.file_type().is_symlink() && m.mode() & bit != 0;
                 m.uid() == *uid || mode(0o002) || (mode(0o020) && groups.contains(&m.gid()))
             })
         })
 }
 
+/// Where every system has its programs, libraries and settings.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn of_the_system(path: &str) -> bool {
+    let p = path.strip_prefix("/usr").unwrap_or(path);
+    let p = p.strip_prefix("/local").unwrap_or(p);
+    let first = p.trim_start_matches('/').split('/').next().unwrap_or("");
+    ["bin", "sbin", "lib", "lib32", "lib64", "libexec", "etc"].contains(&first)
+        && !path.split('/').any(|c| c == "..")
+}
+
 /// The user and groups a process has, from /proc/<pid>/status.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn owner(status: &str) -> Option<(u32, Vec<u32>)> {
+pub(super) fn owner(status: &str) -> Option<(u32, Vec<u32>)> {
     let ids = |key: &str| -> Option<Vec<u32>> {
         let l = status.lines().find_map(|l| l.strip_prefix(key))?;
         Some(
@@ -893,21 +956,31 @@ fn foreign_code(maps: &str, writable: impl Fn(&str) -> bool) -> Option<&str> {
 /// Is `argv0` the program this process runs? A program is told its own name
 /// by whoever starts it, and that can be any.
 #[cfg(target_os = "linux")]
-fn runs_named(dir: &str, argv0: &str) -> bool {
+fn runs_named(files: &Files, dir: &str, argv0: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let file = |p: String| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-    let Some(exe) = file(format!("{}/exe", dir)) else {
+    let exe = format!("{}/exe", dir);
+    let link = |p: String| Some(std::fs::read_link(p).ok()?.to_string_lossy().into_owned());
+    let root = match files {
+        Files::Below(root) => root,
+        Files::Foreign(_) => {
+            return link(exe).is_some_and(|exe| {
+                use crate::util::basename;
+                exe == argv0 || of_the_system(&exe) && basename(&exe) == basename(argv0)
+            })
+        }
+    };
+    let Some(exe) = super::extended::places::at_once(exe.as_ref()).map(|f| f.id) else {
         return false;
     };
-    let same = |p: String| file(p) == Some(exe);
+    let same = |p: String| Files::look(root, &p, false).is_some_and(|m| (m.dev(), m.ino()) == exe);
     if argv0.starts_with('/') {
-        same(format!("{}/root{}", dir, argv0))
+        same(argv0.into())
     } else if argv0.contains('/') {
-        same(format!("{}/cwd/{}", dir, argv0))
+        // (By its name: any process can have been given a directory from
+        // somewhere else.)
+        link(format!("{}/cwd", dir)).is_some_and(|d| same(format!("{}/{}", d, argv0)))
     } else {
-        SYSTEM_BIN
-            .iter()
-            .any(|d| same(format!("{}/root{}/{}", dir, d, argv0)))
+        SYSTEM_BIN.iter().any(|d| same(format!("{}/{}", d, argv0)))
     }
 }
 
@@ -932,8 +1005,8 @@ pub fn environment_changed(pid: u32, service: u32) -> Vec<String> {
     let (Some(env), Some(theirs), Some(who)) = (read(pid), read(service), who()) else {
         return Vec::new();
     };
-    let root = format!("/proc/{}/root", pid);
-    changed_environment(&env, &theirs, |path| writable_by(&root, &who, path))
+    let files = Files::of(&format!("/proc/{}", pid));
+    changed_environment(&env, &theirs, |path| writable_by(&files, &who, path))
 }
 
 /// Read how process `pid`, a child of `ppid`, was started. `None` if it has
@@ -945,6 +1018,9 @@ pub fn read_start(pid: u32, ppid: u32, start: u64) -> Option<ShellStart> {
     // As long as the kernel lets all of it be.
     const MAX_ENV: u64 = 4 << 20;
     let dir = format!("/proc/{}", pid);
+    // (Only if they are asked for: a shell can be gone in no time.)
+    let files = std::cell::OnceCell::new();
+    let files = || files.get_or_init(|| Files::of(&dir));
     // Again if it turned into another program meanwhile: the arguments of
     // one must not be judged with the environment of the other.
     for _ in 0..3 {
@@ -964,7 +1040,7 @@ pub fn read_start(pid: u32, ppid: u32, start: u64) -> Option<ShellStart> {
         };
         // Nothing there, and yet running: it took its arguments away.
         let mut argv = arguments(&raw).unwrap_or_default();
-        if turned && !argv.first().is_some_and(|a| runs_named(&dir, a)) {
+        if turned && !argv.first().is_some_and(|a| runs_named(files(), &dir, a)) {
             argv.clear();
         }
         if image(&read_lossy(format!("{}/stat", dir))?)? != before {
@@ -975,7 +1051,7 @@ pub fn read_start(pid: u32, ppid: u32, start: u64) -> Option<ShellStart> {
         let asked = std::cell::Cell::new(false);
         let writable = |path: &str| {
             asked.set(true);
-            writable_by(&format!("{}/root", dir), &who, path)
+            writable_by(files(), &who, path)
         };
         let mut changed = changed_environment(&env, &parent, writable);
         if env.len() as u64 >= MAX_ENV {
@@ -1832,21 +1908,41 @@ mod tests {
         std::fs::create_dir_all(d.join("bin")).unwrap();
         let bin = d.join("bin").to_string_lossy().into_owned();
         let www = (33, vec![33]);
+        let here = Files::of("/proc/self");
+        assert!(matches!(here, Files::Below(_)));
         // Everybody may write to the temporary directory.
-        assert!(writable_by("", &www, &bin));
-        assert!(writable_by("", &www, "/tmp/not-there"));
-        assert!(!writable_by("", &www, "/usr/bin/id"));
-        assert!(!writable_by("", &www, "/usr/not-there/x"));
-        assert!(!writable_by("", &(0, vec![0]), "/tmp"), "root can anyway");
+        assert!(writable_by(&here, &www, &bin));
+        assert!(writable_by(&here, &www, "/tmp/not-there"));
+        assert!(!writable_by(&here, &www, "/usr/bin/id"));
+        assert!(!writable_by(&here, &www, "/usr/not-there/x"));
+        assert!(
+            !writable_by(&here, &(0, vec![0]), "/tmp"),
+            "root can anyway"
+        );
         // As its owner, or through a group.
-        let root = d.to_string_lossy().into_owned();
+        let there = Files::Below(std::fs::File::open(&d).unwrap());
         std::fs::set_permissions(&d, PermissionsExt::from_mode(0o755)).unwrap();
         std::fs::set_permissions(d.join("bin"), PermissionsExt::from_mode(0o775)).unwrap();
         let m = std::fs::metadata(&d).unwrap();
         use std::os::unix::fs::MetadataExt;
-        assert!(!writable_by(&root, &(77_777, vec![77_777]), "/bin"));
-        assert!(writable_by(&root, &(77_777, vec![m.gid()]), "/bin/x"));
-        assert!(writable_by(&root, &(m.uid().max(1), vec![]), "/bin") || m.uid() == 0);
+        assert!(!writable_by(&there, &(77_777, vec![77_777]), "/bin"));
+        assert!(writable_by(&there, &(77_777, vec![m.gid()]), "/bin/x"));
+        assert!(writable_by(&there, &(m.uid().max(1), vec![]), "/bin") || m.uid() == 0);
         std::fs::remove_dir_all(&d).unwrap();
+        // Nothing is looked up for a process in a user namespace of its own.
+        let foreign = Files::Foreign(Some(100_000));
+        let id = |uid: u32| (uid, vec![uid]);
+        assert!(!writable_by(&foreign, &id(100_033), "/usr/lib/x.so"));
+        assert!(writable_by(&foreign, &id(100_033), "/usr/share/site/x.so"));
+        assert!(writable_by(
+            &foreign,
+            &id(100_033),
+            "/usr/lib/../../tmp/x.so"
+        ));
+        assert!(writable_by(&foreign, &id(100_000), "/usr/lib/x.so"));
+        // (A service that systemd gave one: its root is the host's.)
+        let private = Files::Foreign(Some(0));
+        assert!(!writable_by(&private, &id(0), "/srv/x"));
+        assert!(!writable_by(&private, &id(33), "/usr/lib/x.so"));
     }
 }

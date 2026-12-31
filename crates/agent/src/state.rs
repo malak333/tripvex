@@ -102,6 +102,8 @@ pub struct State {
     pub leads_to: BTreeMap<String, String>,
     /// Changed programs that the package manager is still being asked about.
     pub held: Vec<crate::detect::updates::Held>,
+    /// What the rules of the extended profile remember.
+    pub extended: crate::detect::extended::Memory,
     /// Directories whose listing has been learned.
     pub dirs: BTreeSet<String>,
     /// Local accounts: name -> uid.
@@ -211,12 +213,39 @@ pub struct State {
     path: PathBuf,
     #[serde(skip)]
     dirty: bool,
+    /// When a state without `extended` was last written, and said so.
+    #[serde(skip)]
+    partly_saved: Option<std::time::Instant>,
 }
 
 /// Says that there has been a state file: without one, the host is new only if
 /// this is missing too.
 fn had_state(state_file: &Path) -> PathBuf {
     state_file.with_file_name("state.known")
+}
+
+/// What the rules of the extended profile remember is of no use to anyone
+/// else, and must not be a reason to lose how this host was contained.
+fn read_state(bytes: &[u8]) -> serde_json::Result<State> {
+    let e = match serde_json::from_slice(bytes) {
+        Ok(s) => return Ok(s),
+        Err(e) => e,
+    };
+    let Ok(serde_json::Value::Object(mut all)) = serde_json::from_slice(bytes) else {
+        return Err(e);
+    };
+    if all.remove("extended").is_none() {
+        return Err(e);
+    }
+    let Ok(s) = serde_json::from_value(serde_json::Value::Object(all)) else {
+        return Err(e);
+    };
+    crate::warn!(
+        "state file: what the rules of the extended profile remember could not be read ({}); \
+         they learn it again. Everything else is as it was",
+        e
+    );
+    Ok(s)
 }
 
 /// How many different findings `would_have` holds.
@@ -245,7 +274,7 @@ impl State {
             ..State::default()
         };
         let mut s: State = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(bytes) => match read_state(&bytes) {
                 Ok(s) => s,
                 Err(e) => {
                     crate::warn!(
@@ -294,7 +323,7 @@ impl State {
         if !self.dirty || self.path.as_os_str().is_empty() {
             return;
         }
-        match serde_json::to_vec(self) {
+        match self.written(serde_json::to_vec) {
             Ok(bytes) => match crate::util::write_private(&self.path, &bytes) {
                 Ok(()) => {
                     self.dirty = false;
@@ -307,6 +336,31 @@ impl State {
             },
             Err(e) => crate::error!("cannot serialise state: {}", e),
         }
+    }
+
+    /// All of it, or if that cannot be written all but `extended` (which has
+    /// names in it that others choose).
+    fn written(
+        &mut self,
+        write: impl Fn(&State) -> serde_json::Result<Vec<u8>>,
+    ) -> serde_json::Result<Vec<u8>> {
+        let e = match write(self) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => e,
+        };
+        let extended = std::mem::take(&mut self.extended);
+        let rest = write(self);
+        self.extended = extended;
+        let hour = std::time::Duration::from_secs(3600);
+        if rest.is_ok() && self.partly_saved.is_none_or(|t| t.elapsed() > hour) {
+            self.partly_saved = Some(std::time::Instant::now());
+            crate::error!(
+                "cannot save what the rules of the extended profile remember ({}): they learn \
+                 it again after a restart. Everything else is saved",
+                e
+            );
+        }
+        rest
     }
 
     /// Is it the one kept in this state directory? (Not a throwaway one.)
@@ -389,6 +443,18 @@ impl State {
         self.root_groups_learned = false;
         self.globs.clear();
         self.pending.clear();
+        self.extended.start_over();
+        if !self.path.as_os_str().is_empty() {
+            // The system's programs as they were, which the rules of the
+            // extended profile keep next to the state.
+            let programs = self.path.with_file_name("programs.json");
+            match std::fs::remove_file(&programs) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    crate::error!("cannot remove {}: {}", programs.display(), e)
+                }
+                _ => {}
+            }
+        }
         self.dirty = true;
     }
 }
@@ -461,6 +527,72 @@ mod tests {
         std::fs::remove_file(d.join("state.json")).unwrap();
         let s = State::load(&d);
         assert_eq!((s.arming, s.lost), (Some(Arming::Waiting), true));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Whatever becomes of `extended`, a restart must still know how to undo
+    /// a containment.
+    #[test]
+    fn what_the_extended_rules_remember_cannot_cost_the_rest() {
+        let mut s: State =
+            serde_json::from_str(r#"{"isolation":["nft"],"extended":{"learned":true}}"#).unwrap();
+        let learned = |s: &State| {
+            let m = serde_json::to_string(&s.extended).unwrap();
+            m.contains(r#""learned":true"#)
+        };
+        assert!(learned(&s));
+        let refuse = |s: &State| {
+            if learned(s) {
+                return Err(serde::ser::Error::custom("a name that is not text"));
+            }
+            serde_json::to_vec(s)
+        };
+        let saved = read_state(&s.written(refuse).unwrap()).unwrap();
+        assert_eq!(saved.isolation, ["nft"]);
+        assert!(!learned(&saved) && learned(&s), "only the copy lacks it");
+
+        let d = dir("extended");
+        let f = d.join("state.json");
+        let mut s = State::load(&d);
+        s.arming = Some(Arming::Armed);
+        s.isolation = vec!["nft".into()];
+        s.touch();
+        s.save();
+        let text = std::fs::read_to_string(&f).unwrap();
+        // As a later version might write it.
+        let (odd, n) = (r#""extended":{"held":7,"#, r#""extended":{"#);
+        assert!(text.contains(n), "{}", text);
+        std::fs::write(&f, text.replacen(n, odd, 1)).unwrap();
+        let s = State::load(&d);
+        assert_eq!((s.arming, s.lost), (Some(Arming::Armed), false));
+        assert_eq!(s.isolation, ["nft"]);
+        // What is wrong elsewhere is as bad as it was.
+        std::fs::write(&f, text.replacen("\"armed\"", "\"later\"", 1)).unwrap();
+        assert!(State::load(&d).lost);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_new_baseline_forgets_what_the_extended_rules_know() {
+        let d = dir("baseline");
+        std::fs::write(
+            d.join("state.json"),
+            r#"{"arming":"armed","extended":{"learned":true,"config":{"path":"kept"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(d.join("programs.json"), "{}").unwrap();
+        let mut s = State::load(&d);
+        assert!(serde_json::to_string(&s.extended).unwrap().contains("true"));
+        // One that is only looked at leaves the files alone.
+        State::load_read_only(&d).reset_baseline();
+        assert!(d.join("programs.json").exists());
+        s.reset_baseline();
+        s.save();
+        assert!(!d.join("programs.json").exists());
+        let s = State::load(&d);
+        assert_eq!(s.arming, Some(Arming::Armed));
+        let left = serde_json::to_string(&s.extended).unwrap();
+        assert!(!left.contains("true") && left.contains("kept"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

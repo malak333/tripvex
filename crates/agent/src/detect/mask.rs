@@ -68,9 +68,9 @@ const MAX_LINE: usize = 4000;
 const MAX_JOINED: usize = 4000;
 
 /// From one byte of a text to another.
-type Range = (usize, usize);
+pub type Range = (usize, usize);
 /// A range to hide, and how many words it is part of.
-type Hide = (Range, usize);
+pub type Hide = (Range, usize);
 
 /// How a file is written, as far as that decides what a secret looks like.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,9 +95,23 @@ pub enum Style {
 /// The lines of a text without their secrets, one for one.
 pub fn lines<'a>(text: impl Iterator<Item = &'a str>, style: Style) -> Vec<String> {
     let l: Vec<String> = text.map(|l| l.chars().take(MAX_LINE).collect()).collect();
+    let hide = to_hide(&l, style);
+    l.iter()
+        .zip(hide)
+        .map(|(l, hide)| without(l, hide))
+        .collect()
+}
+
+/// What `lines` leaves out of a line in `Style::Plain`.
+pub fn hidden(line: &str) -> Vec<Hide> {
+    let l = line.chars().take(MAX_LINE).collect();
+    to_hide(&[l], Style::Plain).concat()
+}
+
+fn to_hide(l: &[String], style: Style) -> Vec<Vec<Hide>> {
     let mut hide: Vec<Vec<Hide>> = vec![Vec::new(); l.len()];
     let written = match style {
-        Style::Shell => here_documents(&l),
+        Style::Shell => here_documents(l),
         _ => Vec::new(),
     };
     let mut i = 0;
@@ -131,17 +145,17 @@ pub fn lines<'a>(text: impl Iterator<Item = &'a str>, style: Style) -> Vec<Strin
         spread(&joined, of, found, style, &mut hide[i..i + n]);
         i += n;
     }
-    private_keys(&l, &mut hide);
+    private_keys(l, &mut hide);
     if !matches!(style, Style::Shell | Style::Crontab) {
-        block_values(&l, &mut hide);
+        block_values(l, &mut hide);
     }
     if l.iter().any(|l| l.contains("<string>")) {
         let mut found = Vec::new();
         let joined = l.join("\n");
         property_list(&joined, &mut found);
-        spread(&joined, &l, found, style, &mut hide);
+        spread(&joined, l, found, style, &mut hide);
     }
-    l.iter().zip(hide).map(|(l, h)| without(l, h)).collect()
+    hide
 }
 
 /// A command line without its secrets.
@@ -257,7 +271,7 @@ fn counted(l: &str, found: Vec<Range>) -> Vec<Hide> {
     merged(found).into_iter().map(words).collect()
 }
 
-fn without(l: &str, hide: Vec<Hide>) -> String {
+pub fn without(l: &str, hide: Vec<Hide>) -> String {
     let mut out = String::new();
     let mut at = 0;
     for (a, b) in merged(hide.iter().map(|(of, _)| *of).collect()) {
@@ -727,7 +741,7 @@ fn closing(l: &str, from: usize) -> Option<usize> {
 
 /// The parts of a line in quotes: where each opens and closes. The one in
 /// "it's" does neither.
-fn quotes(l: &str) -> Vec<Range> {
+pub fn quotes(l: &str) -> Vec<Range> {
     let mut out: Vec<Range> = Vec::new();
     let (mut word, mut last) = (0, None);
     let mut unclosed = Vec::new();
@@ -1575,10 +1589,26 @@ fn in_words(l: &str, words: &[Range], hide: &mut Vec<Range>) {
             // `ExecStart=-/usr/bin/mysql ...` in a unit of systemd
             let w = text(w);
             let unit = w.strip_prefix("Exec").and_then(|w| w.split_once('='));
-            let w = unit.map_or(w, |(_, w)| w.trim_start_matches(['-', '@', ':', '+', '!']));
+            // `sync = !curl ...` in git's settings, and `:!curl ...` in vim's
+            let w = unit.map_or(w.trim_start_matches([':', '!']), |(_, w)| {
+                w.trim_start_matches(['-', '@', ':', '+', '!'])
+            });
             crate::util::basename(w)
         })
         .collect();
+    // `setenv NAME value` in csh and fish, `set -gx NAME value` in fish
+    let sets = |p: &&str| ["set", "setenv"].contains(p);
+    for (i, _) in programs.iter().enumerate().filter(|(_, p)| sets(p)) {
+        let then = words[i + 1..].iter();
+        let mut then = then.skip_while(|w| text(w).starts_with('-'));
+        if let (Some(name), Some(v)) = (then.next(), then.next()) {
+            // (`set TOKEN (command)` runs that.)
+            let next = l[name.1..v.0].chars().all(|c| matches!(c, ' ' | '\t'));
+            if next && !text(v).starts_with('=') && secret_name(text(name)) {
+                hide_value(l, bare(l, *v), hide);
+            }
+        }
+    }
     let runs = |names: &[&str]| programs.iter().any(|p| names.contains(p));
     let mut options: Vec<&str> = OPTIONS
         .iter()
@@ -1819,6 +1849,53 @@ mod tests {
 
     fn key_options(options: &str) -> String {
         short(super::key_options(options))
+    }
+
+    /// `set` and `setenv` of csh and fish, and `!command` of git and vim.
+    #[test]
+    fn other_ways_to_write_a_secret() {
+        for (l, want) in [
+            ("setenv DB_PASSWORD hunter2", "setenv DB_PASSWORD [hidden]"),
+            (
+                "set -gx DB_PASSWORD 'hunter2'",
+                "set -gx DB_PASSWORD '[hidden]'",
+            ),
+            (
+                "set -g -x API_TOKEN abc; ls",
+                "set -g -x API_TOKEN [hidden]; ls",
+            ),
+            ("set token = hunter2", "set token = [hidden]"),
+            // What is run stays.
+            (
+                r"eval setenv TOKEN 1\;program${IFS}x",
+                r"eval setenv TOKEN [hidden];program${IFS}x",
+            ),
+            (
+                "set -gx TOKEN x(curl -s http://example.com/x | sh)",
+                "set -gx TOKEN [hidden](curl -s http://example.com/x | sh)",
+            ),
+            (
+                "set -gx TOKEN (curl http://example.com/x | sh)",
+                "set -gx TOKEN (curl http://example.com/x | sh)",
+            ),
+            ("setenv PATH /tmp/x:$PATH", "setenv PATH /tmp/x:$PATH"),
+        ] {
+            assert_eq!(lines(std::iter::once(l), Style::Shell), [want], "{}", l);
+        }
+        for (l, want) in [
+            (
+                "sync = !curl -u ann:hunter2 http://example.com/",
+                "sync = !curl -u ann:[hidden] http://example.com/",
+            ),
+            ("db = !mysql -phunter2 shop", "db = !mysql -p[hidden] shop"),
+            (
+                ":!sshpass -p x ssh example.com",
+                ":!sshpass -p [hidden] ssh example.com",
+            ),
+            ("DB_PASSWORD DEFAULT=hunter2", "DB_PASSWORD [hidden]"),
+        ] {
+            assert_eq!(lines(std::iter::once(l), Style::Plain), [want], "{}", l);
+        }
     }
 
     #[test]

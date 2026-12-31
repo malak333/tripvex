@@ -66,10 +66,11 @@ for _ in $(seq 60); do grep -q ' started: agent id' /agent.log && break; sleep 0
 sleep 5
 rests "at rest"
 # Something to look up in the package manager's records, twice.
-cp -p /usr/bin/su /su
+# (Not setuid: that would be another finding.)
+cp /usr/bin/su /su
 echo changed >> /usr/bin/su
 reported '\[high\].*modified: /usr/bin/su'
-cp -p /su /su.new && mv /su.new /usr/bin/su
+cp /su /su.new && chmod 4755 /su.new && mv /su.new /usr/bin/su
 reported '\[medium\].*/usr/bin/su (package update: '
 sleep 2
 rests "after two lookups"

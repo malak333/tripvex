@@ -399,8 +399,8 @@ fn expand_listed(pattern: &str) -> (Vec<PathBuf>, Option<(String, Listed)>) {
         head
     };
     let tail = parts[idx + 1..].join(&sep.to_string());
-    let (mut out, listed) = match std::fs::read_dir(&head) {
-        Ok(rd) => capped(rd.flatten().map(|e| e.path())),
+    let (mut out, listed) = match list(Path::new(&head)) {
+        Ok(rd) => capped(rd.flatten().map(|e| Path::new(&head).join(e.file_name()))),
         Err(e) if gone(&e) => (Vec::new(), Listed::All),
         Err(_) => (Vec::new(), Listed::Unknown),
     };
@@ -428,11 +428,19 @@ pub fn gone(e: &std::io::Error) -> bool {
 pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::AsRawFd;
-        let at = hold(path)?;
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+        let named = path.starts_with("/proc") && !path.starts_with("/proc/self/fd");
+        let at = match hold_outside(libc::AT_FDCWD, path, 0) {
+            Some(at) if !path.starts_with("/proc") => at?,
+            _ => hold(libc::AT_FDCWD, path, 0)?,
+        };
         // (Before 3.6 it could not be looked at: opened as elsewhere.)
         if let Ok(m) = at.metadata() {
-            if !m.is_file() {
+            static PROC: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            let proc = PROC.get_or_init(|| Some(std::fs::metadata("/proc").ok()?.dev()));
+            // What is read from /proc/kmsg is gone for the system's logger,
+            // and anybody can have a link to it.
+            if !m.is_file() || !named && Some(m.dev()) == *proc {
                 return Ok(None);
             }
             match open_checked(Path::new(&format!("/proc/self/fd/{}", at.as_raw_fd()))) {
@@ -447,18 +455,19 @@ pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     open_checked(path)
 }
 
-/// Take hold of what is at a path without opening it. (Not with the standard
-/// library: built for musl, it leaves O_PATH out without a word.)
+/// Take hold of what is at a path (as seen from the directory `from`) without
+/// opening it. (Not with the standard library: built for musl, it leaves
+/// O_PATH out without a word.)
 #[cfg(target_os = "linux")]
-fn hold(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn hold(from: i32, path: &Path, more: i32) -> std::io::Result<std::fs::File> {
     use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
     let p = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     // (Kernels before 2.6.39 ignore O_PATH: hence the other flags.)
-    let flags = libc::O_PATH | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let flags = libc::O_PATH | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC | more;
     loop {
         // SAFETY: `p` ends in a NUL byte; the new descriptor is owned by the
         // File alone.
-        match unsafe { libc::open(p.as_ptr(), flags) } {
+        match unsafe { libc::openat(from, p.as_ptr(), flags) } {
             fd if fd >= 0 => return Ok(unsafe { std::fs::File::from_raw_fd(fd) }),
             _ => {
                 let e = std::io::Error::last_os_error();
@@ -468,6 +477,95 @@ fn hold(path: &Path) -> std::io::Result<std::fs::File> {
             }
         }
     }
+}
+
+/// The same for a path that a user has a hand in. Any user can have a file
+/// system that never answers, and a link such as /proc/<pid>/cwd leads into
+/// it: a way through one of those is refused, like a loop of links. None: this
+/// kernel cannot do that (before 5.6).
+#[cfg(target_os = "linux")]
+pub fn hold_outside(from: i32, path: &Path, more: i32) -> Option<std::io::Result<std::fs::File>> {
+    use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+    const OPENAT2: libc::c_long = 437;
+    const NO_MAGICLINKS: u64 = 2;
+    let p = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e.into())),
+    };
+    let flags = libc::O_PATH | libc::O_CLOEXEC | more;
+    // `struct open_how`: flags, mode, resolve.
+    let how = [flags as u64, 0, NO_MAGICLINKS];
+    loop {
+        // SAFETY: `p` ends in a NUL byte, `how` has the size that is given,
+        // and the new descriptor is owned by the File alone.
+        let fd = unsafe {
+            libc::syscall(
+                OPENAT2,
+                from,
+                p.as_ptr(),
+                how.as_ptr(),
+                std::mem::size_of_val(&how),
+            )
+        };
+        if fd >= 0 {
+            return Some(Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) }));
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EINTR) => {}
+            // (EPERM: a container's filter that does not know it.)
+            Some(libc::ENOSYS | libc::EPERM | libc::EINVAL) => return None,
+            _ => return Some(Err(e)),
+        }
+    }
+}
+
+/// `fs::metadata` for such a path.
+pub fn look(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(target_os = "linux")]
+    if let Some(at) = hold_outside(libc::AT_FDCWD, path, 0) {
+        return at?.metadata();
+    }
+    std::fs::metadata(path)
+}
+
+/// `fs::canonicalize` for such a path.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub use std::fs::canonicalize as real;
+#[cfg(target_os = "linux")]
+pub fn real(path: &Path) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    match hold_outside(libc::AT_FDCWD, path, 0) {
+        Some(at) => {
+            let at = at?;
+            std::fs::read_link(format!("/proc/self/fd/{}", at.as_raw_fd()))
+        }
+        None => std::fs::canonicalize(path),
+    }
+}
+
+/// `fs::read_link` for such a path.
+pub fn link(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(at) = hold_outside(libc::AT_FDCWD, path, libc::O_NOFOLLOW) {
+        return super::extended::places::Held::of(at?).leads_to();
+    }
+    std::fs::read_link(path)
+}
+
+/// `fs::read_dir` for such a path. (The entries have only their names right,
+/// not their paths.)
+pub fn list(dir: &Path) -> std::io::Result<std::fs::ReadDir> {
+    #[cfg(target_os = "linux")]
+    if let Some(at) = hold_outside(libc::AT_FDCWD, dir, 0) {
+        use std::os::fd::AsRawFd;
+        let at = at?;
+        match std::fs::read_dir(format!("/proc/self/fd/{}", at.as_raw_fd())) {
+            Err(e) if gone(&e) && at.metadata()?.is_dir() => {} // no /proc
+            r => return r,
+        }
+    }
+    std::fs::read_dir(dir)
 }
 
 fn open_checked(path: &Path) -> std::io::Result<Option<std::fs::File>> {
@@ -488,7 +586,7 @@ pub fn fingerprint(path: &Path) -> String {
 
 /// The fingerprint; `each` gets the content it was made from, piece by piece.
 pub fn fingerprint_and(path: &Path, each: &mut dyn FnMut(&[u8])) -> String {
-    let meta = match std::fs::metadata(path) {
+    let meta = match look(path) {
         Ok(m) => m,
         Err(e) if gone(&e) => return ABSENT.to_string(),
         // A link loop put in a file's place is a change, not a hiccup.
@@ -518,7 +616,7 @@ pub fn fingerprint_and(path: &Path, each: &mut dyn FnMut(&[u8])) -> String {
     let mut f = match open_regular(path) {
         Ok(Some(f)) => f.take(MAX_HASH_BYTES + 1),
         Ok(None) => return "special".to_string(),
-        Err(e) => return format!("unreadable:{:?}", e.kind()),
+        Err(e) => return not_opened(&e, super::extended::files::listening()),
     };
     let mut h = Sha256::new();
     let mut buf = [0u8; 65536];
@@ -537,6 +635,18 @@ pub fn fingerprint_and(path: &Path, each: &mut dyn FnMut(&[u8])) -> String {
         tripvex_common::hex(&h.finalize()),
         meta_suffix(&meta)
     )
+}
+
+/// The fingerprint of a file that is there but could not be opened. When the
+/// agent has too many files open, which the listeners of the extended profile
+/// can bring about, that says nothing about this one.
+fn not_opened(e: &std::io::Error, listening: bool) -> String {
+    #[cfg(unix)]
+    if listening && matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+        return UNKNOWN.to_string();
+    }
+    let _ = listening;
+    format!("unreadable:{:?}", e.kind())
 }
 
 /// "|m=<mode>|u=<uid>|g=<gid>" on Unix: a setuid bit or a new owner is as
@@ -619,10 +729,9 @@ fn owner_of(meta: &str) -> Option<String> {
     ))
 }
 
-/// When the file at this path last changed, by the file system: when its
-/// status did where that is known, which a program cannot set.
-fn changed_at(path: &str) -> Option<u64> {
-    let m = std::fs::metadata(path).ok()?;
+/// When a file last changed, by the file system: when its status did where
+/// that is known, which a program cannot set.
+pub fn changed(m: &std::fs::Metadata) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -637,9 +746,18 @@ fn changed_at(path: &str) -> Option<u64> {
     }
 }
 
-fn finding(wt: &Watch, path: &str, old: &str, new: &str) -> Finding {
+pub fn finding(wt: &Watch, path: &str, old: &str, new: &str) -> Finding {
+    let at = match new {
+        ABSENT => None,
+        _ => look(Path::new(path)).ok().and_then(|m| changed(&m)),
+    };
+    finding_at(wt, path, old, new, at)
+}
+
+/// The same, without a look at the file. `at`: when it changed.
+pub fn finding_at(wt: &Watch, path: &str, old: &str, new: &str, at: Option<u64>) -> Finding {
     let mut f = plain_finding(wt, path, old, new);
-    if let Some(t) = changed_at(path).filter(|_| new != ABSENT) {
+    if let Some(t) = at {
         f = f.ev("changed_at", crate::util::timestamp(t));
     }
     let (was, is) = (owner_of(split_fp(old).1), owner_of(split_fp(new).1));
@@ -963,7 +1081,10 @@ impl Fim {
         let defaults = if cfg.watch.disable_defaults {
             Vec::new()
         } else {
-            default_watches()
+            let extended = super::extended::watches().into_iter();
+            let mut all = default_watches();
+            all.extend(extended.filter(|w| super::rule_active(cfg, w.rule)));
+            all
         };
         // A change is found once, by the first of the watches that cover the
         // file. So the paths the operator names come before the rules that are
@@ -1039,7 +1160,8 @@ impl Fim {
                 continue;
             }
             for p in expand(&wt.path) {
-                if p.is_dir() {
+                let is_dir = |p: &Path| look(p).is_ok_and(|m| m.is_dir());
+                if is_dir(&p) {
                     m.insert(p, None);
                     continue;
                 }
@@ -1048,7 +1170,7 @@ impl Fim {
                     let (Some(dir), Some(name)) = (at.parent(), at.file_name()) else {
                         break None;
                     };
-                    if dir.is_dir() {
+                    if is_dir(dir) {
                         break Some((dir.to_path_buf(), name.to_string_lossy().into_owned()));
                     }
                     at = dir;
@@ -1212,7 +1334,7 @@ fn check_watch_with(
     let appeared = glob && state.globs.contains(&wt.path);
     let mut listed: Vec<_> = of_pattern.into_iter().collect();
     for path in paths {
-        match std::fs::metadata(&path) {
+        match look(&path) {
             Ok(m) if m.is_dir() => {
                 let seen = check_dir(wt, &path, pve, state, out);
                 listed.push((path.to_string_lossy().into_owned(), seen));
@@ -1490,7 +1612,7 @@ fn check_dir(
     let mut present = BTreeSet::new();
     // If not listed in full, a missing entry proves nothing.
     let mut listed = Listed::All;
-    let list = match std::fs::read_dir(dir) {
+    let list = match list(dir) {
         Ok(rd) => Some(rd),
         Err(e) if gone(&e) => None,
         // A mount that is failing over: learn nothing, conclude nothing.
@@ -1506,7 +1628,7 @@ fn check_dir(
                 listed = Listed::Unknown;
                 break;
             };
-            let p = e.path();
+            let p = dir.join(e.file_name());
             let key = p.to_string_lossy().to_string();
             let new = fingerprint_with(&p, pve);
             present.insert(key.clone());
@@ -2354,6 +2476,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A link in a home can lead through /proc/<pid>/cwd into a file system of
+    /// that user's own. Other links work as ever.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_way_through_another_process_is_not_taken() {
+        use std::os::unix::fs::symlink;
+        let d = tmpdir("through").canonicalize().unwrap();
+        std::fs::create_dir_all(d.join("home/.ssh")).unwrap();
+        std::fs::write(d.join("home/.ssh/keys"), "k").unwrap();
+        symlink("home", d.join("plain")).unwrap();
+        symlink("home/.ssh/keys", d.join("file")).unwrap();
+        let through = format!("/proc/{}/root{}/home", std::process::id(), d.display());
+        symlink(&through, d.join("magic")).unwrap();
+        if hold_outside(libc::AT_FDCWD, &d, 0).is_none() {
+            return; // (before Linux 5.6)
+        }
+        for p in [d.join("home"), d.join("plain")] {
+            assert!(look(&p).unwrap().is_dir());
+            assert_eq!(real(&p).unwrap(), d.join("home"));
+            let names: Vec<_> = list(&p.join(".ssh"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["keys"]);
+            assert_ne!(fingerprint(&p.join(".ssh/keys")), ABSENT);
+            assert_eq!(fingerprint(&p.join(".ssh/none")), ABSENT);
+        }
+        assert_eq!(link(&d.join("file")).unwrap(), Path::new("home/.ssh/keys"));
+        assert!(link(&d.join("home/.ssh/keys")).is_err());
+        let m = d.join("magic");
+        // The link itself can be read, but nothing behind it is touched.
+        assert_eq!(link(&m).unwrap(), Path::new(&through));
+        assert!(look(&m).is_err() && real(&m).is_err() && list(&m).is_err());
+        assert!(link(&m.join(".ssh/keys")).is_err());
+        assert_eq!(fingerprint(&m.join(".ssh/keys")), "special");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// Put `n` empty files into a directory.
     fn fill(d: &Path, n: usize) {
         for i in 0..n {
@@ -2442,6 +2602,23 @@ mod tests {
         fim.scan(&mut st);
         assert_eq!(fim.partly_watched(HOUR).paths, [format!("{}/*", users)]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn too_many_open_files_is_no_change_while_the_extended_rules_listen() {
+        let e = |n| std::io::Error::from_raw_os_error(n);
+        for full in [libc::EMFILE, libc::ENFILE] {
+            assert_eq!(not_opened(&e(full), true), UNKNOWN);
+            // Without them all stays as it was.
+            assert!(not_opened(&e(full), false).starts_with("unreadable:"));
+        }
+        for on in [true, false] {
+            assert_eq!(
+                not_opened(&e(libc::EACCES), on),
+                "unreadable:PermissionDenied"
+            );
+        }
     }
 
     /// A directory that cannot be read now has not become smaller.

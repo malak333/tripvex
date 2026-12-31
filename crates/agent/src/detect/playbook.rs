@@ -85,6 +85,71 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "Preserve the binary and command line for investigation before cleaning up.",
             "Check other hosts for the same process name or command line.",
         ],
+        "proc.service_program" => &[
+            "Read the command line in the evidence, and ask who runs the application whether it starts this program for its work. If it does, there is nothing to do: the same program is not reported again.",
+            "If nobody knows it, look in the service's access log for the request made at that moment, and in its web root and upload directories for new files.",
+            "If it turns out harmless but keeps coming back, add the program to allow.process_paths or allow.process_names.",
+        ],
+        "web.script_written" => &[
+            "Look at the file (`path` in the evidence) before you delete it, and keep a copy. Did someone just install or update the application or one of its add-ons?",
+            "If not, find the request that wrote it in the web server's access log, and search the log for requests to the file itself: they show what was done with it.",
+            "Close the way in (an upload form, an add-on, a stolen login) before you remove the file, and make sure scripts in the upload directory are not run.",
+        ],
+        "fs.mass_encryption" => &[
+            "Look at two or three of the files in the evidence. If you cannot open them and no job of yours encrypts files there, take the host off the network now.",
+            "Stop the process in the evidence. Don't switch the host off: the key may still be in its memory.",
+            "Check that your backups are out of reach of this host, and look for the same thing on the hosts that share these files.",
+        ],
+        "cred.read" => &[
+            "Ask the user in the evidence whether they ran this. Backups and administrators read these files too.",
+            "If nobody did, take every password and key in those files as known to someone else: change them, starting with those that open other hosts.",
+            "Look at what the same user and its parent process did next, above all at uploads and at logins on other hosts.",
+        ],
+        "proc.upload" => &[
+            "Is the destination in the evidence yours, or a backup service you use? Then this is a backup or a deployment.",
+            "If not, `sent` and `sender_cmdline` say what left the host. Take it as public, and change the passwords and keys that were in it.",
+            "Block the destination at the perimeter, and look for it in the connections of other hosts.",
+        ],
+        "fim.program_changed" => &[
+            "Did someone just install or build software here by hand? Then this is it.",
+            "Compare the file with the package it should come from: `dpkg -V` or `rpm -V`, best with a copy of the package from another host.",
+            "If nobody can explain it, keep a copy of the file, don't log in to the host with a password (the changed program may be there to collect it), and plan to reinstall.",
+        ],
+        "fim.setuid_added" => &[
+            "Look at the file in the evidence. A copy of a shell or an interpreter with this permission has no good reason to exist.",
+            "If nobody on your team made it, remove the permission (`chmod u-s,g-s` or `setcap -r`) and keep the file.",
+            "Whoever made it was root already: look for new accounts, keys, jobs and services on this host.",
+        ],
+        "fim.run_hook" | "fim.shell_profile" => &[
+            "Read the file in the evidence: which command does it run, and does somebody on your team know it?",
+            "If not, keep a copy, take the lines out, and look for the program they start.",
+            "Look at who was logged in when it changed, and for other changes at that time: whoever adds one of these often adds several.",
+        ],
+        "log.emptied" | "log.history_cleared" => &[
+            "Ask who was logged in (evidence call) whether they cleaned up.",
+            "If nobody did, take the time before as unknown: look for new accounts, keys, jobs and services.",
+            "Get the lines from your central log system, if this host sends its logs to one.",
+        ],
+        "net.dns_changed" => &[
+            "Is the new server one of yours or your provider's? A new network or VPN explains it.",
+            "If not, put the old servers back (`known_servers` in the evidence), and don't log in to anything from this host until then.",
+            "Find what changed it: the network manager, DHCP, or someone with root on this host.",
+        ],
+        "net.firewall_off" => &[
+            "Ask whether someone is looking for a network problem on this host, and make sure they switch the firewall on again.",
+            "If nobody is, load the rules again and look for listeners that were not reachable before.",
+            "Look at the user and the parent process in the evidence: whoever did this has root here.",
+        ],
+        "agent.config_changed" => &[
+            "`effect` in the evidence says what the change does. Was it made by you, or by your configuration management?",
+            "If not, put the file back from your copy, then run `tripvex-agent check` and restart the agent.",
+            "Someone with root here tried to blind the agent: treat the host as compromised.",
+        ],
+        "proc.new_program" => &[
+            "Did someone just install, unpack or deploy something in that directory? Then this is it.",
+            "If not, keep a copy of the file, and find out how it got there from the parent process and user in the evidence.",
+            "Look for what starts it again: jobs, units, shell start-up files.",
+        ],
         "agent.stopped" => &[
             "Confirm someone on your team stopped or upgraded the agent.",
             "If nobody did, treat the host as compromised: review recent logins and restart the agent.",
@@ -121,6 +186,10 @@ mod tests {
 
     #[test]
     fn every_finding_gets_steps() {
+        for rule in super::super::extended::RULES {
+            let f = Finding::new(rule, Severity::High, "x");
+            assert_ne!(steps(&f.rule), steps("something.unknown"), "{}", rule);
+        }
         for rule in [
             "honeytoken.tripped",
             "fim.sudoers",

@@ -125,9 +125,11 @@ almost never benign, so there is nothing to tune and an alert means "look now".
   ([decoy credentials](docs/HONEYTOKENS.md)).
 
 `detect.profile = "extended"` adds broader heuristics: reverse shells, attack
-tools and cryptominers, programs running from temp directories, new listening
-ports, brute-forced logins, new accounts and persistence. Every rule, with its
-severity, is in [docs/RULES.md](docs/RULES.md).
+tools and cryptominers, programs running from temp directories, web shells
+written by the web server, programs a service has no reason to start, copies of
+password hashes and keys, mass encryption, replaced system programs, cleared
+logs, new listening ports, brute-forced logins, new accounts and persistence.
+Every rule, with its severity, is in [docs/RULES.md](docs/RULES.md).
 
 <img src="docs/assets/readme/incidents.png" alt="The dashboard's incident list with three critical incidents: a decoy AWS key read on web-02 (network isolated), a decoy password file read on web-01, and an account given administrator rights on db-01 (both isolated in dry run)." width="1000" />
 

@@ -264,13 +264,13 @@ fn server_process_runs() -> bool {
             return false;
         }
         // The file being executed, not whatever has that path now.
-        let Ok(file) = std::fs::metadata(&exe) else {
+        let Some(file) = crate::detect::extended::places::at_once(exe.as_ref()) else {
             return false;
         };
         ns(&pid, "pid") == own_pid
             && ns(&pid, "user") == own_user
             && started_by_root(&pid)
-            && only_root_put_it_there(&link, (file.uid(), file.mode()), |dir| {
+            && only_root_put_it_there(&link, (file.uid, file.mode), |dir| {
                 std::fs::metadata(dir).ok().map(|m| (m.uid(), m.mode()))
             })
     })

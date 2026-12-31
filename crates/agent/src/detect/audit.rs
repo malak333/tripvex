@@ -758,13 +758,28 @@ pub fn proctitle(group: &[Record]) -> Option<String> {
     Some(t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
+/// Whoever wrote the file chose the path, and can change where it leads.
+#[cfg(target_os = "linux")]
+fn real(dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use super::extended::places::Places;
+    match super::fim::real(dir) {
+        // (Through a link such as /proc/self/root: by what it says.)
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            Places::default().real("/".as_ref(), dir).ok_or(e)
+        }
+        r => r,
+    }
+}
+#[cfg(not(target_os = "linux"))]
+use std::fs::canonicalize as real;
+
 /// A path with its directory's symbolic links resolved, so that names for
 /// the same file compare equal (`/bin/ls` and `/usr/bin/ls` on a merged
 /// /usr, `/proc/self/root/etc/...`). As given where that fails.
 pub fn canonical(path: &str) -> String {
     let p = std::path::Path::new(path);
     match (p.parent(), p.file_name()) {
-        (Some(dir), Some(name)) => std::fs::canonicalize(dir)
+        (Some(dir), Some(name)) => real(dir)
             .map(|d| d.join(name).to_string_lossy().into_owned())
             .unwrap_or_else(|_| path.to_string()),
         _ => path.to_string(),
@@ -1905,7 +1920,6 @@ mod linux {
 
         /// Look at once: the process is dying.
         fn crashed(&mut self, c: Crash, now: Instant) {
-            use std::os::unix::fs::MetadataExt;
             // Another PID namespace's ids and paths say nothing here.
             if !TRUSTED.load(Ordering::Relaxed) {
                 return;
@@ -1913,8 +1927,8 @@ mod linux {
             let status = crate::util::read_lossy(format!("/proc/{}/status", c.pid));
             let ids = status.as_deref().and_then(uids).filter(|i| i.0 == c.uid);
             let stat = |path: &str| {
-                let m = std::fs::metadata(path).ok()?;
-                Some((m.uid(), m.mode()))
+                let m = super::super::extended::places::at_once(path.as_ref())?;
+                Some((m.uid, m.mode))
             };
             // The file itself, also from inside a container; by its path only
             // once the process is gone.
@@ -2200,7 +2214,7 @@ mod linux {
         }
         let mut want = BTreeSet::new();
         for (dir, names) in dirs {
-            let Ok(d) = std::fs::canonicalize(dir) else {
+            let Ok(d) = super::super::fim::real(dir) else {
                 continue;
             };
             let d = d.to_string_lossy().into_owned();
@@ -2984,6 +2998,27 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_file_has_one_name_however_it_was_written() {
+        let d = std::env::temp_dir().join(format!("tvx-canonical-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("etc")).unwrap();
+        let d = d.canonicalize().unwrap();
+        std::os::unix::fs::symlink("etc", d.join("link")).unwrap();
+        let at = |p: &str| format!("{}/{}", d.display(), p);
+        for p in [
+            at("etc/passwd"),
+            at("link/passwd"),
+            at("link/../etc/passwd"),
+            format!("/proc/self/root{}", at("link/passwd")),
+            format!("/proc/{}/root{}", std::process::id(), at("etc/passwd")),
+        ] {
+            assert_eq!(canonical(&p), at("etc/passwd"), "{}", p);
+        }
+        assert_eq!(canonical(&at("none/passwd")), at("none/passwd"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[track_caller]
     fn rec(rtype: u16, text: &str) -> Record {

@@ -1433,7 +1433,7 @@ struct JournalFiles {
 /// When a file was created, in microseconds: 0 if the kernel (before 4.11) or
 /// the file system does not tell. (The standard library leaves this out for musl.)
 #[cfg(target_os = "linux")]
-fn created_us(f: &std::fs::File) -> u64 {
+pub(super) fn created_us(f: &std::fs::File) -> u64 {
     use std::os::fd::AsRawFd;
     const STATX_BTIME: u32 = 0x800;
     // struct statx: 256 bytes, stx_mask at 0, stx_btime at 80 (i64 seconds,

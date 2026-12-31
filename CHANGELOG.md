@@ -8,6 +8,39 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- 14 new detection rules in the extended profile (Linux). They find what an
+  intruder does without starting a shell, and what follows a break-in:
+  `web.script_written`, `proc.service_program`, `proc.new_program`,
+  `proc.upload`, `cred.read`, `fs.mass_encryption`, `fim.program_changed`,
+  `fim.setuid_added`, `fim.run_hook`, `log.emptied`, `log.history_cleared`,
+  `net.dns_changed`, `net.firewall_off` and `agent.config_changed`.
+  `fim.shell_profile` now also watches the shell start-up files in every home;
+  a `severity` set for it no longer raises what is most likely harmless.
+  None is critical, so none contains a host by default. **If your hosts contain
+  from `response.min_severity = "high"` and use the extended profile, read
+  [What the extended profile adds](docs/RULES.md#what-the-extended-profile-adds)
+  before you upgrade.** The default profile reports what it did before.
+- With the extended profile, `proc.service_shell` also sees very short-lived
+  shells on systems where the shell is busybox, such as Alpine. As elsewhere it
+  is critical for the web tier, so it contains the host. Name the commands your
+  application runs in `allow.service_shells` before you upgrade such hosts.
+- With the extended profile, an agent that hangs while it looks at a program or
+  a file stops its heartbeats, also if only a part of it hangs: the server then
+  reports `agent.offline`.
+- With the extended profile the agent watches written files, so it uses more
+  processor time while many files are written. It raises its own limit of open
+  files to 65536 if that is allowed.
+
+### Fixed
+
+- In every profile: the agent no longer waits for a file system that does not
+  answer. Before Linux 5.6 this does not hold for every check: watch the server
+  for `agent.offline` there.
+- Passwords in the changed lines of a file are also hidden where they are written
+  as `setenv NAME value` or `set -gx NAME value`, and behind `!curl` and the like.
+
 ## [0.7.0] - 2026-12-31
 
 Upgrade the server first, then the agents.
