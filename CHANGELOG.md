@@ -19,6 +19,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `proc.reverse_shell` was critical for commands that only ask something of the
+  network, and a host that acts on it was cut off: `/bin/sh -c "python3 -c
+  'import socket; ...'"` (the shell's own path was taken for the shell the code
+  starts), health checks with PHP's `fsockopen`, Ruby's `TCPSocket` or
+  PowerShell's `TcpClient` that only see whether a port answers, and those that
+  ask a service of the same host through bash's `/dev/tcp`.
 - GCP deployment: the uptime check that `deploy/gcp/monitoring.sh` made always
   failed, because it checked the server's certificate, which is from a private
   CA. Its one incident stayed open for good, so nobody was told when agents could
