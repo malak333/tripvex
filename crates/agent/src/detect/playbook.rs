@@ -100,6 +100,11 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If not, treat the host as taken over: look at cron jobs, units, accounts and SSH keys that are new, and keep copies before you remove anything.",
             "Search the other hosts for the same name, and change the passwords and keys that were on this one.",
         ],
+        "net.drop_site" => &[
+            "Ask the user in the evidence whether they are testing something with this site. If so, there is nothing to do.",
+            "If not, open the address in the evidence from another machine: many of these sites show what they received. Take all of it as public, and change the passwords and keys that are in it.",
+            "Block the site at the perimeter, and look at what started the program: whatever gave this command probably gave others.",
+        ],
         "web.script_written" => &[
             "Look at the file (`path` in the evidence) before you delete it, and keep a copy. Did someone just install or update the application or one of its add-ons?",
             "If not, find the request that wrote it in the web server's access log, and search the log for requests to the file itself: they show what was done with it.",

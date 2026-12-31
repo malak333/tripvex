@@ -74,6 +74,7 @@ pub const RULES: &[&str] = &[
     traces::DNS_RULE,
     traces::CONFIG_RULE,
     campaign::RULE,
+    sends::DROP_RULE,
 ];
 
 /// Of these rules only one reports a start (see `told::one_per_start`)...
@@ -81,7 +82,7 @@ const ONE_PER_START: &[&str] = &[
     "proc.app_shell",
     "proc.tunnel",
     campaign::RULE,
-    "net.drop_site",
+    sends::DROP_RULE,
     "cred.metadata",
 ];
 /// ... or an older one that is about the same thing.
