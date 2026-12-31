@@ -10,7 +10,6 @@ use super::places::Places;
 use super::{code, programs, starts};
 use crate::detect::procs::{self, norm_name};
 use crate::util::{basename, clip};
-use std::path::Path;
 use tripvex_common::{Finding, ProcInfo, Severity};
 
 pub const RULE: &str = "proc.campaign_name";
@@ -147,6 +146,7 @@ fn commands(text: &str) -> Vec<Vec<String>> {
 pub fn by_root(places: &Places, path: &str) -> bool {
     use super::places;
     use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
     let file = Path::new(path);
     if !file.is_absolute() || !places.near(Path::new("/"), file) {
         return false;
@@ -222,7 +222,11 @@ pub fn process(p: &ProcInfo, by_root: &dyn Fn(&str) -> bool) -> Option<Told> {
         .ev("campaign", TOOL)
         .ev("campaign_name", &name)
         .ev("script", script.map(|s| clip(s, 300)).unwrap_or_default());
-    Some(Told { finding, key })
+    Some(Told {
+        finding,
+        key,
+        hide: Vec::new(),
+    })
 }
 
 // ---------------------------------------------------------- other findings

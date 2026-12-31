@@ -1378,6 +1378,69 @@ pub(super) fn base(rule: &str, sev: Severity, title: String, p: &ProcInfo) -> Fi
         .ev("user", &p.user)
 }
 
+/// Does `proc.attack_tool` report this program, and how bad is that?
+pub(super) fn attack_tool(p: &ProcInfo, cfg: &Config) -> Option<Severity> {
+    let (name, tool_name) = (norm_name(&p.name), norm_name(basename(&p.exe)));
+    let c = p.cmdline.to_ascii_lowercase();
+    let extra_bad = cfg.detect.bad_process_names.iter().any(|b| {
+        let b = norm_name(b);
+        b == name || b == tool_name
+    });
+    if extra_bad
+        || matches_any(&name, TOOLS_CRITICAL)
+        || matches_any(&tool_name, TOOLS_CRITICAL)
+        || c.contains("stratum+tcp://")
+        || c.contains("stratum+ssl://")
+    {
+        return Some(Severity::Critical);
+    }
+    (matches_any(&name, TOOLS_HIGH) || matches_any(&tool_name, TOOLS_HIGH))
+        .then_some(Severity::High)
+}
+
+/// The arguments of a process one by one, its name first, as the program got
+/// them. `None`: it has ended or runs under another number, or this system
+/// only tells the whole line.
+#[cfg(target_os = "linux")]
+pub(super) fn real_arguments(p: &ProcInfo) -> Option<Vec<String>> {
+    let b = crate::util::read_capped(format!("/proc/{}/cmdline", p.pid), 16_384)?;
+    let stat = crate::util::read_lossy(format!("/proc/{}/stat", p.pid))?;
+    let (_, _, start) = parse_stat(&stat)?;
+    if b.is_empty() || p.start == 0 || start != p.start {
+        return None;
+    }
+    let all = b.strip_suffix(b"\0").unwrap_or(&b).split(|c| *c == 0);
+    let arg = |a: &[u8]| crate::util::clip(&String::from_utf8_lossy(a), 1000);
+    Some(all.take(256).map(arg).collect())
+}
+
+/// (Windows only has the line. In it, what has a space is quoted.)
+#[cfg(not(target_os = "linux"))]
+pub(super) fn real_arguments(p: &ProcInfo) -> Option<Vec<String>> {
+    (cfg!(windows) && !p.cmdline.is_empty()).then(|| quoted_words(&p.cmdline))
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn quoted_words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut word, mut inside, mut any) = (String::new(), false, false);
+    let mut chars = line.chars().chain([' ']).peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'"') => word.extend(chars.next()),
+            '"' => (inside, any) = (!inside, true),
+            c if c.is_whitespace() && !inside => {
+                if any || !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+                any = false;
+            }
+            c => word.push(c),
+        }
+    }
+    out
+}
+
 /// Evaluate every process rule against one process. Pure, so it is testable.
 /// `by`: who started each of the ancestors, as far as that was asked.
 fn evaluate_by(
@@ -1470,22 +1533,13 @@ fn evaluate_on(
         }
     }
 
-    let tool_name = norm_name(basename(&p.exe));
-    let extra_bad = cfg.detect.bad_process_names.iter().any(|b| {
-        let b = norm_name(b);
-        b == name || b == tool_name
-    });
-    if extra_bad
-        || matches_any(&name, TOOLS_CRITICAL)
-        || matches_any(&tool_name, TOOLS_CRITICAL)
-        || c.contains("stratum+tcp://")
-        || c.contains("stratum+ssl://")
-    {
+    let tool = attack_tool(p, cfg);
+    if tool == Some(Severity::Critical) {
         out.push(
             base("proc.attack_tool", Severity::Critical, format!("Known malicious tool running: {} (pid {})", p.name, p.pid), p)
                 .detail("The process name or command line matches a known cryptominer, credential dumper or implant."),
         );
-    } else if matches_any(&name, TOOLS_HIGH) || matches_any(&tool_name, TOOLS_HIGH) {
+    } else if tool.is_some() {
         out.push(
             base(
                 "proc.attack_tool",
@@ -3555,6 +3609,31 @@ mod tests {
             shell: None,
         }
     }
+
+    #[test]
+    fn arguments_one_by_one() {
+        let path = r#""C:\Program Files\x.exe" "client a R:socks" """#;
+        for (line, want) in [
+            ("x.exe client  R:socks", &["x.exe", "client", "R:socks"][..]),
+            (path, &[r"C:\Program Files\x.exe", "client a R:socks", ""]),
+            (r#"x --a="b c" \"d"#, &["x", "--a=b c", "\"d"]),
+            ("", &[]),
+        ] {
+            assert_eq!(quoted_words(line), want, "{}", line);
+        }
+        let mut me = p(std::process::id(), 1, "me", "", "");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(real_arguments(&me), None, "another process");
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            me.start = parse_stat(&stat).unwrap().2;
+            let own: Vec<String> = std::env::args().collect();
+            assert_eq!(real_arguments(&me), Some(own));
+        }
+        me.pid = 0;
+        assert_eq!(real_arguments(&me), None);
+    }
+
     fn rules(f: &[Finding]) -> Vec<&str> {
         f.iter().map(|f| f.rule.as_str()).collect()
     }

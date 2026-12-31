@@ -100,6 +100,11 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If not, treat the host as taken over: look at cron jobs, units, accounts and SSH keys that are new, and keep copies before you remove anything.",
             "Search the other hosts for the same name, and change the passwords and keys that were on this one.",
         ],
+        "proc.tunnel" => &[
+            "Ask who runs this host whether the tunnel is theirs: a support contract, remote access or a home server. If it is, there is nothing to do. (`allow.process_paths` keeps a program of yours from being reported at all.)",
+            "If nobody knows it, block the destination at the perimeter first, then stop the process and keep a copy of its file.",
+            "Find what starts it again (cron jobs, units, `started_by` in the evidence), and look for logins that came from this host itself.",
+        ],
         "net.drop_site" => &[
             "Ask the user in the evidence whether they are testing something with this site. If so, there is nothing to do.",
             "If not, open the address in the evidence from another machine: many of these sites show what they received. Take all of it as public, and change the passwords and keys that are in it.",

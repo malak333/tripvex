@@ -28,6 +28,7 @@ mod starts;
 mod startup;
 mod told;
 mod traces;
+mod tunnels;
 mod web;
 
 use super::fim::Fim;
@@ -75,12 +76,13 @@ pub const RULES: &[&str] = &[
     traces::CONFIG_RULE,
     campaign::RULE,
     sends::DROP_RULE,
+    tunnels::RULE,
 ];
 
 /// Of these rules only one reports a start (see `told::one_per_start`)...
 const ONE_PER_START: &[&str] = &[
     "proc.app_shell",
-    "proc.tunnel",
+    tunnels::RULE,
     campaign::RULE,
     sends::DROP_RULE,
     "cred.metadata",

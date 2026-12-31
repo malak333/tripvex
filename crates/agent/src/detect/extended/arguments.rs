@@ -1,20 +1,22 @@
 //! Rules that go by nothing but how a program was started. They are the same
 //! on every system, and look at a start once.
 
-use super::{campaign, sends, starts, Memory};
+use super::{campaign, sends, starts, tunnels, Memory};
 use crate::config::Config;
 use crate::detect::procs::{self, Captured};
 use crate::detect::rule_active;
 use crate::util::clip;
 use tripvex_common::{Finding, ProcInfo, Severity};
 
-const RULES: [&str; 2] = [campaign::RULE, sends::DROP_RULE];
+const RULES: [&str; 3] = [campaign::RULE, sends::DROP_RULE, tunnels::RULE];
 
 /// What one of these rules says about a start.
 pub struct Told {
     pub finding: Finding,
     /// The same thing again, whichever process it is.
     pub key: String,
+    /// Passwords in the command line, which are not to be shown.
+    pub hide: Vec<String>,
 }
 
 /// What is asked of the host.
@@ -24,6 +26,8 @@ pub struct Here<'a> {
     pub today: u64,
     /// Can only root have put this file there?
     pub by_root: &'a dyn Fn(&str) -> bool,
+    /// The arguments of a process, one by one, if they can still be had so.
+    pub argv: &'a dyn Fn(&ProcInfo) -> Option<Vec<String>>,
 }
 
 /// Judge what has started, on this host and today.
@@ -37,6 +41,7 @@ pub fn judge<'a>(
         cfg,
         today: super::today(),
         by_root: &|f| campaign::by_root(&places, f),
+        argv: &procs::real_arguments,
     };
     here.judge(started, memory)
 }
@@ -61,6 +66,7 @@ impl Here<'_> {
             let found = [
                 on[0].then(|| campaign::process(p, self.by_root)).flatten(),
                 on[1].then(|| sends::dropped(p)).flatten(),
+                on[2].then(|| self.tunnel(&c.p, p)).flatten(),
             ];
             for t in found.into_iter().flatten() {
                 out.extend(self.tell(p, &c.ancestors, t, memory));
@@ -71,6 +77,23 @@ impl Here<'_> {
             memory.changed |= memory.looked.insert(rule.to_string());
         }
         out
+    }
+
+    /// `p`: what runs, where the dynamic loader was asked to start it.
+    fn tunnel(&self, started: &ProcInfo, p: &ProcInfo) -> Option<Told> {
+        // (That rule has it already.)
+        let told = rule_active(self.cfg, "proc.attack_tool");
+        if told && procs::attack_tool(started, self.cfg).is_some() {
+            return None;
+        }
+        let mut argv = (self.argv)(started);
+        if started.exe != p.exe {
+            argv = argv.and_then(|a| {
+                let at = a.iter().position(|w| *w == p.exe)?;
+                Some(a[at..].to_vec())
+            });
+        }
+        tunnels::opened(p, argv.as_deref())
     }
 
     /// Is this to be told, and how? The same thing once, and at most so many
@@ -93,12 +116,20 @@ impl Here<'_> {
             f.detail
                 .push_str(" It was already running when this rule first looked.");
         }
+        // (Many have a tunnel that was always there.)
+        let quiet = learn && !sure && f.rule == tunnels::RULE;
         let daily = &mut memory.daily;
-        let room = || daily.room(&f.rule, f.severity, &p.user, self.today);
+        let room = || quiet || daily.room(&f.rule, f.severity, &p.user, self.today);
         let what = format!("{}|{}", f.rule, key);
         let told = &mut memory.by_arguments;
-        told.tell_if(&p.user, &what, self.today, room).then(|| {
-            let by = above.first().map(|a| clip(&a.cmdline, 300));
+        let new = told.tell_if(&p.user, &what, self.today, room);
+        if sure {
+            // (Another time it may be gone before it can be checked.)
+            told.tell(&p.user, &format!("{}|{}", f.rule, t.key), self.today);
+        }
+        (new && !quiet).then(|| {
+            let by = above.first();
+            let by = by.map(|a| clip(&tunnels::masked(&a.cmdline, &t.hide), 300));
             f.key(format!("{}|{}", p.user, key))
                 .ev("started_by", by.unwrap_or_default())
         })
@@ -141,6 +172,7 @@ mod tests {
             cfg,
             today,
             by_root: &|f| f.starts_with("/usr/local/"),
+            argv: &|p| Some(p.cmdline.split(' ').map(String::from).collect()),
         };
         here.judge(started.iter(), m)
     }
@@ -203,6 +235,101 @@ mod tests {
         let other = [start("/tmp/artx-x", "x", "root")];
         assert_eq!(judged(&cfg, DAY, &other, &mut m).len(), 1);
         assert_eq!(judged(&cfg, DAY + 1, &many[20..], &mut m).len(), 10);
+    }
+
+    fn severities(cfg: &Config, day: u64, c: Captured, m: &mut Memory) -> Vec<Severity> {
+        let f = judged(cfg, day, &[c], m);
+        f.into_iter().map(|f| f.severity).collect()
+    }
+
+    /// A support tunnel that is opened every day, or by a unit at each start.
+    #[test]
+    fn the_same_tunnel_on_forty_days_is_one_finding() {
+        let cfg = extended();
+        for (cmd, want) in [
+            ("x client 192.0.2.7:80 R:socks", High),
+            ("x -NR 80:localhost:80 u@h.example.com", Medium),
+        ] {
+            let mut m = Memory::default();
+            judged(&cfg, DAY, &[], &mut m);
+            let mut on = |day| severities(&cfg, day, start("/opt/x", cmd, "root"), &mut m);
+            assert_eq!(on(DAY), [want]);
+            assert!((1..40).all(|d| on(DAY + d).is_empty()));
+            assert_eq!(on(DAY + 39 + 31), [want]);
+        }
+    }
+
+    /// It has ended before its arguments could be read.
+    #[test]
+    fn what_could_not_be_checked() {
+        let cfg = extended();
+        let c = [start("/opt/x", "x client 192.0.2.7:80 R:socks", "root")];
+        let late = Here {
+            cfg: &cfg,
+            today: DAY,
+            by_root: &|_| false,
+            argv: &|_| None,
+        };
+        let mut m = Memory::default();
+        judged(&cfg, DAY, &[], &mut m);
+        let f = late.judge(c.iter(), &mut m);
+        assert_eq!((f.len(), f[0].severity), (1, Medium));
+        assert_eq!(judged(&cfg, DAY, &c, &mut m)[0].severity, High);
+        // The other way round it is no news.
+        let mut m = Memory::default();
+        judged(&cfg, DAY, &[], &mut m);
+        assert_eq!(judged(&cfg, DAY, &c, &mut m).len(), 1);
+        assert!(late.judge(c.iter(), &mut m).is_empty());
+    }
+
+    #[test]
+    fn tunnels_that_were_always_there() {
+        let cfg = extended();
+        let mut m: Memory = serde_json::from_str("{\"learned\":true}").unwrap();
+        let ssh = |to: &str| start("/usr/bin/ssh", &format!("ssh -NR 80:a:80 {}", to), "ann");
+        let chisel = || start("/opt/x", "x client 192.0.2.7:80 R:socks", "root");
+        // The first pass learns, and tells only what hardly anybody needs.
+        let f = judged(&cfg, DAY, &[ssh("h1"), chisel()], &mut m);
+        assert_eq!((f.len(), f[0].severity), (1, Medium));
+        assert_eq!(f[0].evidence["tunnel"], "chisel");
+        assert!(severities(&cfg, DAY, chisel(), &mut m).is_empty());
+        assert!(severities(&cfg, DAY, ssh("h1"), &mut m).is_empty());
+        assert_eq!(severities(&cfg, DAY, ssh("h2"), &mut m), [Medium]);
+        // Many destinations: ten, and nothing of others is forgotten.
+        let many: Vec<Captured> = (0..500).map(|i| ssh(&format!("m{}", i))).collect();
+        assert_eq!(judged(&cfg, DAY, &many, &mut m).len(), 9);
+        assert!(severities(&cfg, DAY, chisel(), &mut m).is_empty());
+        assert_eq!(m.daily.summaries().len(), 1);
+    }
+
+    /// `proc.attack_tool` has a chisel that is called chisel.
+    #[test]
+    fn a_tool_with_its_own_name_is_told_by_one_rule() {
+        let cmd = "chisel client 192.0.2.7:80 R:socks";
+        let c = || start("/opt/chisel", cmd, "root");
+        let cfg = extended();
+        let mut m = Memory::default();
+        judged(&cfg, DAY, &[], &mut m);
+        assert!(severities(&cfg, DAY, c(), &mut m).is_empty());
+        assert!(procs::attack_tool(&c().p, &cfg).is_some());
+        let text =
+            "[detect]\nprofile = \"extended\"\n[rules.\"proc.attack_tool\"]\nenabled = false";
+        let off = Config::parse(text).unwrap();
+        assert_eq!(severities(&off, DAY, c(), &mut m), [High]);
+    }
+
+    #[test]
+    fn behind_the_dynamic_loader_and_without_passwords() {
+        let cfg = extended();
+        let mut m = Memory::default();
+        judged(&cfg, DAY, &[], &mut m);
+        let line = "/lib64/ld-linux-x86-64.so.2 /tmp/x client --auth a:bcde 192.0.2.7:80 R:socks";
+        let mut c = start("/lib64/ld-linux-x86-64.so.2", line, "root");
+        c.ancestors[0].cmdline = format!("sh -c {}", line);
+        let f = judged(&cfg, DAY, &[c], &mut m);
+        assert_eq!((f.len(), f[0].severity), (1, High));
+        assert!(!f[0].evidence.values().any(|v| v.contains("bcde")));
+        assert!(f[0].evidence["started_by"].contains("--auth ***"));
     }
 
     /// Each address there has a name of its own.

@@ -824,7 +824,11 @@ pub fn dropped(p: &ProcInfo) -> Option<Told> {
         .ev("destination", &host)
         .ev("site", site);
     let key = format!("{name}|{site}");
-    Some(Told { finding, key })
+    Some(Told {
+        finding,
+        key,
+        hide: Vec::new(),
+    })
 }
 
 // ------------------------------------------------------------ what is packed
