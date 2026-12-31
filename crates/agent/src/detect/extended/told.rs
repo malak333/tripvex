@@ -17,7 +17,7 @@ const AGAIN_DAYS: u64 = 30;
 /// So many findings of one rule about one user are reported in a day.
 const A_DAY: u32 = 10;
 /// Before this day (in 2023) the clock has not been set.
-const SANE_DAY: u64 = 19_675;
+pub(super) const SANE_DAY: u64 = 19_675;
 
 /// Days since 1970.
 #[allow(dead_code)] // (for the callers of `Told` and `Daily`)

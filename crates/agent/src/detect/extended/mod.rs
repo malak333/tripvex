@@ -211,6 +211,10 @@ impl Memory {
     /// is medium at most: it may be what this host does every day.
     fn knows_the_host(&mut self, today: u64) -> bool {
         const LEARN_DAYS: u64 = 8;
+        // (Not set yet: that must not begin the time anew.)
+        if today < told::SANE_DAY {
+            return false;
+        }
         if self.told_since == 0 || self.told_since > today {
             self.told_since = today;
             self.changed = true;
@@ -1347,10 +1351,13 @@ mod tests {
         assert!(!m.knows_the_host(20_000) && m.take_changed());
         assert!(!m.knows_the_host(20_007) && !m.take_changed());
         assert!(m.knows_the_host(20_008));
-        assert!(!m.knows_the_host(19_000), "the clock was wrong");
-        assert!(m.knows_the_host(19_008));
+        // A small computer starts in 1970, until it has asked for the time.
+        assert!(!m.knows_the_host(0) && !m.take_changed());
+        assert!(m.knows_the_host(20_009));
+        assert!(!m.knows_the_host(19_900), "the clock was ahead");
+        assert!(m.knows_the_host(19_908));
         m.start_over();
-        assert!(!m.knows_the_host(19_009));
+        assert!(!m.knows_the_host(19_909));
     }
 
     #[test]
