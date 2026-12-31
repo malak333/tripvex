@@ -483,9 +483,10 @@ pub fn applet(p: &ProcInfo) -> Option<String> {
 /// Programs that are being opened (process, path), all that were reported at
 /// once.
 #[cfg(target_os = "linux")]
-pub fn opening<'a>(all: impl Iterator<Item = (u32, &'a str)>) {
+pub fn opening<'a>(all: impl Iterator<Item = (u32, &'a str)> + Clone) {
     if LISTENING.get().is_some() {
         let _hangs = crate::util::at_work();
+        all.clone().for_each(|(pid, p)| recovery::opened(p, pid));
         sends::first_look(all);
     }
 }

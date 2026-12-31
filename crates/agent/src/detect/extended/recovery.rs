@@ -228,7 +228,12 @@ fn of_lvm(args: &[&str]) -> Vec<Loss> {
     out
 }
 
-fn of_btrfs(args: &[&str]) -> Vec<Loss> {
+fn of_btrfs(mut args: &[&str], from: Option<&str>) -> Vec<Loss> {
+    // `btrfs -q subvolume delete`
+    while let Some(o) = args.first().filter(|a| a.starts_with('-')) {
+        let value = usize::from(*o == "--format");
+        args = args.get(1 + value..).unwrap_or_default();
+    }
     let short = |i: usize, full: &str| {
         args.get(i)
             .is_some_and(|a| !a.is_empty() && full.starts_with(a))
@@ -239,9 +244,17 @@ fn of_btrfs(args: &[&str]) -> Vec<Loss> {
     let mut out = Vec::new();
     sends::options(&args[2..], "i", &["subvolid"], |w| {
         if let sends::Word::Plain(path) = w {
-            let path = path.trim_end_matches('/');
+            let path = path.trim_start_matches("./").trim_end_matches('/');
+            let path = match from.filter(|_| !path.starts_with('/')) {
+                Some(dir) => format!("{}/{}", dir.trim_end_matches('/'), path),
+                None => path.into(),
+            };
             // snapper: .snapshots/7/snapshot, timeshift: snapshots/<time>/@home
-            let (mut dir, mut name) = path.rsplit_once('/').unwrap_or(("", path));
+            let (mut dir, mut name) = path.rsplit_once('/').unwrap_or(("", &path));
+            let place = match path.starts_with('/') {
+                true => Place::Dir,
+                false => Place::Closed,
+            };
             if name == "snapshot" || name.starts_with('@') {
                 (dir, name) = dir.rsplit_once('/').unwrap_or(("", dir));
             }
@@ -253,9 +266,9 @@ fn of_btrfs(args: &[&str]) -> Vec<Loss> {
                 true => Loss {
                     kind: Kind::Snapshots,
                     name: name.into(),
-                    ..disk(dir, Place::Dir)
+                    ..disk(dir, place)
                 },
-                false => disk(path, Place::Closed),
+                false => disk(&path, Place::Closed),
             });
         }
         out.len() < MAX_WORDS
@@ -464,8 +477,8 @@ fn of_pbs(name: &str, args: &[&str]) -> Vec<Loss> {
     }
 }
 
-/// What this command destroys.
-fn takes(name: &str, args: &[&str]) -> Vec<Loss> {
+/// What this command destroys. `from`: the directory it was started in.
+fn takes(name: &str, args: &[&str], from: Option<&str>) -> Vec<Loss> {
     let args = &args[..args.len().min(MAX_WORDS)];
     let mut out = match name {
         "zfs" => of_zfs(args),
@@ -474,7 +487,7 @@ fn takes(name: &str, args: &[&str]) -> Vec<Loss> {
             pool.map(|p| store(p, Place::Zfs)).into_iter().collect()
         }
         "lvremove" | "vgremove" => of_lvm(args),
-        "btrfs" => of_btrfs(args),
+        "btrfs" => of_btrfs(args, from),
         "snapper" => of_snapper(args),
         "timeshift" if args.contains(&"--delete-all") => vec![Loss {
             kind: Kind::Snapshots,
@@ -500,15 +513,47 @@ fn takes(name: &str, args: &[&str]) -> Vec<Loss> {
     out
 }
 
-fn losses(p: &ProcInfo) -> Vec<Loss> {
+fn losses(p: &ProcInfo, from: Option<&str>) -> Vec<Loss> {
     let real = starts::behind_loader(p);
     let (name, args) = command(real.as_ref().unwrap_or(p));
-    takes(&name, &args)
+    takes(&name, &args, from)
 }
 
 /// Commands that root started, as far as that was seen for certain: (process,
-/// start time). A user can have a process shown as root's, not its user id.
-static ROOTS: Mutex<VecDeque<(u32, u64)>> = Mutex::new(VecDeque::new());
+/// start time), and in which directory. A user can have a process shown as
+/// root's, not its user id.
+type Roots = VecDeque<((u32, u64), Option<String>)>;
+static ROOTS: Mutex<Roots> = Mutex::new(VecDeque::new());
+
+fn roots() -> std::sync::MutexGuard<'static, Roots> {
+    ROOTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The kernel opens one of these programs to run it. The process is there now.
+/// Some are over a millisecond later.
+#[cfg(target_os = "linux")]
+pub fn opened(program: &str, pid: u32) {
+    if !starts::worth_a_wait_for_root(program, "root") || !runs_as_root(pid) {
+        return;
+    }
+    let Some(start) = started_at(pid) else { return };
+    let dir = std::fs::read_link(format!("/proc/{}/cwd", pid)).ok();
+    let dir = dir.map(|d| d.to_string_lossy().into_owned());
+    let mut roots = roots();
+    if roots.iter().any(|r| r.0 == (pid, start)) {
+        return;
+    }
+    if roots.len() >= 1024 {
+        roots.pop_front();
+    }
+    roots.push_back(((pid, start), dir));
+}
+
+#[cfg(target_os = "linux")]
+fn started_at(pid: u32) -> Option<u64> {
+    let stat = crate::util::read_lossy(format!("/proc/{}/stat", pid))?;
+    procs::parse_stat(&stat).map(|s| s.2)
+}
 
 #[cfg(target_os = "linux")]
 fn runs_as_root(pid: u32) -> bool {
@@ -520,33 +565,19 @@ fn runs_as_root(pid: u32) -> bool {
 /// session with it.
 #[cfg(target_os = "linux")]
 pub fn note(c: &Captured) {
-    if losses(&c.p).is_empty() && about_guest(&c.p).is_none() {
+    if losses(&c.p, None).is_empty() && about_guest(&c.p).is_none() {
         return;
     }
     crate::detect::origin::note(&c.p, &c.ancestors);
-    if starts::is_root(&c.p) && runs_as_root(c.p.pid) {
-        let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
-        if roots.len() >= 1024 {
-            roots.pop_front();
-        }
-        roots.push_back((c.p.pid, c.p.start));
-    }
+    // (Where the kernel does not say what it opens.)
+    opened(&command(&c.p).0, c.p.pid);
 }
 
 /// Did root start this? Not if that is only what it looks like.
 fn of_root(p: &ProcInfo) -> bool {
-    let noted = || {
-        let roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
-        roots.contains(&(p.pid, p.start))
-    };
+    let noted = || roots().iter().any(|r| r.0 == (p.pid, p.start));
     #[cfg(target_os = "linux")]
-    let now = || {
-        let stat = crate::util::read_lossy(format!("/proc/{}/stat", p.pid));
-        let same = stat
-            .and_then(|s| procs::parse_stat(&s))
-            .is_some_and(|s| s.2 == p.start);
-        same && runs_as_root(p.pid)
-    };
+    let now = || started_at(p.pid) == Some(p.start) && runs_as_root(p.pid);
     #[cfg(not(target_os = "linux"))]
     let now = || false;
     starts::is_root(p) && (noted() || now())
@@ -838,7 +869,9 @@ impl Default for Recovery {
 
 impl Recovery {
     pub fn started(&mut self, c: &Captured, now: u64) {
-        let losses = losses(&c.p);
+        let id = (c.p.pid, c.p.start);
+        let from = roots().iter().find(|r| r.0 == id).and_then(|r| r.1.clone());
+        let losses = losses(&c.p, from.as_deref());
         if losses.is_empty() {
             return;
         }
@@ -1346,7 +1379,7 @@ mod tests {
 
     /// What such a command takes: how many of what, from where.
     fn taken(cmdline: &str) -> Vec<(Kind, String, u32, bool)> {
-        let all = losses(&process("root", cmdline));
+        let all = losses(&process("root", cmdline), None);
         all.into_iter()
             .map(|l| (l.kind, l.of, l.weight, l.all))
             .collect()
@@ -1373,6 +1406,7 @@ mod tests {
             ("vgremove --config x backups", Backups, "backups", 1, true),
             ("btrfs subvolume delete /mnt/btrbk_snapshots/home.20261230", Snapshots, "/mnt/btrbk_snapshots", 1, false),
             ("btrfs su de -c /.snapshots/7/snapshot", Snapshots, "/.snapshots", 1, false),
+            ("btrfs -q --format text subvolume delete /.snapshots/7/snapshot", Snapshots, "/.snapshots", 1, false),
             ("btrfs subvolume delete /run/timeshift/1/backup/timeshift-btrfs/snapshots/2026-12-30/@home", Snapshots, "/run/timeshift/1/backup/timeshift-btrfs/snapshots", 1, false),
             ("btrfs subvolume delete /srv/machines/web", Disks, "/srv/machines/web", 1, false),
             ("snapper delete 7", Snapshots, "/.snapshots", 1, false),
@@ -1421,6 +1455,7 @@ mod tests {
             "lvremove -f pve/snap_vm-100-disk-0_vzdump",
             "lvcreate -n x vg",
             "btrfs subvolume list /",
+            "btrfs -q --format",
             "btrfs subvolume snapshot / /.snapshots/8/snapshot",
             "snapper cleanup number",
             "snapper list",
@@ -1459,7 +1494,8 @@ mod tests {
                 "sh",
             ]);
             let p = super::super::anything::process(r, name, t);
-            losses(&p);
+            losses(&p, None);
+            losses(&p, Some(t));
             about_guest(&p);
             guest_of(t);
         });
@@ -1546,7 +1582,7 @@ mod tests {
         fn run(&mut self, user: &str, cmdline: &str, now: u64) {
             let p = process(user.trim_end_matches('?'), cmdline);
             if user == "root" {
-                ROOTS.lock().unwrap().push_back((p.pid, p.start));
+                roots().push_back(((p.pid, p.start), Some("/mnt".into())));
             }
             let c = Captured {
                 p,
@@ -1677,6 +1713,8 @@ mod tests {
             "btrfs subvolume delete /mnt/snapshots/home.1 /mnt/snapshots/home.2 /mnt/snapshots/home.3",
             "btrfs subvolume delete /.snapshots/7/snapshot /.snapshots/8/snapshot /.snapshots/12/snapshot",
             "snapper delete 1 2 5-6",
+            // (In /mnt.)
+            "btrfs subvolume delete .snapshots/7/snapshot ./.snapshots/8/snapshot .snapshots/9/snapshot",
         ] {
             let mut h = Host::new(NONE);
             h.run("root", cmd, T);
