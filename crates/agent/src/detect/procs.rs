@@ -218,18 +218,20 @@ fn known_service(name: &str, cmdline: &str) -> Option<bool> {
     (web || matches_any(name, OTHER_SERVICES)).then_some(web)
 }
 
-/// The name by which `allow.service_shells` knows this service: that of its
-/// process, or of its program where the process has a name of its own. (Samba
-/// 4.22 calls the process of each client `smbd[192.0.2.10]`.)
-fn listed_as(a: &ProcInfo, cfg: &Config) -> String {
+/// The names by which `allow.service_shells` can know this service: that of
+/// its process and that of its program. The first is the one to suggest: the
+/// program's where the process has a name of its own. (Samba 4.22 calls the
+/// process of each client `smbd[192.0.2.10]`.)
+fn listed_as(a: &ProcInfo) -> Vec<String> {
     let name = norm_name(&a.name);
     let program = norm_name(program_name(&a.exe));
     let is_one = known_service(&program, "").is_some() && !runs_any_code(&program);
-    let own_name = || shells::expected(&program, cfg) || known_service(&name, &a.cmdline).is_none();
-    if is_one && !shells::expected(&name, cfg) && own_name() {
-        program
+    if !is_one || program == name {
+        vec![name]
+    } else if known_service(&name, &a.cmdline).is_some() {
+        vec![name, program]
     } else {
-        name
+        vec![program, name]
     }
 }
 
@@ -1432,7 +1434,7 @@ fn evaluate_on(
             // Two levels are looked at. Where the service may run commands,
             // the shell it runs them in is not one of them: whether that
             // stays or turns into the command depends on the shell.
-            let commands = || shells::expected(&listed_as(a, cfg), cfg);
+            let commands = || listed_as(a).iter().any(|n| shells::expected(n, cfg));
             if i == 2 && !(is_shell(&norm_name(&ancestors[1].name)) && commands()) {
                 continue;
             }
@@ -1449,15 +1451,15 @@ fn evaluate_on(
         if let Some((i, a, s)) = found {
             // Each shell on its own command: one started by an allowed
             // shell is not allowed because of that.
-            let an = listed_as(a, cfg);
+            let names = listed_as(a);
             let command = shells::command_of(p);
-            let allowed = command
-                .as_deref()
-                .ok()
-                .and_then(|c| shells::allowed(c, &an, i == 0, cfg));
+            let allowed = command.as_deref().ok().and_then(|c| {
+                let mut names = names.iter();
+                names.find_map(|n| shells::allowed(c, n, i == 0, cfg))
+            });
             out.push(match allowed {
                 Some(by) => allowed_shell(p, a, &by),
-                None => service_shell(p, a, s, command, &an, i == 0, cfg),
+                None => service_shell(p, a, s, command, &names, i == 0, cfg),
             });
         }
     }
@@ -1579,7 +1581,7 @@ fn evaluate_on(
             };
             let dropped = dropped_file(p).filter(|f| !allowed(f));
             if let Some((file, s)) = dropped.and_then(|f| Some((f, service()?))) {
-                out.push(service_dropped(p, s, &file, &listed_as(s, cfg)));
+                out.push(service_dropped(p, s, &file, &listed_as(s)[0]));
             }
         }
     }
@@ -1591,14 +1593,16 @@ fn service_shell(
     service: &ProcInfo,
     is: Service,
     command: Result<String, String>,
-    service_name: &str,
+    names: &[String],
     direct: bool,
     cfg: &Config,
 ) -> Finding {
     // Which command it was will never be known. Where the service is expected
     // to run some, that is no reason to cut the host off.
     let linux = cfg!(any(target_os = "linux", test));
-    let unknown = linux && shells::unread_but_likely_known(p, service_name, direct, cfg);
+    let service_name = names[0].as_str();
+    let known = |n: &String| shells::unread_but_likely_known(p, n, direct, cfg);
+    let unknown = linux && names.iter().any(known);
     let doubt = is.doubt.filter(|_| is.web);
     let sev = if is.web && !unknown && doubt.is_none() {
         Severity::Critical
@@ -4624,10 +4628,13 @@ mod tests {
         let first = judge(&sh, &Config::default());
         assert!(first.evidence["allow_entry"].contains("service = \"smbd\"\n"));
         assert_eq!(first.evidence["service"], "smbd[192.0.2.10");
-        // An entry for one client's process, from an earlier alert, still holds.
+        // An entry for the name of the process holds as well, beside that one.
+        let mut both = cfg.clone();
         let one = allowing("smbd[192.0.2.10", "/usr/bin/id", "exact");
+        both.allow.service_shells.extend(one.allow.service_shells);
         let id = started(60, 50, &["sh", "-c", "/usr/bin/id"]);
-        assert_eq!(judge(&id, &one).rule, "proc.service_shell_allowed");
+        assert_eq!(judge(&id, &both).rule, "proc.service_shell_allowed");
+        assert_eq!(judge(&sh, &both).rule, "proc.service_shell_allowed");
         // A program of somebody's own gets nothing from calling itself that.
         let mut fake = named(50, 1, "smbd", "smbd");
         fake.exe = "/usr/bin/python3.11".into();

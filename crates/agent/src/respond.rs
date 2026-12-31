@@ -1810,15 +1810,21 @@ fn has_tool(bin: &str) -> bool {
         .any(|dir| dir.join(bin).is_file())
 }
 
-/// Does iptables answer right now? (No: another program holds its lock, it
-/// hangs, or it isn't there.)
+/// Does iptables do what it is told right now? (No: another program holds its
+/// lock, it hangs, or it isn't there.) Asked with a change, because one that
+/// can only list its rules is no use: our chain, which is needed anyway.
 #[cfg(target_os = "linux")]
 fn iptables_answers() -> bool {
-    let second = std::time::Duration::from_secs(1);
-    ["iptables", "/sbin/iptables", "/usr/sbin/iptables"]
-        .iter()
-        .find_map(|p| crate::util::run_cmd(p, &["-n", "-L", "INPUT"], second))
-        .is_some_and(|o| o.ok)
+    let run = |args: &[&str]| {
+        let second = std::time::Duration::from_secs(1);
+        ["iptables", "/sbin/iptables", "/usr/sbin/iptables"]
+            .iter()
+            .find_map(|p| crate::util::run_cmd(p, args, second))
+            .filter(|o| o.ended)
+    };
+    // (It fails if the chain is there already.)
+    run(&["-N", IPT_CHAIN])
+        .is_some_and(|o| o.ok || run(&["-n", "-L", IPT_CHAIN]).is_some_and(|o| o.ok))
 }
 
 /// Cut the host off the network. Returns the methods that were applied
@@ -1827,9 +1833,10 @@ fn iptables_answers() -> bool {
 fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
     let mut methods = Vec::new();
     // Another program may be loading its own rules at this moment. (Where that
-    // took long, only if the tool answers by now: the host is online for as
-    // long as this goes on.)
+    // took long, only once more, and if the tool answers by now: the host is
+    // online for as long as this goes on.)
     let started = std::time::Instant::now();
+    let mut last = false;
     for n in 0..3 {
         if n > 0 {
             std::thread::sleep(std::time::Duration::from_millis(300));
@@ -1839,8 +1846,11 @@ fn isolate(allow: &Allow, state_dir: &std::path::Path) -> Vec<String> {
         if !methods.is_empty() {
             return methods;
         }
-        if started.elapsed().as_secs() >= 2 && !iptables_answers() {
-            break;
+        if started.elapsed().as_secs() >= 2 {
+            if last || !iptables_answers() {
+                break;
+            }
+            last = true;
         }
     }
     crate::util::alive();
