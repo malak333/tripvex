@@ -36,20 +36,31 @@ pub fn start(e: &Event) -> Option<Start> {
             what
         ))
     };
-    let system = account("UserSid") == "S-1-5-18";
+    let sid = account("UserSid");
+    let system = sid == "S-1-5-18";
+    // LOCAL SERVICE, NETWORK SERVICE and the sites of IIS run at the level of
+    // an administrator, without the rights of one.
+    let service = matches!(sid, "S-1-5-19" | "S-1-5-20") || sid.starts_with("S-1-5-82-");
     // The last number of S-1-16-<level>: 8192 is an ordinary user.
     let level = e
         .get("MandatoryLabel")
         .rsplit('-')
         .next()
         .and_then(|l| l.parse::<u32>().ok());
+    let name = clip(basename(exe), 256);
+    // (Java would become a web server by its arguments, which it was not so
+    // far: name it in detect.service_names.)
+    let cmdline = match procs::is_java(&norm_name(&name)) {
+        true => String::new(),
+        false => clip(e.get("CommandLine").trim(), procs::LONGEST_COMMAND),
+    };
     Some(Start {
         p: ProcInfo {
             pid: pid("NewProcessId")?,
             ppid: pid("ProcessId")?,
-            name: clip(basename(exe), 256),
+            name,
             exe: clip(exe, 1024),
-            cmdline: clip(e.get("CommandLine").trim(), 4096),
+            cmdline,
             user: match (system, account("DomainName")) {
                 (true, _) => "SYSTEM".into(),
                 (_, "" | "-") => clip(account("UserName"), 256),
@@ -60,7 +71,7 @@ pub fn start(e: &Event) -> Option<Start> {
         },
         parent: clip(e.get("ParentProcessName"), 1024),
         admin: match level {
-            Some(l) => Some(l >= 0x3000),
+            Some(l) => Some(l >= 0x3000 && !service),
             None => system.then_some(true),
         },
     })

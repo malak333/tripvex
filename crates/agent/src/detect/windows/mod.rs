@@ -21,7 +21,7 @@ use events::{Aside, Event, Read};
 use serde::{Deserialize, Serialize};
 use starts::Start;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tripvex_common::{Finding, ProcInfo, Severity};
 
@@ -219,19 +219,25 @@ impl Windows {
         if !self.on {
             return Vec::new();
         }
-        for p in all.iter_mut() {
-            // (Java would become a web server by its arguments, which it was
-            // not so far: name it in detect.service_names.)
-            let known = self.listed.get(&p.pid).is_some_and(|l| l.start == p.start);
-            if !known && !matches!(&*norm_name(&p.name), "java" | "jsvc") {
-                procs::ask_kernel(p);
-            }
+        let wrote: Vec<Start> = wrote.iter().filter_map(starts::start).collect();
+        let ask = self.to_ask(all, &wrote);
+        for p in all.iter_mut().filter(|p| ask.contains(&p.pid)) {
+            procs::ask_kernel(p);
         }
-        self.sort(
-            all,
-            wrote.iter().filter_map(starts::start).collect(),
-            std::process::id(),
-        )
+        self.sort(all, wrote, std::process::id())
+    }
+
+    /// Whose command line is needed: that of what is new, and of what started
+    /// it (`w3wp -ap "shop"` names the site). As for `starts::start`, not that
+    /// of Java.
+    fn to_ask(&self, all: &[ProcInfo], wrote: &[Start]) -> HashSet<u32> {
+        let new = |p: &&ProcInfo| self.listed.get(&p.pid).is_none_or(|l| l.start != p.start);
+        let new = all.iter().filter(new).flat_map(|p| [p.pid, p.ppid]);
+        let mut ask: HashSet<u32> = new.chain(wrote.iter().map(|s| s.p.ppid)).collect();
+        for p in all.iter().filter(|p| procs::is_java(&norm_name(&p.name))) {
+            ask.remove(&p.pid);
+        }
+        ask
     }
 
     fn sort(&mut self, all: &mut [ProcInfo], wrote: Vec<Start>, me: u32) -> Vec<Captured> {
@@ -719,17 +725,23 @@ mod tests {
         }
     }
 
-    /// The start of a process, some seconds after noon.
+    /// The start of a process, some seconds after noon: one of a site for what
+    /// IIS starts, and SYSTEM's otherwise.
     fn wrote(pid: u32, ppid: u32, exe: &str, cmdline: &str, parent: &str, secs: u32) -> Event {
         let time = format!("2026-12-31T12:00:{:02}.0010000Z", secs);
         let (pid, ppid) = (format!("{:#x}", pid), format!("{:#x}", ppid));
+        let sid = if parent == W3WP {
+            "S-1-5-82-1"
+        } else {
+            "S-1-5-18"
+        };
         let e = xml(
             "Microsoft-Windows-Security-Auditing",
             4688,
             1000 + u64::from(secs),
             &time,
             &[
-                ("SubjectUserSid", "S-1-5-82-1"),
+                ("SubjectUserSid", sid),
                 ("SubjectUserName", "shop"),
                 ("SubjectDomainName", "IIS APPPOOL"),
                 ("NewProcessId", &pid),
@@ -803,7 +815,13 @@ mod tests {
             (s.p.user.as_str(), s.parent.as_str()),
             (r"IIS APPPOOL\shop", W3WP)
         );
-        assert_eq!(s.admin, Some(true));
+        assert_eq!(s.admin, Some(false), "at that level, but no administrator");
+        let of =
+            |cmdline: &str, exe: &str| starts::start(&wrote(9, 4, exe, cmdline, "", 0)).unwrap();
+        // White space does not push anything out of sight.
+        let s = of(&format!("reg {} save", " ".repeat(20_000)), r"C:\x\reg.exe");
+        assert!(s.p.cmdline.ends_with(" save") && s.admin == Some(true));
+        assert_eq!(of("java -jar a.jar", r"C:\x\java.exe").p.cmdline, "");
         // Windows 7: neither the command line nor the parent's name.
         let old = xml(
             "P",
@@ -875,6 +893,43 @@ mod tests {
         let mut all = vec![proc(40, 2500, ping, "", NOON + 5500)];
         let two = [wrote(40, 2500, who, "whoami", W3WP, 5)];
         assert_eq!(sorted(&mut w, &mut all, &two)[0].p.exe, who);
+    }
+
+    /// Tomcat's own scripts would be shells of a web server, but only where
+    /// they run at the moment when it starts itself.
+    #[test]
+    fn java_is_no_web_server_by_its_arguments() {
+        let java = r"C:\help\jre\bin\java.exe";
+        let args = "java -cp x org.apache.catalina.startup.Bootstrap start";
+        let cmd = r"C:\Windows\System32\cmd.exe";
+        let mut w = windows();
+        let mut all = vec![proc(40, 700, java, "", NOON + 1000)];
+        let both = [
+            wrote(40, 700, java, args, "", 1),
+            wrote(41, 40, cmd, "cmd /c ver", java, 1),
+        ];
+        let ended = sorted(&mut w, &mut all, &both);
+        assert_eq!((ended.len(), all[0].cmdline.as_str()), (1, ""));
+        let mut memory = extended::Memory::default();
+        assert!(w.judge(&extended(), &mut memory, &ended, &all).is_empty());
+    }
+
+    #[test]
+    fn whose_command_lines_are_read() {
+        let mut w = windows();
+        let mut all = vec![
+            proc(700, 1, r"C:\Windows\System32\services.exe", "", 1),
+            proc(2500, 700, W3WP, "", 2),
+            proc(40, 700, r"C:\x\java.exe", "", 3),
+        ];
+        assert_eq!(w.to_ask(&all, &[]), HashSet::from([1, 700, 2500]));
+        w.note(&all);
+        assert!(w.to_ask(&all, &[]).is_empty(), "once");
+        all.push(proc(41, 2500, r"C:\x\a.exe", "", 4));
+        assert_eq!(w.to_ask(&all, &[]), HashSet::from([41, 2500]));
+        w.note(&all);
+        let ended = starts::start(&wrote(42, 2500, "a.exe", "", W3WP, 1)).unwrap();
+        assert_eq!(w.to_ask(&all, &[ended]), HashSet::from([2500]));
     }
 
     #[test]

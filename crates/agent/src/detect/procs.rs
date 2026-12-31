@@ -216,11 +216,16 @@ fn is_shell_script(p: &ProcInfo) -> bool {
     is_shell(&program)
 }
 
+/// Programs that say only in their arguments what they are.
+pub(super) fn is_java(name: &str) -> bool {
+    matches!(name, "java" | "jsvc")
+}
+
 /// Java web servers run as `java` (or Commons Daemon's `jsvc`), so the
 /// "tomcat" entry in `WEB_SERVICES` only matches on Windows (Tomcat9.exe).
 /// Recognise Tomcat on Unix by its main class.
 fn is_java_web_server(name: &str, cmdline: &str) -> bool {
-    matches!(name, "java" | "jsvc") && cmdline.to_ascii_lowercase().contains("org.apache.catalina")
+    is_java(name) && cmdline.to_ascii_lowercase().contains("org.apache.catalina")
 }
 
 /// A network service, by the file it runs, which it cannot make up.
@@ -3473,6 +3478,9 @@ pub fn holder_of(path: &std::path::Path) -> Option<u32> {
     None
 }
 
+/// Windows' own limit. (Cut shorter, a command could hide behind white space.)
+pub(super) const LONGEST_COMMAND: usize = 32_767;
+
 /// What the kernel answers when asked for a command line.
 #[cfg(windows)]
 enum Said {
@@ -3494,8 +3502,7 @@ fn kernel_cmdline(p: &ProcInfo) -> Said {
         CloseHandle, STATUS_INVALID_INFO_CLASS, STATUS_NOT_IMPLEMENTED,
     };
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    // (32,767 characters at most.)
-    let sane = 1..=70_000;
+    let sane = 1..=2 * LONGEST_COMMAND + 64;
     let mut buf: Vec<u64> = Vec::new();
     let mut status = -1;
     // SAFETY: the process is asked for the size first, then given a buffer of
@@ -3525,7 +3532,7 @@ fn kernel_cmdline(p: &ProcInfo) -> Said {
         return Said::Nothing;
     }
     match text_in(&buf) {
-        Some(line) => Said::Line(crate::util::clip(line.trim(), 4096)),
+        Some(line) => Said::Line(line.trim().to_string()),
         None => Said::Nothing,
     }
 }
