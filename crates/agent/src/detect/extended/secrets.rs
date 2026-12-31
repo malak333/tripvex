@@ -79,6 +79,16 @@ const IN_HOMES: &[(&str, &str)] = &[
     (".pypirc", "pypi"),
     (".config/rclone/rclone.conf", "rclone"),
     (".s3cfg", "s3"),
+    // The logins of AI tools. One kind: who looks into three of them did one
+    // thing.
+    (".claude/.credentials.json", "ai"),
+    (".config/anthropic/credentials/default.json", "ai"),
+    (".codex/auth.json", "ai"),
+    (".gemini/oauth_creds.json", "ai"),
+    (".gemini/gemini-credentials.json", "ai"),
+    (".copilot/config.json", "ai"),
+    (".local/share/opencode/auth.json", "ai"),
+    (".config/cursor/auth.json", "ai"),
 ];
 /// Files that often hold only settings: what one with a secret in it has.
 const WITH_SECRET: &[(&str, &[&str])] = &[
@@ -88,6 +98,11 @@ const WITH_SECRET: &[(&str, &[&str])] = &[
         &["\"auth\"", "\"identitytoken\"", "\"registrytoken\""],
     ),
     (".netrc", &["password", "passwd"]),
+    // (Only where the system keeps no keys for it.)
+    (
+        ".copilot/config.json",
+        &["gho_", "ghu_", "ghp_", "github_pat_"],
+    ),
 ];
 
 // --------------------------------------------------------------- the files
@@ -1621,8 +1636,12 @@ fn judge(
     odd.sort_by_key(|f| f.kind != "hashes");
     let kinds: BTreeSet<&'static str> = odd.iter().map(|f| f.kind).collect();
     let hashes = kinds.contains("hashes");
+    // (An editor with an assistant in it reads its own login, and those for
+    // the containers and clusters that it shows.)
+    let counts = |k: &&&str| tool || inline || **k != "ai";
+    let many = kinds.iter().filter(counts).count() >= 3;
     // Programs and scripts that people write use their own credentials.
-    if odd.is_empty() || !hashes && !tool && !inline && kinds.len() < 3 {
+    if odd.is_empty() || !hashes && !tool && !inline && !many {
         return None;
     }
 
@@ -1685,7 +1704,7 @@ fn judge(
 
     let severity = if low.is_some() {
         Severity::Low
-    } else if takes && hashes && named || kinds.len() >= 3 && !takes && !shows && !backup {
+    } else if takes && hashes && named || many && !takes && !shows && !backup {
         Severity::High
     } else {
         Severity::Medium
@@ -1768,7 +1787,7 @@ fn judge(
         why
     } else if (backup || copies_all) && !named {
         "A backup does this, so it is reported once. If it is none of yours, somebody has a copy of all of them now: replace them.".into()
-    } else if kinds.len() >= 3 && !sweeps {
+    } else if many && !sweeps {
         "One program that reads several kinds of them in a row is how malware collects everything it can use elsewhere. If nobody here started it, replace all of them.".into()
     } else if hashes {
         "Whoever has the hashes can try passwords on another machine, unnoticed. Programs that check passwords read this file too, but not this one. If nobody here did this, change the passwords.".into()
@@ -1895,6 +1914,7 @@ mod tests {
     const AWS: &str = "/home/ann/.aws/credentials";
     const KUBE: &str = "/home/ann/.kube/config";
     const TLS: &str = "/etc/ssl/private/www.key";
+    const AI: &str = "/home/ann/.claude/.credentials.json";
 
     #[test]
     fn told_by_the_command_line_alone() {
@@ -2250,6 +2270,17 @@ mod tests {
             assert_eq!(rated(cmd, exe, &all), HIGH, "{}", cmd);
         }
         assert_eq!(rated("tar c /home", "/usr/bin/tar", &all), MEDIUM);
+        // An editor and its assistant, and one that takes more than that.
+        let docker = "/home/ann/.docker/config.json";
+        let cursor = |files: &[&str]| rated("cursor", "/home/ann/Apps/cursor", files);
+        assert_eq!(cursor(&[AI, docker, KUBE]), None);
+        assert_eq!(cursor(&[AI]), None);
+        assert_eq!(cursor(&[AI, docker, KUBE, AWS]), HIGH);
+        assert_eq!(rated("cat x", "/usr/bin/cat", &[AI]), MEDIUM);
+        assert_eq!(
+            rated("python3 -c x", "/usr/bin/python3", &[AI, docker, KUBE]),
+            HIGH
+        );
         assert_eq!(rated("skaffold run", "/usr/local/bin/skaffold", &all), None);
     }
 
@@ -2733,6 +2764,14 @@ mod tests {
         let auth = "{\"auths\":{\"x\":{\"auth\":\"YTpi\"}}}";
         std::fs::write(ann.join(".docker/config.json"), auth).unwrap();
         assert_eq!(names(&mut f, &none)[0], ".docker/config.json");
+        // The settings of an assistant, and then with its login.
+        std::fs::create_dir(ann.join(".copilot")).unwrap();
+        let copilot = ann.join(".copilot/config.json");
+        let has = |f: &mut Finder| names(f, &none).contains(&".copilot/config.json".into());
+        std::fs::write(&copilot, "{\"theme\":\"dark\"}").unwrap();
+        assert!(!has(&mut f));
+        std::fs::write(&copilot, "{\"tokens\":{\"x\":\"gho_abc\"}}").unwrap();
+        assert!(has(&mut f));
         assert_eq!(f.in_home(&ann, 2, &places, &none).len(), 2);
         std::fs::remove_dir_all(&d).unwrap();
     }
