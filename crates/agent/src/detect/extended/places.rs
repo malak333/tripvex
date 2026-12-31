@@ -394,26 +394,44 @@ pub fn held_below(top: &str, path: &Path) -> std::io::Result<Held> {
     Ok(at)
 }
 
-/// The same after a look at the mounts: `None` if it lies where nobody may
-/// answer. For a file in a directory that is not root's. Its owner can have
-/// something mounted there at any moment, so this looks again before each step
-/// that would wait for it.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// The same for a file in a directory that is not root's: `None` if it lies
+/// where nobody may answer. Whoever owns the directory can have something
+/// mounted there at any moment, and gone again at the next look at the mounts.
+/// So nothing is looked up in what a step led to before that was seen to be
+/// there still, and not to be mounted by somebody who may not answer.
+#[cfg(target_os = "linux")]
 pub fn held_now(path: &Path) -> Option<Held> {
-    let near = || Places::now().near(Path::new("/"), path).then_some(());
-    near()?;
-    let dir = held(path.parent()?).ok()?;
-    near()?;
-    let file = dir.entry(path.file_name()?).ok()?;
-    near()?;
-    Some(file)
+    held_while(path, || Places::now().near(Path::new("/"), path))
+}
+
+#[cfg(target_os = "linux")]
+fn held_while(path: &Path, near: impl Fn() -> bool) -> Option<Held> {
+    let id = |h: &Held| h.quick().map(|q| q.id);
+    let mut at = Held::top("/").ok()?;
+    for c in path.components() {
+        match c {
+            Component::RootDir => {}
+            Component::Normal(n) => {
+                let next = at.entry(n).ok()?;
+                if !near() {
+                    return None;
+                }
+                let still = at.entry(n).ok()?;
+                id(&next).filter(|i| id(&still) == Some(*i))?;
+                at = next;
+            }
+            _ => return None,
+        }
+    }
+    Some(at)
 }
 
 /// The first `max` bytes of the regular file there.
+#[cfg(target_os = "linux")]
 #[allow(dead_code)] // the output of Proxmox VE's tasks
 pub fn read_now(path: &Path, max: u64) -> Option<Vec<u8>> {
     let held = held_now(path)?;
-    held.metadata().ok().filter(|m| m.is_file())?;
+    held.quick().filter(Quick::is_file)?;
     held.read(max)
 }
 
@@ -680,6 +698,41 @@ mod tests {
         }
         let exe = at_once(Path::new("/proc/self/exe")).unwrap();
         assert!(!answers(std::process::id(), exe.id.0 + 12345));
+    }
+
+    /// As with a file system that is mounted there for a moment only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_was_there_for_a_moment() {
+        let d = std::env::temp_dir().canonicalize().unwrap();
+        let d = d.join(format!("tvx-moment-{}", std::process::id()));
+        let (dir, other) = (d.join("logs"), d.join("other"));
+        for d in [&dir, &other] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("log"), "x").unwrap();
+        }
+        let file = dir.join("log");
+        let id = |p: &Path| at_once(p).unwrap().id;
+        assert_eq!(held_now(&file).unwrap().quick().unwrap().id, id(&file));
+        assert_eq!(read_now(&file, 9).unwrap(), b"x");
+        assert!(held_while(&file, || false).is_none());
+        for (what, instead) in [(&dir, &other), (&file, &other.join("log"))] {
+            // The first look at the mounts after this one was opened.
+            let looks = std::cell::Cell::new(what.components().count() - 1);
+            let near = || {
+                looks.set(looks.get() - 1);
+                if looks.get() == 0 {
+                    std::fs::rename(what, d.join("away")).unwrap();
+                    std::fs::rename(instead, what).unwrap();
+                }
+                true
+            };
+            assert!(held_while(&file, near).is_none(), "{:?}", what);
+            assert_eq!(looks.get(), 0, "it went no further");
+            std::fs::rename(what, instead).unwrap();
+            std::fs::rename(d.join("away"), what).unwrap();
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

@@ -1756,7 +1756,7 @@ mod tests {
     #[test]
     fn a_log_that_somebody_else_can_replace() {
         use std::io::Write;
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{symlink, MetadataExt};
         let d = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         let d = d.join(format!("tripvex-careful-{}", std::process::id()));
         std::fs::create_dir_all(d.join("proxy")).unwrap();
@@ -1791,6 +1791,7 @@ mod tests {
             assert_eq!(t.start_with_last(100), lines(&["x"]));
         }
 
+        add("a longer line\n");
         let mut t = Tail::careful(log.to_str().unwrap());
         assert_eq!(t.read_new(), (vec![], false));
         let mut nothing = |what: &str| {
@@ -1821,7 +1822,8 @@ mod tests {
         std::fs::remove_file(d.join("proxy")).unwrap();
         std::fs::create_dir(d.join("proxy")).unwrap();
         add("back\n");
-        // (With the same number, if the file system gives it again.)
+        // (A file system can give it the same number again.)
+        t.inode = std::fs::metadata(&log).unwrap().ino();
         assert_eq!(t.read_new().0, lines(&["back"]));
         let read = super::super::extended::places::read_now(&log, 3);
         assert_eq!(read.unwrap(), b"bac");
