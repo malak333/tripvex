@@ -93,6 +93,8 @@ if [ "$1" = locked-by-hand ]; then
   echo 'bob:correct horse' | chpasswd
   start
   wait_for 30 "the decoys" planted
+  # (Before that it does not catch the signal.)
+  wait_for 30 "the start of the agent" started 1
   kill -TERM "$P"
   wait "$P" || fail "the agent did not stop cleanly"
   sed -i 's/"locked_accounts":\[\]/"locked_accounts":["bob"]/; s/"lock_prior":{}/"lock_prior":{"bob":{"incident":"yyy"}}/' $S
