@@ -488,12 +488,15 @@ pub struct Stored {
 }
 
 /// Store one envelope and update its incident. `from_agent` is false for
-/// incidents the server raises itself (dead-man switch, decoy use).
+/// incidents the server raises itself (dead-man switch, decoy use). `late`: so
+/// many seconds after it was written it was sent, when the agent could not reach
+/// the server before.
 pub fn store_event(
     tx: &mut dyn Tx,
     env: &Envelope,
     raw: &str,
     now: u64,
+    late: u64,
     from_agent: bool,
 ) -> Result<Stored, String> {
     if from_agent {
@@ -525,13 +528,22 @@ pub fn store_event(
         env.phase == Phase::Action && a.response != ResponseKind::Alert && !a.dry_run && !env.test
     });
     if from_agent {
-        upsert_agent(
-            tx,
-            &env.agent,
-            now,
-            if contained { "contained" } else { "online" },
-            None,
-        )?;
+        let cut_ts = now.saturating_sub(late);
+        // Its agent was started since then: it is not shut down any more.
+        let over = contained
+            && late > 0
+            && env.action.as_ref().map(|a| a.response) == Some(ResponseKind::Shutdown)
+            && tx
+                .one(
+                    "SELECT 1 FROM agents WHERE id = $1 AND started_ts > $2",
+                    p![&env.agent.id, cut_ts],
+                )?
+                .is_some();
+        let status = match contained && !over {
+            true => "contained",
+            false => "online",
+        };
+        upsert_agent(tx, &env.agent, now, status, None)?;
         // It was on the network after it had been cut off.
         let undone = !env.test
             && env
@@ -540,16 +552,16 @@ pub fn store_event(
                 .any(|f| f.rule == "agent.isolation_undone");
         if let Some(a) = env.action.as_ref().filter(|_| contained) {
             // It locks these accounts before it goes down, and each can take
-            // a minute. (Not when the call was late: then that is over.)
+            // a minute.
             let locks = match a.response {
-                ResponseKind::Shutdown if now.saturating_sub(env.ts) <= 60 => a.accounts.len(),
+                ResponseKind::Shutdown => a.accounts.len(),
                 _ => 0,
             };
             tx.exec(
-                "UPDATE agents SET cut_ts = $2, cut_takes = $3, cut_by = $4 WHERE id = $1",
+                "UPDATE agents SET cut_ts = CASE WHEN started_ts > $2 THEN 0 ELSE $2 END, cut_takes = $3, cut_by = $4 WHERE id = $1",
                 p![
                     &env.agent.id,
-                    now,
+                    cut_ts,
                     60 * locks.min(10) as u64,
                     a.response.as_str()
                 ],
@@ -1380,7 +1392,7 @@ mod tests {
     use tripvex_common::{Action, PartlyWatched};
 
     fn ingest(s: &Store, env: &Envelope, now: u64) -> bool {
-        s.tx(|tx| store_event(tx, env, "{}", now, true))
+        s.tx(|tx| store_event(tx, env, "{}", now, 0, true))
             .unwrap()
             .fresh
     }

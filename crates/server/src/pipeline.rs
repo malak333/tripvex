@@ -110,7 +110,7 @@ pub fn ingest(
         name: format!("a:{}", env.agent.id),
         server: false,
     });
-    ingest_in_lane(tx, cfg, env, raw, now, lane.as_ref(), false)
+    ingest_in_lane(tx, cfg, env, raw, now, 0, lane.as_ref(), false)
 }
 
 /// An incident of the server's own that is not about the one host it names.
@@ -122,22 +122,24 @@ pub fn ingest_about(
     raw: &str,
     now: u64,
 ) -> Result<Outcome, String> {
-    take_in(tx, cfg, env, whom, raw, now, None, false)
+    take_in(tx, cfg, env, whom, raw, now, 0, None, false)
 }
 
 /// `lane`: the agent's in the notification queue; none for an incident the
 /// server raises itself. `trusted`: the call was signed with the agent's own
-/// key, and the agent is vouched for.
+/// key, and the agent is vouched for. `late`: as in `store_event`.
+#[allow(clippy::too_many_arguments)]
 pub fn ingest_in_lane(
     tx: &mut dyn Tx,
     cfg: &Config,
     env: &Envelope,
     raw: &str,
     now: u64,
+    late: u64,
     lane: Option<&Lane>,
     trusted: bool,
 ) -> Result<Outcome, String> {
-    take_in(tx, cfg, env, About::Itself, raw, now, lane, trusted)
+    take_in(tx, cfg, env, About::Itself, raw, now, late, lane, trusted)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -148,10 +150,11 @@ fn take_in(
     whom: About,
     raw: &str,
     now: u64,
+    late: u64,
     lane: Option<&Lane>,
     trusted: bool,
 ) -> Result<Outcome, String> {
-    let stored = db::store_event(tx, env, raw, now, lane.is_some())?;
+    let stored = db::store_event(tx, env, raw, now, late, lane.is_some())?;
     if !stored.fresh {
         return Ok(Outcome::default());
     }

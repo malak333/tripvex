@@ -339,7 +339,7 @@ mod tests {
 
     fn run(s: &Store, cfg: &CorrelationCfg, e: &Envelope, now: u64) -> Assignment {
         s.tx(|tx| {
-            store_event(tx, e, "{}", now, true)?;
+            store_event(tx, e, "{}", now, 0, true)?;
             assign(tx, cfg, e, now)
         })
         .unwrap()

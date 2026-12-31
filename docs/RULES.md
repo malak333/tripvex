@@ -394,7 +394,7 @@ An alert about a watched file says more than that it changed:
 | `lines_added`, `lines_removed` | How many lines |
 | `changed_lines` | The lines, `+` added and `-` removed: up to 20, of 200 characters each. If there are more, comments and empty lines are left out first, and in sudoers `Defaults` |
 | `what_changed` | In words. For `authorized_keys` which keys came or went, by type, fingerprint (as `ssh-keygen -l` prints it) and comment, with their options. For `/etc/shadow` whose password changed, or was set, emptied or locked |
-| `not_shown` | Why there are no lines: not a text file, larger than 256 KB, or no copy from before |
+| `not_shown` | Why there are no lines: not a text file, larger than 256 KB, no copy from before, or the agent stopped while it looked at them |
 | `changed_at` | When, by the file system |
 | `old_mode`, `new_mode`, `old_owner`, `new_owner` | Permissions, and the owner if that changed |
 | `writer`, `writer_exe`, `writer_cmdline`, `writer_parents` | The program that made the last change (Linux with kernel audit) |

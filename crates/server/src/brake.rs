@@ -157,7 +157,7 @@ pub fn check(
     let raw = serde_json::to_string(&report).map_err(|e| e.to_string())?;
     let first = began != report_ts;
     if first {
-        pipeline::ingest_in_lane(tx, cfg, &report, &raw, now, None, false)?;
+        pipeline::ingest_in_lane(tx, cfg, &report, &raw, now, 0, None, false)?;
     } else {
         // The incident always shows the whole list; it is sent again now and
         // then, not for every host.

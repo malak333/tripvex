@@ -811,7 +811,7 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
         if how == "locks" || how == "late" {
             a.accounts = vec!["bob".into(), "mallory".into()];
         }
-        calls[1].ts = if how == "late" { 900 } else { 1000 };
+        let late = if how == "late" { 100 } else { 0 };
         calls[1].test = how == "test";
         if how == "failed" {
             calls.push(call(Phase::Detected, "2"));
@@ -824,7 +824,7 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
         let isolated = (how == "isolated").then_some(true);
         let store = move |tx: &mut dyn crate::store::Tx| {
             for e in &calls {
-                db::store_event(tx, e, "{}", 1000, true)?;
+                db::store_event(tx, e, "{}", 1000, late, true)?;
             }
             for (at, up, stopping) in beats {
                 let hb = json!({ "agent": calls[0].agent, "ts": 1, "uptime_secs": up, "stopping": stopping, "isolated": isolated });
@@ -890,6 +890,86 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
     seen("alert-only", 6000).await.unwrap();
     assert_eq!(worker::quiet_hosts(&state, 6950, false).await, Ok(1));
     assert_eq!(worker::quiet_hosts(&state, 9000, false).await, Ok(0));
+}
+
+/// An agent that could not reach the server says so after the restart: that
+/// its host was shut down then is no reason for silence now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_told_late_does_not_excuse_silence() {
+    let (base, state) = spawn_server("quiet_after_secs = 900\n").await;
+    let now = crate::clock::now();
+    // By a clock that is `behind`.
+    let send = |path: &'static str, id: &str, body: Value, behind: u64| {
+        let (base, mut body) = (base.clone(), body);
+        body["agent"]["id"] = json!(id);
+        body["agent"]["hostname"] = json!(id);
+        async move {
+            let (ts, body) = (now - behind, body.to_string().into_bytes());
+            let headers = vec![
+                (
+                    "Authorization".to_string(),
+                    format!("Bearer {}", AGENT_TOKEN),
+                ),
+                (sign::HDR_TIMESTAMP.to_string(), ts.to_string()),
+                (
+                    sign::HDR_SIGNATURE.to_string(),
+                    sign::sign(AGENT_TOKEN, ts, &body),
+                ),
+            ];
+            let r = call("POST", format!("{}{}", base, path), headers, body).await;
+            assert_eq!(r.status, 200, "{}", r.body);
+        }
+    };
+    let beat =
+        |up: u64| json!({ "agent": sample(Phase::Detected).agent, "ts": 1, "uptime_secs": up });
+    let shutdown = |id: &str, written: u64| {
+        let mut e = sample(Phase::Action);
+        e.incident_id = format!("{}-1", id);
+        e.ts = written;
+        let a = e.action.as_mut().unwrap();
+        a.response = ResponseKind::Shutdown;
+        a.dry_run = false;
+        a.accounts = vec!["bob".into(), "mallory".into()];
+        serde_json::to_value(&e).unwrap()
+    };
+    // Started a minute ago, told of five minutes ago, and never heard again.
+    send(API_HEARTBEAT, "before", beat(60), 0).await;
+    send(API_EVENTS, "before", shutdown("before", now - 300), 0).await;
+    send(API_EVENTS, "after", shutdown("after", now - 300), 0).await;
+    send(API_HEARTBEAT, "after", beat(60), 0).await;
+    // (In the same second, so that it still counts as contained.)
+    // Shut down just now. Its clock is two minutes behind.
+    send(API_HEARTBEAT, "down", beat(5000), 120).await;
+    send(API_EVENTS, "down", shutdown("down", now - 121), 120).await;
+    state
+        .tx(|tx| {
+            let status = "SELECT id, status FROM agents ORDER BY id";
+            let rows = tx.query(status, crate::p![])?;
+            let all: Vec<_> = rows.iter().map(|r| (r.text(0), r.text(1))).collect();
+            let want = [("after", "contained"), ("before", "online"), ("down", "contained")];
+            assert_eq!(all, want.map(|(a, b)| (a.to_string(), b.to_string())));
+            // It locks two accounts first, and says that its agent stops.
+            let last = "UPDATE agents SET last_seen = last_seen + 170, status = 'stopped' WHERE id = 'down'";
+            tx.exec(last, crate::p![])
+        })
+        .await
+        .unwrap();
+    assert_eq!(worker::deadman_pass(&state, now + 500).await, Ok(1));
+    assert_eq!(worker::quiet_hosts(&state, now + 5000, false).await, Ok(1));
+    let told = state
+        .tx(|tx| {
+            tx.one(
+                "SELECT body FROM events WHERE body LIKE '%agent.quiet%'",
+                crate::p![],
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .text(0);
+    let v: Value = serde_json::from_str(&told).unwrap();
+    assert_eq!(v["findings"][0]["evidence"]["host_count"], "2");
+    assert!(!told.contains("down ("), "{}", told);
 }
 
 /// Once told of, a host is told of again after the time it may be quiet, and
@@ -4569,7 +4649,7 @@ async fn a_ban_that_fails_is_reported() {
                 name: "a:web-01".into(),
                 server: false,
             };
-            crate::pipeline::ingest_in_lane(tx, &st.cfg, &e, &raw, now, Some(&lane), true)
+            crate::pipeline::ingest_in_lane(tx, &st.cfg, &e, &raw, now, 0, Some(&lane), true)
                 .map(|_| ())
         })
         .await

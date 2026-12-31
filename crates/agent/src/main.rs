@@ -810,7 +810,8 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         move |stopping: bool, d: &Dispatcher, total: &AtomicU64, cfg: &Config| Heartbeat {
             agent: d.agent.clone(),
             ts: tripvex_common::now(),
-            uptime_secs: started.elapsed().as_secs(),
+            // (0 is what an agent says that does not know.)
+            uptime_secs: started.elapsed().as_secs().max(1),
             response: cfg.response.action,
             alert_only_until: ALERT_ONLY_UNTIL.load(Ordering::Relaxed),
             findings_total: total.load(Ordering::Relaxed),

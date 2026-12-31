@@ -1051,6 +1051,7 @@ async fn ingest_event(
     let from = intake::Sender {
         ip,
         own_key: matches!(who, AgentIdentity::Key(_)),
+        signed: timestamp(&headers).unwrap_or(0),
     };
     let accepted = state
         .tx(move |tx| {

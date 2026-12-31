@@ -19,7 +19,7 @@ use super::mask::{self, Style};
 use crate::config::{Config, ShowChanges};
 use crate::state::{plain, State};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tripvex_common::{sha256_hex, Finding};
@@ -71,7 +71,15 @@ pub struct Copies {
     canaries: Vec<String>,
     /// A copy could not be written, and the log says so.
     warned: std::cell::Cell<bool>,
+    /// The agent stopped while it looked at these. Whoever owns such a file
+    /// decides what is in it, and must not be able to do that again and again.
+    stopped_at: BTreeSet<String>,
+    /// A check has gone by since, so that what it found is in the state.
+    stopped_told: bool,
 }
+
+/// The file in the directory of the copies that says what is being looked at.
+const LOOKING_AT: &str = "looking-at";
 
 /// Does this watch, with its one `*`, cover the path: as the file itself, or
 /// as an entry of the directory?
@@ -109,6 +117,24 @@ enum Holds {
     Hashes,
 }
 
+/// Where cron finds tables. (In cron.daily and the like there are scripts.)
+const CRONTABS: &[&str] = &["/cron.d/", "/spool/cron"];
+const PROFILES: &[&str] = &[
+    ".bash_login",
+    ".bash_logout",
+    ".bash_profile",
+    ".bashrc",
+    ".kshrc",
+    ".profile",
+    ".zprofile",
+    ".zshenv",
+    ".zshrc",
+    "bash.bashrc",
+    "bashrc",
+    "profile",
+    "zshrc",
+];
+
 fn holds(rule: &str, path: &str) -> Holds {
     let name = crate::util::basename(path);
     match name {
@@ -124,10 +150,14 @@ fn holds(rule: &str, path: &str) -> Holds {
         "fim.passwd" => Holds::Text(Style::Accounts),
         "fim.sudoers" => Holds::Text(Style::Sudoers),
         "fim.pam" => Holds::Text(Style::Pam),
+        "fim.cron" if name.ends_with("crontab") || CRONTABS.iter().any(|d| path.contains(d)) => {
+            Holds::Text(Style::Crontab)
+        }
         // (/etc/environment is read by PAM, line by line.)
         "fim.cron" | "fim.init" | "fim.shell_profile" if name != "environment" => {
             Holds::Text(Style::Shell)
         }
+        _ if PROFILES.contains(&name) || name.ends_with(".sh") => Holds::Text(Style::Shell),
         _ if path.contains("/sudoers") => Holds::Text(Style::Sudoers),
         _ if path.contains("/pam.d/") => Holds::Text(Style::Pam),
         _ => Holds::Text(Style::Plain),
@@ -309,6 +339,8 @@ impl Copies {
             watches,
             canaries: cfg.watch.canaries.clone(),
             warned: Default::default(),
+            stopped_at: BTreeSet::new(),
+            stopped_told: false,
         };
         c.load();
         c.forget_unwatched();
@@ -327,6 +359,45 @@ impl Copies {
     }
 
     fn load(&mut self) {
+        // (It goes with what else is no copy.)
+        self.stopped_at = std::fs::read(self.dir.join(LOOKING_AT))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        self.load_copies();
+        if !self.stopped_at.is_empty() {
+            for p in &self.stopped_at {
+                crate::warn!("the agent stopped while it looked at what changed in {}: the alert will not say what that was", plain(p, 200));
+            }
+            self.looking_at(None);
+        }
+    }
+
+    /// Write down what is looked at now, in case the agent does not survive it.
+    fn looking_at(&self, path: Option<&str>) {
+        let file = self.dir.join(LOOKING_AT);
+        let all: Vec<&str> = self
+            .stopped_at
+            .iter()
+            .map(String::as_str)
+            .chain(path)
+            .collect();
+        if all.is_empty() {
+            let _ = std::fs::remove_file(&file);
+        } else if let Ok(b) = serde_json::to_vec(&all) {
+            let _ = self.make_dir().and_then(|_| std::fs::write(&file, b));
+        }
+    }
+
+    fn make_dir(&self) -> std::io::Result<()> {
+        let mut d = std::fs::DirBuilder::new();
+        d.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut d, 0o700);
+        d.create(&self.dir)
+    }
+
+    fn load_copies(&mut self) {
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
             return;
         };
@@ -450,16 +521,10 @@ impl Copies {
         // cut short is noticed, and only costs the next change its lines.
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
-        let mut d = std::fs::DirBuilder::new();
-        d.recursive(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-            o.mode(0o600);
-            d.mode(0o700);
-        }
-        let done = d
-            .create(&self.dir)
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let done = self
+            .make_dir()
             .and_then(|_| o.open(&tmp))
             .and_then(|mut f| f.write_all(&b))
             .and_then(|_| std::fs::rename(&tmp, &file));
@@ -473,7 +538,13 @@ impl Copies {
     }
 
     /// Say in each finding about a changed file what changed in it.
-    pub fn explain(&self, findings: &mut [Finding]) {
+    pub fn explain(&mut self, findings: &mut [Finding]) {
+        if std::mem::take(&mut self.stopped_told) {
+            self.stopped_at.clear();
+            self.looking_at(None);
+        }
+        self.stopped_told = !self.stopped_at.is_empty();
+        let mut looked = false;
         for f in findings.iter_mut().filter(|f| f.rule.starts_with("fim.")) {
             let get = |k: &str| f.evidence.get(k).cloned().unwrap_or_default();
             let (path, old, new) = (get("path"), get("old_sha256"), get("new_sha256"));
@@ -489,12 +560,25 @@ impl Copies {
                 }
                 continue;
             };
+            if self.stopped_at.contains(&path) {
+                f.evidence.insert(
+                    NOT_SHOWN.into(),
+                    "the agent stopped while it looked at this change: look at the file itself"
+                        .into(),
+                );
+                continue;
+            }
+            looked = true;
+            self.looking_at(Some(&path));
             match self.compare(w, &path, &old, &new) {
                 Ok(c) => c.tell(f),
                 Err(why) => {
                     f.evidence.insert(NOT_SHOWN.into(), why.into());
                 }
             }
+        }
+        if looked {
+            self.looking_at(None);
         }
     }
 
@@ -1089,6 +1173,8 @@ mod tests {
             watches,
             canaries: vec![],
             warned: Default::default(),
+            stopped_at: BTreeSet::new(),
+            stopped_told: false,
         };
         c.load();
         c
@@ -1181,13 +1267,56 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_does_not_stop_twice_at_the_same_file() {
+        let d = tmpdir("stopped");
+        let (f, g) = (d.join("job"), d.join("other"));
+        let w = || vec![watch(&d, "fim.cron")];
+        let mut st = State::default();
+        let mut c = copies(&d, w());
+        for f in [&f, &g] {
+            std::fs::write(f, "a\n").unwrap();
+            see(&mut st, f);
+        }
+        c.learn(&st);
+        let old = [&f, &g].map(|f| {
+            std::fs::write(f, "a\nb\n").unwrap();
+            see(&mut st, f)
+        });
+        let look = |c: &mut Copies| {
+            let mut fs = [
+                finding("fim.cron", &f, &old[0]),
+                finding("fim.cron", &g, &old[1]),
+            ];
+            c.explain(&mut fs);
+            fs.map(|f| match f.evidence.get(NOT_SHOWN) {
+                Some(why) => why.contains("the agent stopped").to_string(),
+                None => f.changed_lines,
+            })
+        };
+        let note = c.file_of("").with_file_name(LOOKING_AT);
+        // It ends in the middle of the first, and then of the other one.
+        c.looking_at(Some(&f.to_string_lossy()));
+        let c = copies(&d, w());
+        assert!(note.exists());
+        c.looking_at(Some(&g.to_string_lossy()));
+        let mut c = copies(&d, w());
+        assert_eq!(look(&mut c), ["true", "true"]);
+        assert!(note.exists()); // until what was found is saved
+        assert_eq!(look(&mut c), ["+ b", "+ b"]);
+        assert!(!note.exists());
+        assert_eq!(look(&mut copies(&d, w())), ["+ b", "+ b"]);
+        assert!(!note.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn what_cannot_be_shown_says_why() {
         let d = tmpdir("why");
         let f = d.join("job");
         let w = || vec![watch(&d, "fim.cron")];
         let mut st = State::default();
         let mut c = copies(&d, w());
-        let why = |c: &Copies, st: &mut State| {
+        let why = |c: &mut Copies, st: &mut State| {
             let old = see(st, &f);
             let mut fs = [finding("fim.cron", &f, &old)];
             c.explain(&mut fs);
@@ -1197,19 +1326,19 @@ mod tests {
         std::fs::write(&f, "a").unwrap();
         see(&mut st, &f);
         std::fs::write(&f, "b").unwrap();
-        assert!(why(&c, &mut st).contains("no copy"));
+        assert!(why(&mut c, &mut st).contains("no copy"));
         c.learn(&st);
         std::fs::write(&f, b"\x7fELF\0\0").unwrap();
-        assert!(why(&c, &mut st).contains("not a text file"));
+        assert!(why(&mut c, &mut st).contains("not a text file"));
         c.learn(&st);
         assert_eq!(c.known.values().filter(|k| k.copy.is_some()).count(), 0);
         std::fs::write(&f, "x".repeat(MAX_FILE as usize + 1)).unwrap();
-        assert!(why(&c, &mut st).contains("no copy"));
+        assert!(why(&mut c, &mut st).contains("no copy"));
         std::fs::write(&f, "a").unwrap();
         see(&mut st, &f);
         c.learn(&st);
         std::fs::write(&f, "x".repeat(MAX_FILE as usize + 1)).unwrap();
-        assert!(why(&c, &mut st).contains("256 KB"));
+        assert!(why(&mut c, &mut st).contains("256 KB"));
         // A copy that was cut short is no copy.
         std::fs::write(&f, "one\ntwo\n").unwrap();
         see(&mut st, &f);
@@ -1418,6 +1547,21 @@ mod tests {
                 "fim.cron",
                 "names in quotes",
                 Box::new(|_| format!("#'{}'", r#"\\pw:::pw:\""#.repeat(300))),
+            ),
+            (
+                "fim.cron",
+                "a quote in quotes",
+                Box::new(|_| "\"'\"".repeat(1333)),
+            ),
+            (
+                "fim.cron",
+                "texts in quotes",
+                Box::new(|_| "x \"a'b\" ".repeat(500)),
+            ),
+            (
+                "fim.init",
+                "here-documents",
+                Box::new(|n| format!("cat <<E{:x}", n / 2)),
             ),
             (
                 "fim.cron",

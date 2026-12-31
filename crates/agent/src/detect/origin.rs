@@ -383,25 +383,29 @@ mod linux {
         };
         let (from, first, link) = get(pid).filter(child).or_else(|| get(ppid))?;
         let mut links = Links::new();
-        let mut chain = &from.chain;
+        let put = |s: &Started, links: &mut Links| {
+            s.chain.iter().for_each(|(pid, l)| add(links, *pid, *l));
+        };
+        put(from, &mut links);
+        // Only a few of those above a program are looked at when it starts.
+        // Who is above those was seen when one of them was started itself.
+        let (mut pid, mut at) = (first, link);
         for _ in 0..MAX_STEPS_AT_START {
-            chain.iter().for_each(|(pid, l)| add(&mut links, *pid, *l));
-            let (top, above) = chain.last()?;
-            // Those above the last one may be known from its own start, or
-            // from the start of its parent.
-            let own = get(*top).filter(|(s, first, l)| {
-                first == top && l.start == above.start && s.chain.len() > 1
-            });
-            let parent = || {
-                let older = |(_, first, l): &(&Started, u32, Link)| {
-                    *first == above.ppid && l.start <= above.start
-                };
-                get(above.ppid).filter(older)
-            };
-            match own.or_else(parent) {
-                Some((s, _, _)) => chain = &s.chain,
-                None => break,
+            let own = get(pid).filter(|(_, first, l)| *first == pid && l.start == at.start);
+            if let Some((s, _, _)) = own {
+                put(s, &mut links);
             }
+            let above = at.ppid;
+            let started = get(above).filter(|(_, first, _)| *first == above);
+            let known = links.get(&above).into_iter().flatten().copied();
+            let older = known
+                .chain(started.map(|(_, _, l)| l))
+                .filter(|l| l.start <= at.start);
+            let Some(l) = older.max_by_key(|l| l.start) else {
+                break;
+            };
+            add(&mut links, above, l);
+            (pid, at) = (above, l);
         }
         Some((first, link.start, links))
     }
@@ -600,6 +604,22 @@ mod linux {
             assert_eq!(from(N + 6, N + 4, 7), Some(ip));
             started_by(7, &gone(N + 7, 0), std::slice::from_ref(&sudo));
             assert_eq!(from(N + 7, N + 4, 7), Some(ip));
+            // As `capture` sees it: three of those above each. The sshd with
+            // the connection is only known from the start of the shell.
+            let (all, top) = (
+                [sudo.clone(), bash.clone(), sshd[0].clone()],
+                sshd[1].clone(),
+            );
+            started_by(7, &proc("tee", N + 30, N + 4, 23), &all);
+            assert_eq!(from(N + 30, N + 4, 7), Some(ip));
+            let shell = proc("bash", N + 31, N + 4, 22);
+            started_by(7, &shell, &all);
+            let above = [shell, sudo.clone(), bash.clone()];
+            started_by(7, &proc("tee", N + 32, N + 31, 24), &above);
+            assert_eq!(from(N + 32, N + 31, 7), Some(ip));
+            assert_eq!(from(N + 32, N + 31, 8), None);
+            started_by(7, &sshd[0], &[top]);
+            assert_eq!(from(N + 32, N + 31, 7), Some(ip));
             // Somebody else, who had to wait until a process id came round:
             // that of the program, or that of its parent.
             assert_eq!(from(N + 5, N + 4, 8), None);
