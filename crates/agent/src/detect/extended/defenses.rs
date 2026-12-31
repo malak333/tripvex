@@ -524,6 +524,9 @@ pub struct Known {
     /// For how many seconds, when that was last told. (Not every time: it
     /// could become a little longer each day.)
     lasted: u64,
+    /// It may be off until then (Unix time), also if the agent is started
+    /// again meanwhile.
+    until: u64,
     /// When that was told, in the last month.
     told: Vec<u64>,
 }
@@ -769,8 +772,8 @@ impl Defenses {
                         if !k.on && k.last_off > 0 {
                             k.lasted = unix.saturating_sub(k.last_off).min(MONTH);
                         }
-                        memory.changed |= !k.on || k.program != program;
-                        (k.on, k.program) = (true, program);
+                        memory.changed |= !k.on || k.program != program || k.until > 0;
+                        (k.on, k.program, k.until) = (true, program, 0);
                     }
                     continue;
                 }
@@ -806,11 +809,14 @@ impl Defenses {
             }
             let wait = *d.wait.get_or_insert_with(|| {
                 memory.changed = true;
-                let last = std::mem::replace(&mut k.last_off, unix);
-                match same_time(last, unix) {
-                    true => ROUTINE + Duration::from_secs(k.lasted.min(MONTH)),
-                    false => CONFIRM,
+                if k.until <= unix {
+                    let last = std::mem::replace(&mut k.last_off, unix);
+                    if !same_time(last, unix) {
+                        return CONFIRM;
+                    }
+                    k.until = unix + ROUTINE.as_secs() + k.lasted.min(MONTH);
                 }
+                Duration::from_secs((k.until - unix).min(2 * MONTH))
             });
             if off >= wait && (off >= wait + PATIENCE || !busy()) {
                 due.push((part, off - wait));
@@ -1360,7 +1366,14 @@ mod tests {
             }
         }
         assert_eq!(told, [0]);
-        // At another time, or for longer, it is something else.
+        // Twice in one night, at another time, or for longer: that is
+        // something else.
+        for again in [0, 1] {
+            h.off(&["clamav"]);
+            assert_eq!(h.run(20 * MINUTE).len(), again);
+            h.on("clamav");
+            h.run(20 * MINUTE);
+        }
         h.later(6);
         h.off(&["clamav"]);
         assert_eq!(h.run(20 * MINUTE).len(), 1);
@@ -1398,7 +1411,10 @@ mod tests {
             h.on("clamav");
             h.run(HOUR);
             h.off(&["clamav"]);
-            told.extend(h.run(22 * HOUR).into_iter().map(|_| night));
+            let mut found = h.run(8 * HOUR);
+            h.restart();
+            found.extend(h.run(14 * HOUR));
+            told.extend(found.into_iter().map(|_| night));
         }
         assert_eq!(told, [0]);
         // It is not started any more.
