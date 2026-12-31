@@ -28,6 +28,13 @@ and versions follow [Semantic Versioning](https://semver.org/).
   uptime checks pass.
 - GCP deployment: `deploy/gcp/monitoring.sh` says so when nobody is mailed about
   its alerts, or when a policy looks at another VM or bucket than the one named.
+- The restore guides, after a full rehearsal on a new machine, say step by step
+  how to rebuild a lost server
+  ([OPERATIONS.md](docs/OPERATIONS.md#on-a-new-machine),
+  [deploy/gcp](deploy/gcp/README.md#restore)): what the agents need to come back
+  by themselves, that their port stays closed until the database is back, and how
+  soon after the start it has to be open. The check after a restore on Google
+  Cloud failed as it was written; it needs `sudo`.
 
 ## [0.8.0] - 2026-12-31
 

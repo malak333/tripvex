@@ -284,7 +284,7 @@ gunzip -k <name>.db.gz
 sudo systemctl stop tripvex-backup.timer tripvex-server
 sudo tripvex-server restore --from <name>.db --config /etc/tripvex/server.toml
 sudo systemctl start tripvex-server tripvex-backup.timer
-curl --cacert /etc/tripvex/tls/ca.pem https://127.0.0.1:8443/readyz
+sudo curl --cacert /etc/tripvex/tls/ca.pem https://127.0.0.1:8443/readyz
 rm <name>.db <name>.db.gz    # the copies in your home directory hold everything the server knows
 ```
 
@@ -315,16 +315,47 @@ gcloud compute instances create tvx-server-a --project $P --zone $Z --machine-ty
 Then run `monitoring.sh` again: the disk warning goes by the VM's id, and a new
 VM has a new one.
 
-**A lost or damaged disk.**
+**A lost or damaged disk.** Make the VM again and restore a backup; this takes
+about ten minutes. The agents come back by themselves, with the keys they have,
+if the new server has the same address, a certificate from the same CA, the same
+secrets and the database. So from [Build it](#build-it) make only the VM, and
+nothing else: with a new CA no agent accepts the server, and with a new
+`tvx-agent-key-secret` each agent needs a new key first.
 
-1. Choose the backup to restore, and note its name:
-   `gcloud storage ls -l gs://tvx-backups-$P/tvx-server-a/`. Not simply the newest
-   one later on: the new server makes backups too, of its empty database.
-2. If the damaged disk is still there, keep a copy:
+You need, on the operator's machine:
+
+- `~/tvx-gcp` with `server.pem`, `ca.pem` and `notifiers.toml`. They are not in
+  Secret Manager, so keep an encrypted copy of that folder in a second place;
+- your value of `ADMIN_NETWORKS`;
+- a checkout of this repository, and the server binary of the release that made
+  the backup, or a newer one;
+- a Google account that may create VMs with the `tvx-server` service account,
+  change firewall rules, use sudo on the VM through IAP, and read the bucket. An
+  owner of the project may do all of it.
+
+1. Choose the backup and fetch it: the newest from **before** the loss. (Not
+   simply the newest one later on: the new server makes backups too, at first of
+   its empty database.) What happened after it is lost, unless the old disk or a
+   newer daily snapshot can still be read.
+
+   ```bash
+   P=my-gcp-project; R=us-east4; Z=us-east4-a
+   gcloud storage ls -l "gs://tvx-backups-$P/tvx-server-a/"
+   gcloud storage cp gs://tvx-backups-$P/tvx-server-a/<name>.db.gz ~/tvx-gcp/
+   ```
+
+2. Close the agents' port, so that no agent meets the server before it has its
+   database. They keep their calls until the port is open again.
+
+   ```bash
+   gcloud compute firewall-rules update tvx-allow-8443-agents --project $P --disabled
+   ```
+
+3. If the damaged disk is still there, keep a copy:
    `gcloud compute disks snapshot tvx-server-a --project $P --zone $Z`. It may
-   hold more than the last backup.
-3. Delete the VM, if it is still there, and the disk. The new ones get their
-   names:
+   hold more than the last backup. If its database can be read, restore that one
+   in step 6 (**From a snapshot** above). Then delete the VM, if it is still
+   there, and the disk. The new ones get their names:
 
    ```bash
    gcloud compute instances update tvx-server-a --project $P --zone $Z --no-deletion-protection
@@ -332,16 +363,86 @@ VM has a new one.
    gcloud compute disks delete tvx-server-a --project $P --zone $Z
    ```
 
-4. Build a new VM as [above](#build-it) (same name, same static IP), run
-   `deploy.sh`, restore the backup you chose, and run `monitoring.sh` again.
+4. Make the VM with the same name and address. From [Build it](#build-it) that is
+   `IP=...`, `SA=...`, `gcloud compute instances create`, the line that installs
+   the Ops Agent, and `gcloud compute disks add-resource-policies`. In its first
+   minute a new VM refuses ssh now and then; try again.
+
+5. Run `deploy.sh` as in [Install and upgrade](#install-and-upgrade). It starts
+   the server with an empty database. If the upload stands still for more than a
+   minute, press Ctrl-C and run it again.
+
+6. Go straight on, before the backup timer sends a copy of the empty database:
+   copy the backup from `~/tvx-gcp` to the VM and restore it, as in **From a
+   backup** above. Then check on the VM:
+
+   ```bash
+   sudo tripvex-server audit verify --config /etc/tripvex/server.toml
+   ```
+
+   It must say `"ok": true`, and `entries` must not be just a few, or this is
+   still the empty database. (The last `audit chain head: seq N` line in Cloud
+   Logging from before the loss says about how many there were.)
+
+   From the start of the restored server on, a clock runs: three and a half
+   minutes after a start, it reports every agent that it has not heard from. If
+   you need longer than that until step 8, run
+   `sudo systemctl restart tripvex-server` before three minutes are over, and
+   again every three minutes: each start counts anew.
+
+7. While the port is closed, do again on the VM what was changed since the
+   backup:
+
+   ```bash
+   # API keys that were revoked: until then they work again
+   sudo tripvex-server api-key list --config /etc/tripvex/server.toml
+   sudo tripvex-server api-key revoke <id> --config /etc/tripvex/server.toml
+   # agents whose key was reset, or that were blocked: once for each time
+   sudo tripvex-server agent-key reset <agent id> --config /etc/tripvex/server.toml
+   # hosts that may be quiet, and those whose key you have just reset
+   sudo tripvex-server agent quiet <agent id> --allow 2h --config /etc/tripvex/server.toml
+   ```
+
+   An agent that you had blocked stays out as long as you do not approve it when
+   it asks for a new key.
+
+8. Restart the server on the VM (`sudo systemctl restart tripvex-server`) and
+   open the port right after that, within two minutes: agents try only about once
+   a minute.
+
+   ```bash
+   gcloud compute firewall-rules update tvx-allow-8443-agents --project $P --no-disabled
+   ```
+
+9. In the dashboard, each host that is up is `online` after a minute or two, or
+   `contained` if it is cut off, also if that happened after the backup. Release
+   those as usual, and look again a minute later that they are `online`. Then go
+   through the rest of what a restore forgets
+   ([OPERATIONS.md](../../docs/OPERATIONS.md#5-backups-and-restore)).
+
+10. On the VM, check that alerts and backups work:
+
+    ```bash
+    sudo tripvex-server test-notify --config /etc/tripvex/server.toml
+    sudo systemctl start tripvex-backup.service
+    systemctl list-timers tripvex-backup.timer
+    ```
+
+    Then run `monitoring.sh` again, and delete the backup from `~/tvx-gcp`: it
+    holds everything the server knows.
 
 **Somebody broke into the VM.** Whoever was root there could read every secret,
-and could add backups to the bucket. So do the steps above with two changes:
+and could add backups to the bucket. So do the steps above with these changes:
 
-- Before `deploy.sh`, replace every secret (see [Secrets](#secrets)) and the
-  server's key and certificate. Every agent then has to be approved again.
+- Before `deploy.sh` (step 5), replace every secret (see [Secrets](#secrets)) and
+  the server's key and certificate. With a new `tvx-audit-key`, `audit verify` in
+  step 6 says `"ok": false` and 0 entries. That is expected; that the backup is
+  there you see in `api-key list`.
 - Restore a backup from before the break-in, and look through the API keys in it
   (`sudo tripvex-server api-key list --config /etc/tripvex/server.toml`).
+- The agents do not come back by themselves: put the new agent token into the
+  config of every host, restart its agent, and approve those that wait
+  (`tripvex-server agent pending`). Until then the server reports them as silent.
 
 **Rolling back an upgrade.** If the schema did not change (no new
 `tripvex.db.before-v*` file in `/var/lib/tripvex-server`), only the binary goes
