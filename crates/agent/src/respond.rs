@@ -899,7 +899,9 @@ fn isolate_now(
     );
     let dir = &cfg.agent.state_dir;
     #[cfg(target_os = "linux")]
-    let isolate = |state: &State, _: &[String]| on_this_host(dir, |h| isolate_on(h, state, &allow));
+    let isolate = |state: &State, before: &[String]| {
+        on_this_host(dir, |h| isolate_on(h, state, &allow, is_under_way(before)))
+    };
     #[cfg(not(target_os = "linux"))]
     let isolate = |_: &State, before: &[String]| isolate_again(&allow, dir, before);
     isolate_on_record(cfg, state, cause, failed, isolate)
@@ -974,8 +976,13 @@ pub(crate) fn isolate_on_record(
 
 /// In `State::isolation` while the host is being isolated. Something may hold
 /// that up halfway, or end the agent: whoever releases the host then has to
-/// know of it, and so does the next agent.
+/// know of it, and so does the next agent. That one keeps this until the server
+/// has been told (`told`).
 const UNDER_WAY: &str = "under-way";
+
+/// An agent ended in the middle of that, and a firewall tool gives no answer:
+/// it may have rules that are not on record.
+const MAYBE_MORE: &str = "maybe-more";
 
 /// What is wrong if the next agent finds that, and nothing else.
 const ENDED_HALFWAY: &str = "the agent ended before it had isolated this host";
@@ -1009,7 +1016,6 @@ impl Before {
         if !is_under_way(&state.isolation) {
             state.isolation.push(UNDER_WAY.into());
         }
-        state.isolation_told = false;
         state.isolation_managed = true;
         state.touch();
         state.save();
@@ -2225,7 +2231,6 @@ pub(crate) fn note_to_undo(state_dir: &std::path::Path, methods: &[String]) {
     if in_this_boot(&mut state, boot_id(), &undone) && !is_under_way(&state.isolation) {
         // (Nothing cuts it off yet.)
         state.isolation.push(UNDER_WAY.into());
-        state.isolation_told = false;
     }
     for m in methods {
         if !state.isolation.contains(m) {
@@ -2718,7 +2723,7 @@ fn carry_over_with(
     }
     for m in before {
         let undo = m == "ipv6-disabled" || m.starts_with("link-down:") || m.starts_with("route:");
-        if undo && !now.contains(m) {
+        if (undo || m == MAYBE_MORE) && !now.contains(m) {
             now.push(m.clone());
         }
     }
@@ -2846,9 +2851,25 @@ fn finish(
         return Upkeep::NotFinished(ENDED_HALFWAY.into());
     }
     state.isolation = methods;
+    state.isolation.push(UNDER_WAY.into());
     state.touch();
     state.save();
     Upkeep::Finished(ENDED_HALFWAY.into())
+}
+
+/// The server has been told what `maintain` found. If that finished what an
+/// ended agent had begun, it is an isolation like any other from now on.
+pub fn told(state: &mut State, found: &Upkeep) {
+    let finished = match found {
+        Upkeep::Finished(_) => true,
+        Upkeep::NotFinished(why) => why == IPV6_NOT_CUT,
+        _ => false,
+    };
+    if finished && is_under_way(&state.isolation) {
+        state.isolation.retain(|m| m != UNDER_WAY);
+        state.touch();
+        state.save();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2866,14 +2887,7 @@ fn on_this_host<R>(dir: &std::path::Path, f: impl FnOnce(&Host) -> R) -> R {
         nft: &|allow| nft_isolate(allow, &dhcp_servers(), dir, &fw_stdout),
         undone: &undone,
         has: &has_tool,
-        can_hold: &|tool| match tool {
-            "nftables" => {
-                let kernel = crate::util::read_lossy("/proc/sys/kernel/osrelease");
-                has_tool("nft") && nft_as_well(&kernel.unwrap_or_default())
-            }
-            "ip6tables" => has_ipv6() && has_tool(tool),
-            _ => has_tool(tool),
-        },
+        can_hold: &can_hold,
         connect: &|methods| {
             let mut notes = Vec::new();
             let left = links_back(methods, &mut notes);
@@ -2890,6 +2904,17 @@ fn on_this_host<R>(dir: &std::path::Path, f: impl FnOnce(&Host) -> R) -> R {
     })
 }
 
+/// Can this part of the firewall have rules of an isolation, also if it gives
+/// no answer?
+#[cfg(target_os = "linux")]
+fn can_hold(tool: &str) -> bool {
+    match tool {
+        "nftables" => has_tool("nft"),
+        "ip6tables" => has_ipv6() && has_tool(tool),
+        _ => has_tool(tool),
+    }
+}
+
 /// What an isolation works on: this host, or in the tests a model of one.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Host<'a> {
@@ -2903,8 +2928,7 @@ struct Host<'a> {
     undone: &'a dyn Fn(&str) -> bool,
     /// Is this firewall tool installed?
     has: &'a dyn Fn(&str) -> bool,
-    /// Can this part of the firewall have rules of an isolation, also if it
-    /// gives no answer?
+    /// See `can_hold`.
     can_hold: &'a dyn Fn(&str) -> bool,
     /// Bring up the interfaces that were taken down, and restore their
     /// routes. Returns what did not work.
@@ -2935,7 +2959,11 @@ impl Host<'_> {
     /// Note what was applied. (`methods`: not empty.)
     fn record(&self, state: &mut State, methods: Vec<String>) {
         let before = self.before(state);
+        let under_way = is_under_way(&state.isolation);
         state.isolation = carry_over(&before, keep_held(&before, methods, self.fw));
+        if under_way {
+            state.isolation.push(UNDER_WAY.into());
+        }
         state.isolation_boot = self.boot.clone();
         state.touch();
         state.save();
@@ -2952,9 +2980,7 @@ impl Host<'_> {
         let link = |m: &String| took_links_down(std::slice::from_ref(m)) || m.starts_with("route:");
         let rules = |state: &State| -> Vec<String> {
             let all = state.isolation.iter();
-            all.filter(|m| !link(m) && *m != UNDER_WAY)
-                .cloned()
-                .collect()
+            all.filter(|m| !link(m)).cloned().collect()
         };
         // Would they do with the interfaces up, for IPv4 and for IPv6?
         let hold = |rules: &[String]| {
@@ -3002,6 +3028,42 @@ impl Host<'_> {
         let pause = wait.as_secs() >= 5;
         state.isolation_retry = pause.then(|| std::time::Instant::now() + wait);
     }
+
+    /// An agent ended while it isolated the host, which is cut off now. What
+    /// it did in the firewall may not be on record, and a release has to know
+    /// of it.
+    fn look_for_more(&self, methods: &mut Vec<String>) {
+        methods.retain(|m| m != MAYBE_MORE);
+        let mut known = true;
+        for tool in ["iptables", "ip6tables", "nftables"] {
+            if methods.iter().any(|m| m == tool) {
+                continue;
+            }
+            match tool_holds(tool, self.fw).flatten() {
+                Some(true) => methods.push(tool.into()),
+                Some(false) => {}
+                None => known &= !(self.can_hold)(tool),
+            }
+        }
+        if !known {
+            methods.push(MAYBE_MORE.into());
+        }
+    }
+
+    /// The same for an isolation on record. (A tool that gave no answer is
+    /// asked again when an agent starts, and after a repair.)
+    fn settle(&self, state: &mut State) {
+        let mut now = state.isolation.clone();
+        if !is_under_way(&now) && !now.iter().any(|m| m == MAYBE_MORE) {
+            return;
+        }
+        self.look_for_more(&mut now);
+        if now != state.isolation {
+            state.isolation = now;
+            state.touch();
+            state.save();
+        }
+    }
 }
 
 /// When to try again to bring up an interface that did not come up.
@@ -3009,9 +3071,9 @@ impl Host<'_> {
 const LINK_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Isolate a host, or renew that. Returns all that is then on record. Empty:
-/// it did not work.
+/// it did not work. `halfway`: an agent had ended in the middle of it before.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn isolate_on(host: &Host, state: &State, allow: &Allow) -> Vec<String> {
+fn isolate_on(host: &Host, state: &State, allow: &Allow, halfway: bool) -> Vec<String> {
     let before = host.before(state);
     // Cut off already: no reason to take its interfaces down, only because
     // the firewall is busy. (A tool that is gone is not busy: nothing says
@@ -3036,7 +3098,11 @@ fn isolate_on(host: &Host, state: &State, allow: &Allow) -> Vec<String> {
     if methods.is_empty() {
         return methods;
     }
-    carry_over(&before, keep_held(&before, methods, host.fw))
+    methods = carry_over(&before, keep_held(&before, methods, host.fw));
+    if halfway {
+        host.look_for_more(&mut methods);
+    }
+    methods
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -3046,8 +3112,7 @@ fn maintain_on(host: &Host, cfg: &Config, state: &mut State, refresh: bool, held
         return Upkeep::Fine;
     }
     let gone = |f: &Force| matches!(f, Force::Gone(_));
-    let marked = is_under_way(&state.isolation);
-    let halfway = marked && !state.isolation_told;
+    let halfway = is_under_way(&state.isolation);
     let failed = match halfway {
         true => Upkeep::NotFinished,
         false => Upkeep::Failed,
@@ -3099,9 +3164,7 @@ fn maintain_on(host: &Host, cfg: &Config, state: &mut State, refresh: bool, held
             host.record(state, methods);
             state.isolation_unsure = None;
             state.isolation_lapsed = false;
-            if marked {
-                settle(host, state);
-            }
+            host.settle(state);
             return whole(state, halfway, None);
         }
         crate::warn!("the isolation could not be applied again: the firewall tool failed");
@@ -3125,8 +3188,8 @@ fn maintain_on(host: &Host, cfg: &Config, state: &mut State, refresh: bool, held
             state.touch();
         }
         state.isolation_lapsed = false;
-        if marked && (halfway || refresh) {
-            settle(host, state);
+        if halfway || refresh {
+            host.settle(state);
         }
         return whole(state, halfway, None);
     }
@@ -3177,8 +3240,8 @@ fn maintain_on(host: &Host, cfg: &Config, state: &mut State, refresh: bool, held
     }
     let (_, now) = host.look(&state.isolation);
     state.isolation_lapsed = now.open().is_some();
-    if marked && !state.isolation_lapsed {
-        settle(host, state);
+    if !state.isolation_lapsed {
+        host.settle(state);
     }
     match (now.open(), found.open()) {
         (Some(why), _) => {
@@ -3204,44 +3267,12 @@ fn maintain_on(host: &Host, cfg: &Config, state: &mut State, refresh: bool, held
     }
 }
 
-/// An agent ended while it isolated the host, which is cut off now. What it did
-/// in the firewall may not be on record, and a release has to know of it. A
-/// tool that gives no answer is asked again when an agent starts.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn settle(host: &Host, state: &mut State) {
-    let before = state.isolation.clone();
-    state.isolation.retain(|m| m != UNDER_WAY);
-    let mut known = true;
-    for tool in ["iptables", "ip6tables", "nftables"] {
-        if state.isolation.iter().any(|m| m == tool) {
-            continue;
-        }
-        match tool_holds(tool, host.fw).flatten() {
-            Some(true) => state.isolation.push(tool.into()),
-            Some(false) => {}
-            None => known &= !(host.can_hold)(tool),
-        }
-    }
-    if !known {
-        state.isolation.push(UNDER_WAY.into());
-    }
-    if state.isolation != before {
-        state.touch();
-        state.save();
-    }
-}
-
 /// The isolation is in force, as far as the firewall tool says. If an agent
-/// ended in the middle of it (`halfway`), that is told once.
+/// ended in the middle of it (`halfway`), that is to be told.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn whole(state: &mut State, halfway: bool, why: Option<String>) -> Upkeep {
+fn whole(state: &State, halfway: bool, why: Option<String>) -> Upkeep {
     if !halfway {
         return Upkeep::Fine;
-    }
-    state.isolation_told = is_under_way(&state.isolation);
-    if state.isolation_told {
-        state.touch();
-        state.save();
     }
     if state.isolation.iter().any(|m| m == IPV6_OPEN) {
         return Upkeep::NotFinished(IPV6_NOT_CUT.into());
@@ -3252,7 +3283,7 @@ fn whole(state: &mut State, halfway: bool, why: Option<String>) -> Upkeep {
 /// Does this method keep the host off the network? (Not a route that is to
 /// be restored, nor IPv6 that is to be switched on again.)
 fn cuts_off(method: &str) -> bool {
-    !(matches!(method, "ipv6-disabled" | IPV6_OPEN) || method.starts_with("route:"))
+    !(matches!(method, "ipv6-disabled" | IPV6_OPEN | MAYBE_MORE) || method.starts_with("route:"))
 }
 
 /// Were the interfaces taken down, because there was no other way?
@@ -3386,17 +3417,10 @@ pub fn isolate_at_boot(cfg: &Config) -> Result<(), String> {
             methods.join(", ")
         );
         // For a release that comes before the agent has looked, and for the
-        // agent: this is what holds now.
+        // agent: this is what holds now. (If an agent had ended halfway, that
+        // stays on record too: it is yet to be told.)
         let st = &mut state.borrow_mut();
-        let halfway = is_under_way(&st.isolation);
         on_this_host(&cfg.agent.state_dir, |h| h.record(st, methods));
-        if halfway {
-            // The host was on the network until the restart: the agent has
-            // yet to tell that.
-            st.isolation.push(UNDER_WAY.into());
-            st.touch();
-            st.save();
-        }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = cfg;
@@ -3563,17 +3587,19 @@ pub fn release_incomplete(notes: &[String]) -> bool {
 
 /// Take Tripvex's firewall rules out, and look whether they are gone. Returns
 /// what to tell, and the methods that still hold the host. A busy firewall
-/// gets three tries, with a `pause` between them. `halfway`: the host was just
-/// being isolated. `maybe`: this tool can have rules that are not on record.
+/// gets three tries, with a `pause` between them. `maybe`: this tool can have
+/// rules that are not on record.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn firewall_release(
     methods: &[String],
-    halfway: bool,
     maybe: &dyn Fn(&str) -> bool,
     fw: Fw,
     pause: &dyn Fn(),
 ) -> (Vec<String>, Vec<String>) {
     let (mut notes, mut left) = (Vec::new(), Vec::new());
+    // Halfway through an isolation, it is not known what it has used yet.
+    let halfway = is_under_way(methods);
+    let ask = halfway || methods.iter().any(|m| m == MAYBE_MORE);
     for tool in ["iptables", "ip6tables", "nftables"] {
         let used = methods.iter().any(|m| m == tool);
         let mut gone = false;
@@ -3591,7 +3617,7 @@ fn firewall_release(
             // The chain, or the table, can only be removed once nothing uses
             // it. (No answer: not installed, unless it was used to isolate.)
             silent = !removed && still.is_none();
-            gone = removed || !still.unwrap_or_else(|| used || halfway && maybe(tool));
+            gone = removed || !still.unwrap_or_else(|| used || ask && maybe(tool));
             if gone {
                 if removed {
                     notes.push(match tool {
@@ -3613,7 +3639,7 @@ fn firewall_release(
                 .collect::<Vec<_>>()
                 .join("; "),
         };
-        if gone {
+        if silent && !used && !halfway {
             // (No failure: most likely there is nothing. But whoever released
             // the host halfway through an isolation is told to do it again.)
             notes.push(format!(
@@ -3731,20 +3757,16 @@ pub fn release(state: &mut State, state_dir: &std::path::Path, keep_accounts: bo
         let old = restarted(state, &boot_id());
         let used: Vec<String> = methods
             .iter()
-            .filter(|m| !(old && tool_holds(m, &fw_stdout) == Some(None)))
+            .filter(|m| {
+                let unknown = [UNDER_WAY, MAYBE_MORE].contains(&m.as_str())
+                    || tool_holds(m, &fw_stdout) == Some(None);
+                !(old && unknown)
+            })
             .cloned()
             .collect();
-        // Halfway through an isolation, it is not known what it has used yet.
-        let halfway = !old && is_under_way(&methods);
-        let maybe = |tool: &str| {
-            (halfway || methods.is_empty())
-                && match tool {
-                    "nftables" => has_tool("nft"),
-                    "ip6tables" => has_ipv6() && has_tool(tool),
-                    _ => has_tool(tool),
-                }
-        };
-        let (told, mut left) = firewall_release(&used, halfway, &maybe, &fw_stdout, &pause);
+        let more = used.iter().any(|m| m == UNDER_WAY || m == MAYBE_MORE);
+        let maybe = |tool: &str| (more || methods.is_empty()) && can_hold(tool);
+        let (told, mut left) = firewall_release(&used, &maybe, &fw_stdout, &pause);
         notes.extend(told);
         if methods.iter().any(|m| m == "ipv6-disabled") {
             if std::fs::write(IPV6_OFF, "0").is_ok() {
@@ -4865,7 +4887,6 @@ mod tests {
         connects: std::cell::Cell<usize>,
         no_ipv6_off: bool,
         /// See `firewall_release`.
-        halfway: bool,
         maybe: Vec<&'static str>,
     }
 
@@ -5077,10 +5098,13 @@ mod tests {
             f(&host)
         }
 
+        /// As the agent does it: it tells the server what was found.
         fn maintain(&self, state: &mut State, refresh: bool, held: bool, boot: &str) -> Upkeep {
-            self.on(boot, |h| {
+            let found = self.on(boot, |h| {
                 maintain_on(h, &cfg(ResponseKind::Isolate), state, refresh, held)
-            })
+            });
+            told(state, &found);
+            found
         }
 
         /// `iptables -F`
@@ -5098,7 +5122,7 @@ mod tests {
             let pause = || self.pauses.set(self.pauses.get() + 1);
             let maybe = |tool: &str| self.maybe.contains(&tool);
             let fw: Fw = &|b, a| self.run(b, a);
-            firewall_release(&strings(methods), self.halfway, &maybe, fw, &pause)
+            firewall_release(&strings(methods), &maybe, fw, &pause)
         }
     }
 
@@ -5356,7 +5380,7 @@ mod tests {
         let mut fw = FakeFw::new();
         fw.isolate();
         let st = isolated_with(BOTH, true);
-        let again = |fw: &FakeFw| fw.on("b1", |h| isolate_on(h, &st, &full(allow())));
+        let again = |fw: &FakeFw| fw.on("b1", |h| isolate_on(h, &st, &full(allow()), false));
         *fw.fails.borrow_mut() = vec![("iptables", 999), ("ip6tables", 999), ("nft", 999)];
         assert_eq!(again(&fw), BOTH, "busy");
         assert!(!fw.down.get());
@@ -5378,7 +5402,7 @@ mod tests {
         let st = isolated_with(BOTH, true);
         fw.flush("iptables");
         fw.missing = vec!["iptables", "ip6tables", "nft"];
-        let now = fw.on("b1", |h| isolate_on(h, &st, &full(allow())));
+        let now = fw.on("b1", |h| isolate_on(h, &st, &full(allow()), false));
         assert!(now.contains(&"link-down:eth0".to_string()), "{now:?}");
         assert!(fw.down.get());
     }
@@ -5465,7 +5489,7 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
         // The same for an incident before the agent has looked.
         let st = isolated_with(&old, true);
-        let now = fw.on("b2", |h| isolate_on(h, &st, &full(allow())));
+        let now = fw.on("b2", |h| isolate_on(h, &st, &full(allow()), false));
         assert_eq!(now, ["nftables"]);
     }
 
@@ -5605,7 +5629,7 @@ mod tests {
                 let want = if works {
                     ALL
                 } else {
-                    &["link-down:eth0", UNDER_WAY]
+                    &["link-down:eth0", MAYBE_MORE]
                 };
                 assert_eq!(st.isolation, want);
                 assert!(!st.isolation_lapsed);
@@ -5669,7 +5693,8 @@ mod tests {
             let mut st = marked(BOTH);
             let found = fw.maintain(&mut st, true, false, "b1");
             assert!(matches!(found, Upkeep::Finished(_)), "{found:?}");
-            assert_eq!(is_under_way(&st.isolation), silent);
+            let more: &[&str] = if silent { &[MAYBE_MORE] } else { &["nftables"] };
+            assert_eq!(st.isolation, [BOTH, more].concat());
             // An isolation that goes wrong later is told as any other.
             fw.fails.borrow_mut().clear();
             assert_eq!(fw.maintain(&mut st, false, false, "b1"), Upkeep::Fine);
@@ -5679,9 +5704,9 @@ mod tests {
             }
             assert_eq!(st.isolation, ALL, "{silent}");
         }
+        // (Told already: it is an isolation like any other.)
         let fw = FakeFw::new();
-        let mut st = marked(BOTH);
-        st.isolation_told = true;
+        let mut st = isolated_with(&[BOTH, &[MAYBE_MORE]].concat(), true);
         let found = fw.maintain(&mut st, false, false, "b1");
         assert!(matches!(found, Upkeep::PutBack { .. }), "{found:?}");
         assert_eq!(st.isolation, ALL);
@@ -5706,7 +5731,9 @@ mod tests {
             strings(&["pf"])
         });
         assert!(matches!(found, Upkeep::Finished(_)));
-        assert!(!st.isolation_lapsed && st.isolation == ["pf"]);
+        assert!(!st.isolation_lapsed && st.isolation == ["pf", UNDER_WAY]);
+        told(&mut st, &found);
+        assert_eq!(st.isolation, ["pf"]);
         // Nothing works, not even the last resort.
         let mut fw = FakeFw::new();
         fw.missing = vec!["nft", "iptables", "ip6tables"];
@@ -5729,6 +5756,106 @@ mod tests {
         let found = fw.on("b1", |h| host(h, &mut st));
         assert!(matches!(found, Upkeep::NotFinished(_)), "{found:?}");
         assert!(st.isolation_lapsed && is_under_way(&st.isolation));
+    }
+
+    /// The next agent ends as well, before it has told the server.
+    #[test]
+    fn an_isolation_that_was_finished_is_told_by_whoever_can() {
+        let c = cfg(ResponseKind::Isolate);
+        let fw = FakeFw::new();
+        let mut st = isolated_with(&[UNDER_WAY], true);
+        for refresh in [true, true, false] {
+            let found = fw.on("b1", |h| maintain_on(h, &c, &mut st, refresh, false));
+            assert!(matches!(found, Upkeep::Finished(_)), "{found:?}");
+            assert!(!fw.open() && !st.isolation_lapsed);
+        }
+        // What does not finish it does not count.
+        let on_record = st.isolation.clone();
+        for other in [
+            Upkeep::Fine,
+            Upkeep::Unsure,
+            Upkeep::NotFinished("x".into()),
+        ] {
+            told(&mut st, &other);
+            assert_eq!(st.isolation, on_record);
+        }
+        told(&mut st, &Upkeep::Finished("x".into()));
+        assert_eq!(st.isolation, ALL);
+        assert_eq!(fw.maintain(&mut st, true, false, "b1"), Upkeep::Fine);
+    }
+
+    /// An ended agent loaded the table without a note, and nft is silent: that
+    /// stays on record until it is known, whatever else happens.
+    #[test]
+    fn what_a_silent_tool_may_have_stays_on_record() {
+        let marked = |m: &[&str], mark| isolated_with(&[m, &[mark]].concat(), true);
+        let more = [BOTH, &[MAYBE_MORE]].concat();
+        let host = || {
+            let fw = FakeFw::new();
+            fw.run("nft", &strings(&["-f", "x"])).unwrap();
+            *fw.fails.borrow_mut() = vec![("nft", 1000)];
+            fw
+        };
+        // Another rule comes first while it is finished.
+        let fw = host();
+        let mut st = marked(&[], UNDER_WAY);
+        let found = fw.on("b1", |h| {
+            let isolate = |a: &Allow, all| {
+                let m = fw.cut_off(a, all);
+                fw.rules("iptables", "OUTPUT", &[]);
+                m
+            };
+            let h = Host {
+                isolate: &isolate,
+                fw: h.fw,
+                links: h.links,
+                nft: h.nft,
+                undone: h.undone,
+                has: h.has,
+                can_hold: h.can_hold,
+                connect: h.connect,
+                boot: h.boot.clone(),
+            };
+            maintain_on(&h, &cfg(ResponseKind::Isolate), &mut st, false, false)
+        });
+        assert!(matches!(found, Upkeep::NotFinished(_)), "{found:?}");
+        assert!(is_under_way(&st.isolation));
+        let found = fw.maintain(&mut st, false, false, "b1");
+        assert!(matches!(found, Upkeep::Finished(_)), "{found:?}");
+        assert_eq!(st.isolation, more);
+        // Its interfaces come up again.
+        for mark in [UNDER_WAY, MAYBE_MORE] {
+            let fw = host();
+            fw.down.set(true);
+            let mut st = marked(&["link-down:eth0"], mark);
+            let found = fw.maintain(&mut st, false, false, "b1");
+            assert_eq!(matches!(found, Upkeep::Finished(_)), mark == UNDER_WAY);
+            assert!(!fw.down.get());
+            let mut now = st.isolation.clone();
+            now.sort_by_key(|m| m == MAYBE_MORE);
+            assert_eq!(now, more, "{mark}");
+        }
+        // The host is isolated for another incident.
+        let allow = full(allow());
+        for (mark, halfway) in [(UNDER_WAY, true), (MAYBE_MORE, false)] {
+            let st = marked(&[], mark);
+            let now = host().on("b1", |h| isolate_on(h, &st, &allow, halfway));
+            assert_eq!(now, more, "{mark}");
+        }
+        // Then a release says that this is not known, and is no failure.
+        let mut fw = host();
+        fw.maybe = vec!["nftables"];
+        let (notes, left) = fw.release(&more);
+        assert!(left.is_empty() && !release_incomplete(&notes));
+        assert!(notes.iter().any(|n| n.starts_with("nftables gives no")));
+        // Rules do not outlast a restart, but that an agent ended does.
+        let mut st = marked(BOTH, MAYBE_MORE);
+        assert!(in_this_boot(&mut st, Some("b2".into()), &|_| false));
+        assert!(st.isolation.is_empty());
+        let fw = host();
+        let mut st = marked(BOTH, UNDER_WAY);
+        fw.on("b2", |h| h.record(&mut st, strings(BOTH)));
+        assert_eq!(st.isolation, [BOTH, &[UNDER_WAY]].concat());
     }
 
     /// It is not to be cut off any more: nobody knows whether it is.
@@ -5788,7 +5915,7 @@ mod tests {
         let fw = FakeFw::new();
         *fw.fails.borrow_mut() = vec![("nft", 1000), ("iptables", 1000), ("ip6tables", 1000)];
         let st = isolated_with(&[UNDER_WAY], true);
-        let methods = fw.on("b1", |h| isolate_on(h, &st, &full(allow())));
+        let methods = fw.on("b1", |h| isolate_on(h, &st, &full(allow()), false));
         assert_eq!(methods, ["link-down:eth0"]);
         assert!(fw.down.get());
     }
@@ -5913,8 +6040,11 @@ mod tests {
         assert!(left.is_empty() && !release_incomplete(&notes));
         assert!(notes.len() == 1 && notes[0].starts_with("iptables gives no answer"));
         assert_eq!(fw.pauses.get(), 0);
-        fw.halfway = true;
-        let (notes, left) = fw.release(&[]);
+        // The same if an ended agent may have left some: but it is asked
+        // three times.
+        assert_eq!(fw.release(&[MAYBE_MORE]), (notes, left));
+        assert_eq!(fw.pauses.get(), 2);
+        let (notes, left) = fw.release(&[UNDER_WAY]);
         assert!(release_incomplete(&notes));
         assert!(left.is_empty(), "it may never have had any");
         assert_eq!(notes.len(), 1, "{notes:?}");
@@ -5922,8 +6052,11 @@ mod tests {
         assert!(notes[0].contains("iptables -D INPUT"));
         // It answers again.
         fw.missing.clear();
-        fw.isolate();
-        assert!(fw.release(&[]).1.is_empty() && fw.open());
+        for on_record in [&[][..], &[MAYBE_MORE], &[UNDER_WAY]] {
+            fw.isolate();
+            let (notes, left) = fw.release(on_record);
+            assert!(left.is_empty() && !release_incomplete(&notes) && fw.open());
+        }
     }
 
     #[test]

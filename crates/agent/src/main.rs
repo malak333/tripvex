@@ -682,6 +682,7 @@ impl Upkeep {
             report_self(cfg, disp, engine, f);
             HEARTBEAT_NOW.store(true, Ordering::Relaxed);
         }
+        respond::told(&mut engine.state, &found);
     }
 }
 
