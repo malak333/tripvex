@@ -717,6 +717,7 @@ mod tests {
     /// Whoever asks a web server for a file must not be able to have the host
     /// cut off.
     #[test]
+    #[cfg(unix)]
     fn a_visitor_makes_nothing_high() {
         let www = open(Some(by("www-data", "/usr/sbin/nginx", "nginx")), &[33; 4]);
         for (folder, severity) in [("", Severity::High), ("htdocs", Severity::Medium)] {
@@ -727,6 +728,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn one_that_is_there_already() {
         let t = Try::new("again");
         // Ours, and nobody remembers.
