@@ -6,9 +6,13 @@ use crate::config::Config;
 use crate::detect::procs::{self, Captured};
 use crate::detect::rule_active;
 use crate::util::clip;
+use std::time::Duration;
 use tripvex_common::{Finding, ProcInfo, Severity};
 
 const RULES: [&str; 3] = [campaign::RULE, sends::DROP_RULE, tunnels::RULE];
+/// Until a host has been up for so long, more of what always runs there comes
+/// up (containers, for one).
+const COMES_UP: Duration = Duration::from_secs(600);
 
 /// What one of these rules says about a start.
 pub struct Told {
@@ -19,37 +23,50 @@ pub struct Told {
     pub hide: Vec<String>,
 }
 
+impl Told {
+    /// How this is noted. `sure`: as something bad.
+    fn what(&self, sure: bool) -> String {
+        let sure = if sure { "|sure" } else { "" };
+        format!("{}|{}{}", self.finding.rule, self.key, sure)
+    }
+}
+
 /// What is asked of the host.
 pub struct Here<'a> {
     pub cfg: &'a Config,
     /// Days since 1970.
     pub today: u64,
+    /// All that belongs to this host has started by now.
+    pub is_up: bool,
     /// Can only root have put this file there?
     pub by_root: &'a dyn Fn(&str) -> bool,
     /// The arguments of a process, one by one, if they can still be had so.
     pub argv: &'a dyn Fn(&ProcInfo) -> Option<Vec<String>>,
 }
 
-/// Judge what has started, on this host and today.
+/// Judge what has started, on this host and today. `all`: what runs.
 pub fn judge<'a>(
     cfg: &Config,
     started: impl Iterator<Item = &'a Captured>,
+    all: &[ProcInfo],
     memory: &mut Memory,
 ) -> Vec<Finding> {
     let places = std::cell::LazyCell::new(super::places::Places::now);
     let here = Here {
         cfg,
         today: super::today(),
+        is_up: crate::util::up_for() >= COMES_UP,
         by_root: &|f| campaign::by_root(&places, f),
         argv: &procs::real_arguments,
     };
-    here.judge(started, memory)
+    here.judge(started, all, memory)
 }
 
 impl Here<'_> {
     fn judge<'a>(
         &self,
         started: impl Iterator<Item = &'a Captured>,
+        all: &[ProcInfo],
         memory: &mut Memory,
     ) -> Vec<Finding> {
         let on = RULES.map(|r| rule_active(self.cfg, r));
@@ -60,26 +77,47 @@ impl Here<'_> {
         for c in started {
             let real = starts::behind_loader(&c.p);
             let p = real.as_ref().unwrap_or(&c.p);
-            if procs::allowed(p, self.cfg) || procs::allowed(&c.p, self.cfg) {
-                continue;
-            }
-            let found = [
-                on[0].then(|| campaign::process(p, self.by_root)).flatten(),
-                on[1].then(|| sends::dropped(p)).flatten(),
-                on[2].then(|| self.tunnel(&c.p, p)).flatten(),
-            ];
-            for t in found.into_iter().flatten() {
+            for t in self.found(on, &c.p, p) {
                 out.extend(self.tell(p, &c.ancestors, t, memory));
             }
         }
+        // (What runs for months has started once, and is no news when it does
+        // so again.)
+        if memory.seen_running != self.today {
+            for started in all {
+                let real = starts::behind_loader(started);
+                let p = real.as_ref().unwrap_or(started);
+                for t in self.found(on, started, p) {
+                    for key in [t.what(false), t.what(true)] {
+                        let told = &mut memory.by_arguments;
+                        told.tell_if(&p.user, &key, self.today, || false);
+                    }
+                }
+            }
+            memory.seen_running = self.today;
+            memory.changed = true;
+        }
         // (Each rule by itself: one can be switched on later than another.)
-        for (rule, _) in RULES.iter().zip(on).filter(|(_, on)| *on) {
+        for (rule, _) in RULES.iter().zip(on).filter(|(_, on)| *on && self.is_up) {
             memory.changed |= memory.looked.insert(rule.to_string());
         }
         out
     }
 
-    /// `p`: what runs, where the dynamic loader was asked to start it.
+    /// What the rules that are `on` say of one program. `p`: what runs, where
+    /// the dynamic loader was asked to start it.
+    fn found(&self, on: [bool; 3], started: &ProcInfo, p: &ProcInfo) -> Vec<Told> {
+        if procs::allowed(p, self.cfg) || procs::allowed(started, self.cfg) {
+            return Vec::new();
+        }
+        let found = [
+            on[0].then(|| campaign::process(p, self.by_root)).flatten(),
+            on[1].then(|| sends::dropped(p)).flatten(),
+            on[2].then(|| self.tunnel(started, p)).flatten(),
+        ];
+        found.into_iter().flatten().collect()
+    }
+
     fn tunnel(&self, started: &ProcInfo, p: &ProcInfo) -> Option<Told> {
         // (That rule has it already.)
         let told = rule_active(self.cfg, "proc.attack_tool");
@@ -106,31 +144,31 @@ impl Here<'_> {
         t: Told,
         memory: &mut Memory,
     ) -> Option<Finding> {
+        let sure = t.finding.severity >= Severity::High;
+        // (What gets worse is told again.)
+        let (what, unsure) = (t.what(sure), t.what(false));
         let mut f = t.finding;
         let learn = !memory.looked.contains(&f.rule);
-        let sure = f.severity >= Severity::High;
-        // (What gets worse is told again.)
-        let key = format!("{}{}", t.key, if sure { "|sure" } else { "" });
         if learn && sure {
             f.severity = Severity::Medium;
-            f.detail
-                .push_str(" It was already running when this rule first looked.");
+            f.detail.push_str(
+                " It was already running, or came up with the host, when this rule first looked.",
+            );
         }
         // (Many have a tunnel that was always there.)
         let quiet = learn && !sure && f.rule == tunnels::RULE;
         let daily = &mut memory.daily;
         let room = || quiet || daily.room(&f.rule, f.severity, &p.user, self.today);
-        let what = format!("{}|{}", f.rule, key);
         let told = &mut memory.by_arguments;
         let new = told.tell_if(&p.user, &what, self.today, room);
         if sure {
             // (Another time it may be gone before it can be checked.)
-            told.tell(&p.user, &format!("{}|{}", f.rule, t.key), self.today);
+            told.tell_if(&p.user, &unsure, self.today, || new);
         }
         (new && !quiet).then(|| {
             let by = above.first();
             let by = by.map(|a| clip(&tunnels::masked(&a.cmdline, &t.hide), 300));
-            f.key(format!("{}|{}", p.user, key))
+            f.key(format!("{}|{}", p.user, what))
                 .ev("started_by", by.unwrap_or_default())
         })
     }
@@ -167,14 +205,18 @@ mod tests {
         }
     }
 
-    fn judged(cfg: &Config, today: u64, started: &[Captured], m: &mut Memory) -> Vec<Finding> {
-        let here = Here {
+    fn here(cfg: &Config, today: u64) -> Here<'_> {
+        Here {
             cfg,
             today,
+            is_up: true,
             by_root: &|f| f.starts_with("/usr/local/"),
             argv: &|p| Some(p.cmdline.split(' ').map(String::from).collect()),
-        };
-        here.judge(started.iter(), m)
+        }
+    }
+
+    fn judged(cfg: &Config, today: u64, started: &[Captured], m: &mut Memory) -> Vec<Finding> {
+        here(cfg, today).judge(started.iter(), &[], m)
     }
 
     /// Of something that is on all the time, and of a job.
@@ -237,6 +279,23 @@ mod tests {
         assert_eq!(judged(&cfg, DAY + 1, &many[20..], &mut m).len(), 10);
     }
 
+    /// All containers share what is remembered of them. One that is taken over
+    /// must not make the agent tell of another one's again.
+    #[test]
+    fn nobody_makes_it_forget_what_others_have() {
+        let cfg = extended();
+        let mut m = Memory::default();
+        judged(&cfg, DAY, &[], &mut m);
+        let tunnel =
+            |to: &str, user: &str| start("/opt/x", &format!("x client {to}:80 R:socks"), user);
+        let own = [tunnel("192.0.2.7", "container-uid:0")];
+        assert_eq!(judged(&cfg, DAY, &own, &mut m)[0].severity, High);
+        let to = |i: u32| tunnel(&format!("h{i}.example.com"), "container-uid:1");
+        let many: Vec<Captured> = (0..500).map(to).collect();
+        assert_eq!(judged(&cfg, DAY, &many, &mut m).len(), 9);
+        assert!(judged(&cfg, DAY + 1, &own, &mut m).is_empty());
+    }
+
     fn severities(cfg: &Config, day: u64, c: Captured, m: &mut Memory) -> Vec<Severity> {
         let f = judged(cfg, day, &[c], m);
         f.into_iter().map(|f| f.severity).collect()
@@ -259,27 +318,74 @@ mod tests {
         }
     }
 
+    /// It was started once, and is there all the time: that is no reason to
+    /// tell of it again when the host was restarted.
+    #[test]
+    fn one_that_has_run_for_months_is_still_known() {
+        let cfg = extended();
+        for (cmd, want) in [
+            ("x client 192.0.2.7:80 R:socks", High),
+            ("x -NR 80:localhost:80 u@h.example.com", Medium),
+        ] {
+            let mut m = Memory::default();
+            judged(&cfg, DAY, &[], &mut m);
+            let new = [start("/opt/x", cmd, "root")];
+            let all = [new[0].p.clone()];
+            let on = |day, started: &[Captured], m: &mut Memory| {
+                here(&cfg, day).judge(started.iter(), &all, m).len()
+            };
+            assert_eq!(on(DAY, &new, &mut m), 1, "{:?}", want);
+            assert!((1..45).all(|d| on(DAY + d, &[], &mut m) == 0));
+            assert!(m.take_changed());
+            assert_eq!(on(DAY + 45, &new, &mut m), 0);
+        }
+    }
+
+    /// The agent was updated and the host restarted: what comes up after the
+    /// agent was there before the rule was, too.
+    #[test]
+    fn what_starts_with_the_host_was_there_before() {
+        let cfg = extended();
+        let late = [start("/opt/x", "x client 192.0.2.7:80 R:socks", "root")];
+        let ssh = [start("/opt/y", "y -NR 80:a:80 u@h.example.com", "root")];
+        let booting = |started: &[Captured], m: &mut Memory| {
+            let here = Here {
+                is_up: false,
+                ..here(&cfg, DAY)
+            };
+            here.judge(started.iter(), &[], m)
+        };
+        let mut m: Memory = serde_json::from_str("{\"learned\":true}").unwrap();
+        booting(&[], &mut m);
+        assert_eq!(booting(&late, &mut m)[0].severity, Medium);
+        assert!(booting(&ssh, &mut m).is_empty());
+        judged(&cfg, DAY, &[], &mut m);
+        assert!(judged(&cfg, DAY, &late, &mut m).is_empty());
+        assert!(judged(&cfg, DAY, &ssh, &mut m).is_empty());
+        // Once that is over, it is over.
+        let new = [start("/opt/x", "x client 192.0.2.8:80 R:socks", "root")];
+        assert_eq!(booting(&new, &mut m)[0].severity, High);
+    }
+
     /// It has ended before its arguments could be read.
     #[test]
     fn what_could_not_be_checked() {
         let cfg = extended();
         let c = [start("/opt/x", "x client 192.0.2.7:80 R:socks", "root")];
         let late = Here {
-            cfg: &cfg,
-            today: DAY,
-            by_root: &|_| false,
             argv: &|_| None,
+            ..here(&cfg, DAY)
         };
         let mut m = Memory::default();
         judged(&cfg, DAY, &[], &mut m);
-        let f = late.judge(c.iter(), &mut m);
+        let f = late.judge(c.iter(), &[], &mut m);
         assert_eq!((f.len(), f[0].severity), (1, Medium));
         assert_eq!(judged(&cfg, DAY, &c, &mut m)[0].severity, High);
         // The other way round it is no news.
         let mut m = Memory::default();
         judged(&cfg, DAY, &[], &mut m);
         assert_eq!(judged(&cfg, DAY, &c, &mut m).len(), 1);
-        assert!(late.judge(c.iter(), &mut m).is_empty());
+        assert!(late.judge(c.iter(), &[], &mut m).is_empty());
     }
 
     #[test]

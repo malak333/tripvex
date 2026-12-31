@@ -171,6 +171,8 @@ pub struct Memory {
     /// What `arguments` told, and the rules in there whose first pass is over.
     by_arguments: Told,
     looked: BTreeSet<String>,
+    /// The day on which `by_arguments` was last compared with all that runs.
+    seen_running: u64,
     /// How much was reported today.
     daily: Daily,
     /// It is still to be seen whether the firewall stays open.
@@ -657,7 +659,12 @@ impl Extended {
             self.starts
                 .judge(cfg, on, &fresh, memory, learn || self.first),
         );
-        out.extend(arguments::judge(cfg, started.iter().chain(&fresh), memory));
+        out.extend(arguments::judge(
+            cfg,
+            started.iter().chain(&fresh),
+            all,
+            memory,
+        ));
         if active(traces::LOG_RULE) {
             self.logs.started(started.iter().chain(&fresh), all);
         }
@@ -826,7 +833,7 @@ impl Extended {
     ) -> Vec<Finding> {
         let memory = &mut state.extended;
         let fresh = self.polled.fresh(all, ended);
-        let mut out = arguments::judge(cfg, ended.iter().chain(&fresh), memory);
+        let mut out = arguments::judge(cfg, ended.iter().chain(&fresh), all, memory);
         out.extend(memory.daily.summaries());
         let seen = ended.iter().chain(&fresh).map(|c| (c.p.pid, c.p.start));
         let out = told::one_per_start(out, ONE_PER_START, TOGETHER_WITH, seen);

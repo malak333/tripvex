@@ -241,6 +241,22 @@ pub fn read_lossy(path: impl AsRef<Path>) -> Option<String> {
     Some(String::from_utf8_lossy(&b).into_owned())
 }
 
+/// For how long this host has been up.
+pub fn up_for() -> std::time::Duration {
+    #[cfg(unix)]
+    {
+        // SAFETY: an all-zero timespec is valid, and the call only writes it.
+        let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+        std::time::Duration::from_secs(t.tv_sec.max(0) as u64)
+    }
+    // SAFETY: a plain call.
+    #[cfg(windows)]
+    std::time::Duration::from_millis(unsafe {
+        windows_sys::Win32::System::SystemInformation::GetTickCount64()
+    })
+}
+
 /// Files below /proc don't say how long they are. With no room to begin with
 /// they are read a few bytes at a time, several of them for each program that
 /// starts.
@@ -436,6 +452,18 @@ pub fn clip(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_has_been_up_for_a_while() {
+        let up = up_for();
+        assert!(up > Duration::ZERO && up < Duration::from_secs(20 * 365 * 86_400));
+        #[cfg(target_os = "linux")]
+        {
+            let text = read_lossy("/proc/uptime").unwrap();
+            let there: f64 = text.split(' ').next().unwrap().parse().unwrap();
+            assert!(there + 1.0 >= up.as_secs_f64(), "{} {:?}", there, up);
+        }
+    }
 
     #[test]
     fn a_thread_that_hangs_is_noticed() {
