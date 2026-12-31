@@ -33,8 +33,8 @@ const AT_START: Duration = Duration::from_secs(180);
 const TOGETHER: Duration = Duration::from_secs(60);
 /// The longest wait for a package manager, or for the host to go down.
 const PATIENCE: Duration = Duration::from_secs(1800);
-/// The wait for what went off at this time of day before: a job that comes
-/// every night.
+/// The wait for what went off at this time of day before, a job that comes
+/// every night: so much longer than when that was told.
 const ROUTINE: Duration = Duration::from_secs(2 * 3600);
 /// So often in `MONTH` something is told that goes off again and again.
 const MOST: usize = 3;
@@ -521,6 +521,9 @@ pub struct Known {
     program: String,
     /// When it last went off (Unix time).
     last_off: u64,
+    /// For how many seconds, when that was last told. (Not every time: it
+    /// could become a little longer each day.)
+    lasted: u64,
     /// When that was told, in the last month.
     told: Vec<u64>,
 }
@@ -531,8 +534,8 @@ struct Down {
     /// When it was first missing (Unix time).
     began: u64,
     halted: bool,
-    /// It went off at this time of day before.
-    routine: Option<bool>,
+    /// How long it may be off.
+    wait: Option<Duration>,
     /// The commands that did it, as far as they were seen.
     by: Vec<Finding>,
 }
@@ -568,13 +571,14 @@ struct Gone {
 }
 
 /// Yesterday, or on another day of the last month, at the same time? (More or
-/// less an hour: clocks are put forward and back.)
+/// less an hour, as clocks are put forward and back, and the minutes by which
+/// a job varies.)
 fn same_time(last: u64, now: u64) -> bool {
     let Some(ago) = now.checked_sub(last).filter(|_| last > 0) else {
         return false;
     };
     let off = (ago % DAY).min(DAY - ago % DAY);
-    (DAY / 2..=MONTH).contains(&ago) && off <= HOUR
+    (DAY / 2..=MONTH).contains(&ago) && off <= HOUR + HOUR / 4
 }
 
 /// The name and the arguments of a command, whatever file it is in: `pkill` is
@@ -762,6 +766,9 @@ impl Defenses {
                     let on = known.get(key).is_some_and(|k| k.on);
                     if on || now.saturating_duration_since(since) >= LEARN {
                         let k = known.entry(key.into()).or_default();
+                        if !k.on && k.last_off > 0 {
+                            k.lasted = unix.saturating_sub(k.last_off).min(MONTH);
+                        }
                         memory.changed |= !k.on || k.program != program;
                         (k.on, k.program) = (true, program);
                     }
@@ -783,7 +790,7 @@ impl Defenses {
                 },
                 began: unix,
                 halted,
-                routine: None,
+                wait: None,
                 by: Vec::new(),
             });
             d.halted = halted;
@@ -797,11 +804,14 @@ impl Defenses {
                 young |= ran;
                 continue;
             }
-            let routine = *d.routine.get_or_insert_with(|| {
+            let wait = *d.wait.get_or_insert_with(|| {
                 memory.changed = true;
-                same_time(std::mem::replace(&mut k.last_off, unix), unix)
+                let last = std::mem::replace(&mut k.last_off, unix);
+                match same_time(last, unix) {
+                    true => ROUTINE + Duration::from_secs(k.lasted.min(MONTH)),
+                    false => CONFIRM,
+                }
             });
-            let wait = if routine { ROUTINE } else { CONFIRM };
             if off >= wait && (off >= wait + PATIENCE || !busy()) {
                 due.push((part, off - wait));
             }
@@ -1344,7 +1354,7 @@ mod tests {
             h.run(20 * MINUTE);
             // (The first night in summer time.)
             let dst = if night == 50 { HOUR } else { 0 };
-            h.at = (night + 1) * DAY + 10 * MINUTE - dst;
+            h.at = (night + 1) * DAY + 10 * MINUTE - dst + night % 5 * MINUTE;
             if night > 50 {
                 h.at -= HOUR;
             }
@@ -1358,8 +1368,41 @@ mod tests {
         h.run(20 * MINUTE);
         h.later(24);
         h.off(&["clamav"]);
-        assert!(h.run(2 * HOUR - MINUTE).is_empty());
-        assert_eq!(h.run(5 * MINUTE).len(), 1);
+        assert!(h.run(2 * HOUR - MINUTE).is_empty() && !h.d.waits(h.now()));
+        assert_eq!(h.run(35 * MINUTE).len(), 1);
+        // Or if that was long ago.
+        h.on("clamav");
+        h.run(20 * MINUTE);
+        h.later(31 * 24 - 3);
+        h.off(&["clamav"]);
+        assert_eq!(h.run(20 * MINUTE).len(), 1);
+
+        // Two hours longer each night.
+        let mut h = Host::learned(&["clamav"]);
+        let mut told = Vec::new();
+        for night in 0..6 {
+            h.off(&["clamav"]);
+            let found = h.run(2 * night * HOUR + 20 * MINUTE);
+            told.extend(found.into_iter().map(|_| night));
+            h.on("clamav");
+            h.run(20 * MINUTE);
+            h.at = (night + 1) * DAY;
+        }
+        assert_eq!(told, [0, 2, 4]);
+
+        // Only started for the scan of the night.
+        let mut h = Host::new(&[]);
+        let mut told = Vec::new();
+        for night in 0..35 {
+            h.at = night * DAY + night % 5 * MINUTE;
+            h.on("clamav");
+            h.run(HOUR);
+            h.off(&["clamav"]);
+            told.extend(h.run(22 * HOUR).into_iter().map(|_| night));
+        }
+        assert_eq!(told, [0]);
+        // It is not started any more.
+        assert_eq!(h.run(4 * HOUR).len(), 1);
     }
 
     #[test]
