@@ -25,6 +25,10 @@ contents:
     dst: /usr/lib/systemd/system/tripvex-agent.service
     file_info:
       mode: 0644
+  - src: packaging/tripvex-agent-boot.service
+    dst: /usr/lib/systemd/system/tripvex-agent-boot.service
+    file_info:
+      mode: 0644
   - src: crates/agent/agent.example.toml
     dst: /etc/tripvex/agent.toml
     type: config|noreplace

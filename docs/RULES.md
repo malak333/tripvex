@@ -40,7 +40,7 @@ enabled = true   # add one extended rule to the high-certainty profile
 |---|---|---|---|
 | `proc.reverse_shell` | critical | A command line matches a reverse-shell pattern: shell redirected to `/dev/tcp`, `nc -e`, `mkfifo` + netcat, `socat exec:`, python/perl/php/ruby socket one-liners, PowerShell `TCPClient` | all |
 | `proc.socket_shell` **HC** | critical | A shell (`sh`, `bash`, `dash`, ...) has a TCP connection it made to another machine as its standard input, output or error. Catches reverse shells however they were started, including `bash -i >& /dev/tcp/...` (whose redirection never appears in a command line), `nc -e`, and python/perl/php one-liners that hand a socket to `/bin/sh`. Connections accepted on a port this host listens on (inetd, socket-activated services) and connections to the host itself are not counted | Linux |
-| `proc.service_shell` **HC** | critical (web tier), high (databases and other daemons) | A shell is started by a network service (nginx, apache, php-fpm, IIS `w3wp`, tomcat, ... or mysqld, postgres, redis, ...). A shell script that is only named after a service, such as the `nginx-common.postinst` a package upgrade runs, is not counted as one. Extend with `detect.service_names`; name commands your application is known to run in `allow.service_shells` (see [below](#applications-that-run-commands)) | all |
+| `proc.service_shell` **HC** | critical (web tier), high (databases and other daemons) | A shell is started by a network service (nginx, apache, php-fpm, IIS `w3wp`, tomcat, ... or mysqld, postgres, redis, ...). A shell script that is only named after a service, such as the `nginx-common.postinst` a package upgrade runs, is not counted as one. Critical only if the program is that of the service, and the system started it: see [below](#which-programs-count-as-a-service). Extend with `detect.service_names`; name commands your application is known to run in `allow.service_shells` (see [below](#applications-that-run-commands)) | all |
 | `proc.service_shell_allowed` **HC** | low | A service ran a command named in `allow.service_shells`, or PHP's `mail()` with its default command. Only logged: when the command is first used, then at most once an hour with how often it was used since | Linux |
 | `proc.attack_tool` | critical (miners, mimikatz, implants), high (other offensive tools) | Process name matches a known tool, or the command line contains a `stratum+tcp://` mining URL. Extend with `detect.bad_process_names` | all |
 | `proc.ransomware_prep` | critical / high | Shadow copies or the backup catalog are being deleted, or Windows recovery is being disabled. Critical when the Windows tool itself runs from its system folder (`vssadmin`, `wmic`, `wbadmin`, `bcdedit`); high when `cmd` or PowerShell has the command on its command line, or a program of that name runs from elsewhere | Windows |
@@ -63,6 +63,78 @@ and `proc.suid_crash` come from the auditd scenarios of the
 [CrowdSec hub](https://github.com/crowdsecurity/hub) (MIT license, Copyright
 (c) 2025 CrowdSecurity). The rules here are written anew and judge other
 things.
+
+### Which programs count as a service
+
+Anybody with an account on a host can start a program and give it any name. So
+a name alone never makes `proc.service_shell` critical, and with the default
+`response.min_severity` never cuts the host off. The rule looks at the program
+that is running, and at who started it:
+
+| The process | Rated |
+|---|---|
+| The program of a web service (`nginx`, `php-fpm`, gunicorn in Python, Tomcat in Java, ...), started by the system | critical |
+| The same, started by somebody with an account: from a login (also with `sudo -u www-data`), `cron`, `at`, `systemd --user`, or a desktop session on Windows | high |
+| The same, and it can't be told who started it | high |
+| Another program that only has the name of a service, run by the system, or it can't be told by whom | high |
+| The same, run by somebody with an account | not reported |
+| A program in a place users can write to, such as `/home` or `/tmp` | not reported, unless `detect.service_names` names it |
+
+A shell counts for the nearest web service above it that is beyond doubt. The
+reason for a lower rating is in the alert, as `doubt`.
+
+**"Started by the system"** means on Linux that nobody logged in to start it, and
+one of these:
+
+- its account is one of the system's: below `UID_MIN` in `/etc/login.defs`,
+  usually 1000;
+- it belongs to a container that root started: Docker, Kubernetes, containerd,
+  podman as root, LXC;
+- it belongs to a systemd unit, has no terminal, and nothing but systemd, `su`,
+  `sudo` and the like, or a process of the same account is above it.
+
+A unit that runs what people with an account tell it to does not count, whatever
+its account. Tripvex knows the usual ones by the name of the unit: cron, SSH, mail
+servers, job schedulers, web terminals, VNC and other remote desktops, CI runners.
+(A cron job of root's own that starts a program under an account of the system, with
+`sudo -u www-data` for example, does count.)
+**Any other unit through which people get a shell counts as the system.**
+
+The first process of the service counts, so a php-fpm pool that runs under a
+customer's account is the system's. On Windows it means one of the accounts of
+the system or of IIS, or a service that Windows itself started. On macOS only the
+account counts.
+
+What follows from that:
+
+- A web application that you start by hand from your own login (`nohup`,
+  `screen`, `pm2 start`) is rated high, so a break-in through it raises an alert
+  and does not cut the host off. Run it as a service: a systemd unit with
+  `User=` is enough, if its interpreter is not under `/home` (as with pyenv, uv,
+  rbenv or nvm). If it is, name the service in `detect.service_names` as well.
+- A unit or init script that changes to an ordinary account with `su` (with or
+  without the dash) or `runuser -l` opens a login session for it, and is rated high.
+  So is one that runs the application in `screen` or `tmux`. Use `User=`. To check:
+  `systemctl status` of the unit must list the application's processes.
+- A container without root (rootless podman or Docker, Quadlet under
+  `~/.config/containers`) is rated high, because anybody with an account can start
+  one. Run it as root's container, or as a systemd unit with `User=`.
+- Without systemd (CentOS 6, Alpine), a service that runs under an ordinary
+  account is rated high. Under an account of the system it is critical, also when
+  somebody starts it with `sudo -u`.
+- A service of your own that runs commands for people with an account, under their
+  accounts, is not known to this rule. What they start through it can count as
+  started by the system.
+- Whoever can put a script into a web site can have the web server start a shell, and
+  so bring about a critical finding on purpose: a customer on shared hosting with a
+  php-fpm pool, or somebody with CGI scripts in their home directory. On such hosts
+  set `[rules."proc.service_shell"]` to `severity = "high"` and leave
+  `min_severity` at `critical`, or switch off the functions that start commands in
+  those pools (`disable_functions` in PHP).
+- With `response.min_severity = "high"` the ratings above decide nothing: whoever
+  has an account can bring about a finding that isolates the host. Keep it at
+  `critical` on hosts with accounts you don't trust, or set
+  `[rules."proc.service_shell"]` to `severity = "medium"` there.
 
 ### Applications that run commands
 
@@ -95,6 +167,8 @@ it, treat it as an intrusion.
 
 How an entry is judged:
 
+- `service` is the name of the service's process or, where the process has a name of its
+  own, of its program: `smbd` also covers Samba's `smbd[192.0.2.10]`.
 - By what the shell was given after `-c`, read from the kernel as the shell
   starts. An interactive shell, a shell with other options and a shell running
   a script file never match.
@@ -522,8 +596,9 @@ rename is then seen once, finished. Canaries are never excused.
 | `log.truncated` **HC** | high | The auth log shrinks without being rotated, or systemd journal files are deleted or emptied in a way journald itself never does: the file being written disappears, an archive is deleted while an older one is kept, an archive that was written to in the last hour is deleted and little is kept (for the system's own journal, a user's journal counts only if it began later), or a file is truncated (Linux). journald deleting its oldest archives to make room is not reported, also on a busy host and after the clock was set back. Someone who deletes only the oldest archives looks the same: that is seen only when little is left and the last of them was written to within the hour. With more than about 50 users logged in, journald can reach its limit of 100 files (`SystemMaxFiles=` in `journald.conf`) and delete files it has just closed, which is reported: raise that limit. On btrfs, journald replaces a file it archives with a copy; a complete copy is not reported, unless the other archives disappeared with it |
 | `kernel.module_hidden` | critical; medium while audit was interrupted | Linux, with kernel audit: the kernel reported a module load, but `/proc/modules` or `/sys/module` never listed it, or a module left one of those lists without being unloaded. A module that takes itself off the list is how kernel rootkits hide (Diamorphine and its many copies). Loads followed by unloads, parallel loads and audit losses are accounted for: the books are reset, not judged, after any loss. If auditd was stopped or restarted, or the agent's audit rules were missing, at about that time, an ordinary unload would not have been recorded either (a CentOS 6 shutdown stops auditd, then unloads the firewall's modules): that is reported at medium. Not in the high-certainty profile yet |
 | `kernel.module_loaded` | low | A kernel module is loaded after the agent started (Linux). With kernel audit it is reported as it happens, names the process that loaded it (and its parent and login uid), and is reported even if the module was unloaded again before the list was read (on kernels before 4.x, which do not name the module in the audit record, as loaded and unloaded by its loader) |
+| `agent.isolation_undone` **HC** | high (the isolation was gone), medium (another rule came before it) | Linux: an isolated host was, or may have been, reachable for a moment, and the agent has isolated it again. Something removed the firewall rules (a restart or reload of the firewall, or of the host) or, on a host without `nftables` or with a kernel before 4.18, put its own before them (Docker does, when it starts). The agent looks every 5 seconds. At most one alert an hour for each of the two; the next one says how often it happened. What the table in `nftables` still blocked is only logged. It never contains the host. See [RESPONSE.md](RESPONSE.md#an-isolated-host-stays-isolated) |
+| `response.failed` **HC** | critical; high if it is not known | The agent announced that it would isolate the host, shut it down or lock an account, and could not, or not completely; or an isolation is gone and could not be put back. **The host is not contained**: act by hand. The alert says what failed and, if there is one, names the incident (`incident`). Notifiers are told of it like of a cut-off, whatever their `min_severity`. High: for a minute the firewall tool has not told whether the rules of an isolation are still there. That is an alert like any other high one |
 | `agent.stopped` **HC** | medium | The agent received a termination signal (sent by the agent on its way out). If it does not come back, `agent.quiet` follows |
-| `response.failed` **HC** | critical | The agent announced that it would isolate the host, shut it down or lock an account, and could not, or not completely. **The host is not contained**: act by hand. The alert says what failed and names the incident (`incident`). Notifiers are told of it like of a cut-off, whatever their `min_severity` |
 | `agent.alerts_dropped` **HC** | high | More than 500 calls were waiting for a server that was unreachable or refused them, and the agent gave some up, the least severe first. Sent once a server takes calls again, at most once an hour. It never contains the host |
 | `agent.armed` **HC** | low | An administrator ran `tripvex-agent arm` on the host: from now on a finding that reaches `response.min_severity` contains it. Names who asked and when. The server keeps it on record; notifiers get it only if they ask for low. Also sent when planned work (`disarm --for`) is over and the host has armed itself again: medium, with a list, if something during the work would have contained the host (`would_have_contained`), so that somebody checks that it was the work |
 | `agent.disarmed` **HC** | medium | An administrator ran `tripvex-agent disarm`, so the host only alerts until someone runs `tripvex-agent arm` on it, or until the time in `until` with `disarm --for`. Also sent when the agent's saved state cannot be read: whether the host was armed is then not known, and it only alerts (with `alert_only_days = 0` it is armed again: the alert says so, disarm it if it should not be). If nobody on your team did this, someone else is root on the host: treat it as compromised |

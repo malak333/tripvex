@@ -94,9 +94,11 @@ whichever unit wins.
 every process, changes the firewall, locks accounts, can power off). It is
 restarted forever (`StartLimitIntervalSec=0`), protected from the OOM killer
 (`OOMScoreAdjust=-900`) and capped so it can never starve the host it
-protects (`MemoryMax=512M`, `TasksMax=256`, lower CPU and IO weight).
+protects (`MemoryMax=512M`, `TasksMax=256`, lower CPU and IO weight). It starts
+`tripvex-agent-boot.service`, which puts the isolation of a host that is cut off
+back in place before the network comes up, and otherwise does nothing.
 
-Check both units on a target system with
+Check the units on a target system with
 `systemd-analyze verify /usr/lib/systemd/system/tripvex-*.service` (CI does
 this on Ubuntu 24.04 and Rocky Linux 9).
 
@@ -505,7 +507,7 @@ critical alert: then make sure that together they cover all hosts and rules. The
 things hold whatever you set:
 
 - That Tripvex isolated a host or shut it down goes to every notifier that covers the
-  host, whatever the rule. So does that it tried and failed (`response.failed`). If no
+  host, whatever the rule. So does that it tried and failed (`response.failed`, critical). If no
   notifier covers the host, it goes to all of them. (Only to those whose `phases`
   include `"action"`, which is the default.)
 - An alarm about several hosts goes to every notifier that covers one of them. One

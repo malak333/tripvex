@@ -433,15 +433,67 @@ fn start_hint() -> &'static str {
     }
 }
 
-/// The packaged unit (packaging/tripvex-agent.service), pointed at this
+/// The packaged units (packaging/tripvex-agent*.service), pointed at this
 /// install's binary and config.
 #[cfg(any(target_os = "linux", test))]
-fn systemd_unit(bin: &Path, cfg: &Path) -> String {
-    const UNIT: &str = include_str!("../../../packaging/tripvex-agent.service");
-    // A checkout with CRLF line endings must not leak CRs into the unit.
-    UNIT.replace("\r\n", "\n").replace(
-        "/usr/sbin/tripvex-agent run --config /etc/tripvex/agent.toml",
-        &format!("{} run --config {}", bin.display(), cfg.display()),
+fn systemd_units(bin: &Path, cfg: &Path) -> [(&'static str, String); 2] {
+    let ours = |unit: &str| {
+        // A checkout with CRLF line endings must not leak CRs into the unit.
+        unit.replace("\r\n", "\n")
+            .replace("=/usr/sbin/tripvex-agent ", &format!("={} ", bin.display()))
+            .replace(
+                " --config /etc/tripvex/agent.toml",
+                &format!(" --config {}", cfg.display()),
+            )
+    };
+    [
+        (
+            "tripvex-agent.service",
+            ours(include_str!("../../../packaging/tripvex-agent.service")),
+        ),
+        (
+            "tripvex-agent-boot.service",
+            ours(include_str!(
+                "../../../packaging/tripvex-agent-boot.service"
+            )),
+        ),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+const BOOT_SCRIPT: &str = "/etc/init.d/tripvex-agent-boot";
+
+/// What tripvex-agent-boot.service does, for CentOS and RHEL 5 and 6: after
+/// the firewall has been loaded (08), before the network comes up (10).
+#[cfg(any(target_os = "linux", test))]
+fn boot_script(bin: &Path, cfg: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+# chkconfig: 2345 09 91
+# description: Keeps a host that Tripvex isolated cut off while it starts
+# On a host that is not isolated it does nothing, nor where the agent, which
+# can release the host, is switched off.
+case "$1" in
+  start)
+    ls /etc/rc[2-5].d/S*tripvex-agent >/dev/null 2>&1 || exit 0
+    "{bin}" isolate-at-boot --config "{cfg}" ;;
+  stop|restart|status) ;;
+  *) echo "Usage: $0 start"; exit 2 ;;
+esac
+"#,
+        bin = bin.display(),
+        cfg = cfg.display()
+    )
+}
+
+/// Write an init script that root can run.
+#[cfg(target_os = "linux")]
+fn write_script(path: &Path, text: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    io("writing the init script", std::fs::write(path, text))?;
+    io(
+        "setting init script permissions",
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)),
     )
 }
 
@@ -455,11 +507,12 @@ fn init_script(what: &str) {
 #[cfg(target_os = "linux")]
 fn register_service(bin: &Path, cfg: &Path, start: bool) -> Result<(), String> {
     if Path::new("/run/systemd/system").exists() {
-        let unit = systemd_unit(bin, cfg);
-        io(
-            "writing the systemd unit",
-            std::fs::write("/etc/systemd/system/tripvex-agent.service", unit),
-        )?;
+        for (name, unit) in systemd_units(bin, cfg) {
+            io(
+                "writing the systemd unit",
+                std::fs::write(Path::new("/etc/systemd/system").join(name), unit),
+            )?;
+        }
         let _ = cmd_ok("systemctl", &["daemon-reload"]);
         if !cmd_ok("systemctl", &["enable", "tripvex-agent"]) {
             return Err("systemctl enable tripvex-agent failed".into());
@@ -521,18 +574,18 @@ esac
         bin = bin.display(),
         cfg = cfg.display()
     );
-    let path = Path::new("/etc/init.d/tripvex-agent");
-    io("writing the init script", std::fs::write(path, script))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        io(
-            "setting init script permissions",
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)),
-        )?;
+    write_script(Path::new("/etc/init.d/tripvex-agent"), &script)?;
+    let chkconfig = |name: &str| {
+        cmd_ok("chkconfig", &["--add", name]) || cmd_ok("/sbin/chkconfig", &["--add", name])
+    };
+    let with_chkconfig = chkconfig("tripvex-agent");
+    if with_chkconfig {
+        write_script(Path::new(BOOT_SCRIPT), &boot_script(bin, cfg))?;
+        if !chkconfig("tripvex-agent-boot") {
+            println!("note: could not register {}: if Tripvex isolates this host and it is restarted, it is on the network until the agent starts", BOOT_SCRIPT);
+        }
     }
-    let registered = (cmd_ok("chkconfig", &["--add", "tripvex-agent"])
-        || cmd_ok("/sbin/chkconfig", &["--add", "tripvex-agent"]))
-        || cmd_ok("update-rc.d", &["tripvex-agent", "defaults"]);
+    let registered = with_chkconfig || cmd_ok("update-rc.d", &["tripvex-agent", "defaults"]);
     if !registered {
         println!("note: could not register the init script automatically; enable /etc/init.d/tripvex-agent for your runlevels");
     }
@@ -657,13 +710,20 @@ pub fn uninstall() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let _ = cmd_ok("systemctl", &["disable", "--now", "tripvex-agent"]);
-        let _ = std::fs::remove_file("/etc/systemd/system/tripvex-agent.service");
+        for (name, _) in systemd_units(Path::new(""), Path::new("")) {
+            let _ = std::fs::remove_file(Path::new("/etc/systemd/system").join(name));
+        }
         let _ = cmd_ok("systemctl", &["daemon-reload"]);
         if Path::new("/etc/init.d/tripvex-agent").exists() {
             init_script("stop");
             let _ = cmd_ok("chkconfig", &["--del", "tripvex-agent"]);
             let _ = cmd_ok("update-rc.d", &["-f", "tripvex-agent", "remove"]);
             let _ = std::fs::remove_file("/etc/init.d/tripvex-agent");
+        }
+        if Path::new(BOOT_SCRIPT).exists() {
+            let _ = cmd_ok("chkconfig", &["--del", "tripvex-agent-boot"])
+                || cmd_ok("/sbin/chkconfig", &["--del", "tripvex-agent-boot"]);
+            let _ = std::fs::remove_file(BOOT_SCRIPT);
         }
         // Left by an agent that was killed rather than stopped.
         crate::detect::audit::remove_rules();
@@ -711,14 +771,40 @@ mod unit_tests {
 
     #[test]
     fn unit_points_at_the_install() {
-        let u = super::systemd_unit(
+        let (bin, cfg) = (
             std::path::Path::new("/usr/local/sbin/tripvex-agent"),
-            std::path::Path::new("/etc/tripvex/agent.toml"),
+            std::path::Path::new("/srv/agent.toml"),
         );
-        assert!(u.contains(
-            "ExecStart=/usr/local/sbin/tripvex-agent run --config /etc/tripvex/agent.toml\n"
-        ));
+        let [(name, u), (boot_name, boot)] = super::systemd_units(bin, cfg);
+        assert_eq!(name, "tripvex-agent.service");
+        assert!(
+            u.contains("ExecStart=/usr/local/sbin/tripvex-agent run --config /srv/agent.toml\n")
+        );
         assert!(u.contains("Restart=always") && u.contains("OOMScoreAdjust=-900"));
+        // The second one runs because the first one asks for it, and in time.
+        assert!(u.contains(&format!("\nWants={}\n", boot_name)));
+        assert!(boot.contains(
+            "ExecStart=/usr/local/sbin/tripvex-agent isolate-at-boot --config /srv/agent.toml\n"
+        ));
+        assert!(boot.contains("\nDefaultDependencies=no\n"));
+        assert!(boot.contains("\nBefore=network-pre.target "));
+        for unit in [&u, &boot] {
+            assert!(!unit.contains("/usr/sbin/") && !unit.contains("/etc/tripvex/"));
+        }
+        let script = super::boot_script(bin, cfg);
+        assert!(script.contains(
+            r#""/usr/local/sbin/tripvex-agent" isolate-at-boot --config "/srv/agent.toml""#
+        ));
+    }
+
+    /// The Ansible example brings copies of the units.
+    #[test]
+    fn the_example_units_are_the_packaged_ones() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in ["tripvex-agent.service", "tripvex-agent-boot.service"] {
+            let of = |d: &str| std::fs::read_to_string(dir.join(d).join(name)).unwrap();
+            assert_eq!(of("packaging"), of("examples/ansible/files"), "{}", name);
+        }
     }
 
     /// The configuration part, on files of its own.

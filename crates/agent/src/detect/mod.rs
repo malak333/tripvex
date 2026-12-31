@@ -864,6 +864,8 @@ pub const HIGH_CERTAINTY: &[&str] = &[
     "agent.armed",
     "agent.disarmed",
     "agent.alerts_dropped",
+    "agent.isolation_undone",
+    "response.failed",
     "test.alert",
 ];
 

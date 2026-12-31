@@ -271,7 +271,8 @@ does not cover them. Try them on test machines, not on hosts you depend on.
   [Read this](docs/RESPONSE.md#proxmox-ve) before you arm one.
   Tested on one node, never on a cluster of several.
 - **macOS:** network isolation is not restored after a reboot, so a
-  contained host comes back online when it restarts.
+  contained host comes back online when it restarts. On Linux it is, before the
+  network comes up, with [a few exceptions](docs/RESPONSE.md#an-isolated-host-stays-isolated).
 - **Windows and macOS:** isolation and release were tested on one Windows 11
   and one macOS 27.2 VM only. Shutdown, the account lock and a restart while
   isolated have never run on either.

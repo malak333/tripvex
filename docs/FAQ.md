@@ -53,7 +53,9 @@ Hosts in `response.isolate_allow` can still reach the TCP ports in
 `isolate_allow_ports` (SSH by default) and nothing else. Other connections,
 including the attacker's, stop working. The host keeps reporting, so you can
 watch it and release it from the dashboard or with `tripvex-agent release` on
-its console. Details are in [RESPONSE.md](RESPONSE.md).
+its console. On Linux it lasts through a restart, and through other programs that
+change the firewall. Details are in
+[RESPONSE.md](RESPONSE.md#an-isolated-host-stays-isolated).
 
 ## What does the agent send to the server?
 

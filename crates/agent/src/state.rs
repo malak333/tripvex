@@ -123,6 +123,9 @@ pub struct State {
     /// This agent applied the isolation itself and keeps it in force. False
     /// in state written by versions that never did (it may be stale).
     pub isolation_managed: bool,
+    /// The start of the host (its boot id) in which that was last known to be
+    /// in force: firewall rules do not outlast a restart.
+    pub isolation_boot: Option<String>,
     /// What isolated this host or locked accounts on it and has not been
     /// released, the oldest first (shown before `release` undoes it).
     pub containments: Vec<Containment>,
@@ -187,6 +190,17 @@ pub struct State {
     /// See `work.rs`.
     #[serde(skip)]
     pub work_run: crate::work::Run,
+    /// The host is meant to be isolated, and is not: its firewall rules are
+    /// gone and could not be put back.
+    #[serde(skip)]
+    pub isolation_lapsed: bool,
+    /// Since when the firewall tool has not said whether they are there.
+    #[serde(skip)]
+    pub isolation_unsure: Option<std::time::Instant>,
+    /// Its interfaces were taken down: not before this is the firewall tried
+    /// again, so that they can come up.
+    #[serde(skip)]
+    pub isolation_retry: Option<std::time::Instant>,
     /// Since when, in this run, the clock has been behind `first_seen_ts`.
     #[serde(skip)]
     pub behind_since: Option<std::time::Instant>,

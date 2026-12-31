@@ -568,11 +568,18 @@ pub fn command(cfg_path: &Path, keep_accounts: bool, yes: bool) -> Result<(), St
             }
         }
     };
-    for note in notes {
+    for note in &notes {
         println!("{}", note);
     }
-    println!("release finished. Investigate the incident before reconnecting this host.");
+    println!("{}", outcome(&notes)?);
     Ok(())
+}
+
+fn outcome(notes: &[String]) -> Result<&'static str, String> {
+    if respond::release_incomplete(notes) {
+        return Err("not everything was released: see what \"could not\" be done above".into());
+    }
+    Ok("release finished. Investigate the incident before reconnecting this host.")
 }
 
 fn at_terminal() -> bool {
@@ -694,6 +701,14 @@ mod tests {
     fn lock_for(st: &mut State, user: &str, incident: &str) {
         st.locked_accounts.push(user.into());
         st.lock_prior.entry(user.into()).or_default().incident = incident.into();
+    }
+
+    #[test]
+    fn a_release_that_left_something_undone_is_an_error() {
+        let notes = |n: &str| vec!["removed iptables isolation chain".to_string(), n.into()];
+        assert!(outcome(&notes("unlocked account 'bob'")).is_ok());
+        let left = "the nftables isolation rules could not be removed: this host is still cut off";
+        assert!(outcome(&notes(left)).is_err());
     }
 
     #[test]

@@ -52,13 +52,18 @@
       no_log: true   # it holds the token
       notify: Restart tripvex-agent
 
-    - name: systemd unit (packaging/tripvex-agent.service in the Tripvex repository)
+    # From packaging/ in the Tripvex repository. The second one keeps an
+    # isolated host cut off while it restarts; the first one starts it.
+    - name: systemd units
       ansible.builtin.copy:
-        src: files/tripvex-agent.service
-        dest: /etc/systemd/system/tripvex-agent.service
+        src: "files/{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
         owner: root
         group: root
         mode: "0644"
+      loop:
+        - tripvex-agent.service
+        - tripvex-agent-boot.service
       notify: Restart tripvex-agent
 
     - name: Agent running and enabled

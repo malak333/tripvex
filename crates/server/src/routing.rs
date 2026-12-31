@@ -46,9 +46,14 @@ pub fn cut_off(env: &Envelope) -> bool {
 }
 
 /// Whether this says that a host could not be cut off, which whoever was told
-/// that it is has to know.
+/// that it is has to know. (High: only that the agent cannot tell, for now,
+/// whether the host still is.)
 pub fn not_contained(env: &Envelope) -> bool {
-    !env.test && env.findings.iter().any(|f| f.rule == "response.failed")
+    !env.test
+        && env
+            .findings
+            .iter()
+            .any(|f| f.rule == "response.failed" && f.severity == Severity::Critical)
 }
 
 /// The rule a finding is about: a summary of several hosts is about theirs.
@@ -384,6 +389,10 @@ mod tests {
             e.test = true;
             e.severity = Severity::Low;
             assert_eq!(told(&all, &e, &[]), "", "{}", id);
+            // Not known for the moment: like any other high alert.
+            let mut e = alert("response.failed", Severity::High);
+            e.agent.id = id.into();
+            assert_eq!(told(&all, &e, &[]), "early", "{}", id);
         }
     }
 

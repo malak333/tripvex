@@ -1012,7 +1012,7 @@ impl Fim {
     }
 
     /// Watches these programs and nothing else.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn for_programs(paths: Vec<String>) -> Fim {
         let watch = |p: String| w(&p, PROGRAM_RULE, Severity::High, "system binary");
         Fim {
