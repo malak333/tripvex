@@ -2,7 +2,7 @@
 //! like an intruder (reverse shells, shells spawned by services, attack
 //! tools, execution from world-writable or deleted paths, ...).
 
-use super::shells;
+use super::{memory, shells};
 use crate::config::Config;
 use crate::util::basename;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -1548,15 +1548,9 @@ fn evaluate_on(
     }
 
     if !p.exe.is_empty() {
-        if p.exe.starts_with("/memfd:") {
+        if memory::is(&p.exe) {
             // A memfd always reads "(deleted)", so it is judged here only.
-            // runc re-executes itself from one on every container start.
-            if !p.exe.contains("runc") {
-                out.push(
-                    base("proc.fileless", Severity::High, format!("Fileless execution: {} (pid {})", p.name, p.pid), p)
-                        .detail("The process runs from an anonymous in-memory file (memfd), a technique for leaving no binary on disk."),
-                );
-            }
+            out.push(memory::fileless(p));
         } else if deleted_outside_system(&p.exe) {
             out.push(deleted_exe(p));
         }
@@ -1697,7 +1691,7 @@ fn allowed_shell(p: &ProcInfo, service: &ProcInfo, by: &str) -> Finding {
 /// directory, where package upgrades replace binaries under running programs.
 fn deleted_outside_system(exe: &str) -> bool {
     exe.ends_with(" (deleted)")
-        && !exe.starts_with("/memfd:")
+        && !memory::is(exe)
         && !["/usr/", "/bin/", "/sbin/", "/lib", "/opt/", "/snap/"]
             .iter()
             .any(|d| exe.starts_with(d))
@@ -2006,6 +2000,7 @@ pub struct ProcMon {
     kills: Kills,
     /// (program, uid) -> its crashes.
     crashes: HashMap<(String, u32), Crashes>,
+    memory: memory::Judged,
 }
 
 /// An allowed command is reported when first used, then this often.
@@ -2078,7 +2073,7 @@ impl ProcMon {
         captured: Vec<Captured>,
     ) -> Vec<Finding> {
         #[allow(unused_mut)]
-        let mut out = self.scan_asking(cfg, procs, &captured, program, started_by);
+        let mut out = self.scan_asking(cfg, procs, &captured, program, started_by, memory::now);
         #[cfg(target_os = "linux")]
         out.extend(self.socket_scan(cfg, procs, outbound_tcp_stdio));
         out
@@ -2092,7 +2087,10 @@ impl ProcMon {
         captured: &[Captured],
         program: impl Fn(&ProcInfo) -> Option<Program>,
     ) -> Vec<Finding> {
-        self.scan_asking(cfg, procs, captured, program, |_| StartedBy::System)
+        let system = |_: &ProcInfo| StartedBy::System;
+        self.scan_asking(cfg, procs, captured, program, system, |_| {
+            memory::Now::Alone
+        })
     }
 
     fn scan_asking(
@@ -2102,6 +2100,7 @@ impl ProcMon {
         captured: &[Captured],
         program: impl Fn(&ProcInfo) -> Option<Program>,
         started_by: impl Fn(&ProcInfo) -> StartedBy,
+        in_memory: impl Fn(&ProcInfo) -> memory::Now,
     ) -> Vec<Finding> {
         let me = std::process::id();
         let looked = Instant::now();
@@ -2113,7 +2112,11 @@ impl ProcMon {
             if c.p.pid == me || c.p.ppid == me || c.ancestors.iter().any(|a| a.pid == me) {
                 continue;
             }
-            out.extend(evaluate_captured(c, cfg));
+            let id = (c.p.pid, c.p.start);
+            let mut found = evaluate_captured(c, cfg);
+            let unsure = c.memory == memory::Start::Unsure;
+            self.memory.note(id, &mut found, unsure);
+            out.append(&mut found);
             if deleted_outside_system(&c.p.exe) {
                 self.deleted.insert((c.p.pid, c.p.start));
             }
@@ -2174,8 +2177,7 @@ impl ProcMon {
             );
         }
         let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
-        for &i in &fresh {
-            let p = &procs[i];
+        let above = |p: &ProcInfo| {
             let mut ancestors = Vec::new();
             let mut cur = p.ppid;
             for _ in 0..3 {
@@ -2187,6 +2189,11 @@ impl ProcMon {
                     _ => break,
                 }
             }
+            ancestors
+        };
+        for &i in &fresh {
+            let p = &procs[i];
+            let ancestors = above(p);
             if ancestors.iter().any(|a| a.pid == me) {
                 continue;
             }
@@ -2194,13 +2201,25 @@ impl ProcMon {
                 self.deleted.insert((p.pid, p.start));
             }
             let by = services_started_by(ancestors.iter().copied(), cfg, &started_by);
-            out.extend(evaluate_by(p, &ancestors, &by, cfg));
+            let mut found = evaluate_by(p, &ancestors, &by, cfg);
+            let unsure = memory::is(&p.exe) && in_memory(p) != memory::Now::Alone;
+            self.memory.note((p.pid, p.start), &mut found, unsure);
+            out.append(&mut found);
             #[cfg(target_os = "linux")]
             if let Some(pipe) = pipe_of_running(p) {
                 self.pipes.note(p, ancestors.first().copied(), pipe, looked);
             }
             self.kills.note(p, &ancestors, cfg, looked);
         }
+        let again = |i: usize| match fresh.contains(&i) {
+            true => Vec::new(), // just done
+            false => {
+                let ancestors = above(&procs[i]);
+                let by = services_started_by(ancestors.iter().copied(), cfg, &started_by);
+                evaluate_by(&procs[i], &ancestors, &by, cfg)
+            }
+        };
+        out.extend(self.memory.settle(cfg, procs, &in_memory, again));
         // Once all are known: either end of a pipe can come first.
         out.extend(self.pipes.joined(cfg, looked));
         out.extend(self.kills.judged(looked));
@@ -2376,6 +2395,8 @@ pub struct Captured {
     /// The pipe a program that fetches or decodes writes to, or the one a
     /// shell or interpreter reads from.
     pub pipe: Option<u64>,
+    /// What is known about a program that ran from memory.
+    pub memory: memory::Start,
 }
 
 #[cfg(target_os = "linux")]
@@ -2497,19 +2518,22 @@ pub fn capture(pid: u32, users: &HashMap<u32, String>, me: u32) -> Option<Captur
     }
     // The program next: on a fast machine a short-lived one has exited, and
     // its /proc entry lost the path, within a millisecond.
-    let exe = std::fs::read_link(format!("/proc/{}/exe", pid))
-        .map(|p| p.to_string_lossy().into_owned())
-        .ok();
+    let first = memory::running(pid);
     // Gone already: what is known of it is filled in from the file it
     // executed (kevents, fanotify) before it is judged.
-    let mut p = read_proc(pid, users).unwrap_or(ProcInfo {
-        pid,
-        ..Default::default()
-    });
+    let nothing = || {
+        let p = ProcInfo {
+            pid,
+            ..Default::default()
+        };
+        (p, None)
+    };
+    let (mut p, mut running) = read_proc_only(pid, users).unwrap_or_else(nothing);
+    let mut seen_as = None;
     if shell.start != 0 {
         // Whatever it is by now, a shell is what started.
         if p.start != shell.start || norm_name(&p.name) != norm_name(&shell.name) {
-            p.exe = String::new();
+            running = None;
             p.cmdline = String::new();
         }
         (p.name, p.ppid, p.start) = (shell.name, shell.ppid, shell.start);
@@ -2518,18 +2542,15 @@ pub fn capture(pid: u32, users: &HashMap<u32, String>, me: u32) -> Option<Captur
             .as_ref()
             .filter(|s| is_shell(&norm_name(&s.name)))
         {
-            p.exe.clone_from(&s.exe);
+            running = running.or(first).filter(|r| r.is_called(&s.exe));
+            seen_as = Some(s.exe.clone());
         }
         if !shell.cmdline.is_empty() {
             p.cmdline = shell.cmdline;
         }
         p.shell = shell.shell;
-    }
-    if p.exe.is_empty() {
-        p.exe = exe
-            .filter(|_| shell.start == 0)
-            .or_else(|| super::kevents::exec_path(pid))
-            .unwrap_or_default();
+    } else {
+        running = running.or(first);
     }
     if p.ppid == me {
         return None;
@@ -2547,14 +2568,29 @@ pub fn capture(pid: u32, users: &HashMap<u32, String>, me: u32) -> Option<Captur
         ancestors.push(a);
     }
     let socket = top_socket_shell(&p, &ancestors);
+    let program = program(&p);
+    // Last: it can take a moment.
+    let (exe, memory) = match (running, seen_as) {
+        (Some(r), _) => r.judge(p.ppid),
+        (None, Some(exe)) => {
+            let start = memory::Start::of(&exe);
+            (exe, start)
+        }
+        (None, None) => Default::default(),
+    };
+    p.exe = match exe.is_empty() {
+        true => super::kevents::exec_path(pid).unwrap_or_default(),
+        false => exe,
+    };
     Some(Captured {
         opened: false,
-        program: program(&p),
+        program,
         p,
         started_by: Vec::new(),
         ancestors,
         socket,
         pipe,
+        memory,
     })
 }
 
@@ -2742,6 +2778,7 @@ pub fn capture_opened(
         ancestors,
         socket,
         pipe,
+        memory: Default::default(),
     };
     Some((opened, Some(c)))
 }
@@ -3025,7 +3062,7 @@ pub fn ptrace_finding(
         return None;
     }
     let shady = suspicious_path(&tracer.exe).is_some()
-        || tracer.exe.starts_with("/memfd:")
+        || memory::is(&tracer.exe)
         || tracer.exe.ends_with(" (deleted)");
     let sev = if sensitive || write || shady {
         Severity::High
@@ -3271,6 +3308,7 @@ pub fn list() -> Vec<ProcInfo> {
     // the ones kept here: past this much, only the start of each is.
     const CMDLINES: usize = 32 << 20;
     let mut kept = 0;
+    let began = Instant::now();
     let users = crate::detect::accounts::uid_names();
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir("/proc") else {
@@ -3289,6 +3327,7 @@ pub fn list() -> Vec<ProcInfo> {
             out.push(p);
         }
     }
+    memory::looked_at_all(began);
     out
 }
 
@@ -3306,45 +3345,21 @@ fn read_cmdline(pid: u32) -> String {
         .unwrap_or_default()
 }
 
-/// `lxc-attach`, and with it Proxmox's `pct exec` and `pct enter`, runs from a
-/// copy of itself in memory, so that a container can't overwrite the program.
-/// Anyone can give a memfd that name: only the same content counts.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn is_copy_of(exe: &str, running: &std::path::Path, installed: &std::path::Path) -> bool {
-    const MOST: u64 = 1 << 20;
-    let size = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| m.len());
-    let read = |p: &std::path::Path| crate::util::read_capped(p, MOST);
-    exe == "/memfd:lxc-attach (deleted)"
-        && size(installed).is_some_and(|n| n > 0 && n <= MOST && size(running) == Some(n))
-        && read(installed).is_some_and(|b| read(running) == Some(b))
-}
-
-/// Does this program run from memory, as its path says? A file can have such a
-/// name in a file system that a user made, and that never answers.
-#[cfg(target_os = "linux")]
-fn in_memory(exe: &std::path::Path) -> bool {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    static MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let device = |p: &std::path::Path| Some(super::extended::places::at_once(p)?.id.0);
-    let memory = MEMORY.get_or_init(|| {
-        // SAFETY: a name that ends in a NUL byte; the new descriptor is owned
-        // by the File alone.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_memfd_create,
-                c"tripvex".as_ptr(),
-                libc::MFD_CLOEXEC,
-            )
-        };
-        let f = (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd as i32) })?;
-        device(format!("/proc/self/fd/{}", f.as_raw_fd()).as_ref())
-    });
-    memory.is_some() && device(exe) == *memory
-}
-
 /// One process from `/proc/<pid>`, or None once it has gone.
 #[cfg(target_os = "linux")]
 pub fn read_proc(pid: u32, users: &HashMap<u32, String>) -> Option<ProcInfo> {
+    let (mut p, running) = read_proc_only(pid, users)?;
+    p.exe = running.map(|r| r.judge(p.ppid).0).unwrap_or_default();
+    Some(p)
+}
+
+/// The same, without its program yet: that can take a moment, and the process
+/// may not be there for so long.
+#[cfg(target_os = "linux")]
+fn read_proc_only(
+    pid: u32,
+    users: &HashMap<u32, String>,
+) -> Option<(ProcInfo, Option<memory::Running>)> {
     use std::os::unix::fs::MetadataExt;
     static OWN_NS: std::sync::OnceLock<(Option<PathBuf>, Option<PathBuf>)> =
         std::sync::OnceLock::new();
@@ -3358,16 +3373,7 @@ pub fn read_proc(pid: u32, users: &HashMap<u32, String>) -> Option<ProcInfo> {
     let stat = crate::util::read_lossy(dir.join("stat"))?;
     let (name, ppid, start) = parse_stat(&stat)?;
     let cmdline = read_cmdline(pid);
-    let mut exe = std::fs::read_link(dir.join("exe"))
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    const LXC_ATTACH: &str = "/usr/bin/lxc-attach";
-    if exe.starts_with("/memfd:")
-        && in_memory(&dir.join("exe"))
-        && is_copy_of(&exe, &dir.join("exe"), LXC_ATTACH.as_ref())
-    {
-        exe = LXC_ATTACH.to_string();
-    }
+    let running = memory::running(pid);
     let user = std::fs::metadata(&dir)
         .map(|m| {
             // A container's uids are not this host's accounts: naming
@@ -3385,16 +3391,17 @@ pub fn read_proc(pid: u32, users: &HashMap<u32, String>) -> Option<ProcInfo> {
                 .unwrap_or_else(|| m.uid().to_string())
         })
         .unwrap_or_default();
-    Some(ProcInfo {
+    let p = ProcInfo {
         pid,
         ppid,
         name,
-        exe,
+        exe: String::new(),
         cmdline,
         user,
         start,
         shell: None,
-    })
+    };
+    Some((p, running))
 }
 
 /// Parse `/proc/<pid>/stat` into (comm, ppid, starttime).
@@ -4842,6 +4849,7 @@ mod tests {
             program: None,
             socket: Some("198.51.100.7:9001".into()),
             pipe: None,
+            memory: Default::default(),
         };
         let cfg = allowing("php-fpm", "/opt/app/report.sh", "exact");
         let f = m.scan_with(&cfg, &mut [], &[c], |_| None);
@@ -4960,6 +4968,7 @@ mod tests {
             program: None,
             socket: None,
             pipe: None,
+            memory: Default::default(),
         };
         let argv = |l: Vec<Captured>| -> Vec<String> {
             let of = |c: &Captured| c.p.shell.as_ref().map_or("?".into(), |s| s.argv.join(" "));
@@ -5354,28 +5363,6 @@ mod tests {
     }
 
     #[test]
-    fn lxc_attach_runs_from_a_copy_of_itself() {
-        let d = std::env::temp_dir().join(format!("tvx-copy-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let (installed, running) = (d.join("lxc-attach"), d.join("exe"));
-        let lxc = "/memfd:lxc-attach (deleted)";
-        std::fs::write(&installed, "the program").unwrap();
-        std::fs::write(&running, "the program").unwrap();
-        assert!(is_copy_of(lxc, &running, &installed));
-        assert!(!is_copy_of("/memfd:x (deleted)", &running, &installed));
-        // The name alone, on something else.
-        for other in ["the pr0gram", "the program and more", ""] {
-            std::fs::write(&running, other).unwrap();
-            assert!(!is_copy_of(lxc, &running, &installed), "{}", other);
-        }
-        std::fs::remove_file(&installed).unwrap();
-        assert!(!is_copy_of(lxc, &running, &installed), "not installed");
-        std::fs::remove_dir_all(&d).unwrap();
-        let f = evaluate(&p(10, 1, "x", lxc, ""), &[], &Config::default());
-        assert_eq!(rules(&f), ["proc.fileless"]);
-    }
-
-    #[test]
     fn a_loader_that_jumps_into_memory() {
         // Only the opened file was reported (fanotify), and the next pass
         // finds something else running under that process id.
@@ -5388,6 +5375,7 @@ mod tests {
             program: None,
             socket: None,
             pipe: None,
+            memory: Default::default(),
         };
         let id = |p: &ProcInfo| Some((1, p.exe.len() as u64, p.name.clone()));
         let cfg = Config::default();
@@ -5406,23 +5394,65 @@ mod tests {
     }
 
     #[test]
+    fn programs_in_memory_pass_by_pass() {
+        use memory::{Now, Start};
+        let cfg = Config::default();
+        let exe = "/memfd:runc_cloned:/proc/self/exe (deleted)";
+        let init = p(50, 1, "runc", exe, "runc init");
+        let copy = p(50, 1, "runc", "/usr/bin/runc", "runc init");
+        let start = |memory: Start| Captured {
+            started_by: vec![],
+            opened: false,
+            p: init.clone(),
+            ancestors: vec![],
+            program: None,
+            socket: None,
+            pipe: None,
+            memory,
+        };
+        let mut m = ProcMon::default();
+        let mut pass = |now: &[&ProcInfo], started: &[Captured], is: Now| {
+            let mut now: Vec<ProcInfo> = now.iter().map(|p| (*p).clone()).collect();
+            let by = |_: &ProcInfo| StartedBy::System;
+            let f = m.scan_asking(&cfg, &mut now, started, |_| None, by, |_| is);
+            f.iter()
+                .map(|f| (f.rule.clone(), f.severity))
+                .collect::<Vec<_>>()
+        };
+        let fileless = |s: Severity| vec![(memory::RULE.to_string(), s)];
+        // Not compared as it started, a container tool's copy after all.
+        assert!(pass(&[&init], &[start(Start::Unsure)], Now::Unsure).is_empty());
+        assert!(pass(&[&copy], &[], Now::Copy).is_empty());
+        // Its program has gone since: it is not called after that any more.
+        assert_eq!(pass(&[&init], &[], Now::Alone), fileless(Severity::High));
+        assert!(pass(&[&init], &[], Now::Alone).is_empty(), "once");
+        assert!(pass(&[], &[], Now::Alone).is_empty());
+        // Nobody could compare it before it ended.
+        let found = pass(&[], &[start(Start::Unsure)], Now::Unsure);
+        assert_eq!(found, fileless(Severity::Medium));
+        let found = pass(&[], &[start(Start::Known)], Now::Unsure);
+        assert_eq!(found, fileless(Severity::High));
+    }
+
+    #[test]
     fn fileless_and_deleted_binaries() {
         let cfg = Config::default();
-        let f = evaluate(&p(10, 1, "x", "/memfd:payload (deleted)", ""), &[], &cfg);
-        assert_eq!(rules(&f), vec!["proc.fileless"]);
-        // runc re-executes itself from a memfd on purpose.
-        assert!(evaluate(
-            &p(
-                10,
-                1,
-                "runc",
-                "/memfd:runc_cloned:/proc/self/exe (deleted)",
-                ""
-            ),
-            &[],
-            &cfg
-        )
-        .is_empty());
+        // Whatever it is called. (A copy of a container tool has the path of
+        // that by now, see `memory`.)
+        for name in [
+            "payload",
+            "runc_cloned:/proc/self/exe",
+            "crun_cloned:/proc/self/exe",
+            "lxc-attach",
+            "/tmp/x",
+        ] {
+            let exe = format!("/memfd:{name} (deleted)");
+            let f = evaluate(&p(10, 1, "runc", &exe, "runc init"), &[], &cfg);
+            assert_eq!(rules(&f), vec!["proc.fileless"], "{name}");
+            assert_eq!(f[0].severity, Severity::High);
+        }
+        let runc = p(10, 1, "runc", "/usr/bin/runc", "runc init");
+        assert!(evaluate(&runc, &[], &cfg).is_empty());
         let f = evaluate(&p(10, 1, "app", "/home/u/app (deleted)", ""), &[], &cfg);
         assert_eq!(rules(&f), vec!["proc.deleted_exe"]);
         for exe in [
@@ -5997,6 +6027,7 @@ mod dropper_tests {
             program: None,
             socket: None,
             pipe,
+            memory: Default::default(),
         }
     }
 
@@ -6645,13 +6676,28 @@ mod socket_tests {
                 program: None,
                 socket: None,
                 pipe: None,
+                memory: Default::default(),
             };
             assert_eq!(severity(evaluate_captured(&c, &cfg)), sev, "{by:?}");
             let mut mon = ProcMon::default();
             let mut before = [app.clone()];
-            mon.scan_asking(&cfg, &mut before, &[], |_| None, |_| by);
+            mon.scan_asking(
+                &cfg,
+                &mut before,
+                &[],
+                |_| None,
+                |_| by,
+                |_| memory::Now::Alone,
+            );
             let mut now = [app.clone(), sh.clone()];
-            let found = mon.scan_asking(&cfg, &mut now, &[], |_| None, |_| by);
+            let found = mon.scan_asking(
+                &cfg,
+                &mut now,
+                &[],
+                |_| None,
+                |_| by,
+                |_| memory::Now::Alone,
+            );
             assert_eq!(severity(found), sev, "{by:?}");
         }
     }
@@ -6673,6 +6719,7 @@ mod socket_tests {
             program: Some((1, 2, "sh".into())),
             socket: None,
             pipe: None,
+            memory: Default::default(),
         };
         let f = mon.scan_with(&cfg, &mut [php.clone()], std::slice::from_ref(&c), |_| None);
         assert!(f.iter().any(|f| f.rule == "proc.service_shell"), "{:?}", f);

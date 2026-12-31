@@ -1839,6 +1839,7 @@ mod tests {
             program: None,
             socket: None,
             pipe: None,
+            memory: Default::default(),
         });
         e.take_up(Ends::new(), &started);
         assert_eq!(e.joined(&|_, _| None).len(), 1);

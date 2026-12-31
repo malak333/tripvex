@@ -180,11 +180,18 @@ fn one_of(names: &[String], list: &[&str]) -> bool {
 }
 
 pub(super) fn manages_packages(a: &ProcInfo) -> bool {
+    // (What is in memory and no copy of a program has whatever name it likes.)
+    if crate::detect::memory::is(&a.exe) {
+        return false;
+    }
     one_of(&names(a), PACKAGE_MANAGERS) || starts::package_script(a)
 }
 
 /// Is this a build, or the installation of something?
 pub(super) fn builds(a: &ProcInfo) -> bool {
+    if crate::detect::memory::is(&a.exe) {
+        return false;
+    }
     let names = names(a);
     let words: Vec<&str> = a.cmdline.split_whitespace().collect();
     // What a program such as npm was told: `npm run build`
@@ -574,6 +581,7 @@ mod tests {
             program: None,
             socket: None,
             pipe: None,
+            memory: Default::default(),
         }
     }
 
@@ -668,6 +676,9 @@ mod tests {
                 "/usr/bin/python3 /usr/bin/gunicorn app:app",
             ),
             ("/usr/bin/bash", "-bash"),
+            ("/memfd:x/make (deleted)", "make"),
+            ("/memfd:runc_cloned:/proc/self/exe (deleted)", "runc init"),
+            ("/memfd:dpkg", "dpkg -i x"),
         ] {
             let a = by(exe, cmd);
             // (An application comes with its package.json.)
@@ -678,7 +689,7 @@ mod tests {
             assert_eq!(r("/opt/app/bin/helper"), medium, "{}", cmd);
             assert_eq!(r("/opt/app/.x/kworker"), medium, "{}", cmd);
             assert_eq!(r("/opt/app/node_modules/.x/k"), medium, "{}", cmd);
-            if exe.ends_with("sh") {
+            if exe.ends_with("sh") || exe.starts_with("/memfd:") {
                 continue;
             }
             // It was just built.

@@ -1488,6 +1488,7 @@ impl Polled {
                 program: None,
                 socket: None,
                 pipe: None,
+                memory: Default::default(),
             });
         }
         self.0 = all.iter().map(|p| (p.pid, p.start)).collect();
@@ -1522,6 +1523,7 @@ pub mod tests {
             program: None,
             socket: None,
             pipe: None,
+            memory: Default::default(),
         }
     }
 

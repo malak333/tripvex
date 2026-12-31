@@ -109,7 +109,7 @@ mod linux {
     use super::{wake, DecoyOpen, FIM_DIRTY};
     use crate::config::Config;
     use crate::detect::procs::{self, Captured};
-    use crate::detect::{origin, proc_size, shells, Backlog};
+    use crate::detect::{memory, origin, proc_size, shells, Backlog};
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -240,6 +240,7 @@ mod linux {
         let mut execs: Vec<Captured> = drained
             .into_iter()
             .filter_map(|mut c| {
+                memory::check_again(&mut c.p, &mut c.memory);
                 if c.p.exe.is_empty() {
                     c.p.exe = exec_path(c.p.pid).unwrap_or_default();
                 }
@@ -305,6 +306,21 @@ mod linux {
             .rev()
             .find(|(p, _, at)| *p == pid && at.elapsed() < Duration::from_secs(30))
             .map(|(_, path, _)| path.clone())
+    }
+
+    /// The same for one that has turned into something the kernel did not name:
+    /// the report of what it ran before can be a moment behind.
+    pub(crate) fn ran_before(pid: u32) -> Option<String> {
+        let fd = EXEC_FILES.load(Ordering::Relaxed);
+        let began = Instant::now();
+        // (In this order, as in `note_programs`.)
+        while fd >= 0
+            && !(left(fd) == Some(0) && EXEC_FILES_IDLE.load(Ordering::SeqCst))
+            && began.elapsed() < Duration::from_millis(5)
+        {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        exec_path(pid)
     }
 
     /// The dynamic loader is opened for execution too; it is not the program,
@@ -576,7 +592,11 @@ mod linux {
         crate::detect::extended::starting(&c);
         c.ask_who_started(cfg);
         // An allowed command is only recorded: that can wait.
-        let urgent = |f: &tripvex_common::Finding| f.rule != crate::detect::shells::ALLOWED_RULE;
+        // So can what is to be asked again anyway.
+        let unsure = c.memory == memory::Start::Unsure;
+        let urgent = |f: &tripvex_common::Finding| {
+            f.rule != shells::ALLOWED_RULE && !(unsure && f.rule == memory::RULE)
+        };
         let found = procs::evaluate_captured(&c, cfg);
         if c.socket.is_some() || found.iter().any(urgent) {
             wake();

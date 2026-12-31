@@ -13,6 +13,7 @@ pub mod honeytokens;
 pub mod kevents;
 pub mod logins;
 pub mod mask;
+pub mod memory;
 pub mod net;
 pub mod origin;
 pub mod playbook;

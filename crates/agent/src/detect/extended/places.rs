@@ -208,6 +208,37 @@ impl Places {
     }
 }
 
+/// Is there a local disk, or memory, behind this device, as that process sees
+/// it? The kernel says so, whatever the paths are. In a user namespace of their
+/// own (an unprivileged container) users can mount some things that rest on
+/// others, so only what they cannot mount counts there.
+#[cfg(target_os = "linux")]
+pub fn answers(pid: u32, device: u64) -> bool {
+    let of = |pid: &str| std::fs::read_link(format!("/proc/{}/ns/user", pid)).ok();
+    let theirs = of(&pid.to_string());
+    let list = crate::util::read_capped(format!("/proc/{}/mountinfo", pid), MOST_MOUNTS);
+    let list = list.filter(|l| (l.len() as u64) < MOST_MOUNTS);
+    theirs.is_some()
+        && list
+            .is_some_and(|l| answers_in(&String::from_utf8_lossy(&l), device, theirs == of("self")))
+}
+
+#[cfg(target_os = "linux")]
+fn answers_in(mountinfo: &str, device: u64, own_users: bool) -> bool {
+    const RESTS_ON_OTHERS: &[&str] = &["overlay", "tmpfs"];
+    mountinfo.lines().any(|l| {
+        // 36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw
+        let number = l.split(' ').nth(2).and_then(|d| d.split_once(':'));
+        let number = number.and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+        let ty = l.split_once(" - ").and_then(|(_, r)| r.split(' ').next());
+        number.is_some_and(|(a, b)| libc::makedev(a, b) as u64 == device)
+            && ty.is_some_and(|t| {
+                LOCAL.contains(&t) && (own_users || !RESTS_ON_OTHERS.contains(&t))
+                    || matches!(t, "squashfs" | "erofs" | "iso9660")
+            })
+    })
+}
+
 /// A directory as /proc/mounts names it: there, some characters are written as
 /// their number.
 pub fn unescaped(dir: &str) -> String {
@@ -628,6 +659,27 @@ mod tests {
             Some(Path::new("/srv/my data"))
         );
         assert_eq!(p.left_out(Path::new("/etc")), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_device_that_answers() {
+        let of = |a, b| libc::makedev(a, b) as u64;
+        let all = "36 35 252:7 / / rw,relatime master:1 - ext4 /dev/mapper/a rw\n40 36 0:51 / /x rw - fuse.x x rw\n41 36 0:52 / /y rw - overlay overlay rw,lowerdir=/x\n42 36 0:53 / /z\\040- rw shared:3 master:1 - nfs4 nas:/a rw\n";
+        for (device, own, theirs) in [
+            (of(252, 7), true, true),
+            (of(0, 51), false, false),
+            // It can rest on the one before.
+            (of(0, 52), true, false),
+            (of(0, 53), false, false),
+            // (Not mounted there, or not any more.)
+            (of(0, 60), false, false),
+        ] {
+            assert_eq!(answers_in(all, device, true), own);
+            assert_eq!(answers_in(all, device, false), theirs);
+        }
+        let exe = at_once(Path::new("/proc/self/exe")).unwrap();
+        assert!(!answers(std::process::id(), exe.id.0 + 12345));
     }
 
     #[test]

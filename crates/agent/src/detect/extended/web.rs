@@ -2095,6 +2095,7 @@ mod tests {
             program: None,
             socket: None,
             pipe: None,
+            memory: Default::default(),
         };
         let gone = |pid| Written {
             by: ProcInfo {

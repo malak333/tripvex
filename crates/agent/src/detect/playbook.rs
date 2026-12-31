@@ -80,9 +80,14 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If not, change the password, remove unknown SSH keys, and review what the session did.",
             "Restrict where this account may log in from.",
         ],
-        "proc.reverse_shell" | "proc.attack_tool" | "proc.ransomware_prep" | "proc.fileless" | "proc.lolbin" => &[
+        "proc.reverse_shell" | "proc.attack_tool" | "proc.ransomware_prep" | "proc.lolbin" => &[
             "Identify the parent process and user in the evidence to find how it was started.",
             "Preserve the binary and command line for investigation before cleaning up.",
+            "Check other hosts for the same process name or command line.",
+        ],
+        "proc.fileless" => &[
+            "Copy the program while it still runs: `cp /proc/<pid>/exe <file>`, with the pid from the evidence. It is gone once the process ends.",
+            "Find out from the parent process and the user in the evidence how it was started. Container and security tools do this on purpose: does this host have one that is new or was just updated?",
             "Check other hosts for the same process name or command line.",
         ],
         "proc.service_program" => &[
