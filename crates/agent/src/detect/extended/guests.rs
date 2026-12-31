@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tripvex_common::{Finding, ProcInfo, Severity};
 
@@ -25,6 +26,8 @@ const SEVERAL: usize = 3;
 const MANY: usize = 10;
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
+/// Who destroys a guest that is not older made it.
+const YOUNG: u64 = 8 * DAY;
 /// Judged so long after the last one, and so long after the third at most.
 const QUIET_TASKS: u64 = 20;
 const QUIET_STOPS: u64 = 30;
@@ -47,13 +50,23 @@ pub struct Known {
     tasks_until: Option<u64>,
     /// Guests made here in the last days: who destroys them made them.
     made: BTreeMap<u32, u64>,
-    /// Those in use, and when they were last seen running.
-    used: BTreeMap<u32, u64>,
+    /// Those in use: since when, and when they were last seen running.
+    used: BTreeMap<u32, (u64, u64)>,
     dumps: Vec<Dump>,
     /// When a backup of a guest went that had been here for a day.
     lost: BTreeMap<u32, u64>,
     #[serde(skip)]
     pub(super) changed: bool,
+}
+
+impl Known {
+    /// Was it in use until today, and for longer than a test? Guests that are
+    /// made to be destroyed again, also as a clone or from a backup, are not.
+    fn in_use(&self, guest: u32, now: u64) -> bool {
+        self.used.get(&guest).is_some_and(|(since, last)| {
+            now.saturating_sub(*last) < 30 * HOUR && now.saturating_sub(*since) > YOUNG
+        })
+    }
 }
 
 /// A directory with backups.
@@ -84,6 +97,8 @@ struct Lost {
     at: u64,
     task: Option<Task>,
     by: Option<Arc<Actor>>,
+    /// While the agent was not running: it may have been stopped for that work.
+    missed: bool,
 }
 
 pub struct Guests {
@@ -111,8 +126,12 @@ pub struct Guests {
     /// Directories as they were last listed.
     listed: BTreeMap<String, (i64, i64)>,
     dumps_changed: Option<u64>,
+    /// ... while the agent was not running.
+    dumps_missed: bool,
     /// How many guests' processes the kernel has killed for want of memory.
     killed: Option<u64>,
+    /// The cluster's file system is being asked something.
+    asking: Arc<AtomicBool>,
 }
 
 impl Default for Guests {
@@ -135,7 +154,9 @@ impl Default for Guests {
             elsewhere: false,
             listed: BTreeMap::new(),
             dumps_changed: None,
+            dumps_missed: false,
             killed: None,
+            asking: Arc::default(),
         }
     }
 }
@@ -255,11 +276,13 @@ impl Guests {
             if new && t.ok {
                 let store = self.stores.iter().flatten().find(|s| s.name == t.storage);
                 match (t.what, t.guest) {
-                    (What::Destroy, Some(n)) if made.is_none() => {
-                        self.lose(n, t.end, Some(t.clone()), None)
+                    // (The log can say it was made just now. That it has been
+                    // running for long is seen.)
+                    (What::Destroy, Some(n)) if made.is_none() || known.in_use(n, now) => {
+                        self.lose(n, t.end, Some(t.clone()), None, first)
                     }
                     (What::Image, Some(n)) if store.is_some_and(Store::has_disks_only) => {
-                        self.lose(n, t.end, Some(t.clone()), None)
+                        self.lose(n, t.end, Some(t.clone()), None, first)
                     }
                     // (A file that belongs to a guest and is no disk.)
                     (What::Image, Some(_)) if store.is_some_and(Store::has_backups) => {
@@ -279,20 +302,28 @@ impl Guests {
             known.tasks_until = Some(last);
             known.changed = true;
         }
-        known.made.retain(|_, at| now.saturating_sub(*at) < 8 * DAY);
+        known.made.retain(|_, at| now.saturating_sub(*at) < YOUNG);
         while known.made.len() > 1000 {
             known.made.pop_first();
         }
         self.images.truncate(1000);
     }
 
-    fn lose(&mut self, guest: u32, at: u64, task: Option<Task>, by: Option<Arc<Actor>>) {
+    fn lose(
+        &mut self,
+        guest: u32,
+        at: u64,
+        task: Option<Task>,
+        by: Option<Arc<Actor>>,
+        missed: bool,
+    ) {
         if self.lost.len() < 1000 {
             self.lost.push(Lost {
                 guest,
                 at,
                 task,
                 by,
+                missed,
             });
         }
     }
@@ -315,9 +346,9 @@ impl Guests {
             });
             // (Restarted, or stopped for its backup.)
             (g.down, g.killed, g.told) = (None, false, false);
-            let last = known.used.get(&n).copied().unwrap_or(0);
+            let (since, last) = known.used.get(&n).copied().unwrap_or((g.since, 0));
             if now.saturating_sub(g.since) >= HOUR && now.saturating_sub(last) > 6 * HOUR {
-                known.used.insert(n, now);
+                known.used.insert(n, (since, now));
                 known.changed = true;
             }
         }
@@ -333,7 +364,9 @@ impl Guests {
             g.down
                 .is_none_or(|t| now.saturating_sub(t) < WINDOW && t.saturating_sub(g.since) >= HOUR)
         });
-        known.used.retain(|_, t| now.saturating_sub(*t) < 30 * HOUR);
+        known
+            .used
+            .retain(|_, (_, last)| now.saturating_sub(*last) < 40 * DAY);
     }
 
     /// Those that are being done now.
@@ -366,17 +399,38 @@ impl Guests {
         }
     }
 
-    /// Is its configuration gone? `None`: there is no answer.
-    fn unconfigured(&self, guest: u32) -> Option<bool> {
-        let dir = self.root.join("etc/pve");
+    /// Ask the cluster's own file system, which may not answer: never while it
+    /// still owes an answer, or a thread is left behind each time.
+    fn ask_cluster<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(PathBuf) -> Option<T> + Send + 'static,
+    ) -> Option<T> {
+        if self.asking.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        let (dir, asking) = (self.root.join("etc/pve"), self.asking.clone());
         crate::util::within(std::time::Duration::from_secs(2), move || {
-            let kinds = ["qemu-server", "lxc"].map(|k| dir.join(k));
-            let there = |d: &PathBuf| d.join(format!("{}.conf", guest)).exists();
-            kinds
-                .iter()
-                .all(|d| d.is_dir())
-                .then(|| !kinds.iter().any(there))
+            let answer = f(dir);
+            asking.store(false, Ordering::Relaxed);
+            answer
         })?
+    }
+
+    /// The guests that are configured, on whatever node of the cluster.
+    fn configured(&self) -> Option<BTreeSet<u32>> {
+        self.ask_cluster(|dir| {
+            let mut all = BTreeSet::new();
+            for node in std::fs::read_dir(dir.join("nodes")).ok()?.flatten() {
+                for kind in ["qemu-server", "lxc"] {
+                    let list = std::fs::read_dir(node.path().join(kind)).ok()?.flatten();
+                    all.extend(list.filter_map(|e| {
+                        let name = e.file_name().into_string().ok()?;
+                        name.strip_suffix(".conf")?.parse::<u32>().ok()
+                    }));
+                }
+            }
+            Some(all)
+        })
     }
 
     /// `disks`: what was deleted without Proxmox VE (guest, when, by whom).
@@ -390,7 +444,7 @@ impl Guests {
             return Vec::new();
         }
         for (n, at, by) in disks {
-            self.lose(n, at, None, Some(by));
+            self.lose(n, at, None, Some(by), false);
         }
         let mut out = Vec::new();
         out.extend(self.destroyed(now, known));
@@ -466,24 +520,17 @@ impl Guests {
         let group: Vec<Lost> = lost.drain(range).collect();
         self.lost = lost;
         let guests: BTreeSet<u32> = group.iter().map(|l| l.guest).collect();
-        let used = |n: &u32| known.used.contains_key(n);
+        let used = |n: &u32| known.in_use(*n, now);
         let in_use = guests.iter().filter(|n| used(n)).count();
         // Where others than root can write the task log, it is not enough: then
         // the guests must have run, and be gone.
-        let sure = |l: &&Lost| {
-            l.by.as_ref().is_some_and(|a| a.root)
-                || self.roots
-                || used(&l.guest) && self.unconfigured(l.guest) == Some(true)
-        };
-        let checked: BTreeSet<u32> = match in_use {
-            0 => BTreeSet::new(),
-            _ => group
-                .iter()
-                .filter(sure)
-                .take(64)
-                .map(|l| l.guest)
-                .collect(),
-        };
+        let there = (in_use > 0 && !self.roots)
+            .then(|| self.configured())
+            .flatten();
+        let is_gone = |n: &u32| used(n) && there.as_ref().is_some_and(|t| !t.contains(n));
+        let by_root = |l: &Lost| l.by.as_ref().is_some_and(|a| a.root);
+        let sure = |l: &&Lost| !l.missed && (by_root(l) || self.roots || is_gone(&l.guest));
+        let checked: BTreeSet<u32> = group.iter().filter(sure).map(|l| l.guest).collect();
         let checked = checked.len() >= SEVERAL;
         let severity = match in_use > 0 && checked {
             true => Severity::High,
@@ -499,13 +546,14 @@ impl Guests {
         };
         let mut detail = match whole {
             true => "Their disks are gone.".to_string(),
-            false if tasks.is_empty() => "The guests are still configured, but their disks were deleted, and not through Proxmox.".into(),
-            false => "The guests are still configured, but their disks were deleted.".into(),
+            false if tasks.is_empty() => "The guests themselves were not destroyed, only their disks, and not through Proxmox.".into(),
+            false => "The guests themselves were not destroyed, only their disks.".into(),
         };
         detail.push_str(match (in_use > 0, checked) {
             (true, true) => " At least one of them was in use until today. If nobody on your team is retiring them right now, act before you look for the cause: take the node off the network.",
+            (true, false) if group.iter().any(|l| l.missed) => " At least one of them was in use until today. It happened while the agent was not running: look yourself, if nobody on your team did it.",
             (true, false) => " At least one of them was in use until today. That they are gone rests on Proxmox's task log alone, which others than root can write on this node: look yourself.",
-            _ => " None of them had run in the last day, so this may be somebody tidying up.",
+            _ => " None of them had been in use for more than a few days, or until today, so this may be somebody tidying up.",
         });
         detail.push_str(" Before a job that destroys guests to build them again, run `tripvex-agent disarm --for 2h`: then the node is not cut off for it.");
         let user = tasks
@@ -663,14 +711,24 @@ impl Guests {
             .map(|(n, _)| *n)
             .collect();
         self.dumps_changed = None;
-        if lost.len() < SEVERAL && !(lost.len() == 2 && left.is_empty()) {
+        let missed = std::mem::take(&mut self.dumps_missed);
+        let enough = |n: &BTreeSet<u32>| n.len() >= SEVERAL || n.len() == 2 && left.is_empty();
+        if !enough(&lost) {
             return None;
         }
+        // (Told now. The next ones are something else.)
+        known.lost.retain(|n, _| !lost.contains(n));
+        known.changed = true;
+        let there = self.configured().unwrap_or_default();
+        let is_there = |n: &&u32| there.contains(n) || self.running.contains_key(n);
+        let of_guests = enough(&lost.iter().filter(is_there).copied().collect());
         let is = |t: &&Task| t.what == What::Image && t.guest.is_some_and(|n| lost.contains(&n));
         let tasks: Vec<&Task> = self.tasks.iter().filter(is).collect();
-        let (severity, detail) = match self.elsewhere {
-            false => (Severity::High, "These guests had backups on this node, and now have none. The rules for old backups never delete the last one, and no other storage for backups is set up here. If nobody on your team did it just now, act before you look for the cause: take the node off the network."),
-            true => (Severity::Medium, "These guests had backups on this node, and now have none here. Backups elsewhere were not checked: look at the other storages now, whether they still have some. If you moved the backups there, this is it."),
+        let (severity, detail) = match () {
+            _ if !of_guests => (Severity::Medium, "These guests had backups on this node, and now have none. Most of the guests are no longer there themselves, so this may be somebody tidying up. If nobody did, look at once which backups are left: whoever wants a ransom starts here."),
+            _ if self.elsewhere => (Severity::Medium, "These guests had backups on this node, and now have none here. Backups elsewhere were not checked: look at the other storages now, whether they still have some. If you moved the backups there, this is it."),
+            _ if missed => (Severity::Medium, "These guests had backups on this node, and now have none. They were deleted while the agent was not running. If nobody on your team did it, act before you look for the cause: take the node off the network."),
+            _ => (Severity::High, "These guests had backups on this node, and now have none. The rules for old backups never delete the last one, and no other storage for backups is set up here. If nobody on your team did it just now, act before you look for the cause: take the node off the network."),
         };
         let title = format!(
             "Last backup on this node deleted for {} guests: {}",
@@ -728,12 +786,8 @@ impl Guests {
             self.roots = (self.whose)(&index)
                 .is_some_and(|i| only_root_put_it_there(&index.to_string_lossy(), i, self.whose));
         }
-        // (It lies in the cluster's own file system, which may not answer.)
-        let cfg = self.root.join("etc/pve/storage.cfg");
-        let cfg = crate::util::within(std::time::Duration::from_secs(2), move || {
-            crate::util::read_capped(cfg, 256 * 1024)
-        });
-        if let Some(cfg) = cfg.flatten() {
+        let cfg = self.ask_cluster(|d| crate::util::read_capped(d.join("storage.cfg"), 256 * 1024));
+        if let Some(cfg) = cfg {
             if self.stores.is_none() && !known.lost.is_empty() {
                 self.dumps_changed = Some(now); // just before the agent stopped
             }
@@ -825,7 +879,7 @@ impl Guests {
         } else if list.is_some() {
             return; // (it is there, and does not say what is in it)
         }
-        self.listed.insert(name.clone(), mtime);
+        let missed = self.listed.insert(name.clone(), mtime).is_none();
         let Some(i) = at else {
             // Seen for the first time: this is how it always was.
             if !files.is_empty() && known.dumps.len() < MAX_DUMPS {
@@ -854,6 +908,7 @@ impl Guests {
         have.extend(new.iter().map(|(g, t)| (*g, *t, now)));
         if gone > 0 {
             self.dumps_changed = Some(now);
+            self.dumps_missed |= missed;
         }
         known.changed |= gone > 0 || !new.is_empty();
     }
@@ -893,8 +948,8 @@ mod tests {
             let dir = dir.join(format!("tripvex-node-{}-{}", name, std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             for d in [
-                "etc/pve/qemu-server",
-                "etc/pve/lxc",
+                "etc/pve/nodes/node/qemu-server",
+                "etc/pve/nodes/node/lxc",
                 "var/log/pve/tasks",
                 "var/lib/vz/dump",
                 "sys/fs/cgroup/qemu.slice",
@@ -911,13 +966,13 @@ mod tests {
             };
             n.storages("zfspool: local-zfs\n\tpool rpool/data\n\tcontent images,rootdir\n");
             for g in n.up.keys() {
-                n.write(&format!("etc/pve/qemu-server/{}.conf", g), "");
+                n.write(&format!("etc/pve/nodes/node/qemu-server/{}.conf", g), "");
             }
             n.write("var/log/pve/tasks/index", "");
             n.restarted();
             assert!(n.pass().is_empty());
             // (They have been running for long.)
-            n.now += 7200;
+            n.now += YOUNG + 7200;
             assert!(n.pass().is_empty());
             n
         }
@@ -1142,14 +1197,20 @@ mod tests {
         assert_eq!(rated(&f), [(RULE, Medium)]);
         assert!(f[0].detail.contains("look yourself"));
         assert!(f[0].title.starts_with("3 guests"), "the others still run");
-        // Now they are gone, from the cluster's files too.
+        // Now they are gone, from the cluster's files too. That the log says they
+        // were made just before excuses nothing.
         let mut n = Node::new("others2", 100..108);
         n.g.whose = |_| Some((33, 0o40755));
+        (100..103).for_each(|g| n.task("qmcreate", &g.to_string()));
         n.stop(100..103);
         n.wait(700);
         for g in 100..103 {
             n.task("qmdestroy", &g.to_string());
-            std::fs::remove_file(n.dir.join(format!("etc/pve/qemu-server/{}.conf", g))).unwrap();
+            std::fs::remove_file(
+                n.dir
+                    .join(format!("etc/pve/nodes/node/qemu-server/{}.conf", g)),
+            )
+            .unwrap();
         }
         assert_eq!(rated(&n.wait(30)), [(RULE, High)]);
     }
@@ -1173,7 +1234,10 @@ mod tests {
         assert!(n.wait(700).is_empty());
         n.now += 7200;
         assert!(n.pass().is_empty());
-        // While it was stopped is something else.
+        // While it was stopped is told, but never as high: it may have been
+        // stopped for that work.
+        n.now += YOUNG;
+        n.pass();
         n.stop(100..103);
         n.now += 3600;
         for g in 100..103 {
@@ -1181,7 +1245,9 @@ mod tests {
         }
         n.now += 3600;
         n.restarted();
-        assert_eq!(rated(&n.wait(30)), [(RULE, High)]);
+        let f = n.wait(30);
+        assert_eq!(rated(&f), [(RULE, Medium)]);
+        assert!(f[0].detail.contains("while the agent was not running"));
         n.restarted();
         assert!(n.wait(30).is_empty(), "once");
     }
@@ -1201,6 +1267,15 @@ mod tests {
             n.task("vzdestroy", &g.to_string());
         }
         assert!(n.wait(700).is_empty());
+        // Clones, whose task does not name them: they were in use since yesterday.
+        n.up.extend((310..313).map(|g| (g, 0)));
+        n.pass();
+        n.now += DAY;
+        n.pass();
+        n.stop(310..313);
+        n.pass();
+        (310..313).for_each(|g| n.task("vzdestroy", &g.to_string()));
+        assert_eq!(rated(&n.wait(30)), [(RULE, Medium)]);
         // A clone names the guest it is made from: that excuses nothing, and
         // neither does making one again after it was destroyed.
         n.stop(100..103);
@@ -1382,11 +1457,41 @@ mod tests {
             .title
             .starts_with("Last backup on this node deleted for 5 guests"));
         assert!(n.wait(100).is_empty());
-        // With the whole directory, while the agent was stopped.
-        let mut n = node("directory");
-        std::fs::remove_dir_all(n.dir.join("var/lib/vz/dump")).unwrap();
-        n.restarted();
-        assert_eq!(rated(&n.wait(100)), [(BACKUP_RULE, High)]);
+        // The same are not told again when some have a new one, and one more
+        // guest loses its last.
+        n.dump(100, 30);
+        n.dump(105, 28);
+        n.wait(100);
+        n.now += DAY - 600;
+        n.wait(100);
+        n.dump(101, 30);
+        std::fs::remove_file(n.dump(105, 28)).unwrap();
+        assert!(n.wait(100).is_empty());
+        // With the whole directory. While the agent was stopped, it may have been
+        // stopped for that.
+        for (name, away) in [("directory", false), ("away", true)] {
+            let mut n = node(name);
+            std::fs::remove_dir_all(n.dir.join("var/lib/vz/dump")).unwrap();
+            if away {
+                n.restarted();
+            }
+            let severity = if away { Medium } else { High };
+            assert_eq!(rated(&n.wait(100)), [(BACKUP_RULE, severity)]);
+        }
+        // Of guests that were retired long ago.
+        let mut n = node("retired");
+        n.stop(100..103);
+        n.wait(700);
+        for g in 100..103 {
+            let conf = format!("etc/pve/nodes/node/qemu-server/{}.conf", g);
+            std::fs::remove_file(n.dir.join(conf)).unwrap();
+            [28, 29]
+                .iter()
+                .for_each(|d| std::fs::remove_file(n.dump(g, *d)).unwrap());
+        }
+        let f = n.wait(100);
+        assert_eq!(rated(&f), [(BACKUP_RULE, Medium)]);
+        assert!(f[0].detail.contains("no longer there themselves"));
         // There is another storage with backups, which is not looked at.
         let mut n = node("elsewhere");
         n.storages("nfs: nas\n\tpath /mnt/pve/nas\n\tcontent backup\n");
@@ -1492,6 +1597,24 @@ mod tests {
         std::fs::remove_file(dir.join("index")).unwrap();
         std::os::unix::fs::symlink("index.1", dir.join("index")).unwrap();
         assert!(log.fresh().is_empty());
+    }
+
+    #[test]
+    fn a_cluster_that_does_not_answer_is_not_asked_again() {
+        let n = Node::new("hangs", 100..102);
+        assert_eq!(n.g.configured().unwrap().len(), 2);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let none = n.g.ask_cluster(move |_| rx.recv().ok());
+        assert!(none.is_none());
+        let before = std::time::Instant::now();
+        (0..100).for_each(|_| assert!(n.g.configured().is_none()));
+        assert!(before.elapsed().as_secs() < 1);
+        // It is back.
+        tx.send(()).unwrap();
+        while n.g.asking.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(n.g.configured().is_some());
     }
 
     #[test]
