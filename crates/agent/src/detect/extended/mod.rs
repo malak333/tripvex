@@ -10,7 +10,9 @@
 #[cfg(test)]
 mod anything;
 mod apps;
+mod arguments;
 mod ask;
+mod campaign;
 mod code;
 mod commands;
 mod defenses;
@@ -28,6 +30,7 @@ mod starts;
 mod startup;
 mod told;
 mod traces;
+mod tunnels;
 mod web;
 
 use super::fim::Fim;
@@ -52,7 +55,6 @@ pub use hooks::watches;
 pub use starts::is_loader;
 #[cfg(target_os = "linux")]
 pub use startup::changed_at_home;
-pub(super) use told::one_per_start;
 pub use told::{today, Daily, Told};
 
 pub const NEW_PROGRAM_RULE: &str = "proc.new_program";
@@ -76,18 +78,46 @@ pub const RULES: &[&str] = &[
     traces::DNS_RULE,
     traces::CONFIG_RULE,
     defenses::RULE,
+    campaign::RULE,
+    sends::DROP_RULE,
+    tunnels::RULE,
 ];
 
 /// Of these rules only one reports a start (see `told::one_per_start`)...
 const ONE_PER_START: &[&str] = &[
     apps::RULE,
-    "proc.tunnel",
-    "proc.campaign_name",
-    "net.drop_site",
+    tunnels::RULE,
+    campaign::RULE,
+    sends::DROP_RULE,
     "cred.metadata",
+    super::windows::starts::DUMP_RULE,
 ];
-/// ... or an older one that is about the same thing.
-const TOGETHER_WITH: &[&str] = &[starts::SERVICE_RULE];
+/// ... or an older one that is about the same start.
+const TOGETHER_WITH: &[&str] = &[
+    "proc.reverse_shell",
+    "proc.socket_shell",
+    "proc.attack_tool",
+    "proc.ransomware_prep",
+    "proc.lolbin",
+    "proc.piped_shell",
+    "proc.suspicious_path",
+    "proc.fileless",
+    "proc.deleted_exe",
+    "proc.hidden_exe",
+];
+
+/// One start, one finding. To be asked when the settings of the single rules
+/// were applied: a finding that is switched off or turned down must not take
+/// another one with it. `windows`: `proc.service_program` is new there.
+pub fn one_per_start(
+    found: Vec<Finding>,
+    windows: bool,
+    seen: impl Iterator<Item = (u32, u64)>,
+) -> Vec<Finding> {
+    let (mut new, mut with) = (ONE_PER_START.to_vec(), TOGETHER_WITH.to_vec());
+    if windows { &mut new } else { &mut with }.push(starts::SERVICE_RULE);
+    told::one_per_start(found, &new, &with, seen)
+}
 
 /// Are findings of this rule rated low that are most likely harmless?
 pub fn rates_low(rule: &str) -> bool {
@@ -171,6 +201,11 @@ pub struct Memory {
     defenses: BTreeMap<String, defenses::Known>,
     /// The settings an agent left in the usual state directory were looked at.
     config_moved: bool,
+    /// What `arguments` told, and the rules in there whose first pass is over.
+    by_arguments: Told,
+    looked: BTreeSet<String>,
+    /// The day on which `by_arguments` was last compared with all that runs.
+    seen_running: u64,
     /// How much was reported today.
     daily: Daily,
     /// What applications run.
@@ -232,6 +267,7 @@ impl Memory {
         ] {
             changed |= std::mem::take(&mut b.changed);
         }
+        changed |= std::mem::take(&mut self.by_arguments.changed);
         changed |= std::mem::take(&mut self.daily.changed);
         changed |= self.apps.take_changed();
         changed |= std::mem::take(&mut self.told.changed);
@@ -721,6 +757,12 @@ impl Extended {
                 self.apps.judge(cfg, new, memory, h, day, now)
             }));
         }
+        out.extend(arguments::judge(
+            cfg,
+            started.iter().chain(&fresh),
+            all,
+            memory,
+        ));
         if active(traces::LOG_RULE) {
             self.logs.started(started.iter().chain(&fresh), all);
         }
@@ -874,9 +916,7 @@ impl Extended {
             }
         }
         out.extend(memory.daily.summaries());
-        let seen = started.iter().chain(&fresh).map(|c| (c.p.pid, c.p.start));
-        one_per_start(out, ONE_PER_START, TOGETHER_WITH, seen)
-            .into_iter()
+        out.into_iter()
             .map(|f| without_lines(cfg, tidy(f)))
             .collect()
     }
@@ -894,6 +934,27 @@ impl Extended {
             self.apps
                 .look(cfg, &mut state.extended.apps, listeners, all);
         }
+    }
+
+    /// The same where the kernel does not report starts: of all rules here
+    /// only those that go by the arguments. `ended`: starts that something else
+    /// told of, such as the event log. They are in no other list.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn elsewhere(
+        &mut self,
+        cfg: &Config,
+        state: &mut State,
+        ended: &[Captured],
+        all: &[ProcInfo],
+    ) -> Vec<Finding> {
+        let memory = &mut state.extended;
+        let fresh = self.polled.fresh(all, ended);
+        let mut out = arguments::judge(cfg, ended.iter().chain(&fresh), all, memory);
+        out.extend(memory.daily.summaries());
+        if memory.take_changed() {
+            state.touch();
+        }
+        out.into_iter().map(tidy).collect()
     }
 
     /// Files that run something by themselves, on top of what the integrity
@@ -1195,6 +1256,16 @@ impl Extended {
             state.extended.held.clear();
             state.touch();
         }
+    }
+}
+
+/// Say so where a finding is about something the attack tool ARTEX leaves
+/// behind: `proc.campaign_name` for what the other rules find.
+pub fn mark_campaign(cfg: &Config, f: &mut Finding) {
+    if rule_active(cfg, campaign::RULE) {
+        let set = cfg.rules.get(campaign::RULE).and_then(|r| r.severity);
+        let by_root = |p: &str| campaign::by_root(&places::Places::now(), p);
+        campaign::mark(f, set.unwrap_or(tripvex_common::Severity::High), &by_root);
     }
 }
 

@@ -296,7 +296,7 @@ fn is_service(uid: u32, account: Option<u32>, cgroup: &str) -> bool {
 }
 
 /// The path of a running program, also after an upgrade replaced its file.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(unix, test))]
 fn exe_path(link: &str) -> &str {
     link.strip_suffix(" (deleted)").unwrap_or(link)
 }
@@ -310,7 +310,7 @@ fn is_server_name(link: &str) -> bool {
 /// every directory above it: a user can give another name to a file of
 /// root's, but only in a directory of their own. Owners and modes are given
 /// as (uid, mode).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(unix, test))]
 pub fn only_root_put_it_there(
     link: &str,
     file: (u32, u32),

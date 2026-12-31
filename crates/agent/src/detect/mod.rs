@@ -208,17 +208,23 @@ impl Engine {
             self.say_who_is_covered(&plist);
         }
         let ended = self.windows.ended(&mut plist, wrote);
+        let mut starts: Vec<(u32, u64)> = Vec::new();
+        starts.extend(started.iter().chain(&ended).map(|c| (c.p.pid, c.p.start)));
         out.extend(
             self.extended
                 .fast(&self.cfg, &mut self.state, &started, &plist),
         );
-        // integration: tunnels gets `ended` here too (`Extended::elsewhere`).
         let mut found = self.procs.scan(&self.cfg, &mut plist, started);
+        // (After that: it fills in command lines.)
+        #[cfg(not(target_os = "linux"))]
+        out.extend(
+            self.extended
+                .elsewhere(&self.cfg, &mut self.state, &ended, &plist),
+        );
         let memory = &mut self.state.extended;
         found.extend(self.windows.judge(&self.cfg, memory, &ended, &plist));
         self.tell_once(&mut found);
-        let seen = plist.iter().chain(ended.iter().map(|c| &c.p));
-        out.extend(windows::one_per_start(found, seen));
+        out.extend(found);
         out.extend(procs::scan_ptrace(&self.cfg, &heard, &parents));
         out.extend(self.procs.scan_crashes(&self.cfg, &heard));
 
@@ -358,7 +364,9 @@ impl Engine {
             self.state.baseline_ts = tripvex_common::now();
             self.state.touch();
         }
-        let mut out = apply_rule_overrides(&self.cfg, out);
+        let out = apply_rule_overrides(&self.cfg, out);
+        starts.extend(plist.iter().map(|p| (p.pid, p.start)));
+        let mut out = extended::one_per_start(out, cfg!(windows), starts.into_iter());
         out.extend(self.extended.started_differently());
         origin::attach(&mut out, &links);
         // Saved together with the baseline that makes them "seen": if the
@@ -1017,6 +1025,7 @@ pub fn apply_rule_overrides(cfg: &Config, findings: Vec<Finding>) -> Vec<Finding
             if !rule_active(cfg, &f.rule) {
                 return None;
             }
+            extended::mark_campaign(cfg, &mut f);
             if let Some(s) = cfg.rules.get(&f.rule).and_then(|r| r.severity) {
                 // What the rules of the extended profile rate low is harmless
                 // most of the time: a package that was installed, a backup.

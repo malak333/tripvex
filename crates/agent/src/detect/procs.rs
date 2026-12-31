@@ -1671,6 +1671,79 @@ pub(super) fn base(rule: &str, sev: Severity, title: String, p: &ProcInfo) -> Fi
         .ev("user", &p.user)
 }
 
+/// Does `proc.attack_tool` report this program, and how bad is that?
+pub(super) fn attack_tool(p: &ProcInfo, cfg: &Config) -> Option<Severity> {
+    let (name, tool_name) = (norm_name(&p.name), norm_name(basename(&p.exe)));
+    let c = p.cmdline.to_ascii_lowercase();
+    let extra_bad = cfg.detect.bad_process_names.iter().any(|b| {
+        let b = norm_name(b);
+        b == name || b == tool_name
+    });
+    if extra_bad
+        || matches_any(&name, TOOLS_CRITICAL)
+        || matches_any(&tool_name, TOOLS_CRITICAL)
+        || c.contains("stratum+tcp://")
+        || c.contains("stratum+ssl://")
+    {
+        return Some(Severity::Critical);
+    }
+    let high = |n: &str| matches_any(n, TOOLS_HIGH) || called_like(n, TOOLS_HIGH_WORD);
+    (high(&name) || high(&tool_name)).then_some(Severity::High)
+}
+
+/// Stands for what is more than is read. (No argument can have this in it.)
+pub(super) const CUT: &str = "\0";
+
+/// The arguments of a process one by one, its name first, as the program got
+/// them. `None`: it has ended or runs something else by now, or this system
+/// only tells the whole line.
+#[cfg(target_os = "linux")]
+pub(super) fn real_arguments(p: &ProcInfo) -> Option<Vec<String>> {
+    const MOST: usize = 256;
+    let b = crate::util::read_capped(format!("/proc/{}/cmdline", p.pid), CMDLINE)?;
+    let stat = crate::util::read_lossy(format!("/proc/{}/stat", p.pid))?;
+    let (_, _, start) = parse_stat(&stat)?;
+    // (`sh -c "exec x"` is `x` a moment later, in the same process.)
+    let same = one_line(&b).starts_with(p.cmdline.trim_end_matches("..."));
+    if b.is_empty() || p.start == 0 || start != p.start || !same {
+        return None;
+    }
+    let mut all = b.strip_suffix(b"\0").unwrap_or(&b).split(|c| *c == 0);
+    let arg = |a: &[u8]| crate::util::clip(&String::from_utf8_lossy(a), 1000);
+    let mut out: Vec<String> = all.by_ref().take(MOST).map(arg).collect();
+    if all.next().is_some() || b.len() as u64 == CMDLINE {
+        out.push(CUT.into());
+    }
+    Some(out)
+}
+
+/// (Windows only has the line. In it, what has a space is quoted.)
+#[cfg(not(target_os = "linux"))]
+pub(super) fn real_arguments(p: &ProcInfo) -> Option<Vec<String>> {
+    (cfg!(windows) && !p.cmdline.is_empty()).then(|| quoted_words(&p.cmdline))
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn quoted_words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut word, mut inside, mut any) = (String::new(), false, false);
+    let mut chars = line.chars().chain([' ']).peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'"') => word.extend(chars.next()),
+            '"' => (inside, any) = (!inside, true),
+            c if c.is_whitespace() && !inside => {
+                if any || !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+                any = false;
+            }
+            c => word.push(c),
+        }
+    }
+    out
+}
+
 /// Evaluate every process rule against one process. Pure, so it is testable.
 /// `by`: who started each of the ancestors, as far as that was asked.
 fn evaluate_by(
@@ -1763,25 +1836,13 @@ fn evaluate_on(
         }
     }
 
-    let tool_name = norm_name(basename(&p.exe));
-    let extra_bad = cfg.detect.bad_process_names.iter().any(|b| {
-        let b = norm_name(b);
-        b == name || b == tool_name
-    });
-    if extra_bad
-        || matches_any(&name, TOOLS_CRITICAL)
-        || matches_any(&tool_name, TOOLS_CRITICAL)
-        || c.contains("stratum+tcp://")
-        || c.contains("stratum+ssl://")
-    {
+    let (tool, tool_name) = (attack_tool(p, cfg), norm_name(basename(&p.exe)));
+    if tool == Some(Severity::Critical) {
         out.push(
             base("proc.attack_tool", Severity::Critical, format!("Known malicious tool running: {} (pid {})", p.name, p.pid), p)
                 .detail("The process name or command line matches a known cryptominer, credential dumper or implant."),
         );
-    } else if [&name, &tool_name]
-        .into_iter()
-        .any(|n| matches_any(n, TOOLS_HIGH) || called_like(n, TOOLS_HIGH_WORD))
-    {
+    } else if tool.is_some() {
         out.push(
             base(
                 "proc.attack_tool",
@@ -3876,18 +3937,22 @@ pub fn list() -> Vec<ProcInfo> {
     out
 }
 
-/// Capped: a process can make its own command line gigabytes long.
+/// So much of a command line is read: a process can make its own gigabytes
+/// long.
+#[cfg(target_os = "linux")]
+const CMDLINE: u64 = 16_384;
+
 #[cfg(target_os = "linux")]
 fn read_cmdline(pid: u32) -> String {
-    crate::util::read_capped(format!("/proc/{}/cmdline", pid), 16_384)
-        .map(|b| {
-            let s: String = String::from_utf8_lossy(&b)
-                .chars()
-                .map(|c| if c == '\0' { ' ' } else { c })
-                .collect();
-            crate::util::clip(s.trim(), 4096)
-        })
+    crate::util::read_capped(format!("/proc/{}/cmdline", pid), CMDLINE)
+        .map(|b| one_line(&b))
         .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn one_line(cmdline: &[u8]) -> String {
+    let s = String::from_utf8_lossy(cmdline).replace('\0', " ");
+    crate::util::clip(s.trim(), 4096)
 }
 
 /// One process from `/proc/<pid>`, or None once it has gone.
@@ -4091,6 +4156,60 @@ mod tests {
             shell: None,
         }
     }
+
+    /// So that nobody hides one behind many.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn more_arguments_than_are_read() {
+        for (many, read) in [(vec!["x"; 300], 256), (vec!["-v", &"y".repeat(20_000)], 5)] {
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", "read x"])
+                .args(&many)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let users = HashMap::new();
+            let args = (0..500).find_map(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                let p = read_proc(child.id(), &users)?;
+                real_arguments(&p).filter(|a| a.len() > 3)
+            });
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let args = args.unwrap();
+            assert_eq!(args.len(), read + 1);
+            assert_eq!(args[read], CUT);
+        }
+    }
+
+    #[test]
+    fn arguments_one_by_one() {
+        let path = r#""C:\Program Files\x.exe" "client a R:socks" """#;
+        for (line, want) in [
+            ("x.exe client  R:socks", &["x.exe", "client", "R:socks"][..]),
+            (path, &[r"C:\Program Files\x.exe", "client a R:socks", ""]),
+            (r#"x --a="b c" \"d"#, &["x", "--a=b c", "\"d"]),
+            ("", &[]),
+        ] {
+            assert_eq!(quoted_words(line), want, "{}", line);
+        }
+        let mut me = p(std::process::id(), 1, "me", "", "");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(real_arguments(&me), None, "another process");
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            me.start = parse_stat(&stat).unwrap().2;
+            let own: Vec<String> = std::env::args().collect();
+            assert_eq!(real_arguments(&me), Some(own));
+            me.cmdline = read_cmdline(me.pid);
+            assert!(real_arguments(&me).is_some());
+            me.cmdline = "sh -c exec me".into();
+            assert_eq!(real_arguments(&me), None, "another program");
+        }
+        me.pid = 0;
+        assert_eq!(real_arguments(&me), None);
+    }
+
     fn rules(f: &[Finding]) -> Vec<&str> {
         f.iter().map(|f| f.rule.as_str()).collect()
     }

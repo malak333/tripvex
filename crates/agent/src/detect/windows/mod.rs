@@ -11,7 +11,7 @@ mod defender;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod events;
 #[cfg_attr(not(windows), allow(dead_code))]
-mod starts;
+pub(in crate::detect) mod starts;
 
 use super::extended::{self, same_program, today, without_numbers};
 use super::procs::{self, norm_name, Captured};
@@ -95,22 +95,6 @@ pub struct Windows {
     next_defender: Option<Instant>,
     /// Defender's service was last seen then.
     protected: Option<Instant>,
-}
-
-/// One start, one finding: what these rules say of one is joined with what the
-/// others say. (On Linux `Extended::fast` does it.)
-pub fn one_per_start<'a>(
-    found: Vec<Finding>,
-    seen: impl Iterator<Item = &'a ProcInfo>,
-) -> Vec<Finding> {
-    const WITH: &[&str] = &[
-        "proc.lolbin",
-        "proc.attack_tool",
-        "proc.ransomware_prep",
-        "proc.suspicious_path",
-    ];
-    let new = [starts::SERVICE_RULE, starts::DUMP_RULE];
-    extended::one_per_start(found, &new, WITH, seen.map(|p| (p.pid, p.start)))
 }
 
 /// Is one of the rules on that go by program starts?
@@ -1330,7 +1314,7 @@ mod tests {
         let mut found = procs::evaluate(&p, &[], &extended());
         found.extend(by_service(&p.exe, &p.cmdline, W3WP, true));
         found[1].evidence.insert("pid".into(), "99".into());
-        let f = one_per_start(found, [&p].into_iter());
+        let f = extended::one_per_start(found, true, [(p.pid, p.start)].into_iter());
         assert_eq!(rules(&f), [("proc.lolbin", Severity::High)]);
         assert_eq!(f[0].evidence["also"], starts::SERVICE_RULE);
         assert_eq!(f[0].evidence["service"], "w3wp.exe");
