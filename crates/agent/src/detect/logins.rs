@@ -252,9 +252,12 @@ struct SignIn<'a> {
 /// for them. Until it is known whether they really signed in, they wait.
 #[derive(Default)]
 struct PveUsers {
-    waiting: BTreeMap<PveUser, IpAddr>,
-    /// Those that were judged, or not confirmed, until when.
-    rest: HashMap<PveUser, u64>,
+    /// With the address, and whether it would be reported.
+    waiting: BTreeMap<PveUser, (IpAddr, bool)>,
+    /// Those that the journal did not confirm when it was last asked.
+    doubted: HashSet<PveUser>,
+    /// Those that were judged but could not be remembered, until when.
+    judged: HashMap<PveUser, u64>,
     /// When the journal was last asked.
     asked: u64,
 }
@@ -264,16 +267,35 @@ type PveUser = (String, String);
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl PveUsers {
-    const MAX_NEW: usize = 200;
-    const MAX_WAITING: usize = 32;
-    const MAX_REST: usize = 256;
+    const MAX_WAITING: usize = 64;
+    /// Of which one user has these at most.
+    const SHARE: usize = 4;
+    const MAX_JUDGED: usize = 256;
     const ASK_SECS: u64 = 60;
-    /// A page that stays open asks every few seconds.
-    const UNCONFIRMED_SECS: u64 = 600;
+    /// If all who wait were doubted before: a page that stays open asks every
+    /// few seconds.
+    const ASK_AGAIN_SECS: u64 = 600;
     const JUDGED_SECS: u64 = 86_400;
     /// Whoever is signed in has a ticket for two hours, and the page gets a
     /// new one every quarter of an hour: each is logged as a sign-in.
     const TICKET_SECS: u64 = 7_500;
+
+    /// Users and networks can be made up in any number. They take no place
+    /// from somebody who would be reported.
+    fn wait(&mut self, user: PveUser, ip: IpAddr, odd: bool) {
+        let own = self.waiting.keys().filter(|w| w.0 == user.0).count();
+        if own >= Self::SHARE || self.waiting.contains_key(&user) {
+            return;
+        }
+        if self.waiting.len() >= Self::MAX_WAITING {
+            let spare = self.waiting.iter().find(|(_, (_, odd))| !odd);
+            let Some(spare) = spare.filter(|_| odd).map(|(w, _)| w.clone()) else {
+                return;
+            };
+            self.waiting.remove(&spare);
+        }
+        self.waiting.insert(user, (ip, odd));
+    }
 }
 
 /// Programs that write `/var/log/auth.log` or `/var/log/secure`.
@@ -378,7 +400,7 @@ impl LoginMon {
         let mut detail = odd.detail();
         if let Some(how) = s.heard {
             detail.push_str(&format!(
-                " The address is from the log of the web server: {}.",
+                " The address is what Proxmox's web server logged; {}.",
                 how
             ));
         }
@@ -417,58 +439,60 @@ impl LoginMon {
         };
         // (No account of the system has a colon in its name.)
         let account = |user: &str| format!("pve:{}", user);
-        let rest = &mut self.pve.rest;
-        rest.retain(|_, until| *until > now && *until <= now + PveUsers::JUDGED_SECS);
+        let day = now + 1..=now + PveUsers::JUDGED_SECS;
+        self.pve.judged.retain(|_, until| day.contains(until));
         for (user, ip) in used {
             let (a, net) = (account(&user.0), Some(user.1.as_str()));
-            let known = self.usual.knows(&a, &user.1, today);
-            if known && self.usual.odd(&a, net, today).is_none() {
+            let odd = self.usual.odd(&a, net, today).is_some();
+            if !odd && self.usual.knows(&a, &user.1, today) {
                 self.usual.note(&a, net, today, true);
-            } else if !rest.contains_key(&user) && self.pve.waiting.len() < PveUsers::MAX_WAITING {
-                self.pve.waiting.insert(user, ip);
+            } else if !self.pve.judged.contains_key(&user) {
+                self.pve.wait(user, ip, odd);
             }
         }
-        if self.pve.waiting.is_empty() || now.abs_diff(self.pve.asked) < PveUsers::ASK_SECS {
+        let waiting = &self.pve.waiting;
+        let new = waiting.keys().any(|w| !self.pve.doubted.contains(w));
+        let pause = [PveUsers::ASK_AGAIN_SECS, PveUsers::ASK_SECS][usize::from(new)];
+        if waiting.is_empty() || now.abs_diff(self.pve.asked) < pause {
             return;
         }
         self.pve.asked = now;
         let waiting = std::mem::take(&mut self.pve.waiting);
+        self.pve.doubted.clear();
         let users = waiting.keys().map(|(u, _)| u.as_str());
-        let users: BTreeSet<&str> = users.filter(|u| !pve::is_token(u)).collect();
+        let users: BTreeSet<&str> = users.filter(|u| pve::unnamed(u).is_none()).collect();
         let signed_in = if users.is_empty() {
             Some(HashSet::new())
         } else {
             signed_in(&users)
         };
-        for (user, ip) in waiting {
+        for (user, (ip, _)) in waiting {
             let how = match &signed_in {
-                _ if pve::is_token(&user.0) => {
-                    Some("not confirmed, because API tokens are logged nowhere else")
-                }
+                _ if pve::unnamed(&user.0).is_some() => pve::unnamed(&user.0),
                 None => Some("not confirmed, because the system's journal did not answer"),
                 Some(s) => s
                     .contains(&user.0)
                     .then_some("a sign-in of this user within the two hours before is on record"),
             };
-            if self.pve.rest.len() < PveUsers::MAX_REST {
-                let secs = match how {
-                    Some(_) => PveUsers::JUDGED_SECS,
-                    None => PveUsers::UNCONFIRMED_SECS,
-                };
-                self.pve.rest.insert(user.clone(), now + secs);
+            if how.is_none() {
+                self.pve.doubted.insert(user);
+                continue;
             }
-            if how.is_some() {
-                let sign_in = SignIn {
-                    account: &account(&user.0),
-                    user: &user.0,
-                    source: &ip.to_string(),
-                    via: "Proxmox VE web interface or API",
-                    heard: how,
-                    ..Default::default()
-                };
-                let mut f = Vec::new();
-                self.unusual(cfg, sign_in, &mut f);
-                out.extend(f);
+            let a = account(&user.0);
+            let sign_in = SignIn {
+                account: &a,
+                user: &user.0,
+                source: &ip.to_string(),
+                via: "Proxmox VE web interface or API",
+                heard: how,
+                ..Default::default()
+            };
+            let mut f = Vec::new();
+            self.unusual(cfg, sign_in, &mut f);
+            out.extend(f);
+            let known = self.usual.knows(&a, &user.1, today);
+            if !known && self.pve.judged.len() < PveUsers::MAX_JUDGED {
+                self.pve.judged.insert(user, now + PveUsers::JUDGED_SECS);
             }
         }
     }
@@ -864,26 +888,21 @@ impl LoginMon {
 
     #[cfg(target_os = "linux")]
     fn scan_pve(&mut self, cfg: &Config, now: u64, out: &mut Vec<Finding>) {
-        let on = self.today.is_some();
-        let Some(log) = self.pve_log.as_mut().filter(|_| on) else {
+        let Some(mut log) = self.pve_log.take_if(|_| self.today.is_some()) else {
             return;
         };
-        let mut used = BTreeMap::new();
+        let since = now.saturating_sub(PveUsers::TICKET_SECS);
         // (It is read a megabyte at a time.)
         for _ in 0..4 {
             let (lines, _) = log.read_new();
-            for r in lines.iter().filter_map(|l| pve::request(l)) {
-                let user = (r.user.to_string(), super::usual::network(r.ip));
-                if used.len() < PveUsers::MAX_NEW || used.contains_key(&user) {
-                    used.insert(user, r.ip);
-                }
-            }
+            let used = lines.iter().filter_map(|l| pve::request(l));
+            let used = used.map(|r| ((r.user.to_string(), super::usual::network(r.ip)), r.ip));
+            self.pve_users(cfg, used.collect(), now, |u| pve_signed_in(u, since), out);
             if lines.iter().map(|l| l.len() + 1).sum::<usize>() < 1 << 19 {
                 break;
             }
         }
-        let since = now.saturating_sub(PveUsers::TICKET_SECS);
-        self.pve_users(cfg, used, now, |u| pve_signed_in(u, since), out);
+        self.pve_log = Some(log);
     }
 
     #[cfg(windows)]
@@ -4538,9 +4557,10 @@ mod unusual_tests {
         let away = [("root@pam", AWAY)];
         assert!(pve(&mut m, now, &away, Some(&[])).is_empty());
         assert!(!m.usual.knows("pve:root@pam", "203.0.113.0/24", D + 19));
-        // Asked again after a while, not at once.
+        // Whoever had it made up first does not hide the real sign-in by it:
+        // while it goes on, or once it is over, the journal is asked again.
         assert!(pve(&mut m, now + 100, &away, Some(ROOT)).is_empty());
-        let f = pve(&mut m, now + 700, &away, Some(ROOT));
+        let f = pve(&mut m, now + 600, &[], Some(ROOT));
         assert_eq!(rules(&f), ["auth.new_network"]);
         // Whoever stops journald must not gain by it. Nor by using a token.
         let (mut m, now) = pve_settled();
@@ -4549,6 +4569,42 @@ mod unusual_tests {
         let f = pve(&mut m, now + 100, &[("mon@pve!graph", AWAY)], Some(&[]));
         assert!(f[0].evidence["confirmed"].contains("API tokens"));
         assert_eq!(f[0].severity, Severity::Medium);
+        // The journal does not write such a name as it is.
+        let name = "j\u{fffd}rg@pam";
+        let mut now = 1_800_000_000;
+        let mut m = after_days(20, |m| {
+            now += 86_400;
+            pve(m, now, &[(name, HOME)], Some(&[]));
+        });
+        let f = pve(&mut m, now + 100, &[(name, AWAY)], Some(&[]));
+        assert!(f[0].evidence["confirmed"].contains("another way"));
+    }
+
+    /// Names and networks can be made up in any number while somebody waits
+    /// for the journal.
+    #[test]
+    fn a_crowd_does_not_push_out_who_signs_in() {
+        let names: Vec<String> = (0..500).map(|i| format!("a{}@pve", i)).collect();
+        let crowd: Vec<_> = names.iter().map(|n| (n.as_str(), AWAY)).collect();
+        let nets: Vec<String> = (0..99).map(|i| format!("10.7.{}.1", i)).collect();
+        // (Of one who could be reported, but never signs in.)
+        let another: Vec<_> = nets.iter().map(|n| ("backup@pve", n.as_str())).collect();
+        for crowd in [crowd, another] {
+            let mut now = 1_800_000_000;
+            let mut m = after_days(20, |m| {
+                now += 86_400;
+                let used = [("root@pam", HOME), ("backup@pve", HOME)];
+                pve(m, now, &used, Some(&["root@pam", "backup@pve"]));
+            });
+            // (The journal has just been asked.)
+            m.pve.asked = now;
+            assert!(pve(&mut m, now + 5, &crowd, Some(ROOT)).is_empty());
+            assert!(pve(&mut m, now + 10, &[("root@pam", AWAY)], Some(ROOT)).is_empty());
+            assert!((2..=PveUsers::MAX_WAITING).contains(&m.pve.waiting.len()));
+            let f = pve(&mut m, now + 60, &[], Some(ROOT));
+            assert_eq!(rules(&f), ["auth.new_network"]);
+            assert_eq!(f[0].evidence["user"], "root@pam");
+        }
     }
 
     /// Made-up lines about somebody who is signed in: they are told of, and
@@ -4556,31 +4612,42 @@ mod unusual_tests {
     /// can be reported in a week.
     #[test]
     fn made_up_requests_silence_nothing() {
-        let (mut m, now) = pve_settled();
+        let (mut m, mut now) = pve_settled();
         let ips: Vec<String> = (11..40).map(|i| format!("10.1.{}.1", i)).collect();
         let made_up: Vec<(&str, &str)> = ips.iter().map(|i| ("root@pam", i.as_str())).collect();
-        let f = pve(&mut m, now, &made_up, Some(ROOT));
+        let mut f = Vec::new();
+        for _ in 0..5 {
+            f.extend(pve(&mut m, now, &made_up, Some(ROOT)));
+            now += 60;
+        }
         assert_eq!(f.len(), 3);
         assert!(f[2].detail.contains("several such logins"));
+        let again = m.usual.odd("pve:root@pam", Some("203.0.113.0/24"), D + 19);
+        assert!(again.is_some());
         m.usual.note("alice", None, D + 19, false);
-        assert!(m
-            .usual
-            .odd("pve:root@pam", Some("203.0.113.0/24"), D + 19)
-            .is_some());
         assert_eq!(m.usual.tell("alice", D + 19), Some(false));
-        // However many wait, the journal is asked once a minute.
-        assert!(m.pve.waiting.is_empty() && m.pve.rest.len() <= PveUsers::MAX_REST);
-        let many: Vec<String> = (0..500).map(|i| format!("u{}@pve", i)).collect();
-        let many: Vec<(&str, &str)> = many.iter().map(|u| (u.as_str(), AWAY)).collect();
-        let said = |_: &BTreeSet<&str>| -> Option<HashSet<String>> { panic!("asked again") };
-        let used = many.iter().map(|(u, ip)| {
-            (
-                (u.to_string(), "203.0.113.0/24".to_string()),
-                ip.parse().unwrap(),
-            )
-        });
-        m.pve_users(&extended(), used.collect(), now + 30, said, &mut Vec::new());
-        assert_eq!(m.pve.waiting.len(), PveUsers::MAX_WAITING);
+    }
+
+    /// The journal is asked once a minute, and rarely about those it did not
+    /// confirm. Who comes from the host itself is no news.
+    #[test]
+    fn the_journal_is_asked_now_and_then() {
+        let (mut m, now) = pve_settled();
+        let mut asked = Vec::new();
+        for t in (0..3600).step_by(5) {
+            let mut used = BTreeMap::new();
+            for (user, ip) in [("root@pam", AWAY), ("backup@pve", "127.0.0.1")] {
+                let ip: IpAddr = ip.parse().unwrap();
+                used.insert((user.into(), super::super::usual::network(ip)), ip);
+            }
+            let said = |users: &BTreeSet<&str>| {
+                asked.push((t, users.len()));
+                Some(HashSet::from(["backup@pve".to_string()]))
+            };
+            m.pve_users(&extended(), used, now + t, said, &mut Vec::new());
+        }
+        assert_eq!(asked[0], (0, 2));
+        assert_eq!(asked[1..], [600, 1200, 1800, 2400, 3000].map(|t| (t, 1)));
     }
 
     /// The whole way from the file, which can be anything.
@@ -4592,25 +4659,28 @@ mod unusual_tests {
         std::fs::create_dir_all(&d).unwrap();
         let log = d.join("access.log");
         std::fs::write(&log, "").unwrap();
-        let mut m = after_days(1, |m| {
-            m.pve_log = Some(Tail::careful(log.to_str().unwrap()));
-        });
+        let (mut m, now) = pve_settled();
+        m.pve_log = Some(Tail::careful(log.to_str().unwrap()));
         let mut out = Vec::new();
-        m.scan_pve(&extended(), 1_800_000_000, &mut out);
+        m.scan_pve(&extended(), now, &mut out);
         let line = |u: &str| {
-            format!("::ffff:{} - {} [31/12/2026:10:00:00 +0100] \"GET /api2/json/version HTTP/1.1\" 200 9\n", HOME, u)
+            format!("::ffff:{} - {} [31/12/2026:10:00:00 +0100] \"GET /api2/json/version HTTP/1.1\" 200 9\n", AWAY, u)
         };
-        // (A token: the journal is not asked.)
-        let lines = [line("-"), line("mon@pve!graph"), line("mon@pve!graph")];
-        std::fs::write(&log, lines.concat()).unwrap();
-        m.scan_pve(&extended(), 1_800_000_000, &mut out);
-        assert!(m.usual.knows("pve:mon@pve!graph", "192.0.2.0/24", D));
+        // (Tokens: the journal is not asked.) However many are made up before
+        // the one that counts.
+        let mut lines: String = (0..9000).map(|i| line(&format!("a@pve!t{}", i))).collect();
+        lines += &(line("-") + &line("mon@pve!graph") + &line("mon@pve!graph"));
+        assert!(lines.len() > 1 << 19 && lines.len() < 1 << 20);
+        std::fs::write(&log, lines).unwrap();
+        m.scan_pve(&extended(), now, &mut out);
+        assert_eq!(rules(&out), ["auth.new_network"]);
+        assert_eq!(out[0].evidence["user"], "mon@pve!graph");
         std::fs::remove_file(&log).unwrap();
         let path = std::ffi::CString::new(log.to_str().unwrap()).unwrap();
         // SAFETY: a path that ends in a NUL byte.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        m.scan_pve(&extended(), 1_800_000_000, &mut out);
-        assert!(out.is_empty());
+        m.scan_pve(&extended(), now + 100, &mut out);
+        assert_eq!(out.len(), 1);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

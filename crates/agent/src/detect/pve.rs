@@ -75,8 +75,18 @@ fn is_user(user: &str) -> bool {
         && token.is_none_or(word)
 }
 
+/// Why the journal does not name this user when they sign in, if so.
+pub fn unnamed(user: &str) -> Option<&'static str> {
+    if is_token(user) {
+        return Some("not confirmed, because API tokens are logged nowhere else");
+    }
+    // (An "ö" is "\u00f6" there, and one odd byte in the web server's log.)
+    let odd = !user.is_ascii();
+    odd.then_some("not confirmed, because the system's journal writes this name in another way")
+}
+
 /// An API token: whoever uses one never signs in.
-pub fn is_token(user: &str) -> bool {
+fn is_token(user: &str) -> bool {
     user.contains('!')
 }
 
