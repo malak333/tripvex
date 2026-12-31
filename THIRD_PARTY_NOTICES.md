@@ -11,7 +11,7 @@ from `Cargo.lock`. Do not edit by hand: run `scripts/release.sh` or
 
 | License | Crates |
 | --- | ---: |
-| MIT License | 209 |
+| MIT License | 210 |
 | ISC License | 23 |
 | Unicode License v3 | 21 |
 | Apache License 2.0 | 5 |
@@ -2687,6 +2687,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [md-5 0.11.0](https://github.com/RustCrypto/hashes)
+- [sha1 0.11.0](https://github.com/RustCrypto/hashes)
 - [sha2 0.11.1](https://github.com/RustCrypto/hashes)
 
 ```text
