@@ -136,7 +136,7 @@ pub fn is_loader(path: &str) -> bool {
 }
 
 /// `/lib64/ld-linux-x86-64.so.2 /usr/bin/id`: the program that really runs.
-fn behind_loader(p: &ProcInfo) -> Option<ProcInfo> {
+pub(super) fn behind_loader(p: &ProcInfo) -> Option<ProcInfo> {
     if !is_loader(program_name(&p.exe)) {
         return None;
     }
@@ -1151,7 +1151,7 @@ const MANAGES_FIREWALL: &[&str] = &[
 
 /// The name and the arguments of a command for the firewall. Those of ufw and
 /// firewalld are scripts, so what runs is their interpreter.
-fn firewall_command(p: &ProcInfo) -> (String, Vec<&str>) {
+pub(super) fn firewall_command(p: &ProcInfo) -> (String, Vec<&str>) {
     let (name, args) = (name_of(p), arguments(p));
     let exe = basename(&p.exe);
     let runs = |n: &str| code::interpreter(n) || procs::is_shell(&norm_name(n));
@@ -1176,9 +1176,9 @@ fn firewall_command(p: &ProcInfo) -> (String, Vec<&str>) {
     (name, args)
 }
 
-/// Only root may change the rules. (Whoever is root in a container or in a
-/// namespace of their own has another firewall.)
-fn may_change_firewall(p: &ProcInfo) -> bool {
+/// Is this root of this host? (Not whoever is root in a container or in a
+/// namespace of their own: they have another firewall, too.)
+pub(super) fn is_root(p: &ProcInfo) -> bool {
     p.user == "root"
         || !p.user.is_empty()
             && crate::detect::accounts::uid_names()
@@ -1203,7 +1203,7 @@ pub fn changes_firewall(p: &ProcInfo) -> bool {
             "nft" | "ufw" | "firewall-cmd" | "systemctl" | "service" | "rc-service"
         );
     // (Over before it could be read whose it was: the rules tell.)
-    tool && (p.user.is_empty() || may_change_firewall(p))
+    tool && (p.user.is_empty() || is_root(p))
 }
 
 /// A command that may have switched the firewall off. `firewall::Firewall`
@@ -1212,7 +1212,7 @@ fn firewall(p: &ProcInfo, above: &[&ProcInfo]) -> Option<Finding> {
     let (name, args) = firewall_command(p);
     let sure = opens_firewall(&name, &args);
     let what = sure.or_else(|| may_open_firewall(&name, &args))?;
-    if !may_change_firewall(p) {
+    if !is_root(p) {
         return None;
     }
     let manages = |a: &&ProcInfo| {

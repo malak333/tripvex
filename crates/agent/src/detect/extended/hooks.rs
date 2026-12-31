@@ -336,7 +336,7 @@ fn generated(path: &str) -> bool {
 }
 
 /// Is a package manager at work, or was it until a moment ago?
-fn packages_changing() -> bool {
+pub(super) fn packages_changing() -> bool {
     let just = |p: &str| {
         let m = std::fs::metadata(p).and_then(|m| m.modified());
         m.is_ok_and(|t| t.elapsed().map_or(true, |e| e.as_secs() < 120))

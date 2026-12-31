@@ -363,6 +363,29 @@ pub fn held_below(top: &str, path: &Path) -> std::io::Result<Held> {
     Ok(at)
 }
 
+/// The same after a look at the mounts: `None` if it lies where nobody may
+/// answer. For a file in a directory that is not root's. Its owner can have
+/// something mounted there at any moment, so this looks again before each step
+/// that would wait for it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn held_now(path: &Path) -> Option<Held> {
+    let near = || Places::now().near(Path::new("/"), path).then_some(());
+    near()?;
+    let dir = held(path.parent()?).ok()?;
+    near()?;
+    let file = dir.entry(path.file_name()?).ok()?;
+    near()?;
+    Some(file)
+}
+
+/// The first `max` bytes of the regular file there.
+#[allow(dead_code)] // the output of Proxmox VE's tasks
+pub fn read_now(path: &Path, max: u64) -> Option<Vec<u8>> {
+    let held = held_now(path)?;
+    held.metadata().ok().filter(|m| m.is_file())?;
+    held.read(max)
+}
+
 /// `fs::symlink_metadata` for a path without links on the way.
 pub fn stat(path: &Path) -> std::io::Result<Metadata> {
     held(path)?.metadata()

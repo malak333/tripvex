@@ -147,7 +147,7 @@ pub fn host(u: &str) -> String {
 
 /// Is this word an address? It has no `https://`, and in a command line that
 /// is all there is, a word can be anything: part of a header, a token.
-fn like_a_host(w: &str) -> bool {
+pub(super) fn like_a_host(w: &str) -> bool {
     let h = host(w);
     let port = w
         .split(['/', '?'])
@@ -168,7 +168,7 @@ fn like_a_host(w: &str) -> bool {
 }
 
 /// One step through a command line.
-enum Word<'a> {
+pub(super) enum Word<'a> {
     /// An option, by its name without dashes, and its value if it takes one.
     Option(&'a str, &'a str),
     Plain(&'a str),
@@ -177,7 +177,7 @@ enum Word<'a> {
 /// Read options as getopt (and curl) do: `-sSfT x`, `-Tx`, `--upload-file x`,
 /// `--upload-file=x`. `short` and `long` are those with a value. Ends when
 /// `each` says so.
-fn options<'a>(
+pub(super) fn options<'a>(
     args: &[&'a str],
     short: &str,
     long: &[&str],

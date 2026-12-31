@@ -25,12 +25,12 @@ pub fn text_of(b: &[u8]) -> String {
 
 /// One command of a line, and what stands before it.
 #[derive(Debug, Default)]
-struct Cmd<'a> {
+pub(super) struct Cmd<'a> {
     /// "", ";", "&", "|", "$(", "<(", "`" ...
-    after: &'static str,
-    words: Vec<&'a str>,
+    pub(super) after: &'static str,
+    pub(super) words: Vec<&'a str>,
     /// It is started and left running.
-    left: bool,
+    pub(super) left: bool,
 }
 
 fn words(s: &str) -> Vec<&str> {
@@ -94,7 +94,7 @@ fn commands_of(line: &str) -> Vec<Cmd<'_>> {
     out
 }
 
-fn base(w: &str) -> &str {
+pub(super) fn base(w: &str) -> &str {
     w.rsplit('/').next().unwrap_or(w)
 }
 
@@ -158,7 +158,7 @@ fn is_shell(name: &str) -> bool {
     .contains(&name)
 }
 
-fn is_interpreter(name: &str) -> bool {
+pub(super) fn is_interpreter(name: &str) -> bool {
     ["python", "perl", "ruby", "php", "node", "lua"]
         .iter()
         .any(|p| {
@@ -204,7 +204,7 @@ fn reads_commands(c: &Cmd) -> bool {
 
 const TEMP: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/"];
 
-fn in_temp(p: &str) -> bool {
+pub(super) fn in_temp(p: &str) -> bool {
     TEMP.iter().any(|d| p.starts_with(d))
 }
 
@@ -431,7 +431,7 @@ fn replaces(l: &str, rest: &[&str]) -> bool {
 }
 
 /// `chmod +x file`, `chmod 755 file`
-fn makes_program(c: &Cmd) -> bool {
+pub(super) fn makes_program(c: &Cmd) -> bool {
     c.program().is_some_and(|(p, args)| {
         base(p) == "chmod"
             && args.first().is_some_and(|m| {

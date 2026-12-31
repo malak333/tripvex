@@ -867,6 +867,8 @@ fn xml_data(xml: &str, name: &str) -> Option<String> {
 #[cfg(target_os = "linux")]
 pub struct Tail {
     pub path: String,
+    /// Not only root decides what lies at this path.
+    careful: bool,
     offset: u64,
     inode: u64,
     primed: bool,
@@ -879,10 +881,51 @@ impl Tail {
     pub(super) fn new(path: &str) -> Tail {
         Tail {
             path: path.to_string(),
+            careful: false,
             offset: 0,
             inode: 0,
             primed: false,
             last: None,
+        }
+    }
+
+    /// For a log in a directory that belongs to somebody else than root. They
+    /// can put a link there, a FIFO, or a file system that never answers. None
+    /// of these is followed or waited for: it is as if there was no log.
+    #[allow(dead_code)] // Proxmox VE's access.log and its task logs
+    pub(super) fn careful(path: &str) -> Tail {
+        Tail {
+            careful: true,
+            ..Tail::new(path)
+        }
+    }
+
+    /// Which file is there now, and how long it is. Where care is needed, what
+    /// is opened and read afterwards is this very one, whatever becomes of its
+    /// name.
+    fn look(&self) -> Option<Log> {
+        use std::os::unix::fs::MetadataExt;
+        if self.careful {
+            let held = super::extended::places::held_now(self.path.as_ref())?;
+            let file = held.quick().filter(|q| q.is_file())?;
+            return Some(Log {
+                inode: file.id.1,
+                len: file.size,
+                held: Some(held),
+            });
+        }
+        let m = std::fs::metadata(&self.path).ok()?;
+        Some(Log {
+            inode: m.ino(),
+            len: m.len(),
+            held: None,
+        })
+    }
+
+    fn open(&self, log: &Log) -> Option<std::fs::File> {
+        match &log.held {
+            Some(held) => held.open(),
+            None => std::fs::File::open(&self.path).ok(),
         }
     }
 
@@ -894,8 +937,8 @@ impl Tail {
     /// Is this another file than the one read so far, or the same one
     /// emptied? The next `read_new` would start at its beginning.
     pub(super) fn replaced(&self) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(&self.path).is_ok_and(|m| m.ino() != self.inode || m.len() < self.offset)
+        self.look()
+            .is_some_and(|l| l.inode != self.inode || l.len < self.offset)
     }
 
     /// Start with what is there already: the whole lines among the last
@@ -904,7 +947,7 @@ impl Tail {
         use std::io::{Read, Seek, SeekFrom};
         use std::os::unix::fs::MetadataExt;
         let mut buf = Vec::new();
-        let Ok(mut f) = std::fs::File::open(&self.path) else {
+        let Some(mut f) = self.look().and_then(|l| self.open(&l)) else {
             return Vec::new();
         };
         let Ok(meta) = f.metadata() else {
@@ -930,29 +973,28 @@ impl Tail {
     /// truncated in place.
     pub(super) fn read_new(&mut self) -> (Vec<String>, bool) {
         use std::io::{Read, Seek, SeekFrom};
-        use std::os::unix::fs::MetadataExt;
-        let Ok(meta) = std::fs::metadata(&self.path) else {
+        let Some(log) = self.look() else {
             return (Vec::new(), false);
         };
         if !self.primed {
             self.primed = true;
-            self.offset = meta.len();
-            self.inode = meta.ino();
+            self.offset = log.len;
+            self.inode = log.inode;
             return (Vec::new(), false);
         }
         let mut truncated = false;
-        if meta.ino() != self.inode {
-            self.inode = meta.ino();
+        if log.inode != self.inode {
+            self.inode = log.inode;
             self.offset = 0;
-        } else if meta.len() < self.offset {
+        } else if log.len < self.offset {
             truncated = true;
             self.offset = 0;
         }
-        if meta.len() == self.offset {
+        if log.len == self.offset {
             return (Vec::new(), truncated);
         }
         let mut buf = Vec::new();
-        if let Ok(mut f) = std::fs::File::open(&self.path) {
+        if let Some(mut f) = self.open(&log) {
             if f.seek(SeekFrom::Start(self.offset)).is_ok() {
                 let _ = f.take(1 << 20).read_to_end(&mut buf);
             }
@@ -972,6 +1014,14 @@ impl Tail {
             .collect();
         (lines, truncated)
     }
+}
+
+/// A log as `Tail` finds it at one moment.
+#[cfg(target_os = "linux")]
+struct Log {
+    inode: u64,
+    len: u64,
+    held: Option<super::extended::places::Held>,
 }
 
 /// "last message repeated 4 times" (sysklogd, older rsyslog): how many
@@ -1701,6 +1751,82 @@ pub fn parse_quser(text: &str) -> Vec<Session> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_log_that_somebody_else_can_replace() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+        let d = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let d = d.join(format!("tripvex-careful-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("proxy")).unwrap();
+        let (log, other) = (d.join("proxy/access.log"), d.join("other"));
+        std::fs::write(&other, "secret\n").unwrap();
+        std::fs::write(&log, "before\n").unwrap();
+        let add = |text: &str| {
+            let mut f = std::fs::OpenOptions::new();
+            let mut f = f.append(true).create(true).open(&log).unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+        };
+        let lines = |l: &[&str]| l.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        for careful in [true, false] {
+            std::fs::write(&log, "before\n").unwrap();
+            let mut t = Tail::new(log.to_str().unwrap());
+            t.careful = careful;
+            assert_eq!(t.read_new(), (vec![], false));
+            add("one\ntwo\nhal");
+            assert_eq!(t.read_new(), (lines(&["one", "two"]), false));
+            add("f\n");
+            assert_eq!(t.read_new(), (lines(&["half"]), false));
+            // Rotated.
+            assert!(!t.replaced());
+            std::fs::rename(&log, d.join("proxy/access.log.1")).unwrap();
+            assert_eq!(t.read_new(), (vec![], false));
+            add("new\n");
+            assert!(t.replaced());
+            assert_eq!(t.read_new(), (lines(&["new"]), false));
+            // Emptied.
+            std::fs::write(&log, "x\n").unwrap();
+            assert_eq!(t.read_new(), (lines(&["x"]), true));
+            assert_eq!(t.start_with_last(100), lines(&["x"]));
+        }
+
+        let mut t = Tail::careful(log.to_str().unwrap());
+        assert_eq!(t.read_new(), (vec![], false));
+        let mut nothing = |what: &str| {
+            assert_eq!(t.read_new(), (vec![], false), "{}", what);
+            assert!(!t.replaced(), "{}", what);
+            assert!(t.start_with_last(100).is_empty(), "{}", what);
+            let read = super::super::extended::places::read_now(&log, 100);
+            assert!(read.is_none(), "{}", what);
+        };
+        std::fs::remove_file(&log).unwrap();
+        nothing("gone");
+        symlink(&other, &log).unwrap();
+        nothing("a link");
+        std::fs::remove_file(&log).unwrap();
+        let c = std::ffi::CString::new(log.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        nothing("a FIFO");
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        nothing("a directory");
+        std::fs::remove_dir_all(d.join("proxy")).unwrap();
+        std::fs::create_dir(d.join("real")).unwrap();
+        std::fs::write(d.join("real/access.log"), "secret\n").unwrap();
+        symlink("real", d.join("proxy")).unwrap();
+        nothing("a link on the way");
+        // The log is back.
+        std::fs::remove_file(d.join("proxy")).unwrap();
+        std::fs::create_dir(d.join("proxy")).unwrap();
+        add("back\n");
+        // (With the same number, if the file system gives it again.)
+        assert_eq!(t.read_new().0, lines(&["back"]));
+        let read = super::super::extended::places::read_now(&log, 3);
+        assert_eq!(read.unwrap(), b"bac");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     fn rules(f: &[Finding]) -> Vec<&str> {
         f.iter().map(|f| f.rule.as_str()).collect()

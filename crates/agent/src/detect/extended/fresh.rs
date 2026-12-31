@@ -139,7 +139,7 @@ const BUILT: &[&str] = &["node_modules", "target", "build", "dist", "out", "obj"
 
 /// What a process is called here: for a script by its own name, not that of
 /// what runs it.
-fn names(a: &ProcInfo) -> Vec<String> {
+pub(super) fn names(a: &ProcInfo) -> Vec<String> {
     let name = starts::name_of(a);
     let words: Vec<&str> = a.cmdline.split_whitespace().collect();
     let args = words.get(1..).unwrap_or_default();
@@ -179,12 +179,12 @@ fn one_of(names: &[String], list: &[&str]) -> bool {
     })
 }
 
-fn manages_packages(a: &ProcInfo) -> bool {
+pub(super) fn manages_packages(a: &ProcInfo) -> bool {
     one_of(&names(a), PACKAGE_MANAGERS) || starts::package_script(a)
 }
 
 /// Is this a build, or the installation of something?
-fn builds(a: &ProcInfo) -> bool {
+pub(super) fn builds(a: &ProcInfo) -> bool {
     let names = names(a);
     let words: Vec<&str> = a.cmdline.split_whitespace().collect();
     // What a program such as npm was told: `npm run build`

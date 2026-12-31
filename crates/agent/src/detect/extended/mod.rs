@@ -24,6 +24,7 @@ mod secrets;
 mod sends;
 mod starts;
 mod startup;
+mod told;
 mod traces;
 mod web;
 
@@ -48,6 +49,8 @@ pub use hooks::watches;
 pub use starts::is_loader;
 #[cfg(target_os = "linux")]
 pub use startup::changed_at_home;
+#[allow(unused_imports)] // (so far only the rules in here use them)
+pub use told::{today, Daily, Told};
 
 pub const NEW_PROGRAM_RULE: &str = "proc.new_program";
 
@@ -69,6 +72,17 @@ pub const RULES: &[&str] = &[
     traces::DNS_RULE,
     traces::CONFIG_RULE,
 ];
+
+/// Of these rules only one reports a start (see `told::one_per_start`)...
+const ONE_PER_START: &[&str] = &[
+    "proc.app_shell",
+    "proc.tunnel",
+    "proc.campaign_name",
+    "net.drop_site",
+    "cred.metadata",
+];
+/// ... or an older one that is about the same thing.
+const TOGETHER_WITH: &[&str] = &[starts::SERVICE_RULE];
 
 /// Are findings of this rule rated low that are most likely harmless?
 pub fn rates_low(rule: &str) -> bool {
@@ -148,6 +162,8 @@ pub struct Memory {
     keeps_out: Option<firewall::Both>,
     /// The settings an agent left in the usual state directory were looked at.
     config_moved: bool,
+    /// How much was reported today.
+    daily: Daily,
     /// It is still to be seen whether the firewall stays open.
     #[serde(skip)]
     firewall_waits: bool,
@@ -194,6 +210,7 @@ impl Memory {
         ] {
             changed |= std::mem::take(&mut b.changed);
         }
+        changed |= std::mem::take(&mut self.daily.changed);
         changed
     }
 }
@@ -336,7 +353,7 @@ fn tidy(mut f: Finding) -> Finding {
 }
 
 /// The same text for the same thing in another version, or on another day.
-fn without_numbers(s: &str) -> String {
+pub(super) fn without_numbers(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     // (And for names with a hash in them.)
     for word in s.split_inclusive(|c: char| !c.is_ascii_alphanumeric()) {
@@ -369,6 +386,26 @@ fn without_numbers(s: &str) -> String {
             }
         }
         out.push_str(end);
+    }
+    out
+}
+
+/// A program under the same name after an update: without its version, the
+/// hash in front of it in a Nix or Guix store, and whatever else changes with
+/// each build. Good for knowing it again. It proves nothing: anybody can give
+/// a file such a name.
+#[allow(dead_code)] // proc.app_shell, proc.tunnel, defense.tool_off, windows
+pub(super) fn same_program(path: &str) -> String {
+    let path = path.trim_end_matches(" (deleted)");
+    let of_store = ["/nix/store/", "/gnu/store/"].iter().find_map(|store| {
+        let (hash, rest) = path.strip_prefix(store)?.split_once('-')?;
+        let is = hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_alphanumeric());
+        is.then(|| format!("{}{}", store, rest))
+    });
+    let mut out = without_numbers(of_store.as_deref().unwrap_or(path));
+    // (22.3 is 22.3.1 a month later.)
+    while out.contains("#.#") {
+        out = out.replace("#.#", "#");
     }
     out
 }
@@ -757,7 +794,10 @@ impl Extended {
                 crate::warn!("written files and credential reads: there were more than could be looked at, some were missed (at least {} reports)", lost);
             }
         }
-        out.into_iter()
+        out.extend(memory.daily.summaries());
+        let seen = started.iter().chain(&fresh).map(|c| (c.p.pid, c.p.start));
+        told::one_per_start(out, ONE_PER_START, TOGETHER_WITH, seen)
+            .into_iter()
             .map(|f| without_lines(cfg, tidy(f)))
             .collect()
     }
@@ -1267,6 +1307,39 @@ mod tests {
             without_numbers("/srv/x/8f3kQz"),
             without_numbers("/srv/x/Lm2pXa")
         );
+    }
+
+    #[test]
+    fn the_same_program_after_an_update() {
+        let node = "/nix/store/0a1b2c3d4f5g6h7i8j9k0l1m2n3p4q5r-nodejs-22.3.0/bin/node";
+        for (a, b) in [
+            (
+                node,
+                "/nix/store/zzzb2c3d4f5g6h7i8j9k0l1m2n3p4q5r-nodejs-22.12/bin/node (deleted)",
+            ),
+            ("/opt/app-1.2/bin/x", "/opt/app-1.2.14/bin/x"),
+            ("/usr/bin/python3.11", "/usr/bin/python3.13"),
+            (
+                "/srv/app/releases/a3f9c1e/run",
+                "/srv/app/releases/0c2e9fd/run",
+            ),
+            (
+                "/opt/frp_0.61.0_linux_amd64/frpc",
+                "/opt/frp_0.61.1_linux_amd64/frpc",
+            ),
+        ] {
+            assert_eq!(same_program(a), same_program(b));
+        }
+        assert_eq!(same_program(node), "/nix/store/nodejs-#/bin/node");
+        assert_eq!(same_program("/usr/sbin/sshd"), "/usr/sbin/sshd");
+        for other in [
+            "/nix/store/0a1b2c3d4f5g6h7i8j9k0l1m2n3p4q5r-python-22.3.0/bin/node",
+            "/nix/store/short-nodejs-22.3.0/bin/node",
+            "/home/ann/nix/store/0a1b2c3d4f5g6h7i8j9k0l1m2n3p4q5r-nodejs-22.3.0/bin/node",
+            "/nix/store/0a1b2c3d4f5g6h7i8j9k0l1m2n3p4q5r-nodejs-22.3.0/bin/npm",
+        ] {
+            assert_ne!(same_program(other), same_program(node), "{}", other);
+        }
     }
 
     #[test]
