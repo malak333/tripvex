@@ -269,8 +269,10 @@ Both hosts are in the lab: `pve9` and `nixos` in
 - **CentOS 5 / 6**: no systemd; `install` writes `/etc/init.d/tripvex-agent`
   and registers it with `chkconfig`.
 - **Linux isolation** uses `iptables` + `ip6tables` in a dedicated
-  `TRIPVEX_ISOLATE` chain; falls back to an `nftables` table, then to
-  taking interfaces down.
+  `TRIPVEX_ISOLATE` chain and, on kernels from 4.18 on, the `nftables` table
+  `inet tripvex_isolate` as well, where `nft` is installed. Without `iptables`
+  it uses the table alone, and without either it takes the interfaces down.
+  To undo it by hand, remove both.
 - **macOS isolation** loads a `pf` ruleset; `release` reloads `/etc/pf.conf`.
 - **Windows isolation** exports the firewall policy, disables existing rules,
   and sets block-in / block-out with an allow rule for the server; `release`

@@ -94,9 +94,11 @@ whichever unit wins.
 every process, changes the firewall, locks accounts, can power off). It is
 restarted forever (`StartLimitIntervalSec=0`), protected from the OOM killer
 (`OOMScoreAdjust=-900`) and capped so it can never starve the host it
-protects (`MemoryMax=512M`, `TasksMax=256`, lower CPU and IO weight).
+protects (`MemoryMax=512M`, `TasksMax=256`, lower CPU and IO weight). It starts
+`tripvex-agent-boot.service`, which puts the isolation of a host that is cut off
+back in place before the network comes up, and otherwise does nothing.
 
-Check both units on a target system with
+Check the units on a target system with
 `systemd-analyze verify /usr/lib/systemd/system/tripvex-*.service` (CI does
 this on Ubuntu 24.04 and Rocky Linux 9).
 

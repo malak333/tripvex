@@ -262,6 +262,7 @@ mod linux {
             }
             judged.push_back(Captured {
                 ancestors: Vec::new(),
+                started_by: Vec::new(),
                 ..c.clone()
             });
         }
@@ -492,7 +493,8 @@ mod linux {
         }
     }
 
-    fn queue(c: Captured, cfg: &Config) {
+    fn queue(mut c: Captured, cfg: &Config) {
+        c.ask_who_started(cfg);
         // An allowed command is only recorded: that can wait.
         let urgent = |f: &tripvex_common::Finding| f.rule != crate::detect::shells::ALLOWED_RULE;
         let found = procs::evaluate_captured(&c, cfg);

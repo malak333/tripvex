@@ -35,11 +35,13 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static ISOLATED: AtomicU8 = AtomicU8::new(0);
 
 fn note_isolation(state: &State) {
-    ISOLATED.store(
-        if state.isolation.is_empty() { 1 } else { 2 },
-        Ordering::Relaxed,
-    );
+    let isolated = !state.isolation.is_empty() && !state.isolation_lapsed;
+    ISOLATED.store(if isolated { 2 } else { 1 }, Ordering::Relaxed);
 }
+
+/// Send the next heartbeat now. (The server takes a host that raises an alert
+/// without a containment for connected, until a heartbeat says otherwise.)
+static HEARTBEAT_NOW: AtomicBool = AtomicBool::new(false);
 
 /// When this host last contained itself, and for which incident. A release
 /// that was fetched before that was not meant for it.
@@ -223,8 +225,11 @@ fn main() -> ExitCode {
             replace_config: args.replace_config,
         }),
         "uninstall" => install::uninstall(),
-        // Not for people: the call the agent makes at start, from a newly
-        // started process, to see its audit rules work (see detect/audit.rs).
+        // Not for people, these two: what the service manager runs before it
+        // brings the network up, and the call the agent makes at start, from a
+        // newly started process, to see its audit rules work (see
+        // detect/audit.rs).
+        "isolate-at-boot" => Config::load(&cfg_path).and_then(|c| respond::isolate_at_boot(&c)),
         "audit-selftest" => {
             let _ = std::net::UdpSocket::bind("127.0.0.1:0");
             Ok(())
@@ -369,6 +374,7 @@ fn handle_incident(
         hold: current_hold(cfg, disp, &mut engine.state, now),
         startup,
         test,
+        own: startup && findings.iter().all(|f| about_itself(&f.rule)),
     };
     // For whoever arms this host later.
     let unheeded = respond::unheeded(cfg, situation, &findings);
@@ -558,6 +564,9 @@ fn handle_incident(
     )
     .detail("The agent announced a response and could not carry it out. This host is NOT fully contained: act by hand.")
     .ev("incident", &incident_id);
+    let Some(f) = detect::apply_rule_overrides(cfg, vec![f]).pop() else {
+        return;
+    };
     let id = alert::new_incident_id(&disp.agent.id);
     for (phase, seq) in [
         (Phase::Detected, 1u8),
@@ -570,7 +579,7 @@ fn handle_incident(
             seq,
             ts: tripvex_common::now(),
             agent: disp.agent.clone(),
-            severity: Severity::Critical,
+            severity: f.severity,
             summary: f.title.clone(),
             findings: vec![f.clone()],
             context: None,
@@ -583,6 +592,10 @@ fn handle_incident(
     }
 }
 
+fn about_itself(rule: &str) -> bool {
+    rule.starts_with("agent.") || rule.starts_with("response.")
+}
+
 /// Tell the server something about the agent itself. It never contains the
 /// host (`startup`), whatever response.min_severity is.
 fn report_self(cfg: &Config, disp: &Dispatcher, engine: &mut Engine, f: Finding) {
@@ -590,6 +603,49 @@ fn report_self(cfg: &Config, disp: &Dispatcher, engine: &mut Engine, f: Finding)
     if !f.is_empty() {
         util::alive();
         handle_incident(cfg, disp, engine, f, true, false);
+    }
+}
+
+/// Keeps an isolated host isolated, and tells the server when it was not.
+#[derive(Default)]
+struct Upkeep {
+    last: Option<Instant>,
+    /// Found before there was a way to tell the server.
+    found: respond::Upkeep,
+    lapses: respond::Lapses,
+    /// Looks in a row after which the host was not cut off.
+    in_vain: u32,
+}
+
+impl Upkeep {
+    /// Often: another program can undo the isolation at any time. Less often
+    /// once it could not be put back for half a minute, because each try takes
+    /// a while.
+    fn run(&mut self, cfg: &Config, disp: &Dispatcher, engine: &mut Engine, hold: respond::Hold) {
+        let mut found = std::mem::take(&mut self.found);
+        let every = if self.in_vain >= 6 { 30 } else { 5 };
+        if self
+            .last
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(every))
+        {
+            self.last = Some(Instant::now());
+            if found == respond::Upkeep::Fine {
+                // A server's machine that an earlier version isolated, or a
+                // hypervisor from before it was exempted, is not cut off again
+                // once its rules are gone.
+                let held = hold.is_about_this_machine();
+                found = respond::maintain(cfg, &mut engine.state, false, held);
+                note_isolation(&engine.state);
+            }
+            self.in_vain = match engine.state.isolation_lapsed {
+                true => self.in_vain.saturating_add(1),
+                false => 0,
+            };
+        }
+        if let Some(f) = self.lapses.note(&found, Instant::now()) {
+            report_self(cfg, disp, engine, f);
+            HEARTBEAT_NOW.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -795,6 +851,9 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
                     if STOP.load(Ordering::SeqCst) {
                         return;
                     }
+                    if HEARTBEAT_NOW.swap(false, Ordering::Relaxed) {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(250));
                 }
             }
@@ -810,15 +869,31 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         .collect();
     disp.remember_servers(&known);
     // Before anything on the network: a rebooted host is isolated again.
+    // (Also if that was done before the network came up: what is known about
+    // this network's DHCP servers now was not known then.)
     release::serve(&cfg, &mut engine.state);
-    if !hold.is_about_this_machine() {
-        respond::maintain(&cfg, &mut engine.state);
-    }
-    note_isolation(&engine.state);
+    let held = hold.is_about_this_machine();
+    let mut upkeep = Upkeep {
+        found: respond::maintain(&cfg, &mut engine.state, true, held),
+        ..Upkeep::default()
+    };
+    let servers = |state: &State| -> std::collections::BTreeSet<String> {
+        state.server_ips.iter().cloned().collect()
+    };
+    let before = servers(&engine.state);
     remember_servers(
         &mut engine.state,
         &disp.server_ips_within(Duration::from_secs(5)),
     );
+    // The server has moved, and the config now says where to: an isolated host
+    // must be able to reach it there.
+    if servers(&engine.state) != before {
+        let found = respond::maintain(&cfg, &mut engine.state, true, held);
+        if upkeep.found == respond::Upkeep::Fine {
+            upkeep.found = found;
+        }
+    }
+    note_isolation(&engine.state);
     // Trade the shared token for this agent's own key (once).
     let mut enrolled = match enroll_within(&disp) {
         Ok(true) => true,
@@ -897,13 +972,8 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         if asked || last_upkeep.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
             last_upkeep = Some(Instant::now());
             hold = note_hold(&cfg, &disp, &mut engine.state);
-            // A server's machine that an earlier version isolated, or a
-            // hypervisor from before it was exempted, is not cut off again
-            // once its rules are gone.
-            if !hold.is_about_this_machine() {
-                respond::maintain(&cfg, &mut engine.state);
-            }
         }
+        upkeep.run(&cfg, &disp, &mut engine, hold);
         // Forgotten only once they are on their way (or spooled).
         let reports = arm::reports(&engine.state);
         let n = reports.len();
@@ -990,6 +1060,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
             // At once, not after the next pass, which may isolate the host
             // for something new: the release would then be refused.
             serve_commands(&mut engine.state);
+            upkeep.run(&cfg, &disp, &mut engine, hold);
             std::thread::sleep(Duration::from_millis(200));
         }
     }
@@ -1224,6 +1295,22 @@ fn enroll_within(disp: &Dispatcher) -> Result<bool, String> {
 #[cfg(test)]
 mod review_tests {
     use super::*;
+
+    #[test]
+    fn a_heartbeat_does_not_call_a_lapsed_isolation_isolated() {
+        let mut st = State::default();
+        let told = |st: &State| {
+            note_isolation(st);
+            yes_no(&ISOLATED)
+        };
+        assert_eq!(told(&st), Some(false));
+        st.isolation = vec!["iptables".into()];
+        assert_eq!(told(&st), Some(true));
+        st.isolation_lapsed = true;
+        assert_eq!(told(&st), Some(false));
+        assert!(about_itself("agent.isolation_undone") && about_itself("response.failed"));
+        assert!(!about_itself("proc.service_shell"));
+    }
 
     fn containing() -> Action {
         Action {

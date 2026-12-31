@@ -6,6 +6,9 @@ After=network-online.target
 # (Ignored where these do not exist.)
 After=pve-cluster.service corosync.service
 Wants=network-online.target
+# Isolates the host again, if it was, before the network comes up.
+Wants=tripvex-agent-boot.service
+After=tripvex-agent-boot.service
 # Never stop trying to restart: a monitor that gives up is a gap.
 StartLimitIntervalSec=0
 

@@ -77,14 +77,17 @@ class tripvex_agent (
     notify    => Service['tripvex-agent'],
   }
 
-  # The unit from packaging/tripvex-agent.service in the Tripvex repository.
-  file { '/etc/systemd/system/tripvex-agent.service':
-    ensure => file,
-    source => 'puppet:///modules/tripvex_agent/tripvex-agent.service',
-    owner  => 'root',
-    group  => 'root',
-    mode   => '0644',
-    notify => Service['tripvex-agent'],
+  # The units from packaging/ in the Tripvex repository. The second one keeps
+  # an isolated host cut off while it restarts; the first one starts it.
+  ['tripvex-agent.service', 'tripvex-agent-boot.service'].each |String $unit| {
+    file { "/etc/systemd/system/${unit}":
+      ensure => file,
+      source => "puppet:///modules/tripvex_agent/${unit}",
+      owner  => 'root',
+      group  => 'root',
+      mode   => '0644',
+      notify => Service['tripvex-agent'],
+    }
   }
 
   service { 'tripvex-agent':
