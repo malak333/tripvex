@@ -1143,16 +1143,15 @@ fn shows_secrets(
         if !names::surely(a) {
             return None;
         }
-        if path.starts_with('/') {
-            return own(&path).then_some((path, true));
-        }
-        match dir.get_or_init(|| super::secrets::dir_of([p, service])) {
-            Some(dir) => {
-                let whole = names::path_of(&format!("{}/{}", dir, path))?;
-                own(&whole).then_some((whole, true))
-            }
-            None => Some((path, false)),
-        }
+        let from = || dir.get_or_init(|| super::secrets::dir_of([p, service]));
+        let whole = match path.starts_with('/') {
+            true => path.clone(),
+            false => match from() {
+                Some(dir) => names::path_of(&format!("{}/{}", dir, path))?,
+                None => return Some((path, false)),
+            },
+        };
+        own(&whole).then_some((whole, true))
     })?;
     let today = today();
     let severity = match seen && memory.knows_the_host(today) {
@@ -1801,6 +1800,8 @@ pub mod tests {
             // Not in a folder for uploads, but the service can write there.
             "/var/www/app/tmp/php-fpm",
             "/var/www/app/cgi-bin/x",
+            // The same, and it removed itself.
+            "/var/www/gone/x",
         ] {
             assert_eq!(severity(exe, exe), HIGH, "{}", exe);
         }
