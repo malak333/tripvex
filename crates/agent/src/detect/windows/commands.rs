@@ -84,7 +84,6 @@ pub fn dumps(name: &str, cmdline: &str, lsass: Option<u32>) -> Option<(Stolen, &
     let is = |w: &str, all: &[&str]| all.contains(&w);
     let any = |all: &[&str]| words.iter().any(|w| is(w, all));
     let holds = |s: &str| words.iter().any(|w| w.contains(s));
-    let ends = |all: &[&str]| words.iter().any(|w| all.iter().any(|e| w.ends_with(e)));
     // `-ma` and `/ma` are the same.
     let option = |all: &[&str]| {
         let mut o = words.iter().filter_map(|w| w.strip_prefix(['-', '/']));
@@ -135,29 +134,50 @@ pub fn dumps(name: &str, cmdline: &str, lsass: Option<u32>) -> Option<(Stolen, &
     if runs(&["ntdsutil"]) && any(&["ifm"]) {
         return Some((Stolen::Domain, "makes a copy of the domain's database"));
     }
-    let copies = any(&["copy", "move", "cp", "copy-item", "compress-archive"])
+    let copies = any(&[
+        "copy",
+        "cp",
+        "cpi",
+        "copy-item",
+        "move",
+        "mv",
+        "mi",
+        "move-item",
+        "type",
+        "gc",
+        "cat",
+        "get-content",
+        "compress-archive",
+    ]) || holds("::copy")
         || runs(&[
             "xcopy", "robocopy", "7z", "7za", "7zr", "rar", "winrar", "tar",
         ])
         || runs(&["esentutl"]) && option(&["y", "vss"])
         || holds("readallbytes")
         || holds("ntdsdump");
-    if copies && ends(&["\\ntds.dit"]) {
-        return Some((Stolen::Domain, "copies the file with them"));
+    let whose = words.iter().find_map(|w| kept_in(w)).filter(|_| copies)?;
+    Some((whose, "copies the file with them"))
+}
+
+/// Is this the path of a file in which Windows keeps passwords? (An
+/// application may have a folder `config\security` too.)
+fn kept_in(path: &str) -> Option<Stolen> {
+    let mut parts = Vec::new();
+    for part in path.split(['\\', '/']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
     }
-    if copies
-        && ends(&[
-            "\\config\\sam",
-            "\\config\\security",
-            "\\repair\\sam",
-            "\\repair\\security",
-            "\\regback\\sam",
-            "\\regback\\security",
-        ])
-    {
-        return Some((Stolen::Sam, "copies the file with them"));
+    match parts[..] {
+        [_, .., "ntds.dit"] => Some(Stolen::Domain),
+        [.., "system32" | "sysnative", "config", "sam" | "security"]
+        | [.., "regback" | "repair", "sam" | "security"] => Some(Stolen::Sam),
+        _ => None,
     }
-    None
 }
 
 /// `#24`, `#+0024`, `#65560`: MiniDump by its number, of which Windows takes
@@ -506,6 +526,21 @@ mod tests {
                 r"powershell [IO.File]::ReadAllBytes('C:\Windows\NTDS\ntds.dit')",
                 Domain,
             ),
+            (
+                "powershell",
+                r"powershell [IO.File]::Copy('C:/Windows/NTDS/ntds.dit','x')",
+                Domain,
+            ),
+            (
+                "powershell",
+                r"powershell cpi E:/Windows//System32\.\config/x/../SAM x",
+                Sam,
+            ),
+            (
+                "cmd",
+                r"cmd /c type E:\Windows\System32\config\RegBack\SECURITY > x",
+                Sam,
+            ),
         ] {
             let found = dumps(name, cmd, Some(624)).map(|d| d.0);
             assert_eq!(found, Some(what), "{}", cmd);
@@ -540,6 +575,11 @@ mod tests {
             ),
             ("mysqldump", "mysqldump --port 624 shop"),
             ("robocopy", r"robocopy C:\config D:\config sample.txt"),
+            (
+                "robocopy",
+                r"robocopy D:\app\config\security E:\b\config\security /MIR",
+            ),
+            ("cmd", r"cmd /c copy C:\project\config\sam D:\b"),
         ] {
             assert_eq!(dumps(name, cmd, Some(624)), None, "{}", cmd);
         }
