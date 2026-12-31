@@ -321,18 +321,27 @@ impl Decoys {
 
 /// Who opened it, and was that root? `None`: not known.
 fn reader(o: &DecoyOpen, started: &[Captured]) -> (ProcInfo, Option<bool>) {
-    let start = started.iter().rfind(|c| c.p.pid == o.pid && o.pid != 0);
+    let user = match (&o.proc, o.uids.get(1)) {
+        (Some(p), _) if !p.user.is_empty() => p.user.clone(),
+        (_, Some(uid)) => {
+            let names = crate::detect::accounts::uid_names();
+            names.get(uid).cloned().unwrap_or(uid.to_string())
+        }
+        _ => String::new(),
+    };
+    // (With another account it is what ran before: `setpriv`, then `cat`.)
+    let same = |p: &ProcInfo| p.pid == o.pid && (user.is_empty() || p.user == user);
+    let start = started.iter().rfind(|c| o.pid != 0 && same(&c.p));
     let mut p = match (&o.proc, start) {
         (Some(p), Some(c)) if c.p.start == p.start => secrets::together(p, &c.p),
         (Some(p), _) => p.clone(),
         (None, start) => start.map(|c| c.p.clone()).unwrap_or_default(),
     };
     p.pid = o.pid;
-    if let Some(uid) = o.uids.get(1) {
-        if p.user.is_empty() {
-            let names = crate::detect::accounts::uid_names();
-            p.user = names.get(uid).cloned().unwrap_or(uid.to_string());
-        }
+    if !user.is_empty() {
+        p.user = user;
+    }
+    if !o.uids.is_empty() {
         return (p, Some(o.uids.iter().all(|u| *u == 0)));
     }
     let root = match start.map(|c| c.p.user.as_str()) {
@@ -365,9 +374,10 @@ fn touched(path: &str, how: &str, severity: Severity, p: &ProcInfo) -> Finding {
         ("read", user) if !user.is_empty() => format!("Decoy file read by {}: {}", user, path),
         _ => format!("Decoy file {}: {}", how, path),
     };
-    let f = match p.pid {
-        0 => Finding::new(RULE, severity, title),
-        _ => procs::base(RULE, severity, title, p),
+    let f = if p.user.is_empty() && p.name.is_empty() {
+        Finding::new(RULE, severity, title)
+    } else {
+        procs::base(RULE, severity, title, p)
     };
     f.key(format!("{}|{}|{}|{}", path, how, p.user, basename(&p.exe)))
         .ev("path", path)
@@ -464,6 +474,10 @@ mod tests {
             ..cat("root")
         };
         assert_eq!(judged(gone(), &[other]), (None, medium));
+        // `setpriv` ran as root, and became `cat` as somebody else.
+        let before = [captured(by("root", "/usr/bin/setpriv", "setpriv"), &[])];
+        let (p, _) = reader(&open(None, &[65533; 4]), &before);
+        assert_eq!((p.user.as_str(), p.name.as_str()), ("65533", ""));
     }
 
     #[test]

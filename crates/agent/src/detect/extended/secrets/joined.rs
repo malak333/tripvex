@@ -341,7 +341,9 @@ fn finding(key: &str, g: &Group, severity: Severity) -> Finding {
     let mut reads: Vec<(&&'static str, &Read)> = g.reads.iter().collect();
     reads.sort_by_key(|(_, r)| r.at);
     let each = |f: &dyn Fn(&(&&'static str, &Read)) -> String, with: &str| {
-        reads.iter().map(f).collect::<Vec<_>>().join(with)
+        // (The command of one that was gone at once is not known.)
+        let known = reads.iter().map(f).filter(|t| !t.is_empty());
+        known.collect::<Vec<_>>().join(with)
     };
     let files = each(&|(_, r)| r.files.clone(), ", ");
     let took = reads.last().zip(reads.first());
