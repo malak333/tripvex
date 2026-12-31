@@ -235,21 +235,28 @@ pub fn within<T: Send + 'static>(
 /// A text file with any invalid bytes replaced: one bad byte in
 /// /etc/passwd must not switch account checks off.
 pub fn read_lossy(path: impl AsRef<Path>) -> Option<String> {
-    std::fs::read(path)
-        .ok()
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+    use std::io::Read;
+    let mut b = Vec::with_capacity(AT_ONCE);
+    std::fs::File::open(path).ok()?.read_to_end(&mut b).ok()?;
+    Some(String::from_utf8_lossy(&b).into_owned())
 }
+
+/// Files below /proc don't say how long they are. With no room to begin with
+/// they are read a few bytes at a time, several of them for each program that
+/// starts.
+const AT_ONCE: usize = 4096;
 
 /// At most `max` bytes of a file whose size someone else controls.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn read_capped(path: impl AsRef<Path>, max: u64) -> Option<Vec<u8>> {
     use std::io::Read;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(AT_ONCE);
     std::fs::File::open(path)
         .ok()?
         .take(max)
         .read_to_end(&mut out)
         .ok()?;
+    out.shrink_to_fit();
     Some(out)
 }
 
