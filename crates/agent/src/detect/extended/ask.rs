@@ -596,19 +596,33 @@ fn with_earlier(last: &mut Finding, first: &Finding) {
     if !first.evidence.contains_key("old_sha256") {
         return;
     }
-    // Compared with the same as the first, the last one has it all.
-    let more = first.evidence.get("old_sha256") != last.evidence.get("old_sha256");
-    if more {
-        let (one, two) = (first.changed_lines.as_str(), last.changed_lines.as_str());
+    // Compared with the same as the first, the last one has it all: unless the
+    // file was gone, or as before, in between.
+    let same = first.evidence.get("old_sha256") == last.evidence.get("old_sha256");
+    let has = |l: &str| last.changed_lines.lines().any(|m| m == l);
+    let missing = |l: &&str| !same || l.starts_with(['+', '-']) && !has(l);
+    let one: Vec<&str> = first.changed_lines.lines().filter(missing).collect();
+    if !same || !one.is_empty() {
+        let count = |k: &str| {
+            let sign = if k == "lines_added" { '+' } else { '-' };
+            let n = one.iter().filter(|l| l.starts_with(sign)).count();
+            match same {
+                true => (n > 0).then_some(n),
+                false => first.evidence.get(k)?.parse().ok(),
+            }
+        };
+        let counts = ["lines_added", "lines_removed"].map(|k| (k, count(k)));
+        let one = one.join("\n");
+        let (one, two) = (one.as_str(), last.changed_lines.as_str());
         let (n, m) = (one.chars().count(), two.chars().count());
         // Neither pushes the other out.
         let room = |other: usize| super::MOST_LINES - other.min(super::MOST_LINES / 2);
         let some = |l: &str, room| super::room_for(l.lines().map(String::from).collect(), 0, room);
         let both = [some(one, room(m)), some(two, room(n))];
         last.changed_lines = both.join("\n").trim().to_string();
-        for k in ["lines_added", "lines_removed"] {
+        for (k, first) in counts {
             let n = |f: &Finding| f.evidence.get(k)?.parse::<usize>().ok();
-            if let Some(a) = n(first) {
+            if let Some(a) = first {
                 let all = a + n(last).unwrap_or(0);
                 last.evidence.insert(k.into(), all.to_string());
             }
@@ -629,16 +643,16 @@ fn with_earlier(last: &mut Finding, first: &Finding) {
         last.evidence.insert("change".into(), c.clone());
     }
     // Configuration management wrote to it last, but somebody else before.
-    if last.expected && !first.expected {
-        last.expected = false;
+    let by_it = |f: &Finding| f.expected && !f.evidence.contains_key(NOTICED);
+    if by_it(last) && !by_it(first) {
+        last.expected = first.expected;
         last.title = first.title.clone();
         last.detail = first.detail.clone();
         let of_run = |k: &str| k.starts_with("config_management") || k.starts_with("writer");
         last.evidence.retain(|k, _| !of_run(k));
-        let writer = first
-            .evidence
-            .iter()
-            .filter(|(k, _)| k.starts_with("writer"));
+        let writer = first.evidence.iter().filter(|(k, _)| {
+            k.starts_with("writer") || [NOTICED, "not_config_management"].contains(&k.as_str())
+        });
         last.evidence
             .extend(writer.map(|(k, v)| (k.clone(), v.clone())));
         let why = "somebody else changed it shortly before";
@@ -2224,6 +2238,14 @@ mod tests {
             (two, "2")
         );
 
+        // But not if it was as before, or gone, in between.
+        let (one, two) = ("+ #!/bin/sh\n+ run this", "+ #!/bin/sh\n+ # hello");
+        let mut h = vec![change("a", one.into(), 2), change("a", two.into(), 2)];
+        one_each(&mut h);
+        let f = &h[0].finding;
+        assert_eq!(f.changed_lines, "+ run this\n+ #!/bin/sh\n+ # hello");
+        assert_eq!(f.evidence["lines_added"], "3");
+
         // Who owns it is said by the first alone.
         let mut one = change("a", "+ x".into(), 1);
         one.finding = one
@@ -2258,6 +2280,25 @@ mod tests {
             assert!(!f.evidence.contains_key("config_management"));
             assert_eq!(f.evidence["writer"], "vi");
         }
+
+        // The reason that is known, not a guess.
+        let mut one = change("a", "+ x".into(), 1);
+        one.finding = one
+            .finding
+            .ev("not_config_management", "vim (pid 42) also wrote to it");
+        let mut h = vec![one, puppet("b")];
+        one_each(&mut h);
+        let f = &h[0].finding;
+        assert!(f.evidence["not_config_management"].starts_with("vim"));
+        // Found as the agent started: nothing to act on, but not Puppet's.
+        let mut one = change("a", "+ x".into(), 1);
+        one.finding.expected = true;
+        one.finding = one.finding.ev(NOTICED, "as the agent started");
+        let mut h = vec![one, puppet("b")];
+        one_each(&mut h);
+        let f = &h[0].finding;
+        assert!(f.expected && f.evidence.contains_key(NOTICED));
+        assert!(!f.title.contains("Puppet") && !f.evidence.contains_key("config_management"));
 
         // However much the other one wrote.
         let much = vec!["+ # x".repeat(20); 60].join("\n");

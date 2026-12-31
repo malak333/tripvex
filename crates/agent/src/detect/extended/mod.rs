@@ -151,6 +151,9 @@ pub struct Memory {
     /// It is still to be seen whether the firewall stays open.
     #[serde(skip)]
     firewall_waits: bool,
+    /// Scripts that the web server wrote, until no more follow.
+    #[serde(skip)]
+    web_waits: bool,
     #[serde(skip)]
     changed: bool,
 }
@@ -158,7 +161,7 @@ pub struct Memory {
 impl Memory {
     /// Is something that was seen still being looked into?
     pub fn waits(&self) -> bool {
-        self.firewall_waits || self.held.iter().any(|h| !h.told)
+        self.firewall_waits || self.web_waits || self.held.iter().any(|h| !h.told)
     }
 
     /// A new baseline: all of it is learned again. How the agent was set
@@ -627,6 +630,7 @@ impl Extended {
         }
         if active(firewall::RULE) {
             out.extend(self.firewall.answer(now, memory));
+            memory.firewall_waits = self.firewall.waits();
         }
         if active(NEW_PROGRAM_RULE) {
             let known = started.iter().chain(fresh.iter().filter(|_| !self.first));
@@ -717,6 +721,7 @@ impl Extended {
         }
         if active(web::RULE) {
             out.extend(self.web.judged(now, memory));
+            memory.web_waits = self.web.waits();
         }
         if active(encryption::RULE) {
             out.extend(self.encryption.judged(now, encryption::Here::now));

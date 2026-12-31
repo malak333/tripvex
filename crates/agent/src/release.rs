@@ -1178,7 +1178,14 @@ mod tests {
                 ..Default::default()
             };
             leave_note(&cfg, &note).unwrap();
-            crate::cmd_baseline(&file).unwrap();
+            // (A program that another test is just starting can still hold the
+            // lock of the time before.)
+            let mut tries = 0;
+            while let Err(e) = crate::cmd_baseline(&file) {
+                tries += 1;
+                assert!(e.contains("is running") && tries < 100, "{}", e);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             assert!(!requested(&cfg));
             let st = State::load(dir);
             assert_eq!(!st.locked_accounts.is_empty(), on_record, "{days} days");

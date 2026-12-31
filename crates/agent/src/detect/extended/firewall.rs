@@ -755,7 +755,8 @@ impl Firewall {
 
     /// Is it still to be seen what became of a change?
     pub fn waits(&self) -> bool {
-        self.due || self.open_since.is_some() || self.hints.iter().any(Hint::sure)
+        // (Where the rules can't be read there is nothing to wait for.)
+        !self.blind && (self.due || self.open_since.is_some()) || self.hints.iter().any(Hint::sure)
     }
 
     /// Did this agent read the rules since this was asked last?
@@ -1250,6 +1251,9 @@ mod tests {
         f.due = false;
         assert!(f.judge(Some([Nothing, All]), false, at(60), m).is_none());
         assert!(f.waits(), "it may be switched on again");
+        f.blind = true;
+        assert!(!f.waits(), "nobody can tell");
+        f.blind = false;
         let one = f.judge(Some([Nothing, All]), false, at(80), m).unwrap();
         assert!(!f.waits());
         assert!(one.title.ends_with("over IPv4"), "{}", one.title);

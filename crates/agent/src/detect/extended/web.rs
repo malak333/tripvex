@@ -642,6 +642,11 @@ impl Web {
         }
     }
 
+    /// Is there one that was not reported yet?
+    pub fn waits(&self) -> bool {
+        self.first.is_some() || !self.unsure.is_empty()
+    }
+
     pub fn judged(&mut self, now: Instant, memory: &mut Memory) -> Vec<Finding> {
         for w in self.roots.settled(now) {
             self.note(w, now);
@@ -1980,7 +1985,9 @@ mod tests {
         };
         w.note(found(0), t);
         w.note(written("/srv/www/s/b.php", page), t);
+        assert!(w.waits());
         let f = w.judged(t + QUIET, &mut m);
+        assert!(!w.waits());
         assert_eq!(
             f[0].title, "php-fpm8.2 wrote a script: /srv/www/s/b.php (+1 more)",
             "who wrote it is worth more"
