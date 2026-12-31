@@ -25,7 +25,7 @@ only the server's resolved IPs reachable, so its address must not change.
 | Project | `my-gcp-project` (billing: "My Billing Account 1") |
 | Region / zone | `us-east4` / `us-east4-a` |
 | Network | `tvx-net`, subnet `tvx-subnet` 10.90.0.0/24, nothing else on it |
-| VM | `tvx-server-a`: e2-small, Debian 12, 20 GB pd-balanced, Shielded VM, OS Login, service account `tvx-server@` (log writer, metric writer, accessor of the `tvx-*` secrets, creator of backup objects) |
+| VM | `tvx-server-a`: e2-small, Debian 12, 20 GB pd-balanced, Shielded VM, OS Login, service account `tvx-server@` (log writer, metric writer, accessor of the `tvx-*` secrets, creator of backup objects). It cannot be deleted before its deletion protection is off, and its disk stays if it is deleted |
 | Address | static `tvx-server-ip` = 203.0.113.10 on the VM |
 | Firewall | `tvx-allow-8443-agents`: tcp/8443 from anywhere (agents); `tvx-allow-ssh-iap`: tcp/22 from IAP only |
 | Admin access | `admin_networks` in `server.toml`: the dashboard, admin API and `/metrics` answer only those addresses (and 127.0.0.1); everyone else gets 404 |
@@ -33,7 +33,7 @@ only the server's resolved IPs reachable, so its address must not change.
 | Secrets | Secret Manager `tvx-agent-token`, `tvx-admin-token`, `tvx-audit-key`, `tvx-agent-key-secret`, `tvx-metrics-token`, `tvx-tls-key`. `tripvex-secrets.service` copies them to `/etc/tripvex/secrets` (root, 0600) at boot; the server unit loads them as systemd credentials. `server.toml` holds none |
 | TLS | a private CA (`ca.pem`); server certificate for the IP and 127.0.0.1, 397 days (to 2028-01-04). Only TLS 1.2 and 1.3 |
 | Backups | `tripvex-backup.timer`: every six hours an online copy, gzipped, on the disk and in the bucket `tvx-backups-my-gcp-project`. Both keep the latest 3 and one a day for the 7 days before those, 10 at most. The VM can add objects to the bucket but not read, replace or delete them: the workflow `tvx-prune-backups` thins it out after each backup, with its own service account. What it deletes can be brought back for 7 days (soft delete), and nothing stays longer than 30 days. Snapshot schedule `tvx-daily`: the disk, daily, 7 kept |
-| Monitoring | Ops Agent: the journal to Cloud Logging, `/metrics` (with the metrics token) to Managed Service for Prometheus. Alert policies from `alerts/`, uptime check "Tripvex agent endpoint" from several regions. The hourly `audit chain head` lines also go to the log bucket `tvx-audit-anchors` (400 days) |
+| Monitoring | Ops Agent: the journal to Cloud Logging, `/metrics` (with the metrics token) to Managed Service for Prometheus. Alert policies from `alerts/`. Two uptime checks from several regions, every minute: "Tripvex agent endpoint" (`/healthz`: does it answer) and "Tripvex server ready" (`/readyz`: can it store alerts). The hourly `audit chain head` lines also go to the log bucket `tvx-audit-anchors` (400 days) |
 
 The CA key, the server certificate and a copy of each secret stay on the
 operator's machine (`~/tvx-gcp`, mode 0700; secrets in `~/tvx-gcp/prod`).
@@ -71,6 +71,7 @@ gcloud compute instances create tvx-server-a --project $P --zone $Z --machine-ty
     --subnet tvx-subnet --address $IP --tags tvx-server --labels app=tripvex,role=server \
     --image-family debian-12 --image-project debian-cloud --boot-disk-size 20GB --boot-disk-type pd-balanced \
     --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
+    --deletion-protection --no-boot-disk-auto-delete \
     --service-account $SA --scopes cloud-platform --metadata enable-oslogin=TRUE
 gcloud compute ssh tvx-server-a --project $P --zone $Z --tunnel-through-iap --command \
     'curl -sSO https://dl.google.com/cloudagents/add-google-cloud-ops-agent-repo.sh && sudo bash add-google-cloud-ops-agent-repo.sh --also-install'
@@ -78,6 +79,18 @@ gcloud compute resource-policies create snapshot-schedule tvx-daily --project $P
     --daily-schedule --start-time 08:00 --max-retention-days 7 --on-source-disk-delete keep-auto-snapshots
 gcloud compute disks add-resource-policies tvx-server-a --project $P --zone $Z --resource-policies tvx-daily
 ```
+
+A VM that was made without the two deletion settings gets them while it runs:
+
+```bash
+gcloud compute instances update tvx-server-a --project $P --zone $Z --deletion-protection
+gcloud compute instances set-disk-auto-delete tvx-server-a --project $P --zone $Z --disk tvx-server-a --no-auto-delete
+```
+
+To delete it on purpose, turn the first one off (`--no-deletion-protection`).
+The disk then stays, with the database on it, until you delete it as well
+(`gcloud compute disks delete`). The settings do not stop anyone from stopping
+the VM, or from deleting the whole project.
 
 Certificates (on the operator's machine; `server.ext` must keep the key
 identifiers, which Python 3.13+ requires):
@@ -166,11 +179,37 @@ runs.
 
 Monitoring (idempotent; run it again once notifiers or directories are
 configured, as Cloud Monitoring refuses policies on metrics it has never
-received):
+received). On a new server, make the first backup before that
+(`sudo systemctl start tripvex-backup` on the VM), or you are told that one is
+missing:
 
 ```bash
 P=my-gcp-project PUBLIC_IP=203.0.113.10 ALERT_EMAIL=ops@example.com deploy/gcp/monitoring.sh
 ```
+
+It ends by asking whether both uptime checks pass, and fails if they don't: a
+check that fails while all is well cannot warn you. If you set this up with
+0.8.0 or older, run it once more: until then the check of the agent endpoint
+always failed, so nobody was told when agents could not reach a server that ran.
+Run it again too when the VM was built anew or the bucket is another one. A
+policy that exists keeps its query: the script says which ones to delete first.
+
+What you are mailed about, besides agents that go offline, enrollments that wait
+and notifications that do not get out:
+
+| Mail | When | What to look at |
+|---|---|---|
+| the server cannot store alerts | `/readyz` fails for 2 minutes in two regions or more: the server is down, or its database takes no writes (disk full, read-only, hanging) | `journalctl -u tripvex-server`, `df -h /` |
+| agent endpoint unreachable, the server is down | it does not answer from outside, or its metrics stop | the VM and its network |
+| the server's disk is 80% full | less than 20% is free for 10 minutes, or no reading comes for an hour | `df -h /`, the Ops Agent |
+| no new backup for 12 hours | nothing arrived in the bucket for 12 hours, whatever the reason | `journalctl -u tripvex-backup` |
+| database backup failed | a backup run failed (at once) | the same |
+
+The first, third and fourth are mailed again every day while they last. The
+backup warning looks at what arrives in the bucket, so it also comes when the VM
+is gone. But it takes any upload for a backup: keep other files out of that
+bucket, and do not run `tripvex-backup.timer` on a second server with the same
+one.
 
 ## Agents
 
@@ -258,8 +297,51 @@ static IP, or attach it to the running VM, copy `tripvex.db` **and**
 `tripvex.db-wal` (if it is there) into one directory, and restore from that
 copy as above.
 
-**A lost VM.** Build a new one as above (same name, same static IP), run
-`deploy.sh`, then restore the newest backup.
+**A lost VM.** Its disk is still there, unless somebody deleted that too
+(`gcloud compute disks list --project $P`). Create the VM on it, with everything
+that was there:
+
+```bash
+P=my-gcp-project; R=us-east4; Z=us-east4-a
+SA=tvx-server@$P.iam.gserviceaccount.com
+IP=$(gcloud compute addresses describe tvx-server-ip --project $P --region $R --format 'value(address)')
+gcloud compute instances create tvx-server-a --project $P --zone $Z --machine-type e2-small \
+    --subnet tvx-subnet --address $IP --tags tvx-server --labels app=tripvex,role=server \
+    --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring --deletion-protection \
+    --disk name=tvx-server-a,boot=yes,auto-delete=no \
+    --service-account $SA --scopes cloud-platform --metadata enable-oslogin=TRUE
+```
+
+Then run `monitoring.sh` again: the disk warning goes by the VM's id, and a new
+VM has a new one.
+
+**A lost or damaged disk.**
+
+1. Choose the backup to restore, and note its name:
+   `gcloud storage ls -l gs://tvx-backups-$P/tvx-server-a/`. Not simply the newest
+   one later on: the new server makes backups too, of its empty database.
+2. If the damaged disk is still there, keep a copy:
+   `gcloud compute disks snapshot tvx-server-a --project $P --zone $Z`. It may
+   hold more than the last backup.
+3. Delete the VM, if it is still there, and the disk. The new ones get their
+   names:
+
+   ```bash
+   gcloud compute instances update tvx-server-a --project $P --zone $Z --no-deletion-protection
+   gcloud compute instances delete tvx-server-a --project $P --zone $Z
+   gcloud compute disks delete tvx-server-a --project $P --zone $Z
+   ```
+
+4. Build a new VM as [above](#build-it) (same name, same static IP), run
+   `deploy.sh`, restore the backup you chose, and run `monitoring.sh` again.
+
+**Somebody broke into the VM.** Whoever was root there could read every secret,
+and could add backups to the bucket. So do the steps above with two changes:
+
+- Before `deploy.sh`, replace every secret (see [Secrets](#secrets)) and the
+  server's key and certificate. Every agent then has to be approved again.
+- Restore a backup from before the break-in, and look through the API keys in it
+  (`sudo tripvex-server api-key list --config /etc/tripvex/server.toml`).
 
 **Rolling back an upgrade.** If the schema did not change (no new
 `tripvex.db.before-v*` file in `/var/lib/tripvex-server`), only the binary goes
