@@ -80,7 +80,7 @@ pub struct DecoyOpen {
 /// One report for each decoy and account in a pass: a loop that opens a decoy
 /// must not grow memory or keep the agent busy, and a backup by root must not
 /// hide somebody else. Of those who were gone at once, a few.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn is_waiting(q: &[DecoyOpen], path: &str, pid: u32, uids: &[u32]) -> bool {
     let mut same = q.iter().filter(|x| x.path == path && x.uids == uids);
     if pid == 0 || !uids.is_empty() {
