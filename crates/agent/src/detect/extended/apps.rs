@@ -1401,6 +1401,8 @@ fn forms_once(line: &str) -> Vec<String> {
 
 // ------------------------------------------------------------------ judged
 
+const NOT_READ: &str = "(not read)";
+
 /// What a shell was given.
 #[derive(Debug, PartialEq)]
 enum Task {
@@ -1759,7 +1761,7 @@ fn one_start<'a>(
             all.join(", ")
         }
         Task::Unread => {
-            ran.push("(not read)".into());
+            ran.push(NOT_READ.into());
             String::new()
         }
     };
@@ -1835,67 +1837,45 @@ fn finding(
     };
     // Never more than the form of it: only the evidence has its passwords
     // taken out.
-    let ran = |key: &String| match key.split_once(" -c ") {
+    let form = |(key, ..): &(String, _, _)| match key.split_once(" -c ") {
         Some((program, _)) => format!("{} -c", program),
         None => key.clone(),
     };
-    let what =
-        |list: &mut dyn Iterator<Item = String>| clip(&list.collect::<Vec<_>>().join(", "), 80);
-    let title = match (sign, pair) {
-        (Some((s, ..)), _) if s.name == "prompt" => {
-            format!("{} started a shell without a command (pid {})", name, p.pid)
+    let ran = clip(&n.ran.iter().map(form).collect::<Vec<_>>().join(", "), 80);
+    let unread = n.ran.iter().all(|(key, ..)| key == NOT_READ);
+    let did = match sign {
+        Some((s, ..)) if s.name == "prompt" => "started a shell without a command".into(),
+        Some((s, what, ..)) if s.says == Says::Enough || pair.is_some() => {
+            let both = pair.filter(|_| s.says != Says::Enough);
+            let what = both.unwrap_or_else(|| what.clone());
+            format!("did what an intruder does first: {}", clip(&what, 80))
         }
-        (Some((s, w, ..)), pair) if s.says == Says::Enough || pair.is_some() => {
-            let w = match pair {
-                Some(both) if s.says != Says::Enough => both,
-                _ => w.clone(),
-            };
-            format!(
-                "{} did what an intruder does first: {} (pid {})",
-                name,
-                clip(&w, 80),
-                p.pid
-            )
-        }
-        (Some((_, w, ..)), _) => {
-            format!(
-                "{} ran a command it has not run before: {} (pid {})",
-                name,
-                clip(w, 80),
-                p.pid
-            )
-        }
-        (None, _) if n.ran.len() == 1 => {
-            let w = what(&mut n.ran.iter().map(|r| ran(&r.0)));
-            format!(
-                "{} ran a command it has not run before: {} (pid {})",
-                name, w, p.pid
-            )
-        }
-        (None, _) => {
-            let w = what(&mut n.ran.iter().map(|r| ran(&r.0)));
-            format!(
-                "{} ran {} commands it has not run before: {} (pid {})",
-                name,
-                n.ran.len(),
-                w,
-                p.pid
-            )
-        }
+        Some((_, what, ..)) => format!("ran a command it has not run before: {}", clip(what, 80)),
+        None if unread => "started a shell, and its command could not be read".into(),
+        None if n.ran.len() == 1 => format!("ran a command it has not run before: {}", ran),
+        None => format!(
+            "ran {} commands it has not run before: {}",
+            n.ran.len(),
+            ran
+        ),
     };
+    let title = format!("{} {} (pid {})", name, did, p.pid);
     let mut detail = format!(
         "The application '{}' (pid {}) takes connections itself ({}). ",
         name, service.pid, n.app.listens_on
     );
     let since = days(known_for);
     if n.signs.is_empty() {
-        let w = what(&mut n.ran.iter().map(|r| ran(&r.0)));
-        detail.push_str(&format!("It has now started a shell for {}, which it had not done in the {} that Tripvex has known it. Applications run other programs for good reasons, often since an update, so each command is reported once. An intruder who can run code inside the application does the same.", w, since));
+        let what = match unread {
+            true => "that had ended before its command could be read",
+            false => &format!("for {}", ran),
+        };
+        detail.push_str(&format!("It has now started a shell {}, which it had not done in the {} that Tripvex has watched it. Applications run other programs for good reasons, often since an update, so this is reported once. An intruder who can run code inside the application does the same.", what, since));
     } else {
         for (s, ..) in &n.signs {
             detail.push_str(&format!("{}. ", sentence(s.why)));
         }
-        detail.push_str(&format!("It had not done that in the {} that Tripvex has known it. Few applications need this; somebody who has just found a way to run commands through one nearly always does it.", since));
+        detail.push_str(&format!("It had not done that in the {} that Tripvex has watched it. Few applications need this; somebody who has just found a way to run commands through one nearly always does it.", since));
     }
     if learns {
         detail.push_str(" This is rated medium, not high: Tripvex has watched the application for less than 7 days so far, and this may be its normal work.");
@@ -1938,7 +1918,9 @@ fn finding(
         .collect();
     let entry = shells::command_of(p).ok().and_then(|c| {
         let name = procs::listed_as(service).swap_remove(0);
-        shells::entry_for(&name, &c).filter(|e| e.len() <= 1000)
+        // (Not one with a password in it: this goes to the server.)
+        let entry = shells::entry_for(&name, &c).filter(|_| super::shown(&c) == c);
+        entry.filter(|e| e.len() <= 1000)
     });
     if let Some(e) = entry {
         f = f.ev("allow_entry", &e);
@@ -2444,6 +2426,10 @@ bash --version
         assert_eq!(f.evidence["service_pid"], "10");
         assert!(f.detail.contains("8 days"), "{}", f.detail);
         assert_eq!(w.severity(&app, "uname -r"), None);
+        // (What goes out has no passwords in it.)
+        let f = w.runs(&app, "mysqldump -phunter2 app").remove(0);
+        assert!(!f.evidence.contains_key("allow_entry"));
+        assert!(!format!("{}{}", f.title, f.detail).contains("hunter2"));
         // Seen all the time, and then not for longer than a month.
         w.lives(&app, 20);
         assert_eq!(w.severity(&app, "uname -a"), None);
@@ -2561,6 +2547,8 @@ bash --version
         sh.cmdline.clear();
         let f = w.starts(&[(sh.clone(), &[&app])]);
         assert_eq!(f[0].severity, Severity::Medium);
+        assert!(f[0].title.contains("could not be read"), "{}", f[0].title);
+        assert!(!f[0].detail.contains("(not read)"), "{}", f[0].detail);
         assert!(w.starts(&[(sh.clone(), &[&app])]).is_empty());
         sh.shell = Some(Box::new(ShellStart {
             ended_after: "/usr/bin/lscpu\n/usr/bin/id".into(),
