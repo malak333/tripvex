@@ -71,6 +71,22 @@ pub struct DecoyOpen {
     pub proc: Option<tripvex_common::ProcInfo>,
     /// "fanotify" or "inotify".
     pub source: &'static str,
+    /// Of the process, and all four of its user ids. Not known with inotify,
+    /// and no ids if it was gone already.
+    pub pid: u32,
+    pub uids: Vec<u32>,
+}
+
+/// One report for each decoy and account in a pass: a loop that opens a decoy
+/// must not grow memory or keep the agent busy, and a backup by root must not
+/// hide somebody else. Of those who were gone at once, a few.
+#[cfg(any(target_os = "linux", test))]
+fn is_waiting(q: &[DecoyOpen], path: &str, pid: u32, uids: &[u32]) -> bool {
+    let mut same = q.iter().filter(|x| x.path == path && x.uids == uids);
+    if pid == 0 || !uids.is_empty() {
+        return same.next().is_some();
+    }
+    same.clone().any(|x| x.pid == pid) || same.count() >= 8
 }
 
 #[cfg(target_os = "linux")]
@@ -92,8 +108,11 @@ mod other {
     }
     pub fn watch_dirs(_dirs: &[(std::path::PathBuf, Option<Vec<String>>)]) {}
     pub fn watch_decoys(_paths: &[String]) {}
-    pub fn take_decoy_opens() -> Vec<DecoyOpen> {
+    pub fn take_decoy_opens(_wanted: &dyn Fn(&str) -> bool) -> Vec<DecoyOpen> {
         Vec::new()
+    }
+    pub fn names_readers() -> bool {
+        false
     }
     pub fn self_touch(_path: &str) {}
     pub fn started_by(_pid: u32) -> Option<(u32, u32)> {
@@ -106,7 +125,7 @@ pub use other::*;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{wake, DecoyOpen, FIM_DIRTY};
+    use super::{is_waiting, wake, DecoyOpen, FIM_DIRTY};
     use crate::config::Config;
     use crate::detect::procs::{self, Captured};
     use crate::detect::{memory, origin, proc_size, shells, Backlog};
@@ -1022,8 +1041,19 @@ mod linux {
             .any(|(p, at)| p == path && at.elapsed() < Duration::from_secs(3))
     }
 
-    pub fn take_decoy_opens() -> Vec<DecoyOpen> {
-        std::mem::take(&mut *OPENS.lock().unwrap_or_else(|e| e.into_inner()))
+    /// Those of the decoys that are `wanted`. The others wait.
+    pub fn take_decoy_opens(wanted: &dyn Fn(&str) -> bool) -> Vec<DecoyOpen> {
+        let mut q = OPENS.lock().unwrap_or_else(|e| e.into_inner());
+        let (out, rest) = std::mem::take(&mut *q)
+            .into_iter()
+            .partition(|o| wanted(&o.path));
+        *q = rest;
+        out
+    }
+
+    /// Does the kernel say who opens a decoy?
+    pub fn names_readers() -> bool {
+        matches!(DECOYS.get(), Some(DecoyWatch::Fanotify(..)))
     }
 
     /// Watch these decoy files for opens. Idempotent.
@@ -1078,23 +1108,21 @@ mod linux {
         }
     }
 
-    /// One report per decoy per pass: a loop opening a decoy must not
-    /// grow memory or keep the agent busy.
     fn push_open(o: DecoyOpen) {
         if let Some(p) = &o.proc {
             origin::note(p, &[]);
         }
         let mut q = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() < 64 && !q.iter().any(|x| x.path == o.path) {
+        if q.len() < 256 && !is_waiting(&q, &o.path, o.pid, &o.uids) {
             q.push(o);
         }
         drop(q);
         wake();
     }
 
-    fn already_pending(path: &str) -> bool {
+    fn already_pending(path: &str, pid: u32, uids: &[u32]) -> bool {
         let q = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-        q.iter().any(|x| x.path == path)
+        is_waiting(&q, path, pid, uids)
     }
 
     /// The kernel opens each file it reports for us. That must not show
@@ -1266,13 +1294,22 @@ mod linux {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             drop(file);
-            if pid == me || path.is_empty() || already_pending(&path) {
+            if pid == me || path.is_empty() {
+                continue;
+            }
+            // (Asked for first: a moment later it can be gone.)
+            let status = crate::util::read_lossy(format!("/proc/{}/status", pid));
+            let uids = crate::detect::accounts::uids(&status.unwrap_or_default());
+            let pid = pid as u32;
+            if already_pending(&path, pid, &uids) {
                 continue;
             }
             push_open(DecoyOpen {
                 path,
-                proc: procs::read_proc(pid as u32, &users),
+                proc: procs::read_proc(pid, &users),
                 source: "fanotify",
+                pid,
+                uids,
             });
         }
     }
@@ -1377,7 +1414,7 @@ mod linux {
                                         return;
                                     }
                                     let p = path.to_string_lossy().into_owned();
-                                    if touched_by_self(&p) || already_pending(&p) {
+                                    if touched_by_self(&p) || already_pending(&p, 0, &[]) {
                                         return;
                                     }
                                     // Who has it open: a walk of /proc, so at
@@ -1399,6 +1436,7 @@ mod linux {
                                         path: p,
                                         proc,
                                         source: "inotify",
+                                        ..Default::default()
                                     });
                                 })
                             });
@@ -1456,6 +1494,30 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_backup_hides_nobody_who_opens_a_decoy() {
+            let open = |pid: u32, uids: &[u32]| DecoyOpen {
+                path: "/x".into(),
+                pid,
+                uids: uids.into(),
+                ..Default::default()
+            };
+            let mut q = vec![open(1, &[0; 4])];
+            assert!(is_waiting(&q, "/x", 2, &[0; 4]), "root again");
+            assert!(!is_waiting(&q, "/x", 2, &[33; 4]));
+            assert!(!is_waiting(&q, "/y", 2, &[0; 4]));
+            // Gone before it could be looked at: a few of those.
+            for pid in 10..18 {
+                assert!(!is_waiting(&q, "/x", pid, &[]));
+                q.push(open(pid, &[]));
+                assert!(is_waiting(&q, "/x", pid, &[]));
+            }
+            assert!(is_waiting(&q, "/x", 18, &[]));
+            // (inotify names nobody.)
+            assert!(!is_waiting(&[], "/x", 0, &[]));
+            assert!(is_waiting(&[open(0, &[])], "/x", 0, &[]));
+        }
 
         fn exec_pids(buf: &[u8]) -> Vec<u32> {
             proc_events(buf).filter_map(execd).collect()

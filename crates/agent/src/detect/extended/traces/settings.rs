@@ -70,6 +70,8 @@ const SEVERITIES: &[(Severity, &[&str])] = &[
             "web.script_written",
             "fs.mass_encryption",
             "cred.read",
+            "cred.metadata",
+            "honeytoken.touched",
             "log.clear_attempt",
             "log.truncated",
             "agent.config_changed",
@@ -330,6 +332,10 @@ fn judge(name: &str, o: &Config, n: &Config) -> Does {
         "honeytokens.canaries" => less(
             o.honeytokens.canaries && !n.honeytokens.canaries,
             "the decoys no longer report where they are used".into(),
+        ),
+        "honeytokens.extra" => less(
+            added(&n.honeytokens.extra, &o.honeytokens.extra),
+            "there are fewer decoy files".into(),
         ),
         "honeytokens.dir" => less(
             o.honeytokens.dir != n.honeytokens.dir,
@@ -899,6 +905,7 @@ mod tests {
             "[detect]\naudit_connect = true",
             "[watch]\nfiles = [\"/etc/x\"]",
             "[allow]\nusers = [\"x\"]",
+            "[[honeytokens.extra]]\npath = \"/srv/x\"\nreadable_by = \"app\"",
         ] {
             assert_eq!(does(&line(more), all).0, Severity::High, "{}", more);
         }

@@ -1405,6 +1405,16 @@ pub fn starter(by: &ProcInfo, above: &[ProcInfo]) -> (String, bool) {
 
 // -------------------------------------------------------------- the reads
 
+/// A scanner of the system, which shows nobody what it reads.
+pub fn guards(p: &ProcInfo) -> bool {
+    !p.exe.is_empty() && is_one_of(p, GUARDS, INSTALLED)
+}
+
+/// A program that lies where only root installs any.
+pub fn of_the_system(p: &ProcInfo) -> bool {
+    lies_in(&p.exe, SYSTEM)
+}
+
 /// Which of these files a program that shows, copies or packs files was given
 /// by name: all there is to go by where the kernel does not tell of opens.
 /// `dir`: the directory it runs in, asked for only where a name could be meant.

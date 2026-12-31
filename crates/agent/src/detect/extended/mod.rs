@@ -12,6 +12,7 @@ mod anything;
 mod ask;
 mod code;
 mod commands;
+pub mod decoys;
 mod encryption;
 pub(super) mod files;
 mod firewall;
@@ -66,6 +67,7 @@ pub const RULES: &[&str] = &[
     encryption::RULE,
     secrets::RULE,
     metadata::RULE,
+    decoys::RULE,
     hooks::RULE,
     programs::PROGRAM_RULE,
     programs::SETUID_RULE,
@@ -82,6 +84,7 @@ const ONE_PER_START: &[&str] = &[
     "proc.campaign_name",
     "net.drop_site",
     "cred.metadata",
+    decoys::RULE,
 ];
 /// ... or an older one that is about the same thing.
 const TOGETHER_WITH: &[&str] = &[starts::SERVICE_RULE];
@@ -525,6 +528,7 @@ pub struct Extended {
     encryption: encryption::Encryption,
     web: web::Web,
     secrets: secrets::Secrets,
+    decoys: decoys::Decoys,
     logs: traces::Logs,
     histories: traces::Histories,
     config: traces::OwnConfig,
@@ -632,6 +636,7 @@ impl Extended {
             encryption: Default::default(),
             web: Default::default(),
             secrets: Default::default(),
+            decoys: Default::default(),
             logs: Default::default(),
             histories: Default::default(),
             config: traces::OwnConfig::new(traces::own_config()),
@@ -827,6 +832,11 @@ impl Extended {
             let secrets = &mut self.secrets;
             out.extend(secrets.judged(cfg, now, memory, &service, self.first));
         }
+        if active(decoys::RULE) && cfg.honeytokens.enabled {
+            let planted = &mut state.extra_decoys;
+            let decoys = &mut self.decoys;
+            out.extend(decoys.judged(cfg, planted, memory, started, self.first));
+        }
         if active(traces::HISTORY_RULE) {
             out.extend(self.histories.settled());
         }
@@ -984,10 +994,18 @@ impl Extended {
             });
             state.extended.hold(found);
         }
+        let extra = active(decoys::RULE) && cfg.honeytokens.enabled;
+        if active(web::RULE) || active(starts::SERVICE_RULE) || extra {
+            web::read_roots(&places);
+        }
+        if extra {
+            self.decoys.plant(cfg, state, &places);
+        }
         if active(secrets::RULE) {
             let decoys: BTreeSet<&str> = state
                 .honeytokens
                 .keys()
+                .chain(state.extra_decoys.keys())
                 .map(String::as_str)
                 .chain(state.decoys.iter().map(|d| d.path.as_str()))
                 .collect();
@@ -995,9 +1013,6 @@ impl Extended {
                 .secrets
                 .look(&self.homes, &places, &|p| decoys.contains(p));
             files::mark_secrets(&self.secret_files);
-        }
-        if active(web::RULE) || active(starts::SERVICE_RULE) {
-            web::read_roots(&places);
         }
         if active(web::RULE) || active(encryption::RULE) || active(programs::SETUID_RULE) {
             let _ = files::mark_file_systems();

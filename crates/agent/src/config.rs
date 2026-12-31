@@ -229,6 +229,50 @@ pub struct HoneyCfg {
     /// Also plant decoys that report their own use from anywhere (canary
     /// hostnames, real permissionless AWS keys), when the server offers them.
     pub canaries: bool,
+    /// Decoys that others than root can read (extended profile, Linux).
+    pub extra: Vec<ExtraDecoy>,
+}
+
+/// One `[[honeytokens.extra]]` entry.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraDecoy {
+    pub path: String,
+    /// A group of this host, or "everyone".
+    pub readable_by: String,
+}
+
+impl ExtraDecoy {
+    /// What can never be right.
+    fn validate(all: &[ExtraDecoy]) -> Result<(), String> {
+        if all.len() > 20 {
+            return Err("more than 20 entries".into());
+        }
+        for (i, e) in all.iter().enumerate() {
+            let mut parts = e.path.split('/').skip(1);
+            let why = if !e.path.starts_with('/')
+                || parts.any(|p| ["", ".", ".."].contains(&p))
+                || e.path.contains(char::is_control)
+            {
+                "path must be a whole one, from / to the name of the file"
+            } else if all[..i].iter().any(|o| o.path == e.path) {
+                "path is listed twice"
+            } else if e.readable_by.is_empty()
+                || e.readable_by.len() > 32
+                || e.readable_by.starts_with(['-', '.'])
+                || !e
+                    .readable_by
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
+            {
+                "readable_by must be the name of a group, or \"everyone\""
+            } else {
+                continue;
+            };
+            return Err(format!("{:?}: {}", e.path, why));
+        }
+        Ok(())
+    }
 }
 
 impl Default for HoneyCfg {
@@ -237,6 +281,7 @@ impl Default for HoneyCfg {
             enabled: true,
             dir: None,
             canaries: true,
+            extra: Vec::new(),
         }
     }
 }
@@ -457,6 +502,8 @@ impl Config {
             crate::detect::shells::validate(e)
                 .map_err(|why| format!("allow.service_shells: {:?}: {}", e.command, why))?;
         }
+        ExtraDecoy::validate(&cfg.honeytokens.extra)
+            .map_err(|why| format!("honeytokens.extra: {}", why))?;
         Ok(cfg)
     }
 
@@ -534,6 +581,27 @@ impl Config {
         }
         if !self.allow.service_shells.is_empty() && !cfg!(target_os = "linux") {
             w.push("allow.service_shells works on Linux only: a shell started by a service is treated as an intrusion here, listed or not".into());
+        }
+        if !self.honeytokens.extra.is_empty() {
+            let rule = crate::detect::extended::decoys::RULE;
+            let why = if !cfg!(target_os = "linux") {
+                "they work on Linux only".to_string()
+            } else if !self.honeytokens.enabled {
+                "honeytokens.enabled is false".to_string()
+            } else if !crate::detect::rule_active(self, rule) {
+                format!(
+                    "the rule {} is off (it needs detect.profile = \"extended\")",
+                    rule
+                )
+            } else {
+                String::new()
+            };
+            if !why.is_empty() {
+                w.push(format!(
+                    "the decoys of honeytokens.extra are not planted: {}",
+                    why
+                ));
+            }
         }
         if self.response.action != ResponseKind::Alert
             && self.response.min_severity < Severity::High
@@ -753,6 +821,51 @@ mod tests {
         ] {
             let t = format!("[[allow.service_shells]]\n{}", bad);
             assert!(Config::parse(&t).is_err(), "{:?} must be refused", bad);
+        }
+    }
+
+    #[test]
+    fn decoys_for_other_accounts() {
+        let entry = |path: &str, who: &str| {
+            format!(
+                "[[honeytokens.extra]]\npath = {:?}\nreadable_by = {:?}\n",
+                path, who
+            )
+        };
+        let good = entry("/var/backups/site.env", "www-data") + &entry("/srv/x.key", "everyone");
+        let mut c = Config::parse(&good).unwrap();
+        assert_eq!(c.honeytokens.extra.len(), 2);
+        assert_eq!(c.honeytokens.extra[0].readable_by, "www-data");
+        let said = |c: &Config| {
+            let w = c.warnings(Path::new("/nowhere"));
+            w.iter()
+                .any(|w| w.contains("honeytokens.extra are not planted"))
+        };
+        assert!(said(&c), "not in the smaller profile");
+        c.detect.profile = Profile::Extended;
+        assert_eq!(said(&c), !cfg!(target_os = "linux"));
+        c.honeytokens.enabled = false;
+        assert!(said(&c));
+        for bad in [
+            entry("var/x", "app"),
+            entry("", "app"),
+            entry("/", "app"),
+            entry("/var/x/", "app"),
+            entry("/var/../x", "app"),
+            entry("/var//x", "app"),
+            entry("/var/./x", "app"),
+            entry("/var/x\n", "app"),
+            entry("/var/x", ""),
+            entry("/var/x", "a b"),
+            entry("/var/x", "-app"),
+            entry("/var/x", "app") + &entry("/var/x", "web"),
+            (0..21)
+                .map(|i| entry(&format!("/var/{}", i), "app"))
+                .collect(),
+            entry("/var/x", "app") + "user = \"x\"",
+            "[[honeytokens.extra]]\npath = \"/var/x\"".into(),
+        ] {
+            assert!(Config::parse(&bad).is_err(), "{:?} must be refused", bad);
         }
     }
 
