@@ -23,8 +23,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
   it.
 - Windows: the firewall policy from before an isolation is no longer lost when a
   host is released while its agent hangs, and the agent isolates it once more.
-- On Linux before 5.6, the checks of files no longer wait for a file system that
-  does not answer, as from 5.6 on.
+- On Linux before 5.6, the checks of files now wait for a file system that does
+  not answer only where they also do from 5.6 on. If an agent hangs all the same,
+  the server reports `agent.offline`.
 
 ## [0.8.0] - 2026-12-31
 

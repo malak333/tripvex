@@ -155,7 +155,7 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If nobody did, treat the host as compromised: review recent logins and restart the agent.",
         ],
         "agent.isolation_undone" => &[
-            "Check on the host that it is cut off now: `iptables -S FORWARD`, `INPUT` and `OUTPUT` each start with the jump to TRIPVEX_ISOLATE, or `nft list tables` shows tripvex_isolate.",
+            "Check on the host that it is cut off now. On Linux, `iptables -S FORWARD`, `INPUT` and `OUTPUT` each start with the jump to TRIPVEX_ISOLATE, or `nft list tables` shows tripvex_isolate. On macOS, `pfctl -s rules` shows `block drop all` with the label tripvex, and `pfctl -s info` says Enabled. On Windows, `netsh advfirewall show allprofiles` shows every profile on, with BlockInbound,BlockOutbound.",
             "Look at what the host did while it was reachable: new connections, logins and downloads since the time in this alert.",
             "Find out what changed the firewall: a restart of the host, of Docker or of the firewall service explains it. If nothing does, someone who is root on the host may have done it.",
             "If the alert says that the agent ended while it was isolating the host, find out what ended it instead.",

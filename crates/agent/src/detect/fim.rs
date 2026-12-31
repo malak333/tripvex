@@ -596,6 +596,8 @@ fn hold_by_hand(from: i32, path: &Path, more: i32) -> std::io::Result<std::fs::F
         let to = match next.leads_to() {
             Ok(to) => to,
             Err(e) => match e.raw_os_error() {
+                // What a process had, and it has ended.
+                Some(libc::ENOENT) if next.metadata()?.file_type().is_symlink() => return Err(e),
                 // No link.
                 Some(libc::EINVAL | libc::ENOENT) if dir => return error(libc::ENOTDIR),
                 Some(libc::EINVAL | libc::ENOENT) => {
@@ -648,7 +650,7 @@ fn leads_through_a_process(dir: &std::fs::File, text: &Path) -> std::io::Result<
     #[allow(clippy::unnecessary_cast)]
     let kind = s.f_type as u64;
     // Those at the top (`self`, `mounts`) are links like any other. So are
-    // those of drivers: relative, and no "socket:[1]".
+    // those of drivers: nearly all relative, and no "socket:[1]".
     Ok(kind == PROC
         && dir.metadata()?.ino() != PROC_ROOT
         && (text.is_absolute() || text.as_os_str().as_encoded_bytes().contains(&b':')))
@@ -2667,6 +2669,15 @@ mod tests {
         std::fs::write(d.join("a/b/file"), "k").unwrap();
         let me = format!("/proc/{}", std::process::id());
         let abs = d.join("a/b").display().to_string();
+        // Nobody waits for it, so it stays there without a directory.
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        let ended_at = format!("/proc/{}", ended.id());
+        while !std::fs::read_to_string(format!("{ended_at}/stat"))
+            .unwrap()
+            .contains(") Z ")
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         for (name, to) in [
             ("rel", "a/b"),
             ("rel-slash", "a/b/"),
@@ -2689,6 +2700,8 @@ mod tests {
             ("exe", &format!("{me}/exe")),
             ("fd", &format!("{me}/fd/0")),
             ("ns", &format!("{me}/ns/mnt")),
+            ("ended", &format!("{ended_at}/cwd")),
+            ("ended-below", &format!("{ended_at}/root/etc")),
             (
                 "task",
                 &format!("{me}/task/{}/root/etc", std::process::id()),
@@ -2771,6 +2784,7 @@ mod tests {
             }
         }
         assert!(refused > 50, "{refused}");
+        ended.wait().unwrap();
         let by_hand = |p: &str| hold_by_hand(dir.as_raw_fd(), Path::new(p), 0);
         for p in [
             "cwd",
