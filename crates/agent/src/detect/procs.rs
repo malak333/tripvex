@@ -1720,13 +1720,16 @@ fn tool_script(p: &ProcInfo) -> Option<Finding> {
             _ => None,
         })?;
     let script = basename(file).to_ascii_lowercase();
-    // `user:password@host`, or a hash in place of the password.
-    let fits = args.iter().any(|a| {
-        a.eq_ignore_ascii_case("-hashes")
-            || !a.contains("://")
-                && a.split_once('@')
-                    .is_some_and(|(who, host)| who.contains(':') && !host.is_empty())
-    });
+    // `user:password@host`, or a hash in place of the password. (Not
+    // `mailto:a@example.com`, nor the `--smtp=a:b@example.com` of others.)
+    let target = |a: &str| {
+        let other = a.starts_with('-') || a.contains("://") || a.starts_with("mailto:");
+        let parts = a.split_once('@').filter(|_| !other);
+        parts.is_some_and(|(who, host)| who.contains(':') && !host.is_empty())
+    };
+    let fits = args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("-hashes") || target(a));
     let sure = SCRIPTS_HIGH.contains(&script.as_str());
     if !sure && !SCRIPTS_MEDIUM.contains(&script.as_str()) {
         return None;
@@ -1735,14 +1738,22 @@ fn tool_script(p: &ProcInfo) -> Option<Finding> {
         "Offensive security tool running: {} (pid {})",
         script, p.pid
     );
-    let f = if sure || fits {
-        base("proc.attack_tool", Severity::High, title, p)
-            .detail("Python runs a script with the name of a well-known offensive security tool. It is used to take over other machines with passwords or hashes that were stolen.")
+    let severity = if sure || fits {
+        Severity::High
     } else {
-        base("proc.attack_tool", Severity::Medium, title, p)
-            .key(same_key(&["script", &same_program(file)]))
-            .detail("Python runs a script with the name of an offensive security tool. It may also be a script of your own: the same file of the same user is reported once.")
+        Severity::Medium
     };
+    let mut f = base("proc.attack_tool", severity, title, p)
+        .detail("Python runs a script with the name of a well-known offensive security tool. It is used to take over other machines with passwords or hashes that were stolen.");
+    if !sure {
+        f = f.key(same_key(&[
+            "script",
+            &same_program(file),
+            severity.as_str(),
+        ]));
+        f.detail
+            .push_str(" It may also be a script of your own: the same file of the same user is reported once.");
+    }
     Some(f.ev("script", file))
 }
 
@@ -5906,6 +5917,11 @@ mod tests {
                 "python3 mssqlclient.py https://a:b@db.example.com/",
                 Some(Severity::Medium),
             ),
+            (
+                "python3",
+                "python3 ticketer.py --to mailto:ops@example.com --smtp=a:b@mail.example.com",
+                Some(Severity::Medium),
+            ),
             ("python3", "python3 psexec_report.py", None),
             ("python3", "python3 report.py secretsdump.py", None),
             ("python3", "python3 -c x secretsdump.py", None),
@@ -5915,6 +5931,18 @@ mod tests {
         assert_eq!(
             rated("py.exe", r"C:\Windows\py.exe", r"py -3 C:\x\wmiexec.py a").map(|r| r.1),
             Some(Severity::High)
+        );
+        // One's own nightly job is told once, also if it looks like the tool.
+        let key = |pid, cmd: &str| {
+            let f = evaluate(&p(pid, 1, "python3", python, cmd), &[], &cfg);
+            (f[0].severity, f[0].key.clone())
+        };
+        let job = "python3 /srv/db/mssqlclient.py a:b@db.example.com";
+        assert_eq!(key(10, job), key(11, job));
+        assert_ne!(key(10, job).1, key(10, "python3 /srv/db/mssqlclient.py").1);
+        assert_ne!(
+            key(10, "python3 secretsdump.py"),
+            key(11, "python3 secretsdump.py")
         );
         let key = |user: &str| {
             let mut q = p(10, 1, "nmap", "/usr/bin/nmap", "nmap 192.0.2.0/24");
