@@ -115,6 +115,8 @@ pub struct Engine {
     extended: extended::Extended,
     /// What the watched files said at the last pass.
     copies: Option<changes::Copies>,
+    /// What only Windows tells.
+    windows: windows::Windows,
 }
 
 impl Engine {
@@ -124,6 +126,7 @@ impl Engine {
         let fim = fim::Fim::new(&cfg);
         Engine {
             extended: extended::Extended::new(&cfg),
+            windows: windows::Windows::new(&cfg),
             copies: changes::Copies::open(&cfg, &fim, &state),
             fim,
             cfg,
@@ -195,14 +198,21 @@ impl Engine {
         let parents: std::collections::HashMap<u32, u32> =
             self.parents.iter().map(|(p, (pp, _))| (*p, *pp)).collect();
         let links = origin::links(&started);
+        // (First: what is not among the processes then has ended.)
+        let wrote = self.windows.read_starts();
         let mut plist = procs::list();
+        let ended = self.windows.ended(&mut plist, wrote);
         out.extend(
             self.extended
                 .fast(&self.cfg, &mut self.state, &started, &plist),
         );
+        // integration: tunnels gets `ended` here too (`Extended::elsewhere`).
         let mut found = self.procs.scan(&self.cfg, &mut plist, started);
+        let memory = &mut self.state.extended;
+        found.extend(self.windows.judge(&self.cfg, memory, &ended, &plist));
         self.tell_once(&mut found);
-        out.extend(found);
+        let seen = plist.iter().chain(ended.iter().map(|c| &c.p));
+        out.extend(windows::one_per_start(found, seen));
         out.extend(procs::scan_ptrace(&self.cfg, &heard, &parents));
         out.extend(self.procs.scan_crashes(&self.cfg, &heard));
 
@@ -227,6 +237,8 @@ impl Engine {
         self.logins.syslog_running = logins::syslog_daemon(&plist);
         self.logins.fail2ban_seen |= bans::fail2ban_running(&plist);
         out.extend(self.logins.scan(&self.cfg, &sessions));
+        let memory = &mut self.state.extended;
+        out.extend(self.windows.defender(&self.cfg, memory, &plist));
         out.extend(self.extended.rest(&mut self.state));
 
         out.extend(self.fim.scan_canaries(&mut self.state));

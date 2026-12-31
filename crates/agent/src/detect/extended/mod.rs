@@ -49,6 +49,7 @@ pub use hooks::watches;
 pub use starts::is_loader;
 #[cfg(target_os = "linux")]
 pub use startup::changed_at_home;
+pub(super) use told::one_per_start;
 pub use told::{today, Daily, Told};
 
 pub const NEW_PROGRAM_RULE: &str = "proc.new_program";
@@ -165,6 +166,8 @@ pub struct Memory {
     daily: Daily,
     /// Findings that are not reported again for the same thing (`same_key`).
     told: Told,
+    /// What the rules for Windows remember.
+    windows: super::windows::Memory,
     /// It is still to be seen whether the firewall stays open.
     #[serde(skip)]
     firewall_waits: bool,
@@ -178,7 +181,10 @@ pub struct Memory {
 impl Memory {
     /// Is something that was seen still being looked into?
     pub fn waits(&self) -> bool {
-        self.firewall_waits || self.web_waits || self.held.iter().any(|h| !h.told)
+        self.firewall_waits
+            || self.web_waits
+            || self.windows.waits()
+            || self.held.iter().any(|h| !h.told)
     }
 
     /// A new baseline: all of it is learned again. How the agent was set
@@ -213,7 +219,13 @@ impl Memory {
         }
         changed |= std::mem::take(&mut self.daily.changed);
         changed |= std::mem::take(&mut self.told.changed);
+        changed |= std::mem::take(&mut self.windows.changed);
         changed
+    }
+
+    /// What the rules for Windows remember, and what was told.
+    pub(super) fn of_windows(&mut self) -> (&mut super::windows::Memory, &mut Told, &mut Daily) {
+        (&mut self.windows, &mut self.told, &mut self.daily)
     }
 
     /// Is this to be reported, or was the same thing before? `learn`: it is
@@ -352,7 +364,7 @@ fn without_lines(cfg: &Config, mut f: Finding) -> Finding {
 }
 
 /// What goes out with a finding, without the passwords in it.
-fn tidy(mut f: Finding) -> Finding {
+pub(super) fn tidy(mut f: Finding) -> Finding {
     const COMMANDS: &[&str] = &["started_by", "command", "commands", "ancestors"];
     for (k, v) in &mut f.evidence {
         if k.ends_with("cmdline") || COMMANDS.contains(&k.as_str()) {
@@ -820,7 +832,7 @@ impl Extended {
         }
         out.extend(memory.daily.summaries());
         let seen = started.iter().chain(&fresh).map(|c| (c.p.pid, c.p.start));
-        told::one_per_start(out, ONE_PER_START, TOGETHER_WITH, seen)
+        one_per_start(out, ONE_PER_START, TOGETHER_WITH, seen)
             .into_iter()
             .map(|f| without_lines(cfg, tidy(f)))
             .collect()

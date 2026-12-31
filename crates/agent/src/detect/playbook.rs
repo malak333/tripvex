@@ -95,6 +95,22 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If nobody knows it, look in the service's access log for the request made at that moment, and in its web root and upload directories for new files.",
             "If it turns out harmless but keeps coming back, add the program to allow.process_paths or allow.process_names.",
         ],
+        "cred.dump" => &[
+            "Ask the user in the evidence, and whoever runs your backups, whether this was theirs. If it was, there is nothing to do: the same command is not reported again.",
+            "If not, take every account that was signed in to this machine as stolen: change those passwords from another machine, administrators first. For ntds.dit that is every account of the domain.",
+            "Look at the program that started it (`ppid` and `started_by` in the evidence), and find the file it wrote before somebody takes it away.",
+        ],
+        "malware.found" => &[
+            "Open Windows Security > Virus & threat protection > Protection history, and check that the file in the evidence was really removed.",
+            "Find out how it got here: who was signed in, what was downloaded or opened just before, and whether a service in the evidence wrote it.",
+            "If it was not removed, or was running, take the host off the network, and look for the same file name on your other hosts.",
+        ],
+        // integration: defenses
+        "defense.tool_off" => &[
+            "Ask whoever looks after this host whether they switched it off, or installed another product in its place.",
+            "If nobody did, switch it on again and check that it stays on.",
+            "Whoever did this had full rights here. Look closely at everything that was started or changed while it was off: new accounts, keys, jobs, services.",
+        ],
         "web.script_written" => &[
             "Look at the file (`path` in the evidence) before you delete it, and keep a copy. Did someone just install or update the application or one of its add-ons?",
             "If not, find the request that wrote it in the web server's access log, and search the log for requests to the file itself: they show what was done with it.",
@@ -205,6 +221,9 @@ mod tests {
             "proc.suid_crash",
             "proc.kills_rivals",
             "proc.hidden_exe",
+            "cred.dump",
+            "malware.found",
+            "defense.tool_off",
             "agent.isolation_undone",
             "response.failed",
             "something.unknown",

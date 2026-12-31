@@ -478,21 +478,25 @@ fn started_by(a: &ProcInfo) -> StartedBy {
     StartedBy::Unsure
 }
 
-/// The account a process runs under, as Windows writes it in memory (a SID).
+/// What Windows says about the rights a process runs with. `read` gets what
+/// it answered.
 #[cfg(windows)]
-fn account_of(pid: u32) -> Option<Vec<u8>> {
+fn token<T>(
+    pid: u32,
+    class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
+    read: impl FnOnce(&[u64; 32]) -> T,
+) -> Option<T> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::{
-        GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
-    };
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    let mut sid = None;
-    // SAFETY: plain Win32 calls. The buffer is aligned for TOKEN_USER and
-    // larger than the largest one (a SID has 68 bytes at most); the SID is
-    // read only after the call that fills it in has succeeded; the handles
-    // are closed.
+    // Larger than the largest answer asked for here: a TOKEN_USER with its SID
+    // (68 bytes at most).
+    let mut buf = [0u64; 32];
+    let mut ok = 0;
+    // SAFETY: plain Win32 calls. The buffer has the size it is given with, and
+    // the handles are closed.
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
@@ -500,19 +504,47 @@ fn account_of(pid: u32) -> Option<Vec<u8>> {
         }
         let mut token = std::ptr::null_mut();
         if OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0 {
-            let mut buf = [0u64; 32];
             let mut n = 0;
             let size = std::mem::size_of_val(&buf) as u32;
-            if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), size, &mut n) != 0 {
-                let user = (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-                let len = GetLengthSid(user) as usize;
-                sid = Some(std::slice::from_raw_parts(user.cast::<u8>(), len).to_vec());
-            }
+            ok = GetTokenInformation(token, class, buf.as_mut_ptr().cast(), size, &mut n);
             CloseHandle(token);
         }
         CloseHandle(process);
     }
-    sid
+    (ok != 0).then(|| read(&buf))
+}
+
+/// The account a process runs under, as Windows writes it in memory (a SID).
+#[cfg(windows)]
+fn account_of(pid: u32) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Security::{GetLengthSid, TokenUser, TOKEN_USER};
+    token(pid, TokenUser, |buf| {
+        // SAFETY: Windows filled in a TOKEN_USER, for which the buffer is
+        // aligned, and its SID lies in the same buffer.
+        unsafe {
+            let user = (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            let len = GetLengthSid(user) as usize;
+            std::slice::from_raw_parts(user.cast::<u8>(), len).to_vec()
+        }
+    })
+}
+
+/// Does it run with the rights of an administrator, switched on?
+#[cfg(windows)]
+pub(super) fn elevated(pid: u32) -> Option<bool> {
+    // (A TOKEN_ELEVATION is one number of 32 bits.)
+    let class = windows_sys::Win32::Security::TokenElevation;
+    token(pid, class, |buf| buf[0] as u32 != 0)
+}
+
+#[cfg(not(windows))]
+pub(super) fn elevated(_pid: u32) -> Option<bool> {
+    None
+}
+
+/// Did the system start this service, and not somebody with an account here?
+pub(super) fn system_started(service: &ProcInfo) -> bool {
+    started_by(service) == StartedBy::System
 }
 
 /// SYSTEM, LOCAL SERVICE and NETWORK SERVICE (S-1-5-18 to 20), and those that
@@ -1473,7 +1505,7 @@ fn evaluate_on(
                 .allow
                 .process_paths
                 .iter()
-                .any(|pre| p.exe.starts_with(pre.as_str())))
+                .any(|pre| below(&p.exe, pre, cfg!(windows))))
     {
         return out;
     }
@@ -1660,7 +1692,7 @@ fn evaluate_on(
             // everyone's.
             let allowed = |f: &String| {
                 let paths = &cfg.allow.process_paths;
-                !f.contains("/../") && paths.iter().any(|a| f.starts_with(a.as_str()))
+                !f.contains("/../") && paths.iter().any(|a| below(f, a, cfg!(windows)))
             };
             let dropped = dropped_file(p).filter(|f| !allowed(f));
             if let Some((file, s)) = dropped.and_then(|f| Some((f, service()?))) {
@@ -2188,6 +2220,21 @@ fn program(_p: &ProcInfo) -> Option<Program> {
     None
 }
 
+/// Did `a` begin after this one, and so can't have started it? (0: not known.)
+fn began_later(a: &ProcInfo, child: &ProcInfo) -> bool {
+    a.start != 0 && child.start != 0 && a.start > child.start
+}
+
+/// Does this file lie below a path of `allow.process_paths`? Paths have no
+/// case on Windows.
+fn below(path: &str, allowed: &str, windows: bool) -> bool {
+    path.starts_with(allowed)
+        || windows
+            && path
+                .to_lowercase()
+                .starts_with(allowed.to_lowercase().as_str())
+}
+
 impl ProcMon {
     /// Evaluate processes that appeared since the previous pass, and those
     /// the kernel reported starting in between (`captured`), which may
@@ -2305,14 +2352,21 @@ impl ProcMon {
             );
         }
         let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
+        // Windows keeps the number of a parent that is gone, and gives it to
+        // somebody else. (One that was there at the last pass is no such: the
+        // clock was set.)
+        let reused = |child: &ProcInfo, a: &ProcInfo| {
+            cfg!(windows) && began_later(a, child) && !self.seen.contains_key(&(a.pid, a.start))
+        };
         let above = |p: &ProcInfo| {
             let mut ancestors = Vec::new();
+            let mut child = p;
             let mut cur = p.ppid;
             for _ in 0..3 {
                 match by_pid.get(&cur) {
-                    Some(a) if a.pid != p.pid && a.pid != 0 => {
+                    Some(a) if a.pid != p.pid && a.pid != 0 && !reused(child, a) => {
                         ancestors.push(*a);
-                        cur = a.ppid;
+                        (cur, child) = (a.ppid, *a);
                     }
                     _ => break,
                 }
@@ -2621,6 +2675,17 @@ pub(super) fn one_report_each<'a>(
 pub fn evaluate_captured(c: &Captured, cfg: &Config) -> Vec<Finding> {
     let anc: Vec<&ProcInfo> = c.ancestors.iter().collect();
     evaluate_by(&c.p, &anc, &c.started_by, cfg)
+}
+
+/// The process rules for a start that only Windows' own record tells of: it
+/// had ended before the agent looked. (Who started a service is not asked:
+/// high is the most that these can be.)
+pub(super) fn evaluate_ended(c: &Captured, cfg: &Config) -> Vec<Finding> {
+    let above: Vec<&ProcInfo> = c.ancestors.iter().collect();
+    let mut found = evaluate_by(&c.p, &above, &[StartedBy::System; 3], cfg);
+    // Installers and updates run from temp folders all day and end at once.
+    found.retain(|f| f.rule != "proc.suspicious_path");
+    found
 }
 
 /// Capture a process that has just started a new program. Done at once,
@@ -3110,7 +3175,7 @@ pub(super) fn allowed(p: &ProcInfo, cfg: &Config) -> bool {
                 .allow
                 .process_paths
                 .iter()
-                .any(|pre| p.exe.starts_with(pre.as_str())))
+                .any(|pre| below(&p.exe, pre, cfg!(windows))))
 }
 
 /// Processes holding credentials or running as the system: a tracer
@@ -3397,6 +3462,108 @@ pub fn holder_of(path: &std::path::Path) -> Option<u32> {
     None
 }
 
+/// What the kernel answers when asked for a command line.
+#[cfg(windows)]
+enum Said {
+    Line(String),
+    /// The process is gone, or may not be asked.
+    Nothing,
+    /// Before Windows 8.1.
+    CannotSay,
+}
+
+/// Microsoft does not describe this question. Task managers have asked it for
+/// years, and it takes microseconds, where PowerShell takes a second.
+#[cfg(windows)]
+fn kernel_cmdline(p: &ProcInfo) -> Said {
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessCommandLineInformation,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, STATUS_INVALID_INFO_CLASS, STATUS_NOT_IMPLEMENTED,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // (32,767 characters at most.)
+    let sane = 1..=70_000;
+    let mut buf: Vec<u64> = Vec::new();
+    let mut status = -1;
+    // SAFETY: the process is asked for the size first, then given a buffer of
+    // the size it is told; the handle is closed.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid);
+        if h.is_null() {
+            return Said::Nothing;
+        }
+        // Its number may be somebody else's by now.
+        if p.start == 0 || created(h) == p.start {
+            let mut n = 0;
+            let class = ProcessCommandLineInformation;
+            status = NtQueryInformationProcess(h, class, std::ptr::null_mut(), 0, &mut n);
+            if sane.contains(&(n as usize)) {
+                buf = vec![0; n as usize / 8 + 1];
+                let size = std::mem::size_of_val(&buf[..]) as u32;
+                status = NtQueryInformationProcess(h, class, buf.as_mut_ptr().cast(), size, &mut n);
+            }
+        }
+        CloseHandle(h);
+    }
+    if buf.is_empty() && matches!(status, STATUS_INVALID_INFO_CLASS | STATUS_NOT_IMPLEMENTED) {
+        return Said::CannotSay;
+    }
+    if status < 0 || buf.is_empty() {
+        return Said::Nothing;
+    }
+    match text_in(&buf) {
+        Some(line) => Said::Line(crate::util::clip(line.trim(), 4096)),
+        None => Said::Nothing,
+    }
+}
+
+/// The text of a UNICODE_STRING at the start of this buffer: its length in
+/// bytes, and its address, which lies in the same buffer.
+#[cfg(any(windows, test))]
+fn text_in(buf: &[u64]) -> Option<String> {
+    const WORD: usize = std::mem::size_of::<usize>();
+    let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    let len = u16::from_ne_bytes(bytes.get(..2)?.try_into().ok()?);
+    let at = usize::from_ne_bytes(bytes.get(WORD..2 * WORD)?.try_into().ok()?);
+    let from = at.checked_sub(buf.as_ptr() as usize)?;
+    let text = bytes.get(from..from.checked_add(len.into())?)?;
+    let text = text.as_chunks().0.iter().map(|b| u16::from_ne_bytes(*b));
+    Some(String::from_utf16_lossy(&text.collect::<Vec<_>>()))
+}
+
+/// When a process was created: milliseconds since 1970, or 0.
+#[cfg(windows)]
+fn created(process: windows_sys::Win32::Foundation::HANDLE) -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    let mut t = [FILETIME::default(); 4];
+    let [born, ended, kernel, user] = &mut t;
+    // SAFETY: four places for four times.
+    let ok = unsafe {
+        windows_sys::Win32::System::Threading::GetProcessTimes(process, born, ended, kernel, user)
+    };
+    if ok == 0 {
+        return 0;
+    }
+    // (Counted from 1601, in steps of 100 ns.)
+    let steps = u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime);
+    (steps / 10_000).saturating_sub(11_644_473_600_000)
+}
+
+/// The command line of any process, if it takes no more than a question.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn ask_kernel(p: &mut ProcInfo) {
+    #[cfg(windows)]
+    if p.cmdline.is_empty() {
+        if let Said::Line(l) = kernel_cmdline(p) {
+            p.cmdline = l;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = p;
+}
+
 /// On Windows the process snapshot has no command line; fetch it for the
 /// handful of program names whose arguments matter.
 #[cfg(windows)]
@@ -3421,6 +3588,15 @@ fn fill_cmdline(p: &mut ProcInfo) {
     if !p.cmdline.is_empty() || !INTERESTING.contains(&norm_name(&p.name).as_str()) {
         return;
     }
+    match kernel_cmdline(p) {
+        Said::Line(l) => p.cmdline = l,
+        Said::Nothing => {}
+        Said::CannotSay => ask_powershell(p),
+    }
+}
+
+#[cfg(windows)]
+fn ask_powershell(p: &mut ProcInfo) {
     let script = format!(
         "(Get-WmiObject Win32_Process -Filter \"ProcessId={}\").CommandLine",
         p.pid
@@ -3631,8 +3807,10 @@ pub fn list() -> Vec<ProcInfo> {
                     .unwrap_or(e.szExeFile.len());
                 let name = String::from_utf16_lossy(&e.szExeFile[..len]);
                 let mut exe = String::new();
+                let mut start = 0;
                 let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32ProcessID);
                 if !h.is_null() {
+                    start = created(h);
                     let mut buf = [0u16; 1024];
                     let mut n = buf.len() as u32;
                     if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0 {
@@ -3647,7 +3825,7 @@ pub fn list() -> Vec<ProcInfo> {
                     exe,
                     cmdline: String::new(),
                     user: String::new(),
-                    start: 0,
+                    start,
                     shell: None,
                 });
                 if Process32NextW(snap, &mut e) == 0 {
@@ -5781,6 +5959,113 @@ mod tests {
 
     /// Parents by their number, in the default profile: Windows gives it to
     /// somebody else when they are gone.
+    #[test]
+    fn a_parent_that_began_later_is_none() {
+        let cfg = Config::default();
+        let at = |mut p: ProcInfo, start| {
+            p.start = start;
+            p
+        };
+        let web = |start| at(p(10, 1, "nginx", "/usr/sbin/nginx", "nginx"), start);
+        let sh = |start| at(p(11, 10, "sh", "/bin/sh", "sh -c id"), start);
+        let found = |m: &mut ProcMon, a: u64, b: u64| {
+            m.scan_with(&cfg, &mut [web(a), sh(b)], &[], |_| None)
+        };
+        // (0: it could not be asked.)
+        for (a, b) in [(100, 200), (0, 200), (100, 0), (0, 0)] {
+            let f = found(&mut ProcMon::default(), a, b);
+            assert_eq!(rules(&f), ["proc.service_shell"], "{} {}", a, b);
+        }
+        let f = found(&mut ProcMon::default(), 200, 100);
+        assert_eq!(f.is_empty(), cfg!(windows));
+        // It was there before: the clock was set back since.
+        let mut m = ProcMon::default();
+        m.scan_with(&cfg, &mut [web(200)], &[], |_| None);
+        assert_eq!(rules(&found(&mut m, 200, 100)), ["proc.service_shell"]);
+        assert!(began_later(&web(200), &sh(100)) && !began_later(&web(100), &sh(100)));
+    }
+
+    #[test]
+    fn allowed_paths_have_no_case_on_windows() {
+        let mut cfg = Config::default();
+        cfg.allow.process_paths = vec![r"C:\Tools\".into()];
+        let web = p(
+            10,
+            1,
+            "w3wp.exe",
+            r"C:\Windows\System32\inetsrv\w3wp.exe",
+            "",
+        );
+        let sh = p(11, 10, "cmd.exe", r"c:\tools\CMD.EXE", "cmd");
+        assert_eq!(evaluate(&sh, &[&web], &cfg).is_empty(), cfg!(windows));
+        assert_eq!(allowed(&sh, &cfg), cfg!(windows));
+        assert!(below(r"c:\TOOLS\a", r"C:\Tools\", true) && !below("/OPT/a", "/opt/", false));
+        assert!(!below(r"c:\toolset", r"C:\Tools\", true));
+        let sh = p(11, 10, "cmd.exe", r"C:\Windows\System32\cmd.exe", "cmd");
+        assert!(!evaluate(&sh, &[&web], &cfg).is_empty());
+    }
+
+    /// Its own command line and start time, from the kernel.
+    #[cfg(windows)]
+    #[test]
+    fn the_kernel_knows_command_lines_and_start_times() {
+        let me = list().into_iter().find(|p| p.pid == std::process::id());
+        let mut me = me.expect("this process is listed");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(
+            me.start <= now + 1000 && now - me.start < 3_600_000,
+            "{}",
+            me.start
+        );
+        if matches!(kernel_cmdline(&me), Said::CannotSay) {
+            return; // (Windows 7, Wine)
+        }
+        ask_kernel(&mut me);
+        let program = std::env::args().next().unwrap();
+        let program = basename(&program).trim_end_matches(".exe");
+        assert!(me.cmdline.contains(program), "{:?}", me.cmdline);
+        // Its number belongs to somebody else by now.
+        (me.start, me.cmdline) = (me.start - 1, String::new());
+        ask_kernel(&mut me);
+        assert_eq!(me.cmdline, "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_says_what_rights_a_process_has() {
+        assert!(elevated(std::process::id()).is_some());
+        assert!(elevated(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn a_text_of_the_kernel_lies_in_its_own_buffer() {
+        const WORD: usize = std::mem::size_of::<usize>();
+        let read = |len: u16, from: usize| {
+            let mut buf = vec![0u64; 8];
+            let at = (buf.as_ptr() as usize).wrapping_add(from);
+            let mut bytes: Vec<u8> = len.to_ne_bytes().to_vec();
+            bytes.resize(WORD, 0);
+            bytes.extend(at.to_ne_bytes());
+            bytes.resize(16, 0);
+            bytes.extend("reg save x".encode_utf16().flat_map(u16::to_ne_bytes));
+            bytes.resize(64, 0);
+            for (w, b) in buf.iter_mut().zip(bytes.as_chunks().0) {
+                *w = u64::from_ne_bytes(*b);
+            }
+            text_in(&buf)
+        };
+        assert_eq!(read(20, 16).as_deref(), Some("reg save x"));
+        assert_eq!(read(6, 16).as_deref(), Some("reg"));
+        assert_eq!(read(0, 16).as_deref(), Some(""));
+        for (len, from) in [(20, 60), (u16::MAX, 16), (2, usize::MAX), (2, 4096)] {
+            assert_eq!(read(len, from), None, "{} {}", len, from);
+        }
+        assert_eq!((text_in(&[]), text_in(&[1])), (None, None));
+    }
+
     #[test]
     fn extra_service_names_count_as_web_services() {
         let mut cfg = Config::default();

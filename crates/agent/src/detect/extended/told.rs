@@ -284,7 +284,7 @@ fn who(share: &str) -> String {
 /// joined with. Between two of those nothing changes. `seen`: the processes
 /// this pass was about, with their start times: a number that two of them had
 /// says nothing.
-pub(super) fn one_per_start(
+pub(in crate::detect) fn one_per_start(
     mut found: Vec<Finding>,
     new: &[&str],
     with: &[&str],

@@ -577,7 +577,7 @@ mod tests {
         let d = dir("baseline");
         std::fs::write(
             d.join("state.json"),
-            r#"{"arming":"armed","extended":{"learned":true,"config":{"path":"kept"}}}"#,
+            r#"{"arming":"armed","extended":{"learned":true,"config":{"path":"kept"},"windows":{"learned":true}}}"#,
         )
         .unwrap();
         std::fs::write(d.join("programs.json"), "{}").unwrap();
