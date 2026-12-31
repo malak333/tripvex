@@ -136,9 +136,7 @@ pub fn start(
         span::words(secs),
         util::timestamp(until)
     );
-    if !state.isolation.is_empty() {
-        s.push_str("\nIt is still isolated: `tripvex-agent release` reconnects it.");
-    }
+    s.push_str(respond::still_isolated(state));
     s.push_str(respond::unsaved(state));
     Ok(s)
 }

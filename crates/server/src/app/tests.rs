@@ -691,7 +691,7 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
     // What the third call says, and what is heard after it (at 1000): when,
     // for how long the agent has run by then, and whether it stops.
     type Beat = (u64, u64, bool);
-    let hosts: [(&str, &str, ResponseKind, &[Beat]); 11] = [
+    let hosts: [(&str, &str, ResponseKind, &[Beat]); 14] = [
         ("isolated", "", ResponseKind::Isolate, &[(1010, 500, false)]),
         (
             "shut-down",
@@ -737,6 +737,27 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
             ResponseKind::Shutdown,
             &[(1010, 510, true)],
         ),
+        // It was on the network after the cut, or reports in spite of it: its
+        // silence is not from that.
+        (
+            "undone",
+            "undone",
+            ResponseKind::Isolate,
+            &[(1010, 510, true)],
+        ),
+        (
+            "still-reports",
+            "isolated",
+            ResponseKind::Isolate,
+            &[(1010, 510, false), (1020, 520, true)],
+        ),
+        // (That one came in before it.)
+        (
+            "reported-before",
+            "isolated",
+            ResponseKind::Isolate,
+            &[(1000, 500, false)],
+        ),
         ("online", "", ResponseKind::Alert, &[(1010, 500, false)]),
     ];
     for (id, how, response, beats) in hosts {
@@ -756,12 +777,17 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
             calls.push(call(Phase::Detected, "2"));
             calls[2].findings[0].rule = "response.failed".into();
         }
+        if how == "undone" {
+            calls.push(call(Phase::Detected, "2"));
+            calls[2].findings[0].rule = "agent.isolation_undone".into();
+        }
+        let isolated = (how == "isolated").then_some(true);
         let store = move |tx: &mut dyn crate::store::Tx| {
             for e in &calls {
                 db::store_event(tx, e, "{}", 1000, true)?;
             }
             for (at, up, stopping) in beats {
-                let hb = json!({ "agent": calls[0].agent, "ts": 1, "uptime_secs": up, "stopping": stopping });
+                let hb = json!({ "agent": calls[0].agent, "ts": 1, "uptime_secs": up, "stopping": stopping, "isolated": isolated });
                 let hb: Heartbeat = serde_json::from_value(hb).unwrap();
                 db::heartbeats(tx, &[(hb, *at)])?;
             }
@@ -800,6 +826,8 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
             "alert-only",
             "dry-run",
             "failed",
+            "undone",
+            "still-reports",
             "back-up",
             "isolated-then-stopped",
             "not-shut-down"

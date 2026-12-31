@@ -399,11 +399,7 @@ fn handle_incident(
         own: startup && findings.iter().all(|f| about_itself(&f.rule)),
     };
     // For whoever arms this host later.
-    let unheeded = respond::unheeded(cfg, situation, &findings);
-    if !unheeded.is_empty() {
-        engine.state.note_would_have(unheeded.into_iter(), now);
-        engine.state.save();
-    }
+    let noted = respond::note_unheeded(cfg, &mut engine.state, situation, &findings);
     // Changes made by allowed configuration management are reported but
     // never contain the host.
     let containing = respond::containing_severity(&findings);
@@ -528,6 +524,14 @@ fn handle_incident(
         let h = current_hold(cfg, disp, &mut engine.state, tripvex_common::now());
         if h != respond::Hold::None && action.response != ResponseKind::Alert {
             hold(&mut action, &h.reason());
+            // (A rehearsal is noted already.)
+            if !noted {
+                let s = respond::Situation {
+                    hold: h,
+                    ..situation
+                };
+                respond::note_unheeded(cfg, &mut engine.state, s, &plain_findings);
+            }
         }
     }
     if acting && action.response == ResponseKind::Alert {

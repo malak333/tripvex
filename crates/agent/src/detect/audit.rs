@@ -803,8 +803,17 @@ pub fn interpret(group: &[Record]) -> Option<(Who, Call)> {
     ours(sys).then(|| described(sys, group)).flatten()
 }
 
-/// The same for an event of somebody else's rule, of which only a write
-/// counts.
+/// Whether the agent itself made this call. `me`: whether it was this
+/// process, if that can be known. A file can also be written by another
+/// run of the same program, such as `tripvex-agent install`.
+fn is_ours(call: &Call, me: Option<bool>, same_program: bool) -> bool {
+    match (call, me) {
+        (Call::Write { .. }, Some(me)) => me,
+        _ => same_program || me == Some(true),
+    }
+}
+
+/// The call of an event of somebody else's rule: only a write counts.
 fn interpret_others(group: &[Record]) -> Option<(Who, Call)> {
     let sys = group.iter().find(|r| r.rtype == T_SYSCALL)?;
     let change = changes_files(sys.hex("arch")? as u32).contains(&(sys.num("syscall")? as u32));
@@ -2037,7 +2046,10 @@ mod linux {
             }) else {
                 return;
             };
-            if who.exe == self_exe() || (TRUSTED.load(Ordering::Relaxed) && who.pid == self.me) {
+            let me = TRUSTED
+                .load(Ordering::Relaxed)
+                .then_some(who.pid == self.me);
+            if is_ours(&call, me, who.exe == self_exe()) {
                 if matches!(call, Call::Bind { .. }) {
                     *lock(&SELF_SEEN) = Some(who.pid);
                 }
@@ -3382,6 +3394,24 @@ mod tests {
         assert!(interpret_others(&g(90, "\"tripvex\"")).is_none());
         assert!(interpret_others(&g(59, "\"scope\"")).is_none());
         assert!(interpret_others(&g(49, "(null)")).is_none());
+    }
+
+    #[test]
+    fn another_run_of_the_agent_is_a_writer_like_any_other() {
+        let write = Call::Write { paths: Vec::new() };
+        assert!(is_ours(&write, Some(true), true));
+        assert!(!is_ours(&write, Some(false), true), "tripvex-agent install");
+        assert!(!is_ours(&write, Some(false), false));
+        assert!(is_ours(&write, None, true), "in a container");
+        // The self-test's own child.
+        let bind = Call::Bind {
+            fd: 3,
+            addr: String::new(),
+            port: 1,
+        };
+        assert!(is_ours(&bind, Some(false), true));
+        assert!(is_ours(&bind, Some(true), false));
+        assert!(!is_ours(&bind, Some(false), false) && !is_ours(&bind, None, false));
     }
 
     #[test]

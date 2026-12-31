@@ -251,9 +251,7 @@ pub fn set_arming(
             "{}disarmed: this host only alerts until someone runs `tripvex-agent arm`.",
             already
         );
-        if !state.isolation.is_empty() {
-            s.push_str("\nIt is still isolated: `tripvex-agent release` reconnects it.");
-        }
+        s.push_str(still_isolated(state));
         s.push_str(unsaved);
         return Ok(s);
     }
@@ -299,6 +297,22 @@ pub fn unheeded<'a>(
         .iter()
         .filter(|f| !f.expected && f.severity >= cfg.response.min_severity)
         .collect()
+}
+
+/// Keep those for whoever arms this host later. Says whether there are any.
+pub fn note_unheeded(
+    cfg: &Config,
+    state: &mut State,
+    s: Situation,
+    findings: &[tripvex_common::Finding],
+) -> bool {
+    let unheeded = unheeded(cfg, s, findings);
+    if unheeded.is_empty() {
+        return false;
+    }
+    state.note_would_have(unheeded.into_iter(), s.now);
+    state.save();
+    true
 }
 
 /// How `isolate` would cut this host off, found without changing anything.
@@ -3044,6 +3058,17 @@ impl Lapses {
     }
 }
 
+/// For somebody who disarms the host: that does not reconnect it.
+pub fn still_isolated(state: &State) -> &'static str {
+    if state.isolation.is_empty() {
+        ""
+    } else if state.isolation_lapsed {
+        "\nIts isolation is on record but not in force right now, so it may be reachable. The agent may still put it back, also while disarmed: `tripvex-agent release` ends that."
+    } else {
+        "\nIt is still isolated: `tripvex-agent release` reconnects it."
+    }
+}
+
 /// Whether `release` left something undone (from its notes).
 pub fn release_incomplete(notes: &[String]) -> bool {
     notes
@@ -3536,6 +3561,14 @@ mod tests {
         let said = set_arming(&c, &mut st, false, "bob", NOW).unwrap();
         assert!(said.contains("still isolated"), "{}", said);
         assert_eq!(st.arming_reports.len(), 2);
+        // Its rules are gone, and could not be put back.
+        st.isolation_lapsed = true;
+        let said = set_arming(&c, &mut st, false, "bob", NOW).unwrap();
+        assert!(
+            said.contains("not in force") && !said.contains("still isolated"),
+            "{}",
+            said
+        );
         // A host that only alerts has nothing to arm, and says so.
         let mut st = host(Some(Arming::Waiting), NOW);
         let e = set_arming(&cfg(ResponseKind::Alert), &mut st, true, "x", NOW).unwrap_err();
@@ -3588,6 +3621,11 @@ mod tests {
         ] {
             assert!(keys(&c, s, &fs).is_empty());
         }
+        // Somebody disarms the host while it is about to act.
+        let mut st = host(None, 0);
+        assert!(!note_unheeded(&c, &mut st, sit(NOW), &fs));
+        assert!(note_unheeded(&c, &mut st, held(Hold::Work(NOW + 9)), &fs));
+        assert_eq!(st.would_have.len(), 1);
     }
 
     #[test]

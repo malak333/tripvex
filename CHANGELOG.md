@@ -17,7 +17,7 @@ Upgrade the server first, then the agents.
   stopped politely, which an intruder with root can do too. Until now a clean stop
   raised a medium `agent.stopped` and nothing more. An upgrade or a restart takes
   less time and raises nothing. Hosts that go quiet together share one alarm, and a
-  host that Tripvex itself isolated or shut down raises none for that. For a laptop,
+  host that falls silent because Tripvex cut it off raises none. For a laptop,
   or a host that is no longer used: "If it goes quiet" on the dashboard's Agents
   tab, or `tripvex-server agent quiet <agent id> --allow always` (or `--allow 2h`
   before longer work). See
@@ -62,6 +62,13 @@ Upgrade the server first, then the agents.
   [Rolling back](docs/OPERATIONS.md#rolling-back). An older agent does not start
   with the new settings (`show_changes`, `file_writers`) in its config: take them
   out before you go back.
+
+### Fixed
+
+- `tripvex-agent disarm` said "It is still isolated" of a host whose isolation was on
+  record but not in force. Now it says that instead.
+- When somebody ran `disarm` while the host was about to act, the finding was missing
+  from the list that `tripvex-agent arm` shows.
 
 ## [0.6.5] - 2026-12-31
 

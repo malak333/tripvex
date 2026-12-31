@@ -286,7 +286,16 @@ pub fn heartbeats(tx: &mut dyn Tx, batch: &[(Heartbeat, u64)]) -> Result<(), Str
             )
         })
         .collect();
-    upsert_agents(tx, rows)
+    upsert_agents(tx, rows)?;
+    // An isolated host that still reports can reach this server: if it goes
+    // silent later, isolation is not why.
+    for (hb, now) in batch.iter().filter(|(hb, _)| hb.isolated == Some(true)) {
+        tx.exec(
+            "UPDATE agents SET cut_ts = 0 WHERE id = $1 AND cut_by = 'isolate' AND cut_ts > 0 AND cut_ts < $2",
+            p![&hb.agent.id, *now],
+        )?;
+    }
+    Ok(())
 }
 
 /// An agent cannot have been seen after `now`: such a time is from before the
@@ -524,7 +533,13 @@ pub fn store_event(
             None,
         )?;
         let cut = env.action.as_ref().filter(|_| contained);
-        if cut.is_some() || crate::routing::not_contained(env) {
+        // It was on the network after it had been cut off.
+        let undone = !env.test
+            && env
+                .findings
+                .iter()
+                .any(|f| f.rule == "agent.isolation_undone");
+        if cut.is_some() || undone || crate::routing::not_contained(env) {
             tx.exec(
                 "UPDATE agents SET cut_ts = $2, cut_by = $3 WHERE id = $1",
                 p![

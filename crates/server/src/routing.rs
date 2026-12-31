@@ -46,14 +46,17 @@ pub fn cut_off(env: &Envelope) -> bool {
 }
 
 /// Whether this says that a host could not be cut off, which whoever was told
-/// that it is has to know. (High: only that the agent cannot tell, for now,
-/// whether the host still is.)
+/// that it is has to know. Not that the agent cannot tell, for now, whether
+/// the host still is: that is high, and names neither an incident nor what it
+/// found.
 pub fn not_contained(env: &Envelope) -> bool {
-    !env.test
-        && env
-            .findings
-            .iter()
-            .any(|f| f.rule == "response.failed" && f.severity == Severity::Critical)
+    let failed = |f: &Finding| {
+        f.rule == "response.failed"
+            && (f.severity == Severity::Critical
+                || f.evidence.contains_key("incident")
+                || f.evidence.contains_key("found"))
+    };
+    !env.test && env.findings.iter().any(failed)
 }
 
 /// The rule a finding is about: a summary of several hosts is about theirs.
@@ -393,6 +396,12 @@ mod tests {
             let mut e = alert("response.failed", Severity::High);
             e.agent.id = id.into();
             assert_eq!(told(&all, &e, &[]), "early", "{}", id);
+            // The host's own settings may rate it lower.
+            e.phase = Phase::Action;
+            e.findings[0]
+                .evidence
+                .insert("incident".into(), "0011".into());
+            assert_eq!(told(&all, &e, &[]), to, "{}", id);
         }
     }
 

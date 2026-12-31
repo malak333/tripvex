@@ -528,8 +528,9 @@ upgrade or a restart takes. A host that vanishes without a clean stop also raise
 the high `agent.offline` before that, after `offline_after_secs`.
 
 It is one alarm per host and silence, and one for all hosts that go quiet at about the
-same time (up to 1,000; the alarm names the first 50). A host that Tripvex shut down,
-or that cannot reach the server since it was isolated, raises none.
+same time (up to 1,000; the alarm names the first 50). A host that falls silent at the
+moment Tripvex shuts it down or isolates it raises none. One that still reported after
+that, and goes silent later, does.
 
 Some hosts are meant to be silent. Say so for each of them, on the dashboard (Agents,
 "If it goes quiet...") or on the server:
