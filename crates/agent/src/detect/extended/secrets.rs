@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tripvex_common::{Finding, ProcInfo, Severity};
 
-pub use joined::behind;
+pub use joined::{behind, key_of, Behind};
 
 pub const RULE: &str = "cred.read";
 /// Files that are watched: in all, in one home, and among the TLS keys.

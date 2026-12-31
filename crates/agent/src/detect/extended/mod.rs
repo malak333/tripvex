@@ -17,6 +17,7 @@ pub(super) mod files;
 mod firewall;
 mod fresh;
 mod hooks;
+mod metadata;
 mod orders;
 pub mod places;
 mod programs;
@@ -64,6 +65,7 @@ pub const RULES: &[&str] = &[
     web::RULE,
     encryption::RULE,
     secrets::RULE,
+    metadata::RULE,
     hooks::RULE,
     programs::PROGRAM_RULE,
     programs::SETUID_RULE,
@@ -252,6 +254,8 @@ fn shown(cmdline: &str) -> String {
         "pwd",
         "pass",
     ];
+    // (`-H "X-aws-ec2-metadata-token: x"`)
+    let token = |w: &str| w.to_ascii_lowercase().ends_with("-token");
     let named = |w: &str| {
         let w = w.trim_start_matches('-').to_ascii_lowercase();
         NAMES
@@ -306,9 +310,14 @@ fn shown(cmdline: &str) -> String {
             out.push("-p***".into());
             continue;
         }
+        if let Some((name, _)) = w.split_once(':').filter(|(n, v)| token(n) && !v.is_empty()) {
+            out.push(format!("{}:***", name));
+            continue;
+        }
         let header = w.trim_start_matches(['"', '\'']);
         if header.eq_ignore_ascii_case("authorization:")
             || header.eq_ignore_ascii_case("x-api-key:")
+            || header.strip_suffix(':').is_some_and(token)
         {
             (next, keep_first) = (true, true);
         } else if w.starts_with("--") && named(w) || login && matches!(w, "-u" | "--user") {
@@ -668,6 +677,17 @@ impl Extended {
             self.starts
                 .judge(cfg, on, &fresh, memory, learn || self.first),
         );
+        if active(metadata::RULE) {
+            use metadata::Now;
+            let first = learn || self.first;
+            let now = if first { Now::First } else { Now::Later };
+            let all = started.iter().map(|c| (c, now));
+            let ran = if first { Now::Learn } else { Now::Later };
+            for (c, now) in all.chain(fresh.iter().map(|c| (c, ran))) {
+                let here = metadata::here();
+                out.extend(metadata::asked(c, cfg, memory, &service, here, now));
+            }
+        }
         if active(traces::LOG_RULE) {
             self.logs.started(started.iter().chain(&fresh), all);
         }
@@ -1439,6 +1459,14 @@ mod tests {
                 "openssl enc -pass pass:*** -in x",
             ),
             ("sh -c TOKEN=abc ./run", "sh -c TOKEN=*** ./run"),
+            (
+                "curl -H X-aws-ec2-metadata-token: abc== http://192.0.2.1/",
+                "curl -H X-aws-ec2-metadata-token: *** http://192.0.2.1/",
+            ),
+            (
+                "curl -H X-aws-ec2-metadata-token:abc http://192.0.2.1/",
+                "curl -H X-aws-ec2-metadata-token:*** http://192.0.2.1/",
+            ),
             ("ssh -p 22 ann@example.com", "ssh -p 22 ann@example.com"),
             ("tar cf /x.tar /etc/passwd", "tar cf /x.tar /etc/passwd"),
         ] {

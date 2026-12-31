@@ -110,6 +110,11 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If nobody did, take every password and key in those files as known to someone else: change them, starting with those that open other hosts.",
             "Look at what the same user and its parent process did next, above all at uploads and at logins on other hosts.",
         ],
+        "cred.metadata" => &[
+            "Do you know the command or script in the evidence? Some deployment and backup scripts fetch these keys.",
+            "If not, end the role's current sessions in the cloud console (AWS: revoke the role's active sessions), and look in its audit log for use from other addresses.",
+            "Look at what the same user and its parent process did before and after. Have the machine's metadata service answer only requests with a token (AWS: require IMDSv2).",
+        ],
         "proc.upload" => &[
             "Is the destination in the evidence yours, or a backup service you use? Then this is a backup or a deployment.",
             "If not, `sent` and `sender_cmdline` say what left the host. Take it as public, and change the passwords and keys that were in it.",

@@ -57,7 +57,7 @@ pub fn behind(
         }
         if service(a) {
             let what = if a.exe.is_empty() { &a.name } else { &a.exe };
-            return (Some(Behind::Service(same_program(what))), script);
+            return (Some(Behind::Service(what.clone())), script);
         }
         match what_runs(&name, a, &above[i + 1..]) {
             Runs::Script(_) | Runs::Module(_) => script = true,
@@ -75,7 +75,7 @@ pub fn behind(
                 program.get_or_insert_with(|| title(&name, r));
             }
             Runs::Nothing if !script && !a.exe.is_empty() && !lies_in(&a.exe, INSTALLED) => {
-                program.get_or_insert_with(|| same_program(&a.exe));
+                program.get_or_insert_with(|| a.exe.clone());
             }
             _ => {}
         }
@@ -89,8 +89,8 @@ pub fn key_of(who: &Behind) -> String {
     match who {
         Behind::Session(id) => format!("session|{}", id),
         Behind::Remote => "remote".into(),
-        Behind::Service(n) => format!("service|{}", n),
-        Behind::Program(n) => format!("program|{}", n),
+        Behind::Service(n) => format!("service|{}", same_program(n)),
+        Behind::Program(n) => format!("program|{}", same_program(n)),
     }
 }
 
