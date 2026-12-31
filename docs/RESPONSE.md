@@ -430,6 +430,10 @@ it by hand, and exits with an error. Run it again, or use those commands. The ho
 shows as contained in the dashboard until the rules are gone; on Linux the agent sees
 that by itself.
 
+If the agent hangs, the command releases the host by itself after a minute. That
+also holds if the agent was just isolating the host: once it goes on, it follows
+the release. What happens later is a new incident, and isolates the host again.
+
 If the host isolates itself again before you answer, nothing is released: the
 command lists what there is now and asks again. Without a terminal, in a script
 for example, it lists the same, releases nothing and fails. `--yes` releases

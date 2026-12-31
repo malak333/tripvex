@@ -58,8 +58,11 @@ impl ClusterFs {
 
     /// Is what `path` leads to on the cluster file system?
     pub fn holds(&self, path: &Path) -> bool {
-        std::fs::canonicalize(path).is_ok_and(|p| p.starts_with(&self.dir))
-            && (self.mounted)() == Some(true)
+        #[cfg(unix)]
+        use crate::detect::fim::real;
+        #[cfg(not(unix))]
+        use std::fs::canonicalize as real;
+        (self.mounted)() == Some(true) && real(path).is_ok_and(|p| p.starts_with(&self.dir))
     }
 
     /// Does `path` name something there, itself or as a link? Also when that

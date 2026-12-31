@@ -430,12 +430,16 @@ pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     {
         use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
         let named = path.starts_with("/proc") && !path.starts_with("/proc/self/fd");
-        let at = match hold_outside(libc::AT_FDCWD, path, 0) {
-            Some(at) if !path.starts_with("/proc") => at?,
-            _ => hold(libc::AT_FDCWD, path, 0)?,
-        };
-        // (Before 3.6 it could not be looked at: opened as elsewhere.)
-        if let Ok(m) = at.metadata() {
+        for again in [true, false] {
+            let (at, by_name) = match hold_outside(libc::AT_FDCWD, path, 0) {
+                Some(at) if !path.starts_with("/proc") => (at?, false),
+                _ => (hold(libc::AT_FDCWD, path, 0)?, true),
+            };
+            let m = match at.metadata() {
+                // (Before 3.6 it could not be looked at: opened as elsewhere.)
+                Err(e) if e.raw_os_error() == Some(libc::EBADF) => break,
+                m => m?,
+            };
             static PROC: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
             let proc = PROC.get_or_init(|| Some(std::fs::metadata("/proc").ok()?.dev()));
             // What is read from /proc/kmsg is gone for the system's logger,
@@ -444,10 +448,11 @@ pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
                 return Ok(None);
             }
             match open_checked(Path::new(&format!("/proc/self/fd/{}", at.as_raw_fd()))) {
-                Err(e) if gone(&e) => {} // no /proc
+                Err(e) if gone(&e) => break, // no /proc
                 // On a network file system: replaced on the server, and the
-                // name still led to the old file. Opening by name looks again.
-                Err(e) if e.raw_os_error() == Some(libc::ESTALE) => {}
+                // name still led to the old file. Looking again finds the new.
+                Err(e) if e.raw_os_error() == Some(libc::ESTALE) && by_name => break,
+                Err(e) if e.raw_os_error() == Some(libc::ESTALE) && again => {}
                 r => return r,
             }
         }
@@ -482,7 +487,8 @@ pub fn hold(from: i32, path: &Path, more: i32) -> std::io::Result<std::fs::File>
 /// The same for a path that a user has a hand in. Any user can have a file
 /// system that never answers, and a link such as /proc/<pid>/cwd leads into
 /// it: a way through one of those is refused, like a loop of links. None: this
-/// kernel cannot do that (before 5.6).
+/// kernel has no user namespaces (before 3.8), and nobody but root can have
+/// such a file system out of sight.
 #[cfg(target_os = "linux")]
 pub fn hold_outside(from: i32, path: &Path, more: i32) -> Option<std::io::Result<std::fs::File>> {
     use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
@@ -513,11 +519,120 @@ pub fn hold_outside(from: i32, path: &Path, more: i32) -> Option<std::io::Result
         let e = std::io::Error::last_os_error();
         match e.raw_os_error() {
             Some(libc::EINTR) => {}
-            // (EPERM: a container's filter that does not know it.)
-            Some(libc::ENOSYS | libc::EPERM | libc::EINVAL) => return None,
+            // (Before 5.6. EPERM: a container's filter that does not know it.)
+            Some(libc::ENOSYS | libc::EPERM | libc::EINVAL) => {
+                return super::extended::places::user_namespaces()
+                    .then(|| hold_by_hand(from, path, more));
+            }
             _ => return Some(Err(e)),
         }
     }
+}
+
+/// The same, one name after the other, as the kernel would do it.
+#[cfg(target_os = "linux")]
+fn hold_by_hand(from: i32, path: &Path, more: i32) -> std::io::Result<std::fs::File> {
+    use super::extended::places::Held;
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    const MAX_LINKS: usize = 40;
+    let error = |e: i32| Err(std::io::Error::from_raw_os_error(e));
+    // The names in it, the first one last.
+    let names = |p: &[u8]| -> Vec<Vec<u8>> {
+        let names = p.split(|b| *b == b'/');
+        let names = names.filter(|n| !n.is_empty() && *n != b".");
+        names.rev().map(<[u8]>::to_vec).collect()
+    };
+    // Then the last one is a directory, and followed if it is a link.
+    let slash = |p: &[u8]| p == b"." || p.ends_with(b"/") || p.ends_with(b"/.");
+    let begin = |p: &[u8]| match p.starts_with(b"/") {
+        true => hold(libc::AT_FDCWD, Path::new("/"), libc::O_DIRECTORY).map(Some),
+        false => Ok(None),
+    };
+    let path = path.as_os_str().as_bytes();
+    if path.is_empty() {
+        return error(libc::ENOENT);
+    }
+    let mut at = match begin(path)? {
+        Some(top) => top,
+        None => hold(from, Path::new("."), libc::O_DIRECTORY)?,
+    };
+    let mut left = names(path);
+    let mut last_is_dir = slash(path) || more & libc::O_DIRECTORY != 0;
+    let mut follow_last = slash(path) || more & libc::O_NOFOLLOW == 0;
+    let mut links = 0;
+    while let Some(name) = left.pop() {
+        let name = Path::new(std::ffi::OsStr::from_bytes(&name));
+        let dir = !left.is_empty() || last_is_dir;
+        let follow = !left.is_empty() || follow_last;
+        if dir {
+            // (Asked for as a directory: some are only mounted then.)
+            let only = libc::O_NOFOLLOW | libc::O_DIRECTORY;
+            match hold(at.as_raw_fd(), name, only) {
+                Ok(next) => {
+                    at = next;
+                    continue;
+                }
+                Err(e)
+                    if follow && matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let next = Held::of(hold(at.as_raw_fd(), name, libc::O_NOFOLLOW)?);
+        let to = match next.leads_to() {
+            Ok(to) if follow => to,
+            // No link.
+            Err(e) if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) => {
+                return Err(e)
+            }
+            Err(_) if dir => return error(libc::ENOTDIR),
+            _ => {
+                return next
+                    .into_file()
+                    .ok_or_else(|| std::io::ErrorKind::Other.into())
+            }
+        };
+        links += 1;
+        if links > MAX_LINKS || leads_through_a_process(&at, &to)? {
+            return error(libc::ELOOP);
+        }
+        let to = to.as_os_str().as_bytes();
+        if to.is_empty() {
+            return error(libc::ENOENT);
+        }
+        if left.is_empty() && slash(to) {
+            (last_is_dir, follow_last) = (true, true);
+        }
+        left.extend(names(to));
+        at = begin(to)?.unwrap_or(at);
+    }
+    Ok(at)
+}
+
+/// Does a link in this directory, with that text, lead to what a process has
+/// open or stands in, whatever that text says?
+#[cfg(target_os = "linux")]
+fn leads_through_a_process(dir: &std::fs::File, text: &Path) -> std::io::Result<bool> {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    const PROC: u64 = 0x9fa0;
+    const PROC_ROOT: u64 = 1;
+    // SAFETY: an all-zero statfs is valid.
+    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: an open descriptor, and a valid out pointer.
+    if unsafe { libc::fstatfs(dir.as_raw_fd(), &mut s) } != 0 {
+        // (Before 3.12 that is not possible for one that is only held.)
+        let p = std::ffi::CString::new(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+        // SAFETY: `p` ends in a NUL byte, and a valid out pointer.
+        if unsafe { libc::statfs(p.as_ptr(), &mut s) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let kind = s.f_type as u64;
+    // Those at the top (`self`, `mounts`) are links like any other. So are
+    // those of drivers: relative, and no "socket:[1]".
+    Ok(kind == PROC
+        && dir.metadata()?.ino() != PROC_ROOT
+        && (text.is_absolute() || text.as_os_str().as_encoded_bytes().contains(&b':')))
 }
 
 /// `fs::metadata` for such a path.
@@ -2490,7 +2605,7 @@ mod tests {
         let through = format!("/proc/{}/root{}/home", std::process::id(), d.display());
         symlink(&through, d.join("magic")).unwrap();
         if hold_outside(libc::AT_FDCWD, &d, 0).is_none() {
-            return; // (before Linux 5.6)
+            return; // (before Linux 3.8)
         }
         for p in [d.join("home"), d.join("plain")] {
             assert!(look(&p).unwrap().is_dir());
@@ -2511,6 +2626,143 @@ mod tests {
         assert!(look(&m).is_err() && real(&m).is_err() && list(&m).is_err());
         assert!(link(&m.join(".ssh/keys")).is_err());
         assert_eq!(fingerprint(&m.join(".ssh/keys")), "special");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// With and without the help of the kernel, the same is found, or the same
+    /// is wrong.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn walking_by_hand_leads_to_the_same() {
+        use std::os::{fd::AsRawFd, unix::fs::symlink, unix::fs::MetadataExt};
+        let d = tmpdir("by-hand").canonicalize().unwrap();
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        std::fs::write(d.join("a/b/file"), "k").unwrap();
+        let me = format!("/proc/{}", std::process::id());
+        let abs = d.join("a/b").display().to_string();
+        for (name, to) in [
+            ("rel", "a/b"),
+            ("rel-slash", "a/b/"),
+            ("rel-dot", "a/b/."),
+            ("up", "a/../a/b/../../a/b/file"),
+            ("abs", abs.as_str()),
+            ("chain", "rel/file"),
+            ("chain-abs", "abs/file"),
+            ("file-slash", "a/b/file/"),
+            ("dangling", "a/none"),
+            ("loop", "loop2"),
+            ("loop2", "loop"),
+            ("self", "/proc/self/status"),
+            ("mounts", "/proc/mounts"),
+            ("net", "/proc/net/dev"),
+            ("top", "/../../proc/version"),
+            ("cwd", &format!("{me}/cwd")),
+            ("cwd-below", &format!("{me}/cwd/src")),
+            ("cwd-self", "/proc/self/cwd"),
+            ("exe", &format!("{me}/exe")),
+            ("fd", &format!("{me}/fd/0")),
+            ("ns", &format!("{me}/ns/mnt")),
+            (
+                "task",
+                &format!("{me}/task/{}/root/etc", std::process::id()),
+            ),
+        ] {
+            symlink(to, d.join(name)).unwrap();
+        }
+        // As many links as are followed, and one more.
+        symlink("a/b/file", d.join("n1")).unwrap();
+        for n in 2..=41 {
+            symlink(format!("n{}", n - 1), d.join(format!("n{n}"))).unwrap();
+        }
+        let dir = std::fs::File::open(&d).unwrap();
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into())
+            .collect();
+        for more in [
+            "",
+            ".",
+            "..",
+            "/",
+            "//",
+            "a",
+            "a/",
+            "a/.",
+            "a//b/./file",
+            "a/b/file/",
+            "a/b/file/x",
+            "a/b/file/..",
+            "none",
+            "none/x",
+            "none/..",
+            "rel/../b/file",
+            "./rel/",
+            "/proc/self",
+            "/proc/self/",
+            "/proc/self/exe",
+            "/proc/self/cwd/",
+            "/proc/self/cwd/..",
+            "/proc/thread-self",
+            "/proc/thread-self/root/etc",
+            "/etc/../etc/passwd",
+            "/sys/class/net/lo/address",
+        ] {
+            paths.push(more.into());
+        }
+        for p in paths.clone() {
+            paths.push(p.join("file"));
+            paths.push(p.join(""));
+            paths.push(d.join(p));
+        }
+        const NOFOLLOW: i32 = libc::O_NOFOLLOW;
+        const DIRECTORY: i32 = libc::O_DIRECTORY;
+        let told = |r: std::io::Result<std::fs::File>| match r {
+            Ok(f) => {
+                let m = f.metadata().unwrap();
+                Ok((m.dev(), m.ino(), m.mode()))
+            }
+            Err(e) => Err(e.raw_os_error()),
+        };
+        // (Then there is nothing to compare with: before 5.6.)
+        let how = [libc::O_PATH as u64, 0, 0];
+        // SAFETY: valid pointers, and the size of what the second one is to.
+        let fd = unsafe { libc::syscall(437, dir.as_raw_fd(), c".".as_ptr(), how.as_ptr(), 24) };
+        let known = fd >= 0;
+        if known {
+            // SAFETY: just opened, and nobody else has it.
+            unsafe { libc::close(fd as i32) };
+        }
+        let mut refused = 0;
+        for p in &paths {
+            for more in [0, NOFOLLOW, DIRECTORY, NOFOLLOW | DIRECTORY] {
+                let got = told(hold_by_hand(dir.as_raw_fd(), p, more));
+                refused += usize::from(got == Err(Some(libc::ELOOP)));
+                if known {
+                    let want = told(hold_outside(dir.as_raw_fd(), p, more).unwrap());
+                    assert_eq!(got, want, "{} {more:o}", p.display());
+                }
+            }
+        }
+        assert!(refused > 50, "{refused}");
+        let by_hand = |p: &str| hold_by_hand(dir.as_raw_fd(), Path::new(p), 0);
+        for p in [
+            "cwd",
+            "cwd-below",
+            "cwd-self",
+            "exe",
+            "fd",
+            "ns",
+            "task",
+            "n41",
+        ] {
+            let e = by_hand(p).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{p}");
+        }
+        for p in ["n40", "chain", "chain-abs", "up"] {
+            let m = by_hand(p).unwrap().metadata().unwrap();
+            assert_eq!(m.ino(), d.join("a/b/file").metadata().unwrap().ino());
+        }
+        assert!(by_hand("self").is_ok() && by_hand("net").is_ok() && by_hand("mounts").is_ok());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

@@ -8,6 +8,20 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A host that is released while its agent hangs halfway through isolating it now
+  stays released. The isolation is on record from the moment it begins, so
+  `tripvex-agent release` lists it, and an agent that goes on later follows that
+  release: it does not cut the host off again, lock accounts or shut the host down
+  for that incident.
+- An agent that is killed while it isolates a host no longer leaves it half cut
+  off with nothing on record: the next agent finishes the isolation, and `release`
+  undoes it.
+- On Linux before 5.6, the checks of files no longer wait for a file system that
+  does not answer, as from 5.6 on. A few other checks still can, on any version:
+  watch the server for `agent.offline`.
+
 ## [0.8.0] - 2026-12-31
 
 Only the agent changed: the server does what 0.7.0 does, and the database stays

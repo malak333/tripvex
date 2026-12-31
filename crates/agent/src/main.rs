@@ -572,6 +572,9 @@ fn handle_incident(
     } else {
         lock
     };
+    // (Before this is saved: somebody may have released this host while all of
+    // that took its time.)
+    release::follow_notes(cfg, &mut engine.state);
     engine.handled_these(&plain_findings);
     if goes_down(&action) {
         engine.stop_waiting();
