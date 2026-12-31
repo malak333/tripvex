@@ -21,11 +21,13 @@ mod encryption;
 pub(super) mod files;
 mod firewall;
 mod fresh;
+mod guests;
 mod hooks;
 mod metadata;
 mod orders;
 pub mod places;
 mod programs;
+mod recovery;
 mod secrets;
 mod sends;
 mod starts;
@@ -85,6 +87,8 @@ pub const RULES: &[&str] = &[
     campaign::RULE,
     sends::DROP_RULE,
     tunnels::RULE,
+    recovery::RULE,
+    guests::RULE,
 ];
 
 /// Of these rules only one reports a start (see `told::one_per_start`)...
@@ -215,6 +219,8 @@ pub struct Memory {
     /// and the day from which on that was kept.
     told_secrets: Told,
     told_since: u64,
+    /// Snapshots, backups and guests that were removed.
+    removals: recovery::Removals,
     /// How much was reported today.
     daily: Daily,
     /// What applications run.
@@ -232,6 +238,9 @@ pub struct Memory {
     /// Scripts that the web server wrote, until no more follow.
     #[serde(skip)]
     web_waits: bool,
+    /// Snapshots or guests that were removed, until no more follow.
+    #[serde(skip)]
+    removals_wait: bool,
     #[serde(skip)]
     changed: bool,
 }
@@ -243,6 +252,7 @@ impl Memory {
             || self.defenses_wait
             || self.web_waits
             || self.windows.waits()
+            || self.removals_wait
             || self.held.iter().any(|h| !h.told)
     }
 
@@ -298,6 +308,7 @@ impl Memory {
         changed |= self.apps.take_changed();
         changed |= std::mem::take(&mut self.told.changed);
         changed |= std::mem::take(&mut self.windows.changed);
+        changed |= self.removals.take_changed();
         changed
     }
 
@@ -526,7 +537,7 @@ static LISTENING: OnceLock<Config> = OnceLock::new();
 /// Is it worth waiting a moment for the arguments of the program that is
 /// starting?
 #[cfg(target_os = "linux")]
-pub fn wants_arguments(program: &str, ppid: u32) -> bool {
+pub fn wants_arguments(program: &str, ppid: u32, user: &str) -> bool {
     let Some(cfg) = LISTENING.get() else {
         return false;
     };
@@ -566,6 +577,7 @@ pub fn wants_arguments(program: &str, ppid: u32) -> bool {
     };
     traces::worth_a_wait(program)
         || apps::worth_a_wait(program, ppid)
+        || starts::worth_a_wait_for_root(program, user)
         || starts::worth_a_wait(program, parent, cfg)
 }
 
@@ -585,9 +597,10 @@ pub fn applet(p: &ProcInfo) -> Option<String> {
 /// Programs that are being opened (process, path), all that were reported at
 /// once.
 #[cfg(target_os = "linux")]
-pub fn opening<'a>(all: impl Iterator<Item = (u32, &'a str)>) {
+pub fn opening<'a>(all: impl Iterator<Item = (u32, &'a str)> + Clone) {
     if LISTENING.get().is_some() {
         let _hangs = crate::util::at_work();
+        all.clone().for_each(|(pid, p)| recovery::opened(p, pid));
         sends::first_look(all);
     }
 }
@@ -599,6 +612,7 @@ pub fn starting(c: &Captured) {
         let _hangs = crate::util::at_work();
         programs::note_start(c.p.pid, &c.p.exe);
         sends::note(c);
+        recovery::note(c);
     }
 }
 
@@ -624,6 +638,8 @@ pub struct Extended {
     startup: startup::Startup,
     firewall: firewall::Firewall,
     defenses: defenses::Defenses,
+    recovery: recovery::Recovery,
+    guests: guests::Guests,
     homes: Vec<PathBuf>,
     /// Those with credentials in them.
     secret_files: Vec<std::sync::Arc<secrets::Watched>>,
@@ -748,6 +764,8 @@ impl Extended {
             startup: Default::default(),
             firewall: Default::default(),
             defenses: Default::default(),
+            recovery: Default::default(),
+            guests: Default::default(),
             homes: Vec::new(),
             secret_files: Vec::new(),
             logins: VecDeque::new(),
@@ -840,6 +858,18 @@ impl Extended {
             self.defenses.heard(started.iter().chain(&fresh), now);
             out.extend(self.defenses.look(cfg, now, memory, all));
             memory.defenses_wait = self.defenses.waits(now);
+        }
+        let new = fresh.iter().filter(|_| !self.first);
+        let new = started.iter().chain(new);
+        let new = new.filter(|c| !procs::allowed(&c.p, cfg));
+        let on = (active(recovery::RULE), active(guests::RULE));
+        if on.0 || on.1 {
+            let (r, g) = (&mut self.recovery, &mut self.guests);
+            let found = removed(r, g, new, all, tripvex_common::now(), memory);
+            out.extend(found.into_iter().filter(|f| match f.rule == guests::RULE {
+                true => on.1,
+                false => on.0,
+            }));
         }
         if active(NEW_PROGRAM_RULE) {
             let known = started.iter().chain(fresh.iter().filter(|_| !self.first));
@@ -1178,6 +1208,11 @@ impl Extended {
                 .look(&self.homes, &places, &|p| decoys.contains(p));
             files::mark_secrets(&self.secret_files);
         }
+        #[cfg(target_os = "linux")]
+        if active(recovery::RULE) || active(guests::RULE) {
+            let node = &mut state.extended.removals.node;
+            self.guests.look(&places, tripvex_common::now(), node);
+        }
         if active(web::RULE) || active(encryption::RULE) || active(programs::SETUID_RULE) {
             let _ = files::mark_file_systems();
         }
@@ -1337,6 +1372,31 @@ pub fn mark_campaign(cfg: &Config, f: &mut Finding) {
         let by_root = |p: &str| campaign::by_root(&places::Places::now(), p);
         campaign::mark(f, set.unwrap_or(tripvex_common::Severity::High), &by_root);
     }
+}
+
+/// Snapshots, backups and guests that were removed. Both rules look at the same
+/// things: what one of them finds makes the other's worse.
+fn removed<'a>(
+    recovery: &mut recovery::Recovery,
+    guests: &mut guests::Guests,
+    new: impl Iterator<Item = &'a Captured>,
+    all: &[ProcInfo],
+    now: u64,
+    memory: &mut Memory,
+) -> Vec<Finding> {
+    for c in new {
+        recovery.started(c, now);
+        guests.started(c, now);
+    }
+    guests.pass(all, now, &mut memory.removals.node);
+    let disks = match guests.is_node() {
+        true => recovery.guests_disks(now, &guests.explains(now)),
+        false => Vec::new(),
+    };
+    let mut found = recovery.judged(now, guests.is_node());
+    found.extend(guests.judged(disks, now, &mut memory.removals.node));
+    memory.removals_wait = recovery.waits() || guests.waits();
+    recovery.tell(found, memory, now)
 }
 
 /// The rules about start-up files that are on.

@@ -200,6 +200,16 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If nobody did, switch it on again and look a few times whether it stays on: something may be switching it off again and again, and the agent only reports that once it has been on for ten minutes. On Linux, `systemctl status` with its name says whether it failed, was stopped or is masked; SELinux comes back with `setenforce 1`.",
             "Whoever did this had full rights here. Look closely at what was started or changed while it was off: new accounts, keys, jobs and services.",
         ],
+        "backup.destroyed" => &[
+            "Is somebody on your team making room, retiring a system or moving backups right now? Ask the user in the evidence.",
+            "If not, take this host off the network and look at once whether files or guests are being encrypted: this usually comes just before. Don't switch it off.",
+            "Make sure that your other backups are safe: disconnect them, and change the passwords and keys with which this host reaches them. Don't restore before you know how they got in.",
+        ],
+        "vm.mass_removed" => &[
+            "Is this planned maintenance, or a job that destroys guests to build them again? Ask the Proxmox user in the evidence whether it was them: a stolen password looks the same. (Before such work, run `tripvex-agent disarm --for 2h`.)",
+            "If not, cut the node off from the network now and leave it switched on. Don't start the guests again before you have looked at their disks.",
+            "In Proxmox, end all sessions, change the passwords of root and of that user, delete API tokens nobody knows, and look at the other nodes: whoever is in one can reach all of them. Check that your backups are still there.",
+        ],
         "agent.config_changed" => &[
             "`effect` in the evidence says what the change does. Was it made by you, or by your configuration management?",
             "If not, put the file back from your copy, then run `tripvex-agent check` and restart the agent.",

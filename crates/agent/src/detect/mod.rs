@@ -20,6 +20,7 @@ pub mod playbook;
 pub mod procs;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod pve;
+mod pve_tasks;
 pub mod shells;
 pub mod updates;
 pub mod usual;

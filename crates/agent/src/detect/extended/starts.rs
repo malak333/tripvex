@@ -237,6 +237,30 @@ const BRIEF: &[&str] = &[
     "auditctl",
     "aa-teardown",
 ];
+/// The same, but only where root starts them: an ordinary user could keep the
+/// thread that waits busy with these, and does no harm with them.
+const BRIEF_OF_ROOT: &[&str] = &[
+    "zfs",
+    "zpool",
+    "btrfs",
+    "lvm",
+    "lvremove",
+    "vgremove",
+    "snapper",
+    "timeshift",
+    "restic",
+    "borg",
+    "proxmox-backup-client",
+    "proxmox-backup-manager",
+    "qm",
+    "pct",
+];
+
+/// Is root starting one of those?
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn worth_a_wait_for_root(program: &str, user: &str) -> bool {
+    BRIEF_OF_ROOT.contains(&basename(program)) && user == "root"
+}
 
 /// Is it worth a moment's wait to read the arguments of what is starting?
 /// Asked in the thread that has to keep up with the kernel. `parent`: who
@@ -427,31 +451,19 @@ impl Starts {
         c.1.clear();
         // A job that does this every night is reported once. At a prompt
         // anything can be typed: that is once for each shell.
-        let at_prompt = by.is_none_or(|a| {
-            procs::is_shell(&norm_name(&a.name))
-                && !a
-                    .cmdline
-                    .split_whitespace()
-                    .skip(1)
-                    .any(|w| !w.starts_with('-'))
-        });
-        let new = if at_prompt {
-            let id = by.map_or((p.ppid, 0), |a| (a.pid, a.start));
-            let new = !self.prompts.contains(&id);
-            if new {
-                if self.prompts.len() >= 256 {
-                    self.prompts.pop_front();
+        let new = match source(p, above).0 {
+            Source::Prompt(pid, start) => {
+                let id = (pid, start);
+                let new = !self.prompts.contains(&id);
+                if new {
+                    if self.prompts.len() >= 256 {
+                        self.prompts.pop_front();
+                    }
+                    self.prompts.push_back(id);
                 }
-                self.prompts.push_back(id);
+                new
             }
-            new
-        } else {
-            // (It is written down, so without passwords.)
-            let command = super::shown(by.map_or("", |a| &a.cmdline));
-            let command = super::without_numbers(&command);
-            memory
-                .encrypters
-                .learn(format!("{}|{}|{}", p.user, name, command))
+            Source::Job(job) => memory.encrypters.learn(job),
         };
         if !new {
             return None;
@@ -463,6 +475,40 @@ impl Starts {
                 .ev("started_by", by.map(|a| clip(&a.cmdline, 300)).unwrap_or_default()),
         )
     }
+}
+
+/// What starts one program after the other.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    /// A shell (process, start time) where anything can be typed.
+    Prompt(u32, u64),
+    /// A command that does the same every time: its user, the program, and
+    /// what was told to start it.
+    Job(String),
+}
+
+/// Who is behind the start of `p`: which kind, and the command itself.
+pub fn source<'a>(p: &ProcInfo, above: &[&'a ProcInfo]) -> (Source, Option<&'a ProcInfo>) {
+    let by = command_above(above);
+    let at_prompt = by.is_none_or(|a| {
+        procs::is_shell(&norm_name(&a.name))
+            && !a
+                .cmdline
+                .split_whitespace()
+                .skip(1)
+                .any(|w| !w.starts_with('-'))
+    });
+    let source = if at_prompt {
+        by.map_or(Source::Prompt(p.ppid, 0), |a| {
+            Source::Prompt(a.pid, a.start)
+        })
+    } else {
+        // (It is written down, so without passwords.)
+        let command = super::shown(by.map_or("", |a| &a.cmdline));
+        let command = super::without_numbers(&command);
+        Source::Job(format!("{}|{}|{}", p.user, name_of(p), command))
+    };
+    (source, by)
 }
 
 /// The command that starts one program after the other: a script can start
@@ -2424,6 +2470,18 @@ pub mod tests {
             "zip -r a.zip a",
         ] {
             assert!(!of(no), "{}", no);
+        }
+    }
+
+    #[test]
+    fn what_is_waited_for_only_when_root_starts_it() {
+        for yes in ["/usr/sbin/zfs", "btrfs", "/usr/sbin/lvm", "/usr/bin/borg"] {
+            assert!(worth_a_wait_for_root(yes, "root"), "{}", yes);
+            assert!(!worth_a_wait_for_root(yes, "ann"), "{}", yes);
+        }
+        // Started far too often, by root as well.
+        for no in ["cat", "ls", "kill", "sh", "bash", "python3", "sleep", "rm"] {
+            assert!(!worth_a_wait_for_root(no, "root"), "{}", no);
         }
     }
 

@@ -72,6 +72,8 @@ const SEVERITIES: &[(Severity, &[&str])] = &[
             "cred.read",
             "cred.metadata",
             "honeytoken.touched",
+            "backup.destroyed",
+            "vm.mass_removed",
             "log.clear_attempt",
             "log.truncated",
             "agent.config_changed",
