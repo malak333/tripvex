@@ -686,7 +686,7 @@ impl Extended {
         if active(defenses::RULE) {
             self.defenses.heard(started.iter().chain(&fresh), now);
             out.extend(self.defenses.look(cfg, now, memory, all));
-            memory.defenses_wait = self.defenses.waits();
+            memory.defenses_wait = self.defenses.waits(now);
         }
         if active(NEW_PROGRAM_RULE) {
             let known = started.iter().chain(fresh.iter().filter(|_| !self.first));

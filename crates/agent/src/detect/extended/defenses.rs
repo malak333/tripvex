@@ -79,7 +79,6 @@ const REPORTS: &str = "It no longer reports or stops anything on this host.";
 const BANS: &str = "Nothing here bans addresses that guess passwords any more.";
 const CONFINES: &str =
     "A service that somebody breaks into can now do whatever its account is allowed to do.";
-const NO_ALSO: &[&str] = &[];
 
 const fn part(key: &'static str, tool: &'static str, is: Kind, without: &'static str) -> Part {
     Part {
@@ -87,7 +86,7 @@ const fn part(key: &'static str, tool: &'static str, is: Kind, without: &'static
         tool,
         is,
         accounts: &[],
-        also: NO_ALSO,
+        also: &[],
         without,
     }
 }
@@ -633,8 +632,8 @@ fn hinted(hints: &VecDeque<Hint>, key: &str) -> Vec<Finding> {
 
 impl Defenses {
     /// Is it still to be seen whether something comes back?
-    pub fn waits(&self) -> bool {
-        let short = |d: &Down| d.since.elapsed() < CONFIRM + TOGETHER;
+    pub fn waits(&self, now: Instant) -> bool {
+        let short = |d: &Down| now.saturating_duration_since(d.since) < CONFIRM + TOGETHER;
         self.down
             .iter()
             .any(|(k, d)| self.ran.contains(k) && short(d))
@@ -911,7 +910,7 @@ fn told(mut gone: Vec<Gone>, still: &dyn Fn(&Part) -> bool, up_for: Duration) ->
         .collect();
     if !removed.is_empty() {
         detail.push(format!(
-            "No longer on this host's disk, so it was uninstalled: {}.",
+            "No longer on this host's disk, so it was uninstalled or moved away: {}.",
             removed.join(", ")
         ));
     }
@@ -976,9 +975,8 @@ mod tests {
         d: Defenses,
         m: Memory,
         start: Instant,
-        /// Seconds since the test began, and when that was.
+        /// Seconds since `NOON`.
         at: u64,
-        noon: u64,
         is: HashMap<&'static str, Is>,
         busy: bool,
     }
@@ -991,7 +989,6 @@ mod tests {
                 m: Memory::default(),
                 start: Instant::now(),
                 at: 0,
-                noon: NOON,
                 is: HashMap::new(),
                 busy: false,
             };
@@ -1011,11 +1008,14 @@ mod tests {
         fn off(&mut self, keys: &[&'static str]) {
             keys.iter().for_each(|k| drop(self.is.remove(k)));
         }
+        fn now(&self) -> Instant {
+            self.start + Duration::from_secs(self.at)
+        }
         fn look(&mut self) -> Option<Finding> {
-            let now = self.start + Duration::from_secs(self.at);
+            let now = self.now();
             let busy = self.busy;
             let is = self.is.clone();
-            let unix = self.noon + self.at;
+            let unix = NOON + self.at;
             self.d.judge(is, now, unix, &|| busy, &mut self.m)
         }
         /// So many seconds go by.
@@ -1041,27 +1041,26 @@ mod tests {
             self.d = Defenses::default();
         }
         fn started(&mut self, exe: &str, cmd: &str) {
-            self.started_by(899, exe, cmd)
+            self.heard(p(900, 899, exe, cmd))
         }
-        fn started_by(&mut self, ppid: u32, exe: &str, cmd: &str) {
+        fn heard(&mut self, by: ProcInfo) {
             let c = Captured {
-                p: p(900, ppid, exe, cmd),
                 opened: false,
                 ancestors: vec![
-                    p(899, 898, "/usr/bin/sudo", &format!("sudo {}", cmd)),
+                    p(899, 898, "/usr/bin/sudo", &format!("sudo {}", by.cmdline)),
                     ProcInfo {
                         user: "ann".into(),
                         ..p(898, 1, "/usr/bin/bash", "-bash")
                     },
                 ],
+                p: by,
                 started_by: Vec::new(),
                 program: None,
                 socket: None,
                 pipe: None,
                 memory: Default::default(),
             };
-            let now = self.start + Duration::from_secs(self.at);
-            self.d.heard(std::iter::once(&c), now);
+            self.d.heard(std::iter::once(&c), self.now());
         }
     }
 
@@ -1074,7 +1073,7 @@ mod tests {
     fn what_was_at_work_and_is_gone() {
         let mut h = Host::learned(&["auditd", "syslog"]);
         h.off(&["auditd"]);
-        assert!(h.run(60).is_empty() && h.d.down.len() == 1);
+        assert!(h.run(60).is_empty() && h.d.waits(h.now()));
         h.at += 30;
         let f = one(h.run(3 * HOUR));
         assert_eq!((f.rule.as_str(), f.severity), (RULE, Severity::Medium));
@@ -1171,6 +1170,20 @@ mod tests {
             found.extend(h.run(30));
         }
         assert_eq!(found.len(), 1);
+        // Nor do two that take turns.
+        let mut h = Host::learned(&["auditd", "fail2ban", "crowdsec"]);
+        h.off(&["auditd"]);
+        for (off, on) in [("fail2ban", "crowdsec"), ("crowdsec", "fail2ban")].repeat(2) {
+            h.off(&[off]);
+            h.on(on);
+            assert!(h.look().is_none());
+            h.at += 30;
+        }
+        h.off(&["fail2ban"]);
+        h.on("crowdsec");
+        h.look();
+        h.at += 30;
+        assert_eq!(h.look().unwrap().evidence["tool"], "auditd");
     }
 
     #[test]
@@ -1212,6 +1225,13 @@ mod tests {
         let mut h = Host::learned(&["selinux", "apparmor", "audit", "audit-rules"]);
         h.is.insert("audit", Is::Unknown);
         assert!(h.run(DAY).is_empty(), "not known is not off");
+        h.off(&["audit"]);
+        h.run(MINUTE);
+        h.is.insert("audit", Is::Unknown);
+        h.run(HOUR);
+        h.off(&["audit"]);
+        assert!(h.run(MINUTE).is_empty());
+        h.on("audit");
         h.off(&["selinux"]);
         let f = one(h.run(HOUR));
         assert_eq!(f.title, "SELinux no longer enforces anything on this host");
@@ -1255,7 +1275,7 @@ mod tests {
         h.at += HOUR;
         h.restart();
         h.off(&["syslog", "fail2ban"]);
-        assert!(h.run(2 * MINUTE).is_empty() && !h.d.waits());
+        assert!(h.run(2 * MINUTE).is_empty() && !h.d.waits(h.now()));
         h.on("syslog");
         assert!(h.run(2 * MINUTE).is_empty());
         let f = one(h.run(HOUR));
@@ -1381,11 +1401,18 @@ mod tests {
             h.started(exe, cmd);
             assert!(h.d.hints.is_empty(), "{}", cmd);
         }
+        // Nor what somebody without root's rights tried.
+        let mut h = Host::learned(&["auditd"]);
+        h.heard(ProcInfo {
+            user: "ann".into(),
+            ..p(900, 899, "/usr/bin/systemctl", "systemctl stop auditd")
+        });
+        assert!(h.d.hints.is_empty());
         // What systemd does to stop it says nothing about who wanted that.
         let mut h = Host::learned(&["fail2ban"]);
         h.started("/usr/bin/systemctl", "systemctl stop fail2ban");
         let stop = "/usr/bin/python3 /usr/bin/fail2ban-client stop";
-        h.started_by(1, "/usr/bin/python3.12", stop);
+        h.heard(p(900, 1, "/usr/bin/python3.12", stop));
         h.off(&["fail2ban"]);
         let e = one(h.run(HOUR)).evidence;
         assert_eq!(e["cmdline"], "systemctl stop fail2ban");
