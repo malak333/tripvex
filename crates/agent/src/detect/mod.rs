@@ -4,6 +4,8 @@ pub mod accounts;
 pub mod audit;
 pub mod bans;
 pub mod cm;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod extended;
 pub mod failures;
 pub mod fim;
 pub mod honeytokens;
@@ -105,6 +107,8 @@ pub struct Engine {
     fim_window: Option<Instant>,
     /// Tells package updates of watched programs from tampering.
     updates: updates::Updates,
+    /// The rules of the extended profile that need more than a look.
+    extended: extended::Extended,
 }
 
 impl Engine {
@@ -113,6 +117,7 @@ impl Engine {
         let cm = cm::entries(&cfg.allow.config_management);
         Engine {
             fim: fim::Fim::new(&cfg),
+            extended: extended::Extended::new(&cfg),
             cfg,
             state,
             procs: procs::ProcMon::default(),
@@ -176,6 +181,10 @@ impl Engine {
             self.parents.iter().map(|(p, (pp, _))| (*p, *pp)).collect();
         let links = origin::links(&started);
         let mut plist = procs::list();
+        out.extend(
+            self.extended
+                .fast(&self.cfg, &mut self.state, &started, &plist),
+        );
         out.extend(self.procs.scan(&self.cfg, &mut plist, started));
         out.extend(procs::scan_ptrace(&self.cfg, &heard, &parents));
         out.extend(self.procs.scan_crashes(&self.cfg, &heard));
@@ -217,6 +226,7 @@ impl Engine {
             .map(|t| {
                 t.elapsed() >= Duration::from_secs(self.cfg.detect.fim_interval_secs)
                     || (kevents::fim_dirty() && settled && t.elapsed() >= Duration::from_secs(1))
+                    || self.extended.due(&self.cfg)
             })
             .unwrap_or(true);
         if slow_due {
@@ -225,6 +235,7 @@ impl Engine {
             kevents::clear_fim_dirty();
             let before = updates::fingerprints(&self.fim, &self.state);
             let mut changed = self.fim.scan(&mut self.state);
+            changed.extend(self.extended.start_up_files(&self.cfg, &mut self.state));
             // Read in the same window as the files, so that an account
             // configuration management added (useradd under a Puppet run)
             // is judged by who wrote /etc/passwd and /etc/group.
@@ -249,16 +260,16 @@ impl Engine {
             // held back either: it would come out as something new.)
             let ask = !self.first && updates::matter(&self.cfg);
             let programs = self.fim.programs();
-            out.extend(updates::hold(
-                &mut self.state,
-                programs,
-                &before,
-                changed,
-                ask,
-            ));
+            let mut found = updates::hold(&mut self.state, programs, &before, changed, ask);
+            self.extended.sort_out(&mut self.state, &mut found);
+            out.extend(found);
             out.extend(accts);
-            let dirs = self.fim.watch_dirs();
-            kevents::watch_dirs(&dirs);
+            out.extend(
+                self.extended
+                    .slow(&self.cfg, &mut self.state, &self.fim, &plist),
+            );
+            let dirs = self.extended.watch_dirs(&self.cfg, self.fim.watch_dirs());
+            kevents::watch_dirs(&self.extended.watch_homes(&self.cfg, &dirs));
             if !self.cm.is_empty() {
                 audit::watch_writes(&dirs);
             }
@@ -269,6 +280,7 @@ impl Engine {
             out.extend(found);
         }
         out.extend(self.updates.judged(&mut self.state));
+        out.extend(self.extended.judged(&mut self.state));
         if self.cfg.detect.audit_connect {
             for f in &mut out {
                 let Some(pid) = f.evidence.get("pid").and_then(|p| p.parse::<u32>().ok()) else {
@@ -286,14 +298,11 @@ impl Engine {
             self.state.touch();
         }
         let mut out = apply_rule_overrides(&self.cfg, out);
+        out.extend(self.extended.started_differently());
         origin::attach(&mut out, &links);
         // Saved together with the baseline that makes them "seen": if the
         // agent is killed before handling them, the next start does.
-        self.state.pending = out
-            .iter()
-            .filter(|f| f.severity >= self.cfg.alert.min_severity)
-            .cloned()
-            .collect();
+        self.state.pending = out.iter().filter(|f| self.alerts(f)).cloned().collect();
         self.state.pending_startup = std::mem::take(&mut self.first);
         if !self.state.pending.is_empty() {
             self.state.touch();
@@ -303,6 +312,7 @@ impl Engine {
             crate::release::follow_notes(&self.cfg, &mut self.state);
         }
         self.state.save();
+        self.extended.saved(&self.state);
 
         let mut processes = evidence_first(plist, &out);
         processes.truncate(CONTEXT_MAX_PROCS);
@@ -316,6 +326,11 @@ impl Engine {
         };
 
         out
+    }
+
+    /// Is this one reported to the server?
+    pub fn alerts(&self, f: &Finding) -> bool {
+        f.severity >= self.cfg.alert.min_severity || self.extended.is_sure(f)
     }
 
     /// The findings of the last pass have been handled.
@@ -347,7 +362,17 @@ impl Engine {
 
     /// What the package manager is still being asked about, unanswered.
     pub fn unchecked(&self) -> Vec<Finding> {
-        self.as_they_are(&self.state.held)
+        let mut f = self.as_they_are(&self.state.held);
+        f.extend(self.waiting());
+        f
+    }
+
+    /// Those of the extended profile's rules.
+    fn waiting(&self) -> Vec<Finding> {
+        let held = self.extended.unchecked(&self.state);
+        let mut f = apply_rule_overrides(&self.cfg, held);
+        f.retain(|f| f.severity >= self.cfg.alert.min_severity);
+        f
     }
 
     fn as_they_are(&self, held: &[updates::Held]) -> Vec<Finding> {
@@ -363,12 +388,15 @@ impl Engine {
             self.state.held.iter_mut().for_each(|h| h.told = true);
             self.state.touch();
         }
-        self.unchecked()
+        let f = self.unchecked();
+        extended::Extended::told(&mut self.state);
+        f
     }
 
     /// They have been reported unchecked, and the host is about to go down.
     pub fn stop_waiting(&mut self) {
         self.updates.forget();
+        extended::Extended::stop_waiting(&mut self.state);
         if !self.state.held.is_empty() {
             self.state.held.clear();
             self.state.touch();
@@ -815,7 +843,10 @@ pub fn apply_rule_overrides(cfg: &Config, findings: Vec<Finding>) -> Vec<Finding
                 return None;
             }
             if let Some(s) = cfg.rules.get(&f.rule).and_then(|r| r.severity) {
-                f.severity = s;
+                // What the rules of the extended profile rate low is harmless
+                // most of the time: a package that was installed, a backup.
+                let low = f.severity == Severity::Low && extended::rates_low(&f.rule);
+                f.severity = if low { s.min(f.severity) } else { s };
             }
             playbook::annotate(&mut f);
             Some(f)
@@ -861,6 +892,31 @@ mod tests {
         assert_eq!(q.push(6, 5000, 4, 1000), 0, "one always fits");
         assert_eq!(q.push(7, 1, 4, 1000), 1);
         assert_eq!((q.take(), q.bytes), (vec![7], 0));
+    }
+
+    #[test]
+    fn an_override_does_not_raise_what_is_most_likely_harmless() {
+        let mut cfg = Config::default();
+        let rated = |cfg: &Config, rule: &str, s| {
+            let f = apply_rule_overrides(cfg, vec![Finding::new(rule, s, "x")]);
+            f[0].severity
+        };
+        for rule in ["fim.run_hook", "fim.hosts"] {
+            for (set, low, medium) in [
+                (Severity::High, Severity::Low, Severity::High),
+                (Severity::Info, Severity::Info, Severity::Info),
+            ] {
+                let r = RuleCfg {
+                    enabled: Some(true),
+                    severity: Some(set),
+                };
+                cfg.rules.insert(rule.into(), r);
+                // (All others: as they are told.)
+                let low = if rule == "fim.hosts" { set } else { low };
+                assert_eq!(rated(&cfg, rule, Severity::Low), low);
+                assert_eq!(rated(&cfg, rule, Severity::Medium), medium);
+            }
+        }
     }
 
     /// Someone who raised `proc.service_shell` did not mean the commands

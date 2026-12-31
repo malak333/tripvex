@@ -429,7 +429,7 @@ pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        let at = hold(path)?;
+        let at = hold(libc::AT_FDCWD, path, 0)?;
         // (Before 3.6 it could not be looked at: opened as elsewhere.)
         if let Ok(m) = at.metadata() {
             if !m.is_file() {
@@ -447,18 +447,19 @@ pub fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     open_checked(path)
 }
 
-/// Take hold of what is at a path without opening it. (Not with the standard
-/// library: built for musl, it leaves O_PATH out without a word.)
+/// Take hold of what is at a path (as seen from the directory `from`) without
+/// opening it. (Not with the standard library: built for musl, it leaves
+/// O_PATH out without a word.)
 #[cfg(target_os = "linux")]
-fn hold(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn hold(from: i32, path: &Path, more: i32) -> std::io::Result<std::fs::File> {
     use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
     let p = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     // (Kernels before 2.6.39 ignore O_PATH: hence the other flags.)
-    let flags = libc::O_PATH | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let flags = libc::O_PATH | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC | more;
     loop {
         // SAFETY: `p` ends in a NUL byte; the new descriptor is owned by the
         // File alone.
-        match unsafe { libc::open(p.as_ptr(), flags) } {
+        match unsafe { libc::openat(from, p.as_ptr(), flags) } {
             fd if fd >= 0 => return Ok(unsafe { std::fs::File::from_raw_fd(fd) }),
             _ => {
                 let e = std::io::Error::last_os_error();
@@ -518,7 +519,7 @@ pub fn fingerprint_and(path: &Path, each: &mut dyn FnMut(&[u8])) -> String {
     let mut f = match open_regular(path) {
         Ok(Some(f)) => f.take(MAX_HASH_BYTES + 1),
         Ok(None) => return "special".to_string(),
-        Err(e) => return format!("unreadable:{:?}", e.kind()),
+        Err(e) => return not_opened(&e, super::extended::files::listening()),
     };
     let mut h = Sha256::new();
     let mut buf = [0u8; 65536];
@@ -537,6 +538,18 @@ pub fn fingerprint_and(path: &Path, each: &mut dyn FnMut(&[u8])) -> String {
         tripvex_common::hex(&h.finalize()),
         meta_suffix(&meta)
     )
+}
+
+/// The fingerprint of a file that is there but could not be opened. When the
+/// agent has too many files open, which the listeners of the extended profile
+/// can bring about, that says nothing about this one.
+fn not_opened(e: &std::io::Error, listening: bool) -> String {
+    #[cfg(unix)]
+    if listening && matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+        return UNKNOWN.to_string();
+    }
+    let _ = listening;
+    format!("unreadable:{:?}", e.kind())
 }
 
 /// "|m=<mode>|u=<uid>|g=<gid>" on Unix: a setuid bit or a new owner is as
@@ -596,7 +609,7 @@ fn change(old: &str, new: &str) -> String {
     "modified".into()
 }
 
-fn finding(wt: &Watch, path: &str, old: &str, new: &str) -> Finding {
+pub fn finding(wt: &Watch, path: &str, old: &str, new: &str) -> Finding {
     let ch = change(old, new);
     let ch = ch.as_str();
     Finding::new(wt.rule, wt.severity, format!("{} {}: {}", wt.what, ch, path))
@@ -903,7 +916,10 @@ impl Fim {
         let defaults = if cfg.watch.disable_defaults {
             Vec::new()
         } else {
-            default_watches()
+            let extended = super::extended::watches().into_iter();
+            let mut all = default_watches();
+            all.extend(extended.filter(|w| super::rule_active(cfg, w.rule)));
+            all
         };
         // A change is found once, by the first of the watches that cover the
         // file. So the paths the operator names come before the rules that are
@@ -2365,6 +2381,23 @@ mod tests {
         fim.scan(&mut st);
         assert_eq!(fim.partly_watched(HOUR).paths, [format!("{}/*", users)]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn too_many_open_files_is_no_change_while_the_extended_rules_listen() {
+        let e = |n| std::io::Error::from_raw_os_error(n);
+        for full in [libc::EMFILE, libc::ENFILE] {
+            assert_eq!(not_opened(&e(full), true), UNKNOWN);
+            // Without them all stays as it was.
+            assert!(not_opened(&e(full), false).starts_with("unreadable:"));
+        }
+        for on in [true, false] {
+            assert_eq!(
+                not_opened(&e(libc::EACCES), on),
+                "unreadable:PermissionDenied"
+            );
+        }
     }
 
     /// A directory that cannot be read now has not become smaller.

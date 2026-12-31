@@ -54,6 +54,14 @@ impl Packages {
         }
     }
 
+    /// The same for those who also read apk's records.
+    pub fn here_with_apk() -> Packages {
+        Packages {
+            busy: Box::new(|| at_work() || apk_at_work()),
+            ..Packages::here()
+        }
+    }
+
     /// Which package has this content on record for `file`? The path must be
     /// free of links.
     pub fn look_up(&self, file: &Path, sha256: &str) -> Known {
@@ -198,7 +206,7 @@ impl Packages {
 /// then killed (by a timeout, or by systemd along with the agent), no rpm
 /// command works on the host any more. Any user can ask, and rpm takes no lock
 /// for one who cannot write there.
-fn without_rights(cmd: &mut Command) {
+pub(crate) fn without_rights(cmd: &mut Command) {
     // (Nothing from root's own rpm settings either.)
     cmd.env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
@@ -211,7 +219,7 @@ fn without_rights(cmd: &mut Command) {
     }
 }
 
-fn read(path: &Path) -> Option<String> {
+pub(crate) fn read(path: &Path) -> Option<String> {
     let f = fim::open_regular(path).ok()??;
     let mut b = Vec::new();
     f.take(MAX_LIST_BYTES).read_to_end(&mut b).ok()?;
@@ -233,8 +241,89 @@ fn at_work() -> bool {
         || Path::new("/var/lib/pacman/db.lck").exists()
 }
 
+/// apk locks its file in another way.
+#[cfg(target_os = "linux")]
+fn apk_at_work() -> bool {
+    ["/lib/apk/db/lock", "/usr/lib/apk/db/lock"]
+        .iter()
+        .any(|p| flocked(Path::new(p)))
+}
+
+/// Does a process hold this file with flock(2)? The kernel lists these locks.
+/// (To try one could make the package manager fail that starts right then.)
+#[cfg(target_os = "linux")]
+fn flocked(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(m) = std::fs::metadata(path) else {
+        return false;
+    };
+    // (Anybody can hold a great many locks. Then this is not known.)
+    let locks = crate::util::read_capped("/proc/locks", 256 * 1024).unwrap_or_default();
+    let locks = String::from_utf8_lossy(&locks);
+    if !locks.contains("FLOCK") {
+        return false;
+    }
+    let mut devices = vec![(
+        libc::major(m.dev() as _) as u64,
+        libc::minor(m.dev() as _) as u64,
+    )];
+    // (btrfs and overlay tell a program another number than the kernel uses
+    // for the mount.)
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let mounts = crate::util::read_lossy("/proc/self/mountinfo").unwrap_or_default();
+    devices.extend(device_of(&mounts, &real));
+    is_flocked(&locks, &devices, m.ino())
+}
+
+/// The device of the mount that has this file, from /proc/self/mountinfo.
+#[cfg(target_os = "linux")]
+fn device_of(mountinfo: &str, file: &Path) -> Option<(u64, u64)> {
+    let mut best: Option<(usize, (u64, u64))> = None;
+    for l in mountinfo.lines() {
+        let f: Vec<&str> = l.split(' ').collect();
+        let (Some(dev), Some(at)) = (f.get(2), f.get(4)) else {
+            continue;
+        };
+        let Some((major, minor)) = dev.split_once(':') else {
+            continue;
+        };
+        let (Ok(major), Ok(minor)) = (major.parse(), minor.parse()) else {
+            continue;
+        };
+        // (The last one mounted at a place is the one that is seen.)
+        if file.starts_with(at) && best.is_none_or(|(n, _)| at.len() >= n) {
+            best = Some((at.len(), (major, minor)));
+        }
+    }
+    best.map(|(_, d)| d)
+}
+
+/// `1: FLOCK  ADVISORY  WRITE 1234 fe:01:131090 0 EOF`, the device in hex.
+#[cfg(target_os = "linux")]
+fn is_flocked(locks: &str, devices: &[(u64, u64)], ino: u64) -> bool {
+    locks.lines().any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let at = |i: usize| f.get(i).copied().unwrap_or_default();
+        // (Those with an arrow only wait for a lock.)
+        if at(1) != "FLOCK" {
+            return false;
+        }
+        let id: Vec<&str> = at(5).split(':').collect();
+        let [major, minor, n] = id[..] else {
+            return false;
+        };
+        let hex = |s| u64::from_str_radix(s, 16).unwrap_or(u64::MAX);
+        n.parse() == Ok(ino) && devices.contains(&(hex(major), hex(minor)))
+    })
+}
+
 #[cfg(not(target_os = "linux"))]
 fn at_work() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apk_at_work() -> bool {
     false
 }
 
@@ -407,6 +496,39 @@ exit 1"#,
         after(MAX_LIST_BYTES);
         assert_eq!(ask(), Known::NotOnRecord);
         let _ = std::fs::remove_dir_all(&h.root);
+    }
+
+    /// apk does it this way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_locked_database_of_apk_is_noticed() {
+        use std::os::fd::AsRawFd;
+        let h = host("flock");
+        let path = h.root.join("lock");
+        assert!(!flocked(&path), "no such file");
+        std::fs::write(&path, "").unwrap();
+        // (apk leaves the file there.)
+        assert!(!flocked(&path));
+        let f = std::fs::File::open(&path).unwrap();
+        // SAFETY: the descriptor is open.
+        assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) }, 0);
+        assert!(flocked(&path));
+        drop(f);
+        assert!(!flocked(&path));
+        let _ = std::fs::remove_dir_all(&h.root);
+
+        let locks = "1: POSIX  ADVISORY  WRITE 9 fe:01:77 0 EOF\n2: FLOCK  ADVISORY  WRITE 7 fe:1f:78 0 EOF\n2: -> FLOCK  ADVISORY  WRITE 8 fe:1f:79 0 EOF\n";
+        let on = [(0xfe, 1), (0xfe, 0x1f)];
+        assert!(is_flocked(locks, &on, 78));
+        assert!(!is_flocked(locks, &on[..1], 78), "another disk");
+        assert!(!is_flocked(locks, &on, 77) && !is_flocked(locks, &on, 79));
+        let mounts =
+            "22 1 254:1 / / rw - ext4 /dev/vda1 rw\n23 22 0:40 / /lib/apk rw - tmpfs x rw\n";
+        assert_eq!(
+            device_of(mounts, Path::new("/lib/apk/db/lock")),
+            Some((0, 40))
+        );
+        assert_eq!(device_of(mounts, Path::new("/lib/apkx")), Some((254, 1)));
     }
 
     /// dpkg and rpm lock their database this way while they change it.

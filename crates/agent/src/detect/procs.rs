@@ -304,6 +304,12 @@ fn service(a: &ProcInfo, by: StartedBy, cfg: &Config) -> Option<Service> {
     Some(Service { web, doubt })
 }
 
+/// Is this process a network service, whoever started it? `Some(true)`: of the
+/// web tier, or one the administrator named. For rules that never contain.
+pub(super) fn is_service(a: &ProcInfo, cfg: &Config) -> Option<bool> {
+    service(a, StartedBy::NotAsked, cfg).map(|s| s.web)
+}
+
 /// Who started the service this process belongs to. Its first process is
 /// asked: php-fpm runs the site of each user under that user's account.
 #[cfg(target_os = "linux")]
@@ -1361,7 +1367,7 @@ fn service_dropped(p: &ProcInfo, service: &ProcInfo, file: &str, known_as: &str)
         .ev("service_cmdline", crate::util::clip(&service.cmdline, 300))
 }
 
-fn base(rule: &str, sev: Severity, title: String, p: &ProcInfo) -> Finding {
+pub(super) fn base(rule: &str, sev: Severity, title: String, p: &ProcInfo) -> Finding {
     Finding::new(rule, sev, title)
         .key(format!("{}|{}", p.pid, p.start))
         .ev("pid", p.pid)
@@ -2382,7 +2388,7 @@ impl Captured {
 
 /// The pipe behind a descriptor of a process, by the kernel's number.
 #[cfg(target_os = "linux")]
-fn pipe_at(pid: u32, fd: u8) -> Option<u64> {
+pub(super) fn pipe_at(pid: u32, fd: u8) -> Option<u64> {
     let l = std::fs::read_link(format!("/proc/{}/fd/{}", pid, fd)).ok()?;
     let l = l.to_str()?;
     l.strip_prefix("pipe:[")?.strip_suffix(']')?.parse().ok()
@@ -2647,7 +2653,36 @@ pub fn capture_opened(
         start,
         shell: None,
     };
-    if shell {
+    let file = norm_name(basename(path));
+    let many = matches!(file.as_str(), "busybox" | "busybox.static" | "toybox");
+    if super::extended::listening() && (many || super::extended::is_loader(path)) {
+        // What runs is told by the arguments alone: `busybox sh`, or
+        // `ld-linux.so.2 /bin/sh`. (Another program of the same file may
+        // have been there before.)
+        let until = match () {
+            _ if forked => Until::Run,
+            _ if earlier.is_none() && old.0 == path => Until::Now,
+            _ => Until::Changed(old.0, old.1),
+        };
+        await_exec(&mut p, &until);
+        let now = read_proc(pid, users).filter(|n| n.start == start);
+        let runs = now.as_ref().map(|n| n.exe.as_str());
+        if super::extended::is_loader(path) {
+            if runs.is_some_and(|r| !r.is_empty() && r != path) {
+                // It was opened for another program after all.
+                return Some((opened, None));
+            }
+        } else if p.cmdline.is_empty() && runs == Some(path) {
+            p.cmdline = now.map(|n| n.cmdline).unwrap_or_default();
+        }
+        if let Some(applet) = super::extended::applet(&p) {
+            p.name = applet.chars().take(15).collect();
+            if is_shell(&applet) {
+                await_exec(&mut p, &Until::Now);
+                as_applet(&mut p, &applet);
+            }
+        }
+    } else if shell {
         // Before anything else: some are gone within a millisecond.
         let until = match &earlier {
             _ if forked => Until::Run,
@@ -2673,7 +2708,9 @@ pub fn capture_opened(
                 p.shell = None;
             }
         }
-    } else if matches!(basename(path), "pkill" | "pgrep" | "killall") {
+    } else if matches!(basename(path), "pkill" | "pgrep" | "killall")
+        || super::extended::wants_arguments(path, ppid)
+    {
         // Whom it kills is in its command line only, and it is gone long
         // before the next pass. (On Debian pkill is a link to pgrep.)
         let until = match forked {
@@ -2707,6 +2744,19 @@ pub fn capture_opened(
         pipe,
     };
     Some((opened, Some(c)))
+}
+
+/// `busybox sh -c id` is called busybox by the kernel, and is a shell.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn as_applet(p: &mut ProcInfo, applet: &str) {
+    let Some(s) = &mut p.shell else { return };
+    let file = |n: &str| matches!(norm_name(basename(n)).as_str(), "busybox" | "toybox");
+    if !is_shell(&norm_name(&s.name)) && file(&s.name) {
+        s.name = applet.to_string();
+        if s.argv.len() > 1 && file(&s.argv[0]) {
+            s.argv.remove(0);
+        }
+    }
 }
 
 /// The file a program's name leads to, through any links.
@@ -2878,7 +2928,7 @@ fn await_exec(p: &mut ProcInfo, until: &Until) -> Option<String> {
     }
 }
 
-fn allowed(p: &ProcInfo, cfg: &Config) -> bool {
+pub(super) fn allowed(p: &ProcInfo, cfg: &Config) -> bool {
     let name = norm_name(&p.name);
     cfg.allow.process_names.iter().any(|n| norm_name(n) == name)
         || (!p.exe.is_empty()
@@ -6512,6 +6562,33 @@ mod socket_tests {
         allow.allow.process_names = vec!["bash".into()];
         let mut mon = ProcMon::default();
         assert!(mon.socket_scan(&allow, &procs, check).is_empty());
+    }
+
+    #[test]
+    fn a_shell_that_is_called_busybox() {
+        let start = |name: &str, argv: &[&str]| {
+            let mut p = ProcInfo {
+                name: "sh".into(),
+                exe: "/bin/busybox".into(),
+                shell: Some(Box::new(tripvex_common::ShellStart {
+                    argv: argv.iter().map(|a| a.to_string()).collect(),
+                    name: name.into(),
+                    exe: "/bin/busybox".into(),
+                    env: vec![],
+                    ended_after: String::new(),
+                })),
+                ..Default::default()
+            };
+            as_applet(&mut p, "sh");
+            let s = p.shell.unwrap();
+            (s.name, s.argv.join(" "))
+        };
+        let sh = |argv: &str| ("sh".to_string(), argv.to_string());
+        let whole = ["busybox", "sh", "-c", "id"];
+        assert_eq!(start("busybox", &whole), sh("sh -c id"));
+        assert_eq!(start("sh", &whole[1..]), sh("sh -c id"));
+        // It has become another program since.
+        assert_eq!(start("id", &["id"]), ("id".into(), "id".into()));
     }
 
     /// A process the kernel reported, gone by the time of the pass: still

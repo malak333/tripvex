@@ -860,7 +860,7 @@ fn writable_by(root: &str, (uid, groups): &(u32, Vec<u32>), path: &str) -> bool 
 
 /// The user and groups a process has, from /proc/<pid>/status.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn owner(status: &str) -> Option<(u32, Vec<u32>)> {
+pub(super) fn owner(status: &str) -> Option<(u32, Vec<u32>)> {
     let ids = |key: &str| -> Option<Vec<u32>> {
         let l = status.lines().find_map(|l| l.strip_prefix(key))?;
         Some(

@@ -174,10 +174,48 @@ pub fn alive() {
     PROGRESS.store(t, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Seconds since the last `alive`.
+/// Since when each of the threads that hear of events has been at the same
+/// one: in seconds and one more. 0: at none.
+static AT_WORK: std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicU64>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// This thread is at something, until this is dropped.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct AtWork(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn at_work() -> AtWork {
+    thread_local! {
+        static OWN: std::sync::Arc<std::sync::atomic::AtomicU64> = {
+            let own = std::sync::Arc::<std::sync::atomic::AtomicU64>::default();
+            AT_WORK.lock().unwrap_or_else(|e| e.into_inner()).push(own.clone());
+            own
+        };
+    }
+    let own = OWN.with(std::sync::Arc::clone);
+    let t = STARTED.get_or_init(Instant::now).elapsed().as_secs();
+    own.store(t + 1, std::sync::atomic::Ordering::Relaxed);
+    AtWork(own)
+}
+
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Seconds since the last `alive`, or for as long as another thread hangs.
 pub fn idle_secs() -> u64 {
     let t = STARTED.get_or_init(Instant::now).elapsed().as_secs();
-    t.saturating_sub(PROGRESS.load(std::sync::atomic::Ordering::Relaxed))
+    let of = |since: u64| t.saturating_sub(since);
+    let all = AT_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter()
+        .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+        .filter(|since| *since > 0)
+        .map(|since| of(since - 1))
+        .chain([of(PROGRESS.load(std::sync::atomic::Ordering::Relaxed))])
+        .max()
+        .unwrap_or(0)
 }
 
 /// Run `f` on its own thread and wait at most `limit`. `None` = still
@@ -291,6 +329,27 @@ pub fn is_admin() -> bool {
     }
 }
 
+/// Allow this process `most` open files, or as many as it may have if that is
+/// less. (Not simply the highest limit there is: programs that the agent runs
+/// inherit it, and some close every number up to it.)
+#[cfg(target_os = "linux")]
+pub fn allow_open_files(most: u64) {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a live record, written here and only read below.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 {
+            let want = l.rlim_max.min(most);
+            if l.rlim_cur < want {
+                l.rlim_cur = want;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+            }
+        }
+    }
+}
+
 /// Make a file readable by its owner only (no-op on Windows, where the
 /// ProgramData ACLs applied at install time do the job).
 pub fn restrict_permissions(path: &Path) {
@@ -370,6 +429,18 @@ pub fn clip(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_that_hangs_is_noticed() {
+        let w = at_work();
+        std::thread::sleep(Duration::from_millis(1100));
+        // (Whatever the detection loop does meanwhile.)
+        alive();
+        assert!(idle_secs() >= 1);
+        drop(w);
+        alive();
+        assert_eq!(idle_secs(), 0);
+    }
 
     #[cfg(unix)]
     #[test]

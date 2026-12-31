@@ -391,7 +391,14 @@ fn handle_incident(
         && containing < cfg.response.min_severity
         && severity >= cfg.response.min_severity
     {
-        let excused = "changes made by allowed configuration management are reported, never contained (allow.config_management)";
+        // (`noticed`: it came out late, but it is from the first pass.)
+        let old = |f: &&tripvex_common::Finding| f.evidence.contains_key(detect::extended::NOTICED);
+        let mut expected = findings.iter().filter(|f| f.expected).peekable();
+        let excused = if expected.peek().is_some() && expected.all(|f| old(&f)) {
+            "what happened before the agent was started is reported, never contained"
+        } else {
+            "changes made by allowed configuration management are reported, never contained (allow.config_management)"
+        };
         action.reason = if findings.iter().all(|f| f.expected) {
             excused.to_string()
         } else {
@@ -1013,7 +1020,7 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
                 f.title,
                 serde_json::to_string(&f.evidence).unwrap_or_default()
             );
-            if f.severity >= cfg.alert.min_severity && recent.insert(f.key.clone(), now).is_none() {
+            if engine.alerts(&f) && recent.insert(f.key.clone(), now).is_none() {
                 alertable.push(f);
             }
         }
@@ -1077,7 +1084,8 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
     let f = Finding::new("agent.stopped", Severity::Medium, "Tripvex agent was stopped")
         .detail("The agent received a termination signal. Expected during maintenance; otherwise someone turned monitoring off.");
     let mut last = detect::apply_rule_overrides(&cfg, vec![f]);
-    // Asked about again after a restart, if there is one.
+    // Those of the integrity rules are asked about again after a restart, if
+    // there is one. Those of the extended profile are not: this is the last word.
     last.extend(engine.unchecked_at_stop());
     if !last.is_empty() {
         util::alive();

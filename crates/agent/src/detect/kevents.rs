@@ -109,6 +109,7 @@ mod linux {
     use crate::detect::{origin, proc_size, shells, Backlog};
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -188,12 +189,13 @@ mod linux {
         let began = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(20));
-            let mut waiting: libc::c_int = 0;
-            // SAFETY: asks how much is left to read, into a live integer.
-            let asked = unsafe { libc::ioctl(fd, libc::FIONREAD as _, &mut waiting) };
+            let waiting = left(fd);
             // Asked for after that: what was taken by then keeps it busy.
             let idle = EXEC_FILES_IDLE.load(Ordering::SeqCst);
-            if asked != 0 || (idle && waiting == 0) || began.elapsed() > Duration::from_secs(1) {
+            if waiting.is_none()
+                || (idle && waiting == Some(0))
+                || began.elapsed() > Duration::from_secs(1)
+            {
                 break;
             }
         }
@@ -230,6 +232,7 @@ mod linux {
 
     pub fn take_execs(cfg: &Config) -> Vec<Captured> {
         report_lost();
+        report_leased();
         let drained: Vec<Captured> = { EXECS.lock().unwrap_or_else(|e| e.into_inner()).take() };
         let mut execs: Vec<Captured> = drained
             .into_iter()
@@ -296,10 +299,73 @@ mod linux {
             .map(|(_, path, _)| path.clone())
     }
 
-    /// The dynamic loader is opened for execution too; it is not the program.
-    pub(crate) fn is_loader(path: &str) -> bool {
-        let name = crate::util::basename(path);
-        (name.starts_with("ld-") || name.starts_with("ld.so")) && name.contains(".so")
+    /// The dynamic loader is opened for execution too; it is not the program,
+    /// unless it was started by itself.
+    pub(crate) use crate::detect::extended::is_loader;
+
+    /// Processes that opened a program to run, whose loader is opened next.
+    #[derive(Default)]
+    pub(crate) struct Loaders {
+        due: VecDeque<u32>,
+        doubles: procs::Doubles,
+    }
+
+    impl Loaders {
+        pub(crate) fn program(&mut self, pid: u32, needs_loader: bool) {
+            self.due.retain(|p| *p != pid);
+            if needs_loader {
+                if self.due.len() >= 256 {
+                    self.due.pop_front();
+                }
+                self.due.push_back(pid);
+            }
+        }
+
+        /// The loader was opened: for no program that was opened before?
+        pub(crate) fn alone(&mut self, pid: u32, dev: u64, path: &str) -> bool {
+            if self.doubles.second(pid, dev, path) {
+                return false;
+            }
+            let due = self.due.iter().position(|p| *p == pid);
+            due.and_then(|i| self.due.remove(i)).is_none()
+        }
+    }
+
+    /// Does the kernel open a loader for this file? Not for a script (what
+    /// runs that is opened first), nor for a program that needs none. `head`:
+    /// its first 256 bytes. Where they don't say, it does.
+    pub(crate) fn needs_loader(head: &[u8]) -> bool {
+        if !head.starts_with(b"\x7fELF") {
+            return false;
+        }
+        let little = head.get(5) != Some(&2);
+        let number = |at: usize, len: usize| {
+            let b = head.get(at..at + len)?;
+            let add = |n: u64, b: &u8| n << 8 | u64::from(*b);
+            Some(match little {
+                true => b.iter().rev().fold(0, add),
+                false => b.iter().fold(0, add),
+            })
+        };
+        // Where the list of parts begins, how long each is, and how many.
+        let wide = head.get(4) == Some(&2);
+        let (first, size, count) = match wide {
+            true => (number(32, 8), number(54, 2), number(56, 2)),
+            false => (number(28, 4), number(42, 2), number(44, 2)),
+        };
+        let (Some(first), Some(size), Some(count)) = (first, size, count) else {
+            return true;
+        };
+        for i in 0..count.min(64) {
+            let at = first.saturating_add(i * size).min(1 << 20) as usize;
+            match number(at, 4) {
+                Some(3) => return true,  // names its loader
+                Some(1) => return false, // that would have come before this
+                Some(_) => {}
+                None => return true,
+            }
+        }
+        false
     }
 
     const PSEUDO_FS: &[&str] = &[
@@ -380,6 +446,10 @@ mod linux {
         Ok((fd, marked))
     }
 
+    /// How many starts are taken from the kernel at a time, where the extended
+    /// rules have a first look at them: each is an open file.
+    const AT_ONCE: usize = 16;
+
     fn exec_fanotify_thread(fd: i32, cfg: Config) {
         let me = std::process::id() as i32;
         EXEC_FILES.store(fd, Ordering::Relaxed);
@@ -387,113 +457,115 @@ mod linux {
         let mut users_at = Instant::now();
         let mut trail = procs::Trail::default();
         let mut doubles = procs::Doubles::default();
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut loaders = Loaders::default();
+        // The rules of the extended profile ask for these as well.
+        let asked = crate::detect::extended::RULES
+            .iter()
+            .any(|r| crate::detect::rule_active(&cfg, r));
+        let at_once = if asked { AT_ONCE } else { 1 };
+        let mut taken: VecDeque<(OwnedFd, u32, String)> = VecDeque::new();
         loop {
-            // Idle only while nothing waits: the flag is taken back before
-            // the reports are, so none is ever out of sight.
-            EXEC_FILES_IDLE.store(true, Ordering::SeqCst);
-            let mut p = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one live pollfd.
-            unsafe { libc::poll(&mut p, 1, -1) };
-            EXEC_FILES_IDLE.store(false, Ordering::SeqCst);
-            // SAFETY: reading into a buffer of the given length.
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            if taken.is_empty() {
+                // Idle only while nothing waits: the flag is taken back before
+                // the reports are, so none is ever out of sight.
+                EXEC_FILES_IDLE.store(true, Ordering::SeqCst);
+                if !ready(fd, -1) {
                     continue;
                 }
-                crate::warn!(
-                    "fanotify exec events stopped: {}",
-                    std::io::Error::last_os_error()
-                );
-                EXEC_FILES.store(-1, Ordering::Relaxed);
-                return;
+                EXEC_FILES_IDLE.store(false, Ordering::SeqCst);
+                loop {
+                    match next(fd) {
+                        Next::File(file, pid) if pid != me && pid > 0 => {
+                            let path =
+                                std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                            if !path.is_empty() {
+                                taken.push_back((file, pid as u32, path));
+                            }
+                        }
+                        Next::File(..) | Next::Nothing => {}
+                        Next::Lost => {
+                            EXECS_DROPPED.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Next::End(e) => {
+                            crate::warn!("fanotify exec events stopped: {}", e);
+                            EXEC_FILES.store(-1, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                    if taken.len() >= at_once || !ready(fd, 0) {
+                        break;
+                    }
+                }
+                if asked {
+                    let all = taken.iter().map(|(_, pid, path)| (*pid, path.as_str()));
+                    crate::detect::extended::opening(all);
+                }
             }
-            let n = n as usize;
-            let meta = std::mem::size_of::<libc::fanotify_event_metadata>();
-            let mut off = 0;
-            while off + meta <= n {
-                // SAFETY: the kernel wrote whole event records; read one
-                // unaligned.
-                let ev: libc::fanotify_event_metadata = unsafe {
-                    std::ptr::read_unaligned(
-                        buf.as_ptr().add(off) as *const libc::fanotify_event_metadata
-                    )
-                };
-                let len = ev.event_len as usize;
-                if len < meta {
-                    break;
-                }
-                off += len;
-                if ev.mask & libc::FAN_Q_OVERFLOW != 0 {
-                    EXECS_DROPPED.fetch_add(1, Ordering::Relaxed);
-                }
-                if ev.fd < 0 {
+            let Some((file, pid, path)) = taken.pop_front() else {
+                continue;
+            };
+            let mut head = [0u8; 256];
+            // SAFETY: into a buffer of the given length and a live record,
+            // from an open descriptor.
+            let (n, dev) = unsafe {
+                let n = libc::pread(file.as_raw_fd(), head.as_mut_ptr() as *mut _, head.len(), 0);
+                let mut st: libc::stat = std::mem::zeroed();
+                let known = libc::fstat(file.as_raw_fd(), &mut st) == 0;
+                (n.max(0) as usize, if known { st.st_dev as u64 } else { 0 })
+            };
+            drop(file);
+            let interpreter = shells::interpreter(&head[..n]);
+            if is_loader(&path) {
+                // It can start a program too: then that is no exec of its own.
+                if !loaders.alone(pid, dev, &path) || !asked {
                     continue;
                 }
-                let path = std::fs::read_link(format!("/proc/self/fd/{}", ev.fd))
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let mut head = [0u8; 256];
-                // SAFETY: into a buffer of the given length, from the open
-                // descriptor the kernel handed us, which is then closed.
-                let (n, dev) = unsafe {
-                    let n = libc::pread(ev.fd, head.as_mut_ptr() as *mut _, head.len(), 0);
-                    let mut st: libc::stat = std::mem::zeroed();
-                    let known = libc::fstat(ev.fd, &mut st) == 0;
-                    libc::close(ev.fd);
-                    (n.max(0) as usize, if known { st.st_dev as u64 } else { 0 })
-                };
-                let interpreter = shells::interpreter(&head[..n]);
-                if ev.pid == me || ev.pid <= 0 || path.is_empty() || is_loader(&path) {
-                    continue;
+            } else if doubles.second(pid, dev, &path) {
+                continue;
+            } else {
+                loaders.program(pid, needs_loader(&head[..n]));
+            }
+            let connector = CONNECTOR_TRUSTED.load(Ordering::Relaxed);
+            if connector || asked {
+                let mut q = EXEC_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+                if q.len() >= MAX_EXEC_PATHS {
+                    q.pop_front();
                 }
-                if doubles.second(ev.pid as u32, dev, &path) {
-                    continue;
+                q.push_back((pid, path.clone(), Instant::now()));
+            }
+            if users_at.elapsed() > Duration::from_secs(60) {
+                users = crate::detect::accounts::uid_names();
+                users_at = Instant::now();
+            }
+            // Without the connector, all starts are captured from here.
+            // With it, only shells: this comes first, and they are gone,
+            // or something else, so soon.
+            if let Some((opened, c)) = procs::capture_opened(
+                pid,
+                &path,
+                interpreter,
+                &users,
+                me as u32,
+                &mut trail,
+                connector,
+            ) {
+                let mut q = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+                if q.len() >= MAX_OPENED {
+                    q.pop_front();
                 }
-                let connector = CONNECTOR_TRUSTED.load(Ordering::Relaxed);
-                if connector {
-                    let mut q = EXEC_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-                    if q.len() >= MAX_EXEC_PATHS {
-                        q.pop_front();
-                    }
-                    q.push_back((ev.pid as u32, path.clone(), Instant::now()));
-                }
-                if users_at.elapsed() > Duration::from_secs(60) {
-                    users = crate::detect::accounts::uid_names();
-                    users_at = Instant::now();
-                }
-                // Without the connector, all starts are captured from here.
-                // With it, only shells: this comes first, and they are gone,
-                // or something else, so soon.
-                if let Some((opened, c)) = procs::capture_opened(
-                    ev.pid as u32,
-                    &path,
-                    interpreter,
-                    &users,
-                    me as u32,
-                    &mut trail,
-                    connector,
-                ) {
-                    let mut q = OPENED.lock().unwrap_or_else(|e| e.into_inner());
-                    if q.len() >= MAX_OPENED {
-                        q.pop_front();
-                    }
-                    q.push_back(opened);
-                    drop(q);
-                    if let Some(c) = c {
-                        queue(c, &cfg);
-                    }
+                q.push_back(opened);
+                drop(q);
+                if let Some(c) = c {
+                    queue(c, &cfg);
                 }
             }
         }
     }
 
     fn queue(mut c: Captured, cfg: &Config) {
+        crate::detect::extended::starting(&c);
         c.ask_who_started(cfg);
         // An allowed command is only recorded: that can wait.
         let urgent = |f: &tripvex_common::Finding| f.rule != crate::detect::shells::ALLOWED_RULE;
@@ -912,67 +984,183 @@ mod linux {
         q.iter().any(|x| x.path == path)
     }
 
-    fn fanotify() -> Result<i32, String> {
-        // SAFETY: plain system call; the descriptor is owned by the caller.
-        let fd = unsafe {
-            libc::fanotify_init(
-                libc::FAN_CLASS_NOTIF | libc::FAN_CLOEXEC,
-                (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC) as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+    /// The kernel opens each file it reports for us. That must not show
+    /// (another agent's decoys count as read once their access time moves),
+    /// and must not wait: for the owner of the file to give up a lease on it,
+    /// or for somebody at the other end of a FIFO.
+    const OPENED_WITH: &[libc::c_int] = &[
+        libc::O_NOATIME | libc::O_NONBLOCK,
+        libc::O_NONBLOCK,
+        libc::O_NOATIME,
+        0,
+    ];
+
+    pub(crate) fn fanotify() -> Result<i32, String> {
+        fanotify_with(OPENED_WITH)
+    }
+
+    /// For the decoys it waits: who reads one and holds a lease on it is
+    /// reported later, and not lost.
+    fn fanotify_for_decoys() -> Result<i32, String> {
+        fanotify_with(&[0])
+    }
+
+    fn fanotify_with(ways: &[libc::c_int]) -> Result<i32, String> {
+        let mut last = std::io::Error::from_raw_os_error(libc::EINVAL);
+        for more in ways {
+            let flags = libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC | more;
+            // SAFETY: plain system call; the descriptor is owned by the caller.
+            let fd = unsafe {
+                libc::fanotify_init(
+                    libc::FAN_CLASS_NOTIF | libc::FAN_CLOEXEC,
+                    flags as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                return Ok(fd);
+            }
+            last = std::io::Error::last_os_error();
+            if !matches!(last.raw_os_error(), Some(libc::EINVAL | libc::EPERM)) {
+                break;
+            }
         }
-        Ok(fd)
+        // (Each program that listens like this counts, also in containers.)
+        Err(match last.raw_os_error() {
+            Some(libc::EMFILE) => format!("{}, or fs.fanotify.max_user_groups reached", last),
+            _ => last.to_string(),
+        })
+    }
+
+    /// Is there something to read, or will there be within `ms` (-1: wait for
+    /// ever)?
+    pub(crate) fn ready(fd: i32, ms: i32) -> bool {
+        let mut p = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one live pollfd.
+        unsafe { libc::poll(&mut p, 1, ms) > 0 }
+    }
+
+    /// How many bytes are left to read.
+    fn left(fd: i32) -> Option<usize> {
+        let mut n: libc::c_int = 0;
+        // SAFETY: asks for a number, into a live integer.
+        let rc = unsafe { libc::ioctl(fd, libc::FIONREAD as _, &mut n) };
+        (rc == 0).then_some(n.max(0) as usize)
+    }
+
+    /// How many events were not read yet.
+    pub(crate) fn waiting(fd: i32) -> usize {
+        left(fd).unwrap_or(0) / EVENT
+    }
+
+    const EVENT: usize = std::mem::size_of::<libc::fanotify_event_metadata>();
+
+    /// What reading from a fanotify descriptor gave.
+    #[derive(Debug)]
+    pub(crate) enum Next {
+        /// A file, open for us, and the process.
+        File(OwnedFd, i32),
+        /// The kernel had no more room: some were lost.
+        Lost,
+        /// Nothing that can be looked at. There may be more.
+        Nothing,
+        /// There will be no more.
+        End(std::io::Error),
+    }
+
+    /// The next event. One at a time: each brings an open file, of which
+    /// there may not be many, and the kernel says that it could not open one
+    /// only if that is the first it was asked for.
+    pub(crate) fn next(fd: i32) -> Next {
+        // SAFETY: plain numbers, for which zero is a value.
+        let mut ev: libc::fanotify_event_metadata = unsafe { std::mem::zeroed() };
+        // SAFETY: reading into a live record of the given length.
+        let n = unsafe { libc::read(fd, std::ptr::addr_of_mut!(ev).cast(), EVENT) };
+        if n < 0 {
+            return not_opened(std::io::Error::last_os_error());
+        }
+        if ev.mask & libc::FAN_Q_OVERFLOW != 0 {
+            return Next::Lost;
+        }
+        if n as usize != EVENT || ev.fd < 0 {
+            return Next::Nothing;
+        }
+        // SAFETY: the kernel handed us this descriptor to close.
+        Next::File(unsafe { OwnedFd::from_raw_fd(ev.fd) }, ev.pid)
+    }
+
+    /// Files that could not be looked at because of a lease on them.
+    static LEASED: AtomicU64 = AtomicU64::new(0);
+
+    /// An event is gone once it was asked for, whatever came of it. So one
+    /// file that cannot be opened is no reason to stop.
+    fn not_opened(e: std::io::Error) -> Next {
+        match e.raw_os_error() {
+            Some(libc::EBADF) => Next::End(e),
+            Some(libc::EAGAIN) => {
+                LEASED.fetch_add(1, Ordering::Relaxed);
+                Next::Nothing
+            }
+            // Too many open files, or no memory: that passes. (EINVAL: not
+            // expected, and not to be asked for again and again.)
+            Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EINVAL) => {
+                std::thread::sleep(Duration::from_secs(1));
+                Next::Lost
+            }
+            _ => Next::Nothing,
+        }
+    }
+
+    /// Say so when files were left out for a lease, at most once an hour.
+    fn report_leased() {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(3600)) {
+            return;
+        }
+        let n = LEASED.swap(0, Ordering::Relaxed);
+        if n > 0 {
+            *last = Some(Instant::now());
+            crate::warn!(
+                "kernel events: {} files that were written, opened or started could not be \
+                 looked at, because a program holds a lease on them. File servers do that, \
+                 and so can somebody who has something to hide: `grep LEASE /proc/locks` \
+                 shows the process ids. (This is said at most once an hour.)",
+                n
+            );
+        }
     }
 
     fn fanotify_thread(fd: i32) {
         let me = std::process::id() as i32;
         let users = crate::detect::accounts::uid_names();
-        let mut buf = vec![0u8; 16 * 1024];
         loop {
-            // SAFETY: reading into a buffer of the given length.
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                crate::warn!("fanotify stopped: {}", std::io::Error::last_os_error());
-                return;
+            if !ready(fd, -1) {
+                continue;
             }
-            let n = n as usize;
-            let meta = std::mem::size_of::<libc::fanotify_event_metadata>();
-            let mut off = 0;
-            while off + meta <= n {
-                // SAFETY: the kernel wrote whole event records; read one
-                // unaligned.
-                let ev: libc::fanotify_event_metadata = unsafe {
-                    std::ptr::read_unaligned(
-                        buf.as_ptr().add(off) as *const libc::fanotify_event_metadata
-                    )
-                };
-                let len = ev.event_len as usize;
-                if len < meta {
-                    break;
+            let (file, pid) = match next(fd) {
+                Next::File(file, pid) => (file, pid),
+                Next::Lost | Next::Nothing => continue,
+                Next::End(e) => {
+                    crate::warn!("fanotify stopped: {}", e);
+                    return;
                 }
-                off += len;
-                if ev.fd < 0 {
-                    continue;
-                }
-                let path = std::fs::read_link(format!("/proc/self/fd/{}", ev.fd))
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                // SAFETY: the kernel handed us this descriptor to close.
-                unsafe { libc::close(ev.fd) };
-                if ev.pid == me || path.is_empty() || already_pending(&path) {
-                    continue;
-                }
-                push_open(DecoyOpen {
-                    path,
-                    proc: procs::read_proc(ev.pid as u32, &users),
-                    source: "fanotify",
-                });
+            };
+            let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            drop(file);
+            if pid == me || path.is_empty() || already_pending(&path) {
+                continue;
             }
+            push_open(DecoyOpen {
+                path,
+                proc: procs::read_proc(pid as u32, &users),
+                source: "fanotify",
+            });
         }
     }
 
@@ -1034,7 +1222,11 @@ mod linux {
             Ok(ino) => {
                 let ino = FIM.get_or_init(|| ino);
                 std::thread::spawn(move || {
-                    ino.run(|_, _, _| {
+                    ino.run(|dir, name, _| {
+                        // A user can do that all day long.
+                        if crate::detect::extended::changed_at_home(dir, name) {
+                            return;
+                        }
                         super::fim_changed();
                         FIM_DIRTY.store(true, Ordering::SeqCst);
                         wake();
@@ -1048,7 +1240,7 @@ mod linux {
             )),
         }
         if cfg.honeytokens.enabled {
-            match fanotify() {
+            match fanotify_for_decoys() {
                 Ok(fd) => {
                     let w = DECOYS.get_or_init(|| {
                         DecoyWatch::Fanotify(AtomicI32::new(fd), Mutex::new(HashSet::new()))
@@ -1110,6 +1302,7 @@ mod linux {
                 },
             }
         }
+        status.extend(crate::detect::extended::start(cfg));
         status.extend(crate::detect::audit::start(cfg));
         status
     }
@@ -1135,7 +1328,7 @@ mod linux {
                 Err(f) => format!("process starts: polling only ({}; fanotify: {})", e, f),
             },
         });
-        out.push(match fanotify() {
+        out.push(match fanotify_for_decoys() {
             Ok(fd) => {
                 // SAFETY: closing the probe descriptor.
                 unsafe { libc::close(fd) };
@@ -1170,6 +1363,72 @@ mod linux {
         }
 
         #[test]
+        fn a_loader_that_was_started_by_itself() {
+            let mut l = Loaders::default();
+            let ld = "/lib/ld-linux-x86-64.so.2";
+            // A program and its loader; then the loader alone.
+            l.program(7, true);
+            assert!(!l.alone(7, 1, ld));
+            assert!(l.alone(7, 1, ld));
+            assert!(l.alone(8, 1, ld), "the first that is heard of it");
+            // A script: what runs it needs one, and only that.
+            l.program(9, false);
+            l.program(9, true);
+            assert!(!l.alone(9, 1, ld));
+            // A program that needs none, and then the loader.
+            l.program(9, false);
+            assert!(l.alone(9, 1, ld));
+            // On an overlay each is reported twice.
+            l.program(10, true);
+            assert!(!l.alone(10, 1, ld) && !l.alone(10, 2, ld));
+            assert!(l.alone(11, 1, ld) && !l.alone(11, 2, ld));
+            for pid in 100..5000 {
+                l.program(pid, true);
+            }
+            assert_eq!(l.due.len(), 256);
+        }
+
+        #[test]
+        fn which_programs_need_a_loader() {
+            let elf = |wide: bool, big: bool, kinds: &[u32]| {
+                let mut h = vec![0u8; 256];
+                h[..4].copy_from_slice(b"\x7fELF");
+                h[4] = 1 + u8::from(wide);
+                h[5] = 1 + u8::from(big);
+                let mut put = |at: usize, len: usize, n: u64| {
+                    let b = n.to_be_bytes()[8 - len..].to_vec();
+                    let b: Vec<u8> = if big {
+                        b
+                    } else {
+                        b.into_iter().rev().collect()
+                    };
+                    h[at..at + len].copy_from_slice(&b);
+                };
+                let (first, size) = if wide { (64, 56) } else { (52, 32) };
+                match wide {
+                    true => put(32, 8, first),
+                    false => put(28, 4, first),
+                }
+                put(if wide { 54 } else { 42 }, 2, size);
+                put(if wide { 56 } else { 44 }, 2, kinds.len() as u64);
+                for (i, k) in kinds.iter().enumerate() {
+                    put((first + i as u64 * size) as usize, 4, (*k).into());
+                }
+                h
+            };
+            for (wide, big) in [(true, false), (false, false), (false, true), (true, true)] {
+                assert!(needs_loader(&elf(wide, big, &[6, 3, 1])));
+                assert!(!needs_loader(&elf(wide, big, &[1, 1, 4])));
+                assert!(!needs_loader(&elf(wide, big, &[0x7000_0003, 1])));
+            }
+            // The list lies elsewhere, or the file is cut: taken for one.
+            let mut far = elf(true, false, &[6, 3]);
+            far[34] = 9;
+            assert!(needs_loader(&far) && needs_loader(&far[..20]));
+            assert!(!needs_loader(b"#!/bin/sh\n") && !needs_loader(b""));
+        }
+
+        #[test]
         fn exec_events_old_and_new_layouts() {
             assert_eq!(exec_pids(&exec_datagram(4242, 16)), vec![4242]);
             assert_eq!(
@@ -1184,6 +1443,71 @@ mod linux {
             let mut fork = exec_datagram(9, 16);
             fork[NLMSG_HDR + CN_MSG] = 1; // PROC_EVENT_FORK
             assert!(exec_pids(&fork).is_empty());
+        }
+
+        /// (Only where the kernel lets the test listen: as root with
+        /// CAP_SYS_ADMIN.)
+        #[test]
+        fn looking_at_a_file_neither_shows_nor_waits() {
+            let Ok(fd) = fanotify() else {
+                return;
+            };
+            let d = std::env::temp_dir().join(format!("tripvex-next-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            let c = CString::new(d.to_str().unwrap()).unwrap();
+            let what = libc::FAN_CLOSE_WRITE | libc::FAN_EVENT_ON_CHILD;
+            // SAFETY: a NUL-terminated path on a descriptor owned here.
+            let rc = unsafe {
+                libc::fanotify_mark(fd, libc::FAN_MARK_ADD, what, libc::AT_FDCWD, c.as_ptr())
+            };
+            assert_eq!(rc, 0);
+            let read = || match next(fd) {
+                Next::File(f, pid) => {
+                    assert_eq!(pid, std::process::id() as i32);
+                    let mut b = [0u8; 8];
+                    // SAFETY: into a buffer of the given length.
+                    let n = unsafe { libc::pread(f.as_raw_fd(), b.as_mut_ptr().cast(), 8, 0) };
+                    Some(b[..n as usize].to_vec())
+                }
+                Next::Nothing => None,
+                other => panic!("{:?}", other),
+            };
+            // A decoy: its access time is how its own agent notices a reader.
+            let decoy = d.join("decoy");
+            std::fs::write(&decoy, "one").unwrap();
+            let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            let day = Duration::from_secs(86_400);
+            let times = std::fs::FileTimes::new()
+                .set_accessed(long_ago)
+                .set_modified(long_ago + day);
+            let f = std::fs::File::options().write(true).open(&decoy).unwrap();
+            f.set_times(times).unwrap();
+            drop(f);
+            assert!(ready(fd, 1000));
+            assert_eq!(read().as_deref(), Some(&b"one"[..]));
+            let read_at = std::fs::metadata(&decoy).unwrap().accessed().unwrap();
+            assert_eq!(read_at, long_ago);
+            // Somebody holds a lease on the next, and one more comes after it.
+            let leased = std::fs::File::create(d.join("leased")).unwrap();
+            drop(leased);
+            let leased = std::fs::File::open(d.join("leased")).unwrap();
+            // SAFETY: on a descriptor that stays open.
+            let rc = unsafe {
+                libc::signal(libc::SIGIO, libc::SIG_IGN);
+                libc::fcntl(leased.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK)
+            };
+            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+            std::fs::write(d.join("after"), "two").unwrap();
+            let began = Instant::now();
+            let before = LEASED.load(Ordering::Relaxed);
+            assert_eq!(read(), None);
+            assert_eq!(LEASED.load(Ordering::Relaxed), before + 1);
+            assert_eq!(read().as_deref(), Some(&b"two"[..]));
+            assert!(began.elapsed() < Duration::from_secs(5));
+            assert!(!ready(fd, 0));
+            // SAFETY: closing what was opened above.
+            unsafe { libc::close(fd) };
+            std::fs::remove_dir_all(&d).unwrap();
         }
 
         #[test]
