@@ -62,14 +62,22 @@ else
   lab_release "$TGT"
 
   # A secret in the changed line stays on the host.
-  EX="$(snapshot_incidents)"; SECRET="tvx${SFX}Zq8vKx3Lw9Rt"
-  op_sudo "$TGT" "echo 'export LAB_API_TOKEN=$SECRET' | tee /etc/profile.d/lab$SFX.sh >/dev/null" 2>/dev/null
-  echo "  on-host: wrote a token into /etc/profile.d"
-  if shown "changed/secret" fim.shell_profile "+ export LAB_API_TOKEN=[hidden]"; then
-    # (the agent's own log has only the numbers)
-    if grep -q "$SECRET" <<<"$(api "/api/v1/incidents/$LAST_INC")" || op_sudo "$TGT" "grep -q '$SECRET' /opt/tvx/agent.log" 2>/dev/null; then
-      printf '  [FAIL] %-26s the server or the log has it\n' "changed/secret hidden"; R=1
-    else printf '  [PASS] %-26s not on the server, not in the log\n' "changed/secret hidden"; fi
+  if [ "$(op_sudo "$TGT" "test -d /etc/profile.d || echo none" 2>/dev/null | tr -d '\r\n')" = none ]; then
+    skip "changed/secret" "no /etc/profile.d on this system"   # (NixOS)
+  else
+    EX="$(snapshot_incidents)"; SECRET="tvx${SFX}Zq8vKx3Lw9Rt"
+    op_sudo "$TGT" "echo 'export LAB_API_TOKEN=$SECRET' | tee /etc/profile.d/lab$SFX.sh >/dev/null" 2>/dev/null
+    echo "  on-host: wrote a token into /etc/profile.d"
+    if shown "changed/secret" fim.shell_profile "+ export LAB_API_TOKEN=[hidden]"; then
+      # (the agent's own log has only the numbers) Neither counts unless it was read.
+      S="$(api "/api/v1/incidents/$LAST_INC" 2>/dev/null)"
+      L="$(op_sudo "$TGT" "grep -c fim.shell_profile /opt/tvx/agent.log; grep -c '$SECRET' /opt/tvx/agent.log" 2>/dev/null | tr -s '\r\n' ' ')"
+      if [[ "$S" != *"LAB_API_TOKEN=[hidden]"* ]] || ! [[ "$L" =~ ^[1-9][0-9]*\ [0-9]+\ ?$ ]]; then
+        printf '  [FAIL] %-26s the incident or the log could not be read (%s)\n' "changed/secret hidden" "$L"; R=1
+      elif [[ "$S" = *"$SECRET"* ]] || ! [[ "$L" =~ \ 0\ ?$ ]]; then
+        printf '  [FAIL] %-26s the server or the log has it\n' "changed/secret hidden"; R=1
+      else printf '  [PASS] %-26s not on the server, not in the log\n' "changed/secret hidden"; fi
+    fi
   fi
   op_sudo "$TGT" "rm -f /etc/sudoers.d/lab$SFX /etc/profile.d/lab$SFX.sh" 2>/dev/null
 fi

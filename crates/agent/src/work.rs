@@ -527,7 +527,9 @@ mod tests {
         let (cfg, mut st) = armed();
         start(&cfg, &mut st, HOUR, "a", NOW).unwrap();
         let w = st.work.clone().unwrap();
-        assert_eq!(left(&w, &mut Run::default(), NOW - 1000 * HOUR), HOUR - 1);
+        // (Or the full hour, if no whole second has passed.)
+        let l = left(&w, &mut Run::default(), NOW - 1000 * HOUR);
+        assert!((HOUR - 1..=HOUR).contains(&l), "{}", l);
         let mut run = Run {
             ends: Some(Instant::now()),
             ..Default::default()

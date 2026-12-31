@@ -399,7 +399,7 @@ An alert about a watched file says more than that it changed:
 | `old_mode`, `new_mode`, `old_owner`, `new_owner` | Permissions, and the owner if that changed |
 | `writer`, `writer_exe`, `writer_cmdline`, `writer_parents` | The program that made the last change (Linux with kernel audit) |
 | `writer_login` | The user whose login or cron job started it, whatever `sudo` made of them since, or that it was a service |
-| `writer_from` | The address they were connected from over SSH |
+| `writer_from` | The address they were connected from over SSH, as long as they were: what they left running when they logged out has none |
 
 To compare, the agent keeps a copy of each file as it was at the last check: small
 text files of the built-in watch list, for the rules that are on, in `copies` in its

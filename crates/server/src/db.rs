@@ -532,21 +532,23 @@ pub fn store_event(
             if contained { "contained" } else { "online" },
             None,
         )?;
-        let cut = env.action.as_ref().filter(|_| contained);
         // It was on the network after it had been cut off.
         let undone = !env.test
             && env
                 .findings
                 .iter()
                 .any(|f| f.rule == "agent.isolation_undone");
-        if cut.is_some() || undone || crate::routing::not_contained(env) {
+        if let Some(a) = env.action.as_ref().filter(|_| contained) {
             tx.exec(
                 "UPDATE agents SET cut_ts = $2, cut_by = $3 WHERE id = $1",
-                p![
-                    &env.agent.id,
-                    cut.map_or(0, |_| now),
-                    cut.map_or("", |a| a.response.as_str())
-                ],
+                p![&env.agent.id, now, a.response.as_str()],
+            )?;
+        } else if undone || crate::routing::not_contained(env) {
+            // (Of a host that shuts down, a failure says that an account
+            // could not be locked. One that stays up goes on reporting.)
+            tx.exec(
+                "UPDATE agents SET cut_ts = 0, cut_by = '' WHERE id = $1 AND cut_by = 'isolate'",
+                p![&env.agent.id],
             )?;
         }
     }

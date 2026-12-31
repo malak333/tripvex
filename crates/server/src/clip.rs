@@ -7,7 +7,7 @@
 
 use crate::util::trunc;
 use std::cmp::Reverse;
-use tripvex_common::{AgentInfo, Envelope, Finding, Heartbeat};
+use tripvex_common::{AgentInfo, Envelope, Finding, Heartbeat, CHANGED_LINES};
 
 pub const MAX_FINDINGS: usize = 200;
 const MAX_EVIDENCE: usize = 40;
@@ -65,6 +65,11 @@ fn finding(f: &mut Finding) {
     cut(&mut f.title, 500);
     cut(&mut f.detail, 4000);
     cut(&mut f.key, 1000);
+    // (Before the limits, which hold for it as well.)
+    if !f.changed_lines.is_empty() {
+        let lines = std::mem::take(&mut f.changed_lines);
+        f.evidence.insert(CHANGED_LINES.into(), lines);
+    }
     if f.evidence.len() > MAX_EVIDENCE || f.evidence.keys().any(|k| k.len() > 64) {
         f.evidence = std::mem::take(&mut f.evidence)
             .into_iter()
@@ -128,6 +133,22 @@ mod tests {
     use super::*;
     use crate::notify::tests::sample;
     use tripvex_common::{Action, Context, Phase, ProcInfo, Severity};
+
+    /// An agent sends them apart, so that a server that does not know them
+    /// ignores them.
+    #[test]
+    fn changed_lines_are_filed_with_the_evidence() {
+        let mut e = sample(Phase::Evidence);
+        e.findings[0].changed_lines = "+ x".repeat(3000);
+        envelope(&mut e);
+        assert_eq!(e.findings[0].changed_lines, "");
+        let filed = &e.findings[0].evidence[CHANGED_LINES];
+        assert!(
+            filed.starts_with("+ x+ x") && filed.len() < 4100,
+            "{}",
+            filed.len()
+        );
+    }
 
     #[test]
     fn an_ordinary_call_is_left_alone() {

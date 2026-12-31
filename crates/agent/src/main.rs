@@ -1036,18 +1036,14 @@ fn cmd_run(cfg_path: &std::path::Path, dry_run: bool) -> Result<(), String> {
         let mut alertable = Vec::new();
         for f in findings {
             findings_total.fetch_add(1, Ordering::Relaxed);
-            // (Other users can read some logs. `tripvex-agent check` and the
-            // server have the lines of a changed file.)
-            let mut told = f.evidence.clone();
-            if let Some(l) = told.get_mut(tripvex_common::proto::CHANGED_LINES) {
-                *l = "not logged".into();
-            }
+            // (Not the lines of a changed file: other users can read some logs.
+            // `tripvex-agent check` and the server have them.)
             crate::info!(
                 "finding [{}] {}: {} {}",
                 f.severity,
                 f.rule,
                 f.title,
-                serde_json::to_string(&told).unwrap_or_default()
+                serde_json::to_string(&f.evidence).unwrap_or_default()
             );
             if f.severity >= cfg.alert.min_severity && recent.insert(f.key.clone(), now).is_none() {
                 alertable.push(f);
@@ -1199,6 +1195,9 @@ fn cmd_check(cfg_path: &std::path::Path, explicit: bool) -> Result<(), String> {
             println!("  [{}] {}: {}", f.severity, f.rule, f.title);
             for (k, v) in &f.evidence {
                 println!("      {} = {}", k, v);
+            }
+            for l in f.changed_lines.lines() {
+                println!("      {}", l);
             }
         }
     }

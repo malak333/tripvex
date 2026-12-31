@@ -31,7 +31,7 @@ start_agent() {
   ensure_online || { printf '  [FAIL] %-26s the agent does not report again\n' "quiet/restart"; R=1; }
 }
 # Hosts that go quiet together share one alarm, booked under one of them.
-quiet_since() { # quiet_since <unix time> -> "<incident> <severity>" of an alarm that names this host
+quiet_since() { # quiet_since <unix time> -> "<incident> <severity>" of an alarm that names this host; fails if it can't tell
   python3 - "$1" "$TGT" <<'PY'
 import json, os, re, ssl, sys, urllib.request
 since, host = int(sys.argv[1]), sys.argv[2]
@@ -50,7 +50,7 @@ try:
                 if f.get("rule") == "agent.quiet" and re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(host), named, re.I):
                     print(i["incident_id"], f.get("severity")); sys.exit()
 except Exception as e:
-    print("error:", e, file=sys.stderr)
+    sys.exit("error: %s" % e)
 PY
 }
 assert_alarm() { # assert_alarm <label> <since> <secs>
@@ -76,8 +76,8 @@ allow 2h; sleep 3
 T="$(date +%s)"; stop_agent
 echo "  on-host: stopped it again, on a host allowed to be silent"
 sleep "$WAIT"
-HIT="$(quiet_since "$T")"
-if [ -z "$HIT" ] && api /api/v1/incidents >/dev/null 2>&1; then printf '  [PASS] %-26s no alarm in %s s\n' "quiet/allowed" "$WAIT"
+LOOKED=no; for i in 1 2 3; do HIT="$(quiet_since "$T")" && { LOOKED=yes; break; }; sleep 3; done
+if [ -z "$HIT" ] && [ "$LOOKED" = yes ]; then printf '  [PASS] %-26s no alarm in %s s\n' "quiet/allowed" "$WAIT"
 else printf '  [FAIL] %-26s %s\n' "quiet/allowed" "${HIT:-the server does not answer}"; R=1; fi
 allow no
 assert_alarm "quiet/allowance ends" "$T" 45

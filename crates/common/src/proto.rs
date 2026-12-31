@@ -92,6 +92,11 @@ pub struct Finding {
     /// (allowed configuration management): reported, never contained.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expected: bool,
+    /// The lines of a file that changed. Not in `evidence`, because a server
+    /// that does not know them would pass them on to every notifier; this it
+    /// ignores. The server files them under `CHANGED_LINES` in the evidence.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub changed_lines: String,
 }
 
 impl Finding {
@@ -107,6 +112,7 @@ impl Finding {
             evidence: BTreeMap::new(),
             next_steps: Vec::new(),
             expected: false,
+            changed_lines: String::new(),
         }
     }
     /// Made at this time, by another clock than this machine's.

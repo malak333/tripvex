@@ -89,7 +89,7 @@ fn climb(
 /// Is this the program that serves an SSH connection? By its file, not by
 /// its name or title, which a process chooses.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn is_sshd(exe: &str) -> bool {
+pub(super) fn is_sshd(exe: &str) -> bool {
     let exe = exe.strip_suffix(" (deleted)").unwrap_or(exe);
     // "sshd-session": OpenSSH 9.8 and later.
     exe.starts_with('/') && matches!(crate::util::basename(exe), "sshd" | "sshd-session")
@@ -181,6 +181,17 @@ mod linux {
         })
     }
 
+    /// A container's sshd: its root is not this host's, and what it calls the
+    /// client may be the container host's own bridge. (No, if it is gone.)
+    pub fn in_container(pid: u32) -> bool {
+        let of = |p: &str, n: &str| std::fs::read_link(format!("/proc/{}/{}", p, n)).ok();
+        let gone = std::fs::symlink_metadata(format!("/proc/{}", pid)).is_err();
+        !gone
+            && ["ns/net", "ns/pid"]
+                .iter()
+                .any(|n| of(&pid.to_string(), n) != of("self", n))
+    }
+
     /// None if this process is not root's sshd, or is gone. Otherwise its
     /// client, where that can be told.
     fn client_of(pid: u32, start: u64) -> Option<Option<IpAddr>> {
@@ -190,10 +201,7 @@ mod linux {
         {
             return None;
         }
-        // A container's sshd: its root is not this host's, and what it
-        // calls the client may be the container host's own bridge.
-        let own = |what: &str| std::fs::read_link(format!("/proc/self/{}", what)).ok();
-        if ["ns/net", "ns/pid"].iter().any(|n| link(n) != own(n)) {
+        if in_container(pid) {
             return Some(None);
         }
         let known = {

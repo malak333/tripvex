@@ -19,10 +19,9 @@ use super::mask::{self, Style};
 use crate::config::{Config, ShowChanges};
 use crate::state::{plain, State};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use tripvex_common::proto::CHANGED_LINES as LINES;
 use tripvex_common::{sha256_hex, Finding};
 
 /// Larger files are not copied. (sshd_config has 3 KB.)
@@ -545,9 +544,7 @@ impl Change {
             f.evidence
                 .insert("lines_removed".into(), self.removed.to_string());
         }
-        if !self.lines.is_empty() {
-            f.evidence.insert(LINES.into(), self.lines.join("\n"));
-        }
+        f.changed_lines = self.lines.join("\n");
         let n = |n: usize, did: &str| match n {
             1 => format!("1 line was {}", did),
             n => format!("{} lines were {}", n, did),
@@ -833,14 +830,21 @@ fn keys(before: &[&str], after: &[&str]) -> Vec<String> {
         (keys, rest)
     }
     let ((a, rest_a), (b, rest_b)) = (parse(before), parse(after));
+    // (Looked up, not searched for: whoever owns the file decides how many
+    // there are.)
+    let mut was: HashMap<_, &Key> = HashMap::new();
+    for k in &a {
+        was.entry(k.is).or_insert(k);
+    }
+    let was_with: HashSet<_> = a.iter().map(|k| (k.is, k.options)).collect();
+    let (mut seen, mut seen_with) = (HashSet::new(), HashSet::new());
     let mut out = Vec::new();
-    for (i, k) in b.iter().enumerate() {
-        let known = |l: &[Key]| l.iter().any(|o| o.is == k.is && o.options == k.options);
+    for k in &b {
         // The first line with a key is the one that sshd goes by.
-        let first = !b[..i].iter().any(|o| o.is == k.is);
-        let was = a.iter().find(|o| o.is == k.is);
-        match was {
-            None if known(&b[..i]) => {}
+        let first = seen.insert(k.is);
+        let again = !seen_with.insert((k.is, k.options));
+        match was.get(&k.is) {
+            None if again => {}
             None if k.options.is_empty() => out.push(format!("key added: {}", k.name())),
             None => out.push(format!("key added: {}, {}", k.name(), k.with())),
             Some(w) if first && w.options != k.options => {
@@ -853,15 +857,14 @@ fn keys(before: &[&str], after: &[&str]) -> Vec<String> {
                     false => format!("key {} is now {}", k.name(), k.with()),
                 })
             }
-            Some(_) if !first && !known(&a) && !known(&b[..i]) => {
+            Some(_) if !first && !again && !was_with.contains(&(k.is, k.options)) => {
                 out.push(format!("key {} is there once more, {}", k.name(), k.with()))
             }
             Some(_) => {}
         }
     }
-    for (i, k) in a.iter().enumerate() {
-        let gone = |l: &[Key]| !l.iter().any(|o| o.is == k.is);
-        if gone(&b) && gone(&a[..i]) {
+    for k in &a {
+        if seen.insert(k.is) {
             out.push(format!("key removed: {}", k.name()));
         }
     }
@@ -1123,7 +1126,7 @@ mod tests {
         c.explain(&mut fs);
         let ev = &fs[0].evidence;
         assert_eq!(
-            ev[LINES],
+            fs[0].changed_lines,
             "- PermitRootLogin no\n+ PermitRootLogin yes\n+ Banner ?[2Jx"
         );
         assert_eq!((&*ev["lines_added"], &*ev["lines_removed"]), ("2", "1"));
@@ -1141,7 +1144,7 @@ mod tests {
         let old = see(&mut st, &f);
         let mut fs = [finding("fim.sshd_config", &f, &old)];
         c.explain(&mut fs);
-        assert!(fs[0].evidence[LINES].ends_with("+ Port 24"));
+        assert!(fs[0].changed_lines.ends_with("+ Port 24"));
         assert!(fs[0].evidence[WHAT].contains("more than once"));
         // Put back before it could be read.
         c.learn(&st);
@@ -1159,7 +1162,7 @@ mod tests {
         let old = see(&mut st, &f);
         let mut fs = [finding("fim.sshd_config", &f, &old)];
         c.explain(&mut fs);
-        assert_eq!(fs[0].evidence[LINES], "- Port 24");
+        assert_eq!(fs[0].changed_lines, "- Port 24");
         c.learn(&st);
         assert_eq!(std::fs::read_dir(d.join("copies")).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&d);
@@ -1176,7 +1179,7 @@ mod tests {
             let old = see(st, &f);
             let mut fs = [finding("fim.cron", &f, &old)];
             c.explain(&mut fs);
-            assert!(!fs[0].evidence.contains_key(LINES));
+            assert_eq!(fs[0].changed_lines, "");
             fs[0].evidence[NOT_SHOWN].clone()
         };
         std::fs::write(&f, "a").unwrap();
@@ -1344,6 +1347,67 @@ mod tests {
         let all: usize = c.lines.iter().map(|l| l.chars().count() + 1).sum();
         assert!(all <= 4000, "{}", all);
         assert!(c.lines.len() < 25);
+    }
+
+    /// Users write some of these files themselves, and the main loop waits.
+    #[test]
+    fn a_file_made_to_take_long_does_not() {
+        let full = |line: &dyn Fn(usize) -> String| -> String {
+            let mut out = String::new();
+            for n in 0.. {
+                let l = line(n);
+                if out.len() + l.len() + 1 > MAX_FILE as usize {
+                    break;
+                }
+                out.push_str(&l);
+                out.push('\n');
+            }
+            out
+        };
+        type Line = Box<dyn Fn(usize) -> String>;
+        let cases: Vec<(&str, &str, Line)> = vec![
+            (
+                KEYS_RULE,
+                "short keys",
+                Box::new(|n| format!("ssh-rsa {:x}", n)),
+            ),
+            (
+                KEYS_RULE,
+                "the same key",
+                Box::new(|n| format!("ssh-rsa {:x}", n % 2)),
+            ),
+            (KEYS_RULE, "no keys", Box::new(|n| format!("x{:x}", n))),
+            (
+                KEYS_RULE,
+                "options",
+                Box::new(|n| format!("command=\"{}\" ssh-rsa {:x}", ":".repeat(3900), n)),
+            ),
+            ("fim.cron", "colons", Box::new(|_| ":".repeat(4000))),
+            ("fim.cron", "dollars", Box::new(|_| "$".repeat(4000))),
+            ("fim.cron", "quotes", Box::new(|_| "\\\"".repeat(2000))),
+            ("fim.cron", "names", Box::new(|_| "password:".repeat(444))),
+            (
+                "fim.cron",
+                "shown values",
+                Box::new(|_| format!("{} ://", "password=".repeat(440))),
+            ),
+            (
+                "fim.cron",
+                "escaped values",
+                Box::new(|_| "password=\\\"".repeat(360)),
+            ),
+            ("fim.cron", "short lines", Box::new(|n| format!("{:x}", n))),
+        ];
+        for (rule, what, line) in cases {
+            let before = full(&line);
+            let after = full(&|n| format!("{}z", line(n + 1)));
+            let since = std::time::Instant::now();
+            let _ = of(rule, "x", &before, &after);
+            let took = since.elapsed();
+            println!("{:>16} {:?}", what, took);
+            // (Without optimizing, and on a busy machine.)
+            assert!(took.as_secs() < 20, "{}: {:?}", what, took);
+        }
     }
 
     #[test]

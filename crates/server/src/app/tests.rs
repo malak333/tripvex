@@ -691,7 +691,7 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
     // What the third call says, and what is heard after it (at 1000): when,
     // for how long the agent has run by then, and whether it stops.
     type Beat = (u64, u64, bool);
-    let hosts: [(&str, &str, ResponseKind, &[Beat]); 14] = [
+    let hosts: [(&str, &str, ResponseKind, &[Beat]); 15] = [
         ("isolated", "", ResponseKind::Isolate, &[(1010, 500, false)]),
         (
             "shut-down",
@@ -733,6 +733,13 @@ async fn hosts_that_tripvex_silenced_are_not_quiet() {
         ),
         (
             "failed",
+            "failed",
+            ResponseKind::Isolate,
+            &[(1010, 510, true)],
+        ),
+        // (What failed was locking an account.)
+        (
+            "shut-down-account-not-locked",
             "failed",
             ResponseKind::Shutdown,
             &[(1010, 510, true)],
