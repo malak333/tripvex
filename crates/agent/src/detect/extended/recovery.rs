@@ -1294,7 +1294,8 @@ fn all_of(loss: &Loss, by: &Arc<Actor>, left: Option<Left>) -> Found {
         user: by.who.clone(),
         key,
         step: 0,
-        counts: by.root,
+        // (That one makes room for the next says nothing about other things.)
+        counts: by.root && kind != "one",
         f: with_commands(f, &[(0, loss.clone(), by.clone())]),
     }
 }
@@ -1762,6 +1763,16 @@ mod tests {
         }
         assert_eq!((told.len(), told[0].severity), (1, Medium));
         assert_eq!(told[0].evidence["left"], "others");
+        // The same night a job deletes old snapshots, for the first time.
+        let now = T + 5 * 86_400 + 60;
+        h.r.questions.ask = |of| match of {
+            "tank/data" => Left::Still(9),
+            _ => Left::Others,
+        };
+        h.run("root", "zfs destroy -r tank/more-backups-1", now);
+        h.run("root", "zfs destroy tank/data@a,b,c,d,e", now);
+        let f = h.told(now + 13);
+        assert_eq!((f.len(), f[0].0, f[1].0), (2, Medium, Medium));
         // The last one.
         h.r.questions.ask = GONE;
         h.run(
