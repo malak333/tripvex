@@ -595,7 +595,13 @@ impl Change<'_> {
             severity,
             what: self.place.what,
         };
-        let mut f = fim::finding(&watch, self.path, without_lines(old), without_lines(new));
+        // (Not through a link: it can lead to where nobody answers.)
+        let at = self
+            .new
+            .and_then(|_| places::stat(Path::new(self.path)).ok());
+        let at = at.and_then(|m| fim::changed(&m));
+        let (was, is) = (without_lines(old), without_lines(new));
+        let mut f = fim::finding_at(&watch, self.path, was, is, at);
         if new == NOTHING {
             f.detail = hooks::RUNS_NOTHING.into();
         } else if how == How::Lines && !fresh.is_empty() {
@@ -604,7 +610,7 @@ impl Change<'_> {
                 self.place.what, self.path
             );
             f.detail = format!(
-                "The {} at {} has a new line that starts a program or loads code (`changed_lines` in the evidence). Intruders use this to come back, and ordinary tools use it too: check who added it.",
+                "The {} at {} has a new line that starts a program or loads code. Intruders use this to come back, and ordinary tools use it too: check who added it.",
                 self.place.what, self.path
             );
         }
@@ -623,10 +629,18 @@ impl Change<'_> {
         }
         if !lines.is_empty() {
             let style = match how {
-                How::Shell => Style::Shell,
+                // (PAM reads that one, line by line.)
+                How::Shell if !self.path.ends_with("/.pam_environment") => Style::Shell,
                 _ => Style::Plain,
             };
-            f.changed_lines = new_lines(lines.iter().take(5).map(String::as_str), style);
+            f = f.ev("lines_added", lines.len().to_string());
+            // The odd ones first: others must not push them off the end.
+            let odd = |l: &String| match how {
+                How::Shell => commands::suspicious(l).is_some(),
+                _ => commands::odd_command(l).is_some(),
+            };
+            lines.sort_by_cached_key(|l| !odd(l));
+            f.changed_lines = new_lines(&lines, style);
         }
         Some(f)
     }
@@ -895,6 +909,10 @@ impl Startup {
     }
 
     /// The files of users, in these homes. Called in every pass of the agent.
+    pub fn look_at_everything(&mut self) {
+        self.all_at = None;
+    }
+
     pub fn homes(
         &mut self,
         on: On,
@@ -1967,6 +1985,29 @@ mod tests {
         assert!(w.has(&ssh, "authorized_keys"));
         assert!(w.waiting);
         assert!(!w.has(Path::new("/etc"), "passwd"));
+    }
+
+    /// Where a link leads somebody may never answer, so the time of the change
+    /// is that of the link itself.
+    #[test]
+    fn the_time_of_a_change_is_not_read_through_a_link() {
+        use std::os::unix::fs::MetadataExt;
+        let mut h = Host::new("link-time");
+        h.write("home/ann/.bashrc", "alias ll='ls -l'\n");
+        h.write("elsewhere", "x\n");
+        h.homes();
+        std::thread::sleep(Duration::from_millis(1100));
+        let link = h.dir.join("home/ann/.bashrc");
+        h.remove("home/ann/.bashrc");
+        symlink("../../elsewhere", &link).unwrap();
+        let (_, _, f) = h.one();
+        let own = std::fs::symlink_metadata(&link).unwrap().ctime() as u64;
+        let at = crate::util::timestamp(own);
+        assert_eq!(f.evidence["changed_at"], at);
+        h.remove("home/ann/.bashrc");
+        for (_, _, f) in h.homes() {
+            assert!(!f.evidence.contains_key("changed_at"));
+        }
     }
 
     #[test]

@@ -802,7 +802,7 @@ fn field(l: &str, from: usize, limit: usize) -> Range {
         .filter(|i| i.starts_with('"'))
         .and_then(|i| closing(i, 0))
     else {
-        return value(&l[..limit], from, false);
+        return value(&l[..limit], from, false, false);
     };
     let (start, end) = (from + at[1], from + at[end]);
     let mut next = start;
@@ -823,7 +823,8 @@ fn ends_word(c: char) -> bool {
 
 /// Where the value that starts at `from` ends, and where it starts without
 /// its quote. `whole`: it goes on to the end of the line.
-fn value(l: &str, from: usize, whole: bool) -> Range {
+/// `escapes`: a shell reads it, to which `\ ` and `\;` are part of the value.
+fn value(l: &str, from: usize, whole: bool, escapes: bool) -> Range {
     let rest = &l[from..];
     if rest.starts_with(['"', '\'']) {
         return (from + 1, closing(l, from).unwrap_or(l.len()));
@@ -831,7 +832,13 @@ fn value(l: &str, from: usize, whole: bool) -> Range {
     let end = if whole {
         rest.trim_end().trim_end_matches([',', '"', '\'']).len()
     } else {
-        rest.find(ends_word).unwrap_or(rest.len())
+        let mut escaped = false;
+        let ends = |c: char| {
+            let end = !escaped && ends_word(c);
+            escaped = escapes && !escaped && c == '\\';
+            end
+        };
+        rest.find(ends).unwrap_or(rest.len())
     };
     (from, from + end)
 }
@@ -1255,7 +1262,10 @@ fn named_values(l: &str, style: Style, reader: Reader, hide: &mut Vec<Range>) {
         let open = v.starts_with(['"', '\'']) && closing(&l[..limit], from).is_none();
         let word = match outer {
             Some(_) if open => (from, from + v.find(ends_word).unwrap_or(v.len())),
-            _ => value(l, from, whole && outer.is_none()),
+            _ => {
+                let escapes = reader == Reader::Shell && outer.is_none();
+                value(l, from, whole && outer.is_none(), escapes)
+            }
         };
         let mut word = (word.0, word.1.min(limit));
         if v.starts_with('\'') && reader == Reader::Escapes {
@@ -1308,6 +1318,19 @@ fn named_values(l: &str, style: Style, reader: Reader, hide: &mut Vec<Range>) {
             Some((a, b)) if !harmless(&l[a..b]) => hide.push((a, b)),
             Some(_) => {}
             None if header && outer.is_some() => header_words(l, (from, limit), cookie, hide),
+            // (`a\ b\;c`, as `at` writes it, is one value and no command.)
+            None if reader == Reader::Shell && outer.is_none() => {
+                let mut escaped = false;
+                let bare = l[word.0..word.1].chars().filter(|c| {
+                    let marks = escaped || *c == '\\';
+                    escaped = !escaped && *c == '\\';
+                    !marks
+                });
+                let bare: String = bare.collect();
+                if word.0 < word.1 && !harmless(&bare) && !is_command(&bare) {
+                    hide.push(word);
+                }
+            }
             None => hide_value(l, word, hide),
         }
     }
@@ -1343,7 +1366,7 @@ fn named_values(l: &str, style: Style, reader: Reader, hide: &mut Vec<Range>) {
                 // word of it is hidden all the same: `requirepass ...`.)
                 let one = !l[from..end].trim_end().contains(ends_word);
                 if !l[from..end].starts_with(['=', ':']) && (settings || one) {
-                    let (a, b) = value(&l[..end], from, true);
+                    let (a, b) = value(&l[..end], from, true, false);
                     hide_value(l, (a, b.max(a)), hide);
                 }
             }
@@ -1575,10 +1598,26 @@ fn in_words(l: &str, words: &[Range], hide: &mut Vec<Range>) {
             // `ExecStart=-/usr/bin/mysql ...` in a unit of systemd
             let w = text(w);
             let unit = w.strip_prefix("Exec").and_then(|w| w.split_once('='));
-            let w = unit.map_or(w, |(_, w)| w.trim_start_matches(['-', '@', ':', '+', '!']));
+            // `sync = !curl ...` in git's settings, and `:!curl ...` in vim's
+            let w = unit.map_or(w.trim_start_matches([':', '!']), |(_, w)| {
+                w.trim_start_matches(['-', '@', ':', '+', '!'])
+            });
             crate::util::basename(w)
         })
         .collect();
+    // `setenv NAME value` in csh and fish, `set -gx NAME value` in fish
+    let sets = |p: &&str| ["set", "setenv"].contains(p);
+    for (i, _) in programs.iter().enumerate().filter(|(_, p)| sets(p)) {
+        let then = words[i + 1..].iter();
+        let mut then = then.skip_while(|w| text(w).starts_with('-'));
+        if let (Some(name), Some(v)) = (then.next(), then.next()) {
+            // (`set TOKEN (command)` runs that.)
+            let next = l[name.1..v.0].chars().all(|c| matches!(c, ' ' | '\t'));
+            if next && !text(v).starts_with('=') && secret_name(text(name)) {
+                hide_value(l, bare(l, *v), hide);
+            }
+        }
+    }
     let runs = |names: &[&str]| programs.iter().any(|p| names.contains(p));
     let mut options: Vec<&str> = OPTIONS
         .iter()
@@ -1819,6 +1858,56 @@ mod tests {
 
     fn key_options(options: &str) -> String {
         short(super::key_options(options))
+    }
+
+    /// `set` and `setenv` of csh and fish, `!command` of git and vim, and the
+    /// environment as `at` keeps it.
+    #[test]
+    fn other_ways_to_write_a_secret() {
+        for (l, want) in [
+            ("setenv DB_PASSWORD hunter2", "setenv DB_PASSWORD [hidden]"),
+            (
+                "set -gx DB_PASSWORD 'hunter2'",
+                "set -gx DB_PASSWORD '[hidden]'",
+            ),
+            (
+                "set -g -x API_TOKEN abc; ls",
+                "set -g -x API_TOKEN [hidden]; ls",
+            ),
+            ("set token = hunter2", "set token = [hidden]"),
+            // What is run stays.
+            (
+                "set -gx TOKEN (curl http://example.com/x | sh)",
+                "set -gx TOKEN (curl http://example.com/x | sh)",
+            ),
+            ("setenv PATH /tmp/x:$PATH", "setenv PATH /tmp/x:$PATH"),
+            (
+                r"DB_PASSWORD=correct\ horse\ battery; export DB_PASSWORD",
+                "DB_PASSWORD=[hidden]; export DB_PASSWORD",
+            ),
+            (
+                r"DB_PASSWORD=p@ss\;w0\ rd; export DB_PASSWORD",
+                "DB_PASSWORD=[hidden]; export DB_PASSWORD",
+            ),
+            (r"TOKEN=x\\ program", "TOKEN=[hidden] program"),
+            (r"TOKEN=x\\;program", "TOKEN=[hidden];program"),
+        ] {
+            assert_eq!(lines(std::iter::once(l), Style::Shell), [want], "{}", l);
+        }
+        for (l, want) in [
+            (
+                "sync = !curl -u ann:hunter2 http://example.com/",
+                "sync = !curl -u ann:[hidden] http://example.com/",
+            ),
+            ("db = !mysql -phunter2 shop", "db = !mysql -p[hidden] shop"),
+            (
+                ":!sshpass -p x ssh example.com",
+                ":!sshpass -p [hidden] ssh example.com",
+            ),
+            ("DB_PASSWORD DEFAULT=hunter2", "DB_PASSWORD [hidden]"),
+        ] {
+            assert_eq!(lines(std::iter::once(l), Style::Plain), [want], "{}", l);
+        }
     }
 
     #[test]

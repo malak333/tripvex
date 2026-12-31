@@ -588,6 +588,42 @@ fn lock(desk: &Mutex<Desk>) -> MutexGuard<'_, Desk> {
     desk.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A file changed again before the first change was reported. The lines of both
+/// have to come out: the second may only be a comment.
+fn with_earlier(last: &mut Finding, first: &Finding) {
+    const AGAIN: &str = " It changed more than once before this was reported.";
+    // (Only what is said about files that changed has this.)
+    if !first.evidence.contains_key("old_sha256") {
+        return;
+    }
+    let (one, two) = (first.changed_lines.as_str(), last.changed_lines.as_str());
+    let (n, m) = (one.chars().count(), two.chars().count());
+    // Neither pushes the other out.
+    let room = |other: usize| super::MOST_LINES - other.min(super::MOST_LINES / 2);
+    let some = |l: &str, room| super::room_for(l.lines().map(String::from).collect(), 0, room);
+    let both = [some(one, room(m)), some(two, room(n))];
+    last.changed_lines = both.join("\n").trim().to_string();
+    for k in ["old_sha256", "old_mode", "old_owner"] {
+        if let Some(v) = first.evidence.get(k) {
+            last.evidence.insert(k.into(), v.clone());
+        }
+    }
+    let new = first.evidence.get("change").filter(|c| *c == "created");
+    if let Some(c) = new {
+        last.evidence.insert("change".into(), c.clone());
+    }
+    for k in ["lines_added", "lines_removed"] {
+        let n = |f: &Finding| f.evidence.get(k)?.parse::<usize>().ok();
+        if let Some(a) = n(first) {
+            let all = a + n(last).unwrap_or(0);
+            last.evidence.insert(k.into(), all.to_string());
+        }
+    }
+    if !last.detail.ends_with(AGAIN) {
+        last.detail.push_str(AGAIN);
+    }
+}
+
 /// Of several findings about the same thing only the last one counts. Returns
 /// whether any had to go.
 fn one_each(held: &mut Vec<Held>) -> bool {
@@ -603,6 +639,7 @@ fn one_each(held: &mut Vec<Held>) -> bool {
                 if last.kind == Kind::Touched {
                     last.kind = h.kind;
                 }
+                with_earlier(&mut last.finding, &h.finding);
             }
             None => {
                 at.insert(subject(&h), keep.len());
@@ -2127,6 +2164,39 @@ mod tests {
         h.push(held(Kind::Touched, "/usr/bin/x", "755"));
         assert!(one_each(&mut h));
         assert_eq!((h.len(), h[1].kind), (2, Kind::Program));
+    }
+
+    #[test]
+    fn a_second_change_does_not_hide_the_lines_of_the_first() {
+        let change = |old: &str, lines: String, n: usize| {
+            let mut h = held(Kind::Hook, "/etc/update-motd.d/50-x", "755");
+            h.finding = h.finding.ev("old_sha256", old);
+            h.finding = h.finding.ev("lines_added", n.to_string());
+            h.finding.changed_lines = lines;
+            h
+        };
+        let mut h = vec![
+            change("a", "+ run this".into(), 1),
+            change("b", "+ # comment".into(), 1),
+            change("c", "+ # more".into(), 1),
+        ];
+        assert!(one_each(&mut h));
+        let f = &h[0].finding;
+        assert_eq!(f.changed_lines, "+ run this\n+ # comment\n+ # more");
+        let of = |k: &str| f.evidence[k].as_str();
+        assert_eq!((of("old_sha256"), of("lines_added")), ("a", "3"));
+        assert_eq!(f.detail.matches("more than once").count(), 1);
+
+        // However much the other one wrote.
+        let much = vec!["+ # x".repeat(20); 60].join("\n");
+        for (one, two) in [("+ run this", much.as_str()), (much.as_str(), "+ run this")] {
+            let mut h = vec![change("a", one.into(), 1), change("b", two.into(), 1)];
+            one_each(&mut h);
+            let l = &h[0].finding.changed_lines;
+            assert!(l.lines().any(|l| l == "+ run this"), "{}", l);
+            assert!(l.chars().count() < 3700);
+            assert!(l.contains("more changed lines are not shown"));
+        }
     }
 
     #[test]

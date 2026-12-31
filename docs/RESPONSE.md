@@ -380,7 +380,9 @@ It says so, and warns when the server, token or CA on the command line differ
 from the config's. `--replace-config` writes a new config instead, with every
 other setting back at its default; the old file stays beside it as
 `agent.toml.bak-<unix time>`, readable by root only. `--config <file>` installs
-that file, with the same backup when it differs.
+that file, with the same backup when it differs. The
+service reads only its own copy (`/etc/tripvex/agent.toml` on Linux): later
+changes to `<file>` do nothing until you install it again.
 
 The packages keep your `agent.toml` too, and ask nothing. The new example is in
 `/usr/share/tripvex-agent` (deb) or beside your file as `agent.toml.rpmnew`

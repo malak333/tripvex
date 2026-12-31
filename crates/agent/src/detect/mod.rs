@@ -147,6 +147,7 @@ impl Engine {
     /// The next pass looks at the files too, whenever it last did.
     pub fn look_at_everything(&mut self) {
         self.last_slow = None;
+        self.extended.look_at_everything();
     }
 
     /// Snapshot of the host as of the last pass, for the evidence call.

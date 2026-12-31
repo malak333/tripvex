@@ -566,7 +566,7 @@ mod linux {
     /// The program for looking up accounts that this process opened just now.
     pub fn account_check(pid: u32) -> Option<String> {
         let all = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
-        let new = |at: &Instant| at.elapsed() < Duration::from_secs(10);
+        let new = |at: &Instant| at.elapsed() < Duration::from_secs(60);
         let of_it = all.iter().rfind(|(p, _, at)| *p == pid && new(at));
         of_it.map(|(_, path, _)| path.clone())
     }

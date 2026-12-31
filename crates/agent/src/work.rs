@@ -201,7 +201,7 @@ pub fn finish(
         return false;
     };
     // What the package manager is still being asked about is part of it.
-    if !state.held.is_empty() && since.elapsed() < PATIENCE {
+    if (!state.held.is_empty() || state.extended.waits()) && since.elapsed() < PATIENCE {
         return false;
     }
     state.work_run = Run::default();
@@ -369,6 +369,10 @@ mod tests {
         );
         assert_eq!(hold(&st, end + 1), Hold::Work(end));
         st.held.clear();
+        // The rules of the extended profile keep theirs elsewhere.
+        st.extended = crate::detect::extended::waiting(f);
+        assert!(!finish(&cfg, &mut st, end + 1));
+        st.extended = Default::default();
         assert!(finish(&cfg, &mut st, end + 2));
         assert_eq!(
             (hold(&st, end + 2), st.arming),

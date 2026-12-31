@@ -38,6 +38,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - In every profile: the agent no longer waits for a file system that does not
   answer. Before Linux 5.6 this does not hold for every check: watch the server
   for `agent.offline` there.
+- Passwords in the changed lines of a file are also hidden where they are written
+  as `setenv NAME value` or `set -gx NAME value`, with escaped blanks (as `at`
+  keeps the environment of a job), and behind `!curl` and the like.
 
 ## [0.7.0] - 2026-12-31
 

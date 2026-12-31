@@ -6,6 +6,7 @@
 //! the one gets to the other. PHP is read as PHP for that: words in comments
 //! and texts don't count, and variables are followed from one to the next.
 
+use crate::detect::mask;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -281,7 +282,8 @@ fn plain_line(h: &[u8], at: usize) -> String {
     cut(&parts, at)
 }
 
-/// Put a line together, at most `SHOWN` characters around what counts.
+/// Put a line together, at most `SHOWN` characters around what counts, and
+/// without secrets.
 fn cut(parts: &[(usize, String)], at: usize) -> String {
     let (mut out, mut here) = (String::new(), 0);
     for (from, s) in parts {
@@ -291,12 +293,21 @@ fn cut(parts: &[(usize, String)], at: usize) -> String {
         out.push_str(s);
     }
     let printable = |c: char| if c.is_control() { ' ' } else { c };
-    let skip = if out.chars().count() <= SHOWN {
+    let out: Vec<char> = out.chars().map(printable).collect();
+    // The two sides on their own: what counts must not pass for the value of
+    // the name in front of it (`$pass=system($_GET["c"])`).
+    let side = |s: &[char]| {
+        let s: String = s.iter().collect();
+        mask::lines(std::iter::once(s.as_str()), mask::Style::Plain).concat()
+    };
+    let before = side(&out[here.saturating_sub(3000)..here]);
+    let line = format!("{}{}", before, side(&out[here..]));
+    let skip = if line.chars().count() <= SHOWN {
         0
     } else {
-        here.saturating_sub(60)
+        before.chars().count().saturating_sub(60)
     };
-    let s: String = out.chars().skip(skip).take(SHOWN).map(printable).collect();
+    let s: String = line.chars().skip(skip).take(SHOWN).collect();
     s.trim().to_string()
 }
 
@@ -2100,6 +2111,38 @@ fn base64(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_is_shown_without_passwords_and_with_what_counts() {
+        let shown = |l: &str, call: &str| cut(&[(0, l.to_string())], l.find(call).unwrap());
+        for l in [
+            "$pass=system($_GET['c']); ?>",
+            "if($_POST['pass']==$pass){system($_POST['c']);}",
+        ] {
+            let call = &l[l.find("system").unwrap()..];
+            let s = shown(l, "system");
+            assert!(s.ends_with(call), "{}", s);
+        }
+        let s = shown("$password='hunter2'; system($_GET['c']);", "system");
+        assert!(
+            !s.contains("hunter2") && s.contains("system($_GET['c'])"),
+            "{}",
+            s
+        );
+        // Wherever the part that is shown begins.
+        for n in 0..80 {
+            let l = format!(
+                "{}$db_password='hunter2';{}system($_GET['c']);{}",
+                "a();".repeat(40),
+                "b".repeat(n),
+                "c();".repeat(40)
+            );
+            let s = shown(&l, "system");
+            assert!(!s.contains("unter2") && !s.contains("er2'"), "{} {}", n, s);
+            assert!(s.contains("system($_GET['c'])"), "{} {}", n, s);
+            assert!(s.chars().count() <= SHOWN);
+        }
+    }
 
     fn bytes(s: &[u8]) -> Bytes {
         let whole = s.len() <= HEAD + TAIL;

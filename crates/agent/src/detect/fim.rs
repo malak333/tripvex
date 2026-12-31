@@ -729,10 +729,9 @@ fn owner_of(meta: &str) -> Option<String> {
     ))
 }
 
-/// When the file at this path last changed, by the file system: when its
-/// status did where that is known, which a program cannot set.
-fn changed_at(path: &str) -> Option<u64> {
-    let m = look(Path::new(path)).ok()?;
+/// When a file last changed, by the file system: when its status did where
+/// that is known, which a program cannot set.
+pub fn changed(m: &std::fs::Metadata) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -748,8 +747,17 @@ fn changed_at(path: &str) -> Option<u64> {
 }
 
 pub fn finding(wt: &Watch, path: &str, old: &str, new: &str) -> Finding {
+    let at = match new {
+        ABSENT => None,
+        _ => look(Path::new(path)).ok().and_then(|m| changed(&m)),
+    };
+    finding_at(wt, path, old, new, at)
+}
+
+/// The same, without a look at the file. `at`: when it changed.
+pub fn finding_at(wt: &Watch, path: &str, old: &str, new: &str, at: Option<u64>) -> Finding {
     let mut f = plain_finding(wt, path, old, new);
-    if let Some(t) = changed_at(path).filter(|_| new != ABSENT) {
+    if let Some(t) = at {
         f = f.ev("changed_at", crate::util::timestamp(t));
     }
     let (was, is) = (owner_of(split_fp(old).1), owner_of(split_fp(new).1));

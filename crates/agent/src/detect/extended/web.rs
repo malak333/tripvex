@@ -14,8 +14,8 @@ use super::orders::{self, Bytes, Content, Kind, Lang};
 use super::places::{self, Places};
 use super::Memory;
 use crate::config::Config;
-use crate::detect::mask::Style;
 use crate::detect::procs::{self, Captured};
+use crate::state::plain;
 use crate::util::clip;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -933,7 +933,7 @@ fn report_strong(
         .key(format!("{}|{}|{}", w.path.display(), new.len(), mark))
         .detail(format!("{}{}", detail, found(w)));
     if let Some(l) = line {
-        f.changed_lines = super::new_lines(std::iter::once(l.as_str()), Style::Plain);
+        f.changed_lines = format!("+ {}", plain(l, 200));
     }
     Some(f)
 }

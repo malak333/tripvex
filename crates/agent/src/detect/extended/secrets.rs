@@ -31,7 +31,7 @@ const MAX_READERS: usize = 1000;
 /// Reads by programs that are not known yet, and how long it can take until
 /// they are.
 const MAX_HELD: usize = 500;
-const LATEST: Duration = Duration::from_secs(3);
+pub const LATEST: Duration = Duration::from_secs(3);
 
 const HASHES: &[&str] = &[
     "/etc/shadow",

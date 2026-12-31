@@ -456,7 +456,10 @@ Good to know when a finding is missing or late:
   0.3 when nothing happens (0.1 to 0.2 without these rules), 7 to 8 with 200
   program starts a second (4 to 6), 2 with 100,000 files among the system's
   libraries (0.3), and 40 to 55 while 15,000 to 30,000 small files a second are
-  unpacked (0.2). Memory: 5 to 20 MB (3 to 12).
+  unpacked (0.2). Memory: 5 to 20 MB (3 to 12). On CentOS 6 and 7 with two cores:
+  0.5 to 0.6 when nothing happens (0.2 to 0.3), 6 to 8 with 270 program starts a
+  second (4 to 5). While files are unpacked, 56 on CentOS 7, where that then takes
+  about twice as long, and 2 on CentOS 6, whose kernel can report less.
 - Files are looked at without changing their access time and without waiting. A
   file on which a program holds a lease (file servers such as Samba do that)
   cannot be looked at: the agent counts these and says so in its log at most
@@ -505,7 +508,7 @@ An alert about a watched file says more than that it changed:
 | `lines_added`, `lines_removed` | How many lines |
 | `changed_lines` | The lines, `+` added and `-` removed: up to 20, of 200 characters each. If there are more, comments and empty lines are left out first, and in sudoers `Defaults` |
 | `what_changed` | In words. For `authorized_keys` which keys came or went, by type, fingerprint (as `ssh-keygen -l` prints it) and comment, with their options. For `/etc/shadow` whose password changed, or was set, emptied or locked |
-| `not_shown` | Why there are no lines: not a text file, larger than 256 KB, no copy from before, or the agent stopped while it looked at them |
+| `not_shown` | Why there are no lines: not a text file, larger than 256 KB, no copy from before, the agent stopped while it looked at them, or `show_changes = "off"` |
 | `changed_at` | When, by the file system |
 | `old_mode`, `new_mode`, `old_owner`, `new_owner` | Permissions, and the owner if that changed |
 | `writer`, `writer_exe`, `writer_cmdline`, `writer_parents` | The program that made the last change (Linux with kernel audit) |
@@ -549,8 +552,9 @@ key, and the agent reads those reports as well. Without kernel audit (in most
 containers and WSL) only the file's owner and the time are known, and `writer` says
 why. On macOS and Windows, and with `file_writers = false`, there is no `writer`. A file
 on a network file system that was changed on another machine has no writer here.
-The files that only the extended profile watches (hooks such as `/etc/update-motd.d`,
-and the start-up files in home directories) have none either.
+The start-up files in the home directories of ordinary users, which only the extended
+profile watches, have none either. (Its hooks, such as `/etc/update-motd.d`, and root's
+own start-up files are watched for this like the others.)
 
 A directory you list in `watch.files` is not watched for this, only files you list by
 name: there can be any amount of writing in a directory tree. If the kernel loses audit

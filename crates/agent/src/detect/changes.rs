@@ -153,8 +153,10 @@ fn holds(rule: &str, path: &str) -> Holds {
         "fim.cron" if name.ends_with("crontab") || CRONTABS.iter().any(|d| path.contains(d)) => {
             Holds::Text(Style::Crontab)
         }
-        // (/etc/environment is read by PAM, line by line.)
-        "fim.cron" | "fim.init" | "fim.shell_profile" if name != "environment" => {
+        // (PAM reads these two, line by line.)
+        "fim.cron" | "fim.init" | "fim.shell_profile"
+            if !matches!(name, "environment" | ".pam_environment") =>
+        {
             Holds::Text(Style::Shell)
         }
         _ if PROFILES.contains(&name) || name.ends_with(".sh") => Holds::Text(Style::Shell),

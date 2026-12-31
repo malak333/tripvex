@@ -752,6 +752,11 @@ mod linux {
             }
         }
 
+        /// Some reports were lost. What is known of these may be wrong.
+        fn forget(&mut self) {
+            self.0.clear();
+        }
+
         fn of(&self, pid: u32, now: Instant) -> Option<(u32, u32)> {
             let (_, parent, runs, at) = self.0.iter().rfind(|f| f.0 == pid)?;
             (now.saturating_duration_since(*at) < Self::FOR).then_some((*parent, *runs))
@@ -772,7 +777,11 @@ mod linux {
         let mut users = crate::detect::accounts::uid_names();
         let mut users_at = Instant::now();
         let mut buf = vec![0u8; 64 * 1024];
+        let forks = || FORKS.lock().unwrap_or_else(|e| e.into_inner());
+        // Reports were lost, and more may be until all that waits is read.
+        let mut lossy = false;
         loop {
+            lossy = lossy && ready(fd, 0);
             // SAFETY: reading into a buffer of the given length.
             let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
             if n < 0 {
@@ -782,6 +791,8 @@ mod linux {
                     // The next poll still sees whatever is running.
                     Some(libc::ENOBUFS) => {
                         EXECS_DROPPED.fetch_add(1, Ordering::Relaxed);
+                        lossy = true;
+                        forks().forget();
                         continue;
                     }
                     _ => {
@@ -802,13 +813,12 @@ mod linux {
             }
             for ev in proc_events(&buf[..n as usize]) {
                 let (fork, exec) = (forked(ev), execd(ev));
-                if CONNECTOR_TRUSTED.load(Ordering::Relaxed) && (fork.is_some() || exec.is_some()) {
-                    let mut forks = FORKS.lock().unwrap_or_else(|e| e.into_inner());
+                if CONNECTOR_TRUSTED.load(Ordering::Relaxed) && !lossy {
                     if let Some((pid, parent)) = fork {
-                        forks.note(pid, parent, Instant::now());
+                        forks().note(pid, parent, Instant::now());
                     }
                     if let Some(pid) = exec {
-                        forks.runs(pid);
+                        forks().runs(pid);
                     }
                 }
                 let Some(pid) = exec else {
@@ -1555,6 +1565,8 @@ mod linux {
             assert_eq!(f.of(200, t), Some((100, 1)), "its own program now");
             f.note(200, 300, t);
             assert_eq!(f.of(200, t), Some((300, 0)), "the number came round");
+            f.forget();
+            assert_eq!(f.of(200, t), None);
             for n in 0..2 * Forks::MOST as u32 {
                 f.note(1000 + n, 1, t);
             }
