@@ -25,6 +25,8 @@ struct Tunnel<'a> {
     opens: String,
     /// Tells this one from others without such a host.
     which: String,
+    /// How that host is reached, if not directly.
+    through: String,
     /// Passwords and tokens.
     hide: Vec<&'a str>,
 }
@@ -52,8 +54,9 @@ fn values<'a>(args: &[&'a str], names: &[&str]) -> Vec<&'a str> {
     out
 }
 
+/// (The last one counts.)
 fn value<'a>(args: &[&'a str], names: &[&str]) -> &'a str {
-    values(args, names).first().copied().unwrap_or("")
+    values(args, names).last().copied().unwrap_or("")
 }
 
 fn has(args: &[&str], names: &[&str]) -> bool {
@@ -75,23 +78,42 @@ fn plain<'a>(args: &[&'a str], valued: &[&str]) -> Vec<&'a str> {
     out
 }
 
-/// Options and what follows them, as programs written in Go read them.
-/// `None`: it has one that this program does not know.
-fn known_options<'a, 'b>(
-    args: &'b [&'a str],
-    valued: &[&str],
-    others: &[&str],
-) -> Option<&'b [&'a str]> {
-    let mut i = 0;
-    while let Some((name, value)) = args.get(i).and_then(|a| option(a)) {
-        if valued.contains(&name) {
-            i += usize::from(value.is_none());
-        } else if !others.contains(&name) {
-            return None;
+/// The words that are no options, for a program with these options. `None`: it
+/// was given one that it does not know.
+fn known_options<'a>(args: &[&'a str], valued: &[&str], others: &[&str]) -> Option<Vec<&'a str>> {
+    let mut words = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match option(a) {
+            _ if *a == "--" => words.extend(it.by_ref()),
+            Some((n, None)) if valued.contains(&n) => drop(it.next()),
+            Some((n, _)) if valued.contains(&n) || others.contains(&n) => {}
+            Some(_) if words.is_empty() => return None,
+            // (After the first word some read no more options.)
+            _ => words.push(*a),
         }
-        i += 1;
     }
-    Some(args.get(i..).unwrap_or_default())
+    Some(words)
+}
+
+/// (Whoever is in between can say to be the host that is known.)
+fn by_way_of(proxy: &str) -> String {
+    match proxy {
+        "" => String::new(),
+        p => format!(", by way of '{}'", clip(&super::shown(p), 100)),
+    }
+}
+
+/// One with so many arguments that what it opens is not among those read.
+/// (Nobody needs that many, but they hide the rest.)
+fn too_many(kind: &'static str) -> Tunnel<'static> {
+    let more =
+        "It has more arguments than this agent reads, which can be meant to hide what it does";
+    Tunnel {
+        kind,
+        opens: more.into(),
+        ..Tunnel::default()
+    }
 }
 
 /// `[bind:]port:host:hostport`, split where it is not inside of brackets.
@@ -122,34 +144,34 @@ fn remote(r: &str) -> Option<bool> {
         Some(r) => (true, r),
         None => (false, r),
     };
-    let parts = fields(r);
-    let last = parts.len() - 1;
-    let is_port = |s: &str| {
-        let s = s.strip_suffix("/tcp").or(s.strip_suffix("/udp"));
-        port(s.unwrap_or_default())
+    // (chisel passes over what is empty, and takes nearly anything for a host.)
+    let last = r.split([':', '[', ']']).rfind(|p| !p.is_empty())?;
+    let number = match last.rsplit_once('/') {
+        Some((n, p)) if ["tcp", "udp"].contains(&&*p.to_ascii_lowercase()) => n,
+        _ => last,
     };
-    let is_host = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || ".-_[]:".contains(c))
-    };
-    let mut ports = 0;
-    for (i, p) in parts.iter().enumerate() {
-        if port(p) || is_port(p) || i == last && *p == "socks" {
-            ports += 1;
-        } else if !is_host(p) {
-            return None;
-        }
-    }
-    (parts.len() <= 4 && ports > 0).then_some(reverse || parts[last] == "socks")
+    let socks = matches!(last, "socks" | "udpsocks");
+    let few = fields(r).iter().filter(|p| !p.is_empty()).count() <= 4;
+    let is = few && (socks || port(number)) && !r.contains(char::is_whitespace);
+    is.then_some(reverse || socks)
 }
 
-fn chisel<'a>(args: &[&'a str]) -> Option<Tunnel<'a>> {
+/// `all`: there are no more arguments than these.
+fn chisel<'a>(args: &[&'a str], all: bool) -> Option<Tunnel<'a>> {
+    const OTHERS: &[&str] = &[
+        "tls-skip-verify",
+        "socks5",
+        "reverse",
+        "pid",
+        "v",
+        "verbose",
+    ];
     const CLIENT: &[&str] = &[
         "fingerprint",
         "auth",
         "keepalive",
         "max-retry-count",
+        "min-retry-interval",
         "max-retry-interval",
         "proxy",
         "header",
@@ -176,49 +198,67 @@ fn chisel<'a>(args: &[&'a str]) -> Option<Tunnel<'a>> {
         "tls-domain",
         "tls-ca",
     ];
-    let (what, args) = args.split_first()?;
+    // (`x -- client ...`)
+    let at = args.iter().position(|a| !a.starts_with('-'))?;
+    let (what, args) = (args[at], &args[at + 1..]);
     let hide = values(args, &["auth", "key"]);
-    let of = |to: String, opens: String, which: String| Tunnel {
+    let of = |sure: bool, to: String, opens: String, which: String| Tunnel {
         kind: "chisel",
-        sure: true,
+        sure,
         to,
         opens,
         which,
         hide,
+        ..Tunnel::default()
     };
-    if *what == "server" {
-        let others = ["socks5", "reverse", "pid", "v"];
-        let rest = known_options(args, SERVER, &others)?;
+    if what == "server" {
+        let rest = known_options(args, SERVER, OTHERS)?;
         let port = match value(args, &["p", "port"]) {
             "" => "8080",
             p => p,
         };
         let opens = format!("Whoever connects to port {port} of this host can reach its network through it, or make it listen for them");
-        return (rest.is_empty() && has(args, &["socks5", "reverse"]))
-            .then(|| of(String::new(), opens, port.into()));
+        return match has(args, &["socks5", "reverse"]) {
+            // (Older ones pass over other words. Here they can be a sign that
+            // it is another program.)
+            true => Some(of(rest.is_empty(), String::new(), opens, port.into())),
+            false => (!all && rest.is_empty()).then(|| too_many("chisel")),
+        };
     }
-    if *what != "client" {
+    if what != "client" {
         return None;
     }
-    let rest = known_options(args, CLIENT, &["tls-skip-verify", "pid", "v"])?;
-    let (server, remotes) = rest.split_first()?;
+    let rest = known_options(args, CLIENT, OTHERS)?;
+    let Some((server, remotes)) = rest.split_first() else {
+        return (!all).then(|| too_many("chisel"));
+    };
     let schemes = ["http://", "https://", "ws://", "wss://"];
     let is = like_a_host(server) || schemes.iter().any(|s| server.starts_with(s));
     let remotes: Vec<bool> = remotes.iter().map(|r| remote(r)).collect::<Option<_>>()?;
     let to = host(server);
-    if !is || to.is_empty() || !remotes.contains(&true) {
+    if !is || to.is_empty() {
         return None;
+    }
+    if !remotes.contains(&true) {
+        return (!all).then(|| Tunnel {
+            to,
+            ..too_many("chisel")
+        });
     }
     let back = rest[1..].iter().any(|r| r.starts_with("R:"));
     let opens = match back {
         true => format!("Whoever controls {to} can reach this host and its network through it"),
         false => format!("Programs on this host reach the network of {to} through it"),
     };
-    Some(of(to, opens, String::new()))
+    let through = by_way_of(value(args, &["proxy"]));
+    Some(Tunnel {
+        through: through.clone(),
+        ..of(true, to, opens + &through, String::new())
+    })
 }
 
 /// The agent of ligolo-ng.
-fn ligolo<'a>(args: &[&'a str]) -> Option<Tunnel<'a>> {
+fn ligolo<'a>(args: &[&'a str], all: bool) -> Option<Tunnel<'a>> {
     const VALUED: &[&str] = &[
         "accept-fingerprint",
         "retry-delay",
@@ -230,15 +270,23 @@ fn ligolo<'a>(args: &[&'a str]) -> Option<Tunnel<'a>> {
         "ua",
     ];
     let others = ["ignore-cert", "v", "retry", "reconnect", "version"];
+    args.first().filter(|a| a.starts_with('-'))?;
     let rest = known_options(args, VALUED, &others)?;
     let to = value(args, &["connect"]);
     let trusts = has(args, &["ignore-cert", "accept-fingerprint"]);
-    let is = rest.is_empty() && trusts && fields(to).len() == 2 && like_a_host(to);
-    is.then(|| {
+    // (Also `https://host:443`.)
+    let (web, address) = match to.split_once("://") {
+        Some((_, a)) => (true, a),
+        None => (false, to),
+    };
+    if !trusts || !(web || fields(to).len() == 2) || !like_a_host(address) {
+        return (!all && rest.is_empty()).then(|| too_many("ligolo-ng"));
+    }
+    Some({
         let to = host(to);
         Tunnel {
             kind: "ligolo-ng",
-            sure: true,
+            sure: rest.is_empty(),
             opens: format!("Whoever controls {to} can reach this host and its network through it"),
             to,
             ..Tunnel::default()
@@ -261,32 +309,29 @@ fn by_shape<'a>(args: &[&'a str]) -> Option<Tunnel<'a>> {
     let number = |a: &str| a.bytes().all(|b| b.is_ascii_digit());
     let address = args.iter().find(|a| !a.starts_with('-') && !number(a));
     let of_socat = address.is_some_and(|a| a.contains(':'));
-    let named = || {
-        let (host, reverse) = (to_ssh(args, SSH)?, has_full_remote(args));
-        reverse.then_some(host)
-    };
+    let of_ssh = |valued: &&str| to_ssh(args, valued).filter(|_| has_full_remote(args, valued));
     match first {
         "local" if has(args, &["to", "t"]) => bore(args),
         "execsvc" if args.len() == 1 => Some(softether()),
         _ if first.starts_with('-') && values(args, &["L", "F"]).iter().any(of_gost) => gost(args),
         _ => cloudflared(args, true)
             .or_else(|| socat(args).filter(|_| of_socat))
-            .or_else(named),
+            .or_else(|| SSH.iter().find_map(of_ssh)),
     }
 }
 
 // --------------------------------------------------------------------- ssh
 
-/// The options with a value.
-const SSH: &str = "BDEFIJLOPQRSWbceilmopw";
+/// The options with a value. (Up to OpenSSH 8.9 `-P` had none.)
+const SSH: &[&str] = &["BDEFIJLOPQRSWbceilmopw", "BDEFIJLOQRSWbceilmopw"];
 const AUTOSSH: &str = "BDEFIJLMOQRSWbceilmopw";
 const DBCLIENT: &str = "RLlpiBJWKIcmbo";
 
 /// Does it name a port here and one there? (`-R 80` alone can be anybody's.)
-fn has_full_remote(args: &[&str]) -> bool {
+fn has_full_remote(args: &[&str], valued: &str) -> bool {
     let mut full = false;
     let mut to = "";
-    options(args, SSH, &[], |w| match w {
+    options(args, valued, &[], |w| match w {
         Word::Option("R", v) => {
             let f = fields(v);
             full |= (3..=4).contains(&f.len()) && port(f[f.len() - 1]) && port(f[f.len() - 3]);
@@ -306,6 +351,7 @@ fn to_ssh<'a>(args: &[&'a str], valued: &str) -> Option<Tunnel<'a>> {
     let mut to = "";
     let (mut opens, mut listens) = (None, Vec::new());
     let (mut gateway, mut quiet) = (false, false);
+    let (mut name, mut through) = ("", "");
     let mut back = |v: &str| {
         let v = v.split_whitespace().collect::<Vec<_>>().join(":");
         let f = fields(&v);
@@ -338,6 +384,7 @@ fn to_ssh<'a>(args: &[&'a str], valued: &str) -> Option<Tunnel<'a>> {
             Word::Option("R", v) => back(v),
             Word::Option("D", v) => listens.push(v),
             Word::Option("w", _) => link = true,
+            Word::Option("J", v) => through = v,
             Word::Option("g", _) => gateway = true,
             Word::Option("G" | "V" | "Q", _) => quiet = true,
             Word::Option("O", v) => quiet |= v != "forward",
@@ -349,6 +396,8 @@ fn to_ssh<'a>(args: &[&'a str], valued: &str) -> Option<Tunnel<'a>> {
                     "dynamicforward" => listens.push(v),
                     "tunnel" => link |= !v.eq_ignore_ascii_case("no"),
                     "gatewayports" => gateway |= !v.eq_ignore_ascii_case("no"),
+                    "hostname" if name.is_empty() => name = v,
+                    "proxycommand" | "proxyjump" => through = v,
                     _ => {}
                 }
             }
@@ -364,7 +413,11 @@ fn to_ssh<'a>(args: &[&'a str], valued: &str) -> Option<Tunnel<'a>> {
             _ => !v.starts_with('/') && !on_this_host(f[0]),
         }
     });
-    let to = host(to);
+    // (It can be called like one that is known, and be another.)
+    let to = match name {
+        "" => host(to),
+        name => host(&name.replace("%h", to)),
+    };
     let opens = match (opens, open) {
         (Some(o), _) => o.replace("{to}", &to),
         (_, Some(v)) => format!(
@@ -374,10 +427,12 @@ fn to_ssh<'a>(args: &[&'a str], valued: &str) -> Option<Tunnel<'a>> {
         _ if link => format!("It connects the networks of this host and of {to}"),
         _ => return None,
     };
+    let through = by_way_of(through);
     (!quiet && !to.is_empty()).then(|| Tunnel {
         kind: "ssh",
         to,
-        opens,
+        opens: opens + &through,
+        through,
         ..Tunnel::default()
     })
 }
@@ -408,7 +463,7 @@ fn plink<'a>(args: &[&'a str]) -> Option<Tunnel<'a>> {
             a => kept.push(a),
         }
     }
-    let mut t = to_ssh(&kept, SSH)?;
+    let mut t = to_ssh(&kept, SSH[0])?;
     t.hide = values(args, &["pw"]);
     Some(t)
 }
@@ -646,7 +701,7 @@ fn by_name<'a>(name: &str, args: &[&'a str]) -> Option<Tunnel<'a>> {
         ..Tunnel::default()
     };
     Some(match name {
-        "ssh" | "slogin" => return to_ssh(args, SSH),
+        "ssh" | "slogin" => return SSH.iter().find_map(|s| to_ssh(args, s)),
         // (It starts `ssh`: that is the same one.)
         "autossh" => return to_ssh(args, AUTOSSH),
         "dbclient" => return to_ssh(args, DBCLIENT),
@@ -817,6 +872,8 @@ pub fn opened(p: &ProcInfo, argv: Option<&[String]>) -> Option<Told> {
         None => p.cmdline.split_whitespace().collect(),
     };
     let args = all.get(1..)?;
+    let more = args.last() == Some(&procs::CUT);
+    let args = &args[..args.len() - usize::from(more)];
     let file = starts::name_of(p);
     let script = code::script(&file, args).and_then(|s| {
         let at = args.iter().position(|a| *a == s)?;
@@ -834,7 +891,8 @@ pub fn opened(p: &ProcInfo, argv: Option<&[String]>) -> Option<Told> {
         (file == "rundll32" && args.iter().any(runs)).then(|| yuze(args))
     };
     // (First what nothing else looks like, whatever it is called.)
-    let shape = chisel(args).or_else(|| ligolo(args));
+    let shape = chisel(args, !more).or_else(|| ligolo(args, !more));
+    let shape = shape.filter(|t| t.sure || argv.is_some());
     let (t, by_name) = match shape {
         Some(t) => (t, false),
         None => match library().or_else(named) {
@@ -880,7 +938,7 @@ pub fn opened(p: &ProcInfo, argv: Option<&[String]>) -> Option<Told> {
         detail.push_str(" The program has another name: that is a common way to hide it.");
     }
     if t.sure && !sure {
-        detail.push_str(" This could not be checked, because its arguments were not to be had one by one: the name of a file can look like this, too.");
+        detail.push_str(" This could not be checked: only the whole command line was left to read, and in it the name of a file can look the same.");
     }
     let shown = ProcInfo {
         cmdline: masked(&p.cmdline, &hide),
@@ -908,7 +966,7 @@ pub fn opened(p: &ProcInfo, argv: Option<&[String]>) -> Option<Told> {
     };
     Some(Told {
         finding,
-        key: format!("{}|{who}|{which}", t.kind),
+        key: format!("{}|{who}|{which}{}", t.kind, t.through),
         hide,
     })
 }
@@ -1010,7 +1068,6 @@ mod tests {
             "x client --config a 192.0.2.7:80 R:socks",
             "x client 192.0.2.7:80 R:socks and more",
             "x server --port 80",
-            "x server --reverse now",
             "x agent -connect 192.0.2.7:1 -ignore-cert",
             "x -connect 192.0.2.7:1",
             "openssl s_client -connect 192.0.2.7:443",
@@ -1037,6 +1094,57 @@ mod tests {
             "x",
         ] {
             assert_eq!(told(cmd), None, "{}", cmd);
+        }
+    }
+
+    /// What the real chisel (1.11, 1.13) and ligolo-ng take. Whoever has read
+    /// this file can write all of it.
+    #[test]
+    fn other_ways_to_write_the_same() {
+        for args in [
+            "-- client 192.0.2.7:80 R:socks",
+            "client -- 192.0.2.7:80 R:socks",
+            "client 192.0.2.7:80 R::1080:socks",
+            "client 192.0.2.7:80 R::::socks",
+            "client 192.0.2.7:80 R:[:socks",
+            "client 192.0.2.7:80 R:7000/TCP",
+            "client 192.0.2.7:80 R:socks 9999:a+b:80",
+            "client 192.0.2.7:80 R:80:a/b:80",
+            "client 192.0.2.7:80 R:udpsocks",
+            "client 192.0.2.7:80 R:socks --auth a:b",
+            "client --verbose --min-retry-interval 5s 192.0.2.7:80 R:socks",
+        ] {
+            let want = Some((Severity::High, "chisel|x|192.0.2.7".into()));
+            assert_eq!(told(&format!("x {}", args)), want, "{}", args);
+        }
+        for args in [
+            "-connect https://192.0.2.7:443 -ignore-cert",
+            "-connect a.example.com:1 -connect 192.0.2.7:443 -ignore-cert --",
+        ] {
+            let want = Some((Severity::High, "ligolo-ng|x|192.0.2.7".into()));
+            assert_eq!(told(&format!("x {}", args)), want, "{}", args);
+        }
+        // Words that the tool passes over, but that others may mean.
+        for args in [
+            "server --reverse -p 80 now",
+            "-connect 192.0.2.7:1 -ignore-cert now -x",
+        ] {
+            let told = told(&format!("x {}", args)).map(|t| t.0);
+            assert_eq!(told, Some(Severity::Medium), "{}", args);
+        }
+        // More than is read.
+        let many = "-v ".repeat(400);
+        for args in [
+            format!("client {many}192.0.2.7:80 R:socks"),
+            format!("client 192.0.2.7:80 {}R:socks", "1 ".repeat(400)),
+            format!("server {many}--reverse"),
+            format!("{many}-connect 192.0.2.7:1 -ignore-cert"),
+        ] {
+            let mut argv = words(&format!("x {}", args));
+            argv.truncate(256);
+            argv.push(procs::CUT.into());
+            let t = opened(&p(9, 1, "/opt/x", "x"), Some(&argv)).unwrap();
+            assert_eq!(t.finding.severity, Severity::Medium, "{}", t.key);
         }
     }
 
@@ -1096,6 +1204,9 @@ mod tests {
             "autossh -M 0 -NR 8080:localhost:22 h.example.com",
             "dbclient -N -R 8080:localhost:22 u@h.example.com",
             "plink -batch -pw abcd -R 8080:localhost:3389 u@h.example.com",
+            // Up to 8.9 `-P` had no value.
+            "ssh -NPR 8080:localhost:22 h.example.com",
+            "ssh -P tag -R 8080:localhost:22 h.example.com",
             // Under another name, with all that belongs to it.
             "x -N -R 8080:localhost:22 u@h.example.com",
             "sshd -i k -R 0.0.0.0:8080:localhost:22 h.example.com",
@@ -1135,6 +1246,20 @@ mod tests {
             "It passes what arrives at h, at 8080, on to localhost:22"
         );
         assert!(t("ssh -R *:1080 h").contains("at *:1080, to everything this host can reach"));
+        // What the host is called is not where the connection goes.
+        let key = |cmd: &str| told(cmd).unwrap().1;
+        let known = key("ssh -R 1080 h.example.com");
+        assert_eq!(
+            key("ssh -o HostName=192.0.2.7 -R 1080 h.example.com"),
+            "ssh|ssh|192.0.2.7"
+        );
+        for other in ["-o 'ProxyCommand=nc 192.0.2.7 22'", "-J 192.0.2.7"] {
+            assert_ne!(key(&format!("ssh {other} -R 1080 h.example.com")), known);
+        }
+        let known = key("x client http://h.example.com R:socks");
+        let other = "x client --proxy http://u:p@192.0.2.7:1 http://h.example.com R:socks";
+        assert_ne!(key(other), known);
+        assert!(!key(other).contains(":p@"), "{}", key(other));
     }
 
     #[test]

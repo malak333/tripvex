@@ -459,6 +459,10 @@ mod tests {
         assert!(!by_root(&places, "/proc/version/x"));
         assert!(!by_root(&places, "proc/version"));
         assert!(!by_root(&places, "/usr/../proc/version"));
+        // (Such links belong to root, wherever they lead.)
+        for link in ["/proc/self/root/proc/version", "/proc/thread-self/cwd/x"] {
+            assert!(!by_root(&places, link), "{}", link);
+        }
         let f = std::env::temp_dir().join(format!("artx-1-{}", std::process::id()));
         std::fs::write(&f, "x").unwrap();
         assert!(!by_root(&places, &f.to_string_lossy()), "anybody could");
