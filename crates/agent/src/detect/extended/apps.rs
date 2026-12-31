@@ -18,7 +18,7 @@ use crate::detect::procs::{self, norm_name, program_name, Captured, Home};
 use crate::detect::shells::{self, versioned};
 use crate::util::{basename, clip};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tripvex_common::{Finding, Listener, ProcInfo, Severity};
@@ -347,7 +347,7 @@ pub struct Apps {
     seen: HashMap<(u32, u64), Option<Arc<App>>>,
     /// When to look into the containers again.
     next: Option<Instant>,
-    hints: VecDeque<Hint>,
+    hints: Vec<Hint>,
 }
 
 impl Apps {
@@ -1463,13 +1463,35 @@ fn task_of(p: &ProcInfo) -> Task {
     }
 }
 
-/// What an application did in this pass that it had not done before.
+/// What an application did in this pass, each thing once: it can start
+/// thousands of shells between two passes.
 struct New<'a> {
     app: Arc<App>,
     service: &'a ProcInfo,
     signs: Vec<(Sign, String, &'a ProcInfo, String)>,
     /// How it is remembered, what it was, and what the shell was given.
     ran: Vec<(String, &'a ProcInfo, String)>,
+}
+
+/// More is not remembered of one application either.
+const MOST_NEW: usize = 100;
+
+impl<'a> New<'a> {
+    fn signs(&mut self, found: Vec<(Sign, String)>, p: &'a ProcInfo, command: &str) {
+        for (s, what) in found {
+            if !self.signs.iter().any(|(k, ..)| k.name == s.name) {
+                self.signs.push((s, what, p, command.to_string()));
+            }
+        }
+    }
+
+    fn ran(&mut self, keys: Vec<String>, p: &'a ProcInfo, command: &str) {
+        for key in keys {
+            if self.ran.len() < MOST_NEW && !self.ran.iter().any(|(k, ..)| *k == key) {
+                self.ran.push((key, p, command.to_string()));
+            }
+        }
+    }
 }
 
 /// How many processes without a known answer are asked in a pass whether they
@@ -1539,12 +1561,8 @@ impl Apps {
                 });
                 new
             };
-            let mut once = HashSet::new();
-            n.signs
-                .retain(|(s, ..)| once.insert(s.name) && is_new(&format!("!{}", s.name)));
-            let mut once = HashSet::new();
-            n.ran
-                .retain(|(key, ..)| once.insert(key.clone()) && is_new(key));
+            n.signs.retain(|(s, ..)| is_new(&format!("!{}", s.name)));
+            n.ran.retain(|(key, ..)| is_new(key));
             if learns {
                 for (key, ..) in n.ran.drain(..) {
                     apps.ran.tell(&id, &key, day);
@@ -1566,19 +1584,17 @@ impl Apps {
             }
             self.hints
                 .retain(|h| at.saturating_duration_since(h.at) <= TOGETHER);
-            if !learns {
-                for (sign, what, ..) in &n.signs {
-                    let sign = *sign;
-                    if matches!(sign.says, Says::Looks | Says::Works) && self.hints.len() < 256 {
-                        let (app, what) = (id.clone(), what.clone());
-                        self.hints.push_back(Hint {
-                            app,
-                            sign,
-                            what,
-                            at,
-                        });
-                    }
-                }
+            let small = |s: &Sign| matches!(s.says, Says::Looks | Says::Works);
+            for (sign, what, ..) in n.signs.iter().filter(|(s, ..)| !learns && small(s)) {
+                // (Each once, so that no application takes the room of others.)
+                self.hints
+                    .retain(|h| h.app != id || h.sign.name != sign.name);
+                self.hints.push(Hint {
+                    app: id.clone(),
+                    sign: *sign,
+                    what: what.clone(),
+                    at,
+                });
             }
             let hints: Vec<&Hint> = self.hints.iter().filter(|h| h.app == id).collect();
             let looks = hints.iter().find(|h| h.sign.says == Says::Looks);
@@ -1586,11 +1602,7 @@ impl Apps {
                 let b = hints.iter().find(|b| b.sign.name != a.sign.name)?;
                 Some(format!("{} and {}", a.what, b.what))
             });
-            let weak = n
-                .signs
-                .iter()
-                .any(|(s, ..)| matches!(s.says, Says::Looks | Says::Works));
-            let pair = pair.filter(|_| weak);
+            let pair = pair.filter(|_| n.signs.iter().any(|(s, ..)| small(s)));
             let enough = n.signs.iter().any(|(s, ..)| s.says == Says::Enough) || pair.is_some();
             let severity = match enough && !learns {
                 true => Severity::High,
@@ -1684,12 +1696,7 @@ fn one_start<'a>(
         }
         let args = starts::arguments(p).join(" ").to_ascii_lowercase();
         let args: Vec<&str> = args.split_whitespace().collect();
-        let found = signs_alone(&starts::called(p), &args);
-        new.signs.extend(
-            found
-                .into_iter()
-                .map(|(s, what)| (s, what, &c.p, p.cmdline.clone())),
-        );
+        new.signs(signs_alone(&starts::called(p), &args), &c.p, &p.cmdline);
         return;
     }
     // A shell forks before it runs a command.
@@ -1716,17 +1723,14 @@ fn one_start<'a>(
     let line = match task_of(p) {
         Task::Line(line) => {
             let simple = split(&line);
-            let found = signs(&line, &simple).into_iter();
-            new.signs
-                .extend(found.map(|(s, what)| (s, what, &c.p, line.clone())));
+            new.signs(signs(&line, &simple), &c.p, &line);
             ran.extend(forms(&simple));
             line
         }
         Task::Script(s) => {
             if in_temp(&s) {
-                let s = sign("temp", Says::Works, IN_TEMP);
-                new.signs
-                    .extend(s.map(|s| (s, "sh".into(), &c.p, p.cmdline.clone())));
+                let s = sign("temp", Says::Works, IN_TEMP).map(|s| (s, "sh".into()));
+                new.signs(s.into_iter().collect(), &c.p, &p.cmdline);
             }
             // (In a system directory it is a program like others.)
             if !shells::system_path(&s) {
@@ -1738,9 +1742,8 @@ fn one_start<'a>(
         // (`... | sh` in a line: what that starts is looked at by itself.)
         Task::Prompt if nested && c.pipe.is_some() => return,
         Task::Prompt => {
-            let s = sign("prompt", Says::Enough, PROMPT);
-            new.signs
-                .extend(s.map(|s| (s, String::new(), &c.p, p.cmdline.clone())));
+            let s = sign("prompt", Says::Enough, PROMPT).map(|s| (s, String::new()));
+            new.signs(s.into_iter().collect(), &c.p, &p.cmdline);
             p.cmdline.clone()
         }
         Task::Ran(all) => {
@@ -1759,8 +1762,7 @@ fn one_start<'a>(
         ran.push(clip(&format!("with {}", names.join(", ")), KEY));
     }
     if !nested {
-        new.ran
-            .extend(ran.into_iter().map(|key| (key, &c.p, line.clone())));
+        new.ran(ran, &c.p, &line);
     }
 }
 
@@ -2516,6 +2518,16 @@ bash --version
         assert_eq!(high(update, "python3 /tmp/tmpab12/job.py", 60), MEDIUM);
         // Names that a visitor chose, however many.
         assert_eq!(high("whoami", "cat '/data/.bash_history'", 60), MEDIUM);
+        // One that looks around all the time has only its own room.
+        let mut w = World::with(&app);
+        w.memory.daily = Default::default();
+        for l in ["a", "b", "c"] {
+            assert_eq!(w.severity(&app, l), MEDIUM);
+        }
+        for _ in 0..500 {
+            assert_eq!(w.severity(&app, "whoami"), None);
+        }
+        assert_eq!(w.apps.hints.len(), 1);
         let mut w = World::with(&app);
         let f = w.runs(&app, "whoami; cat /etc/passwd").remove(0);
         assert_eq!(f.severity, Severity::High);
@@ -2923,6 +2935,33 @@ bash --version
         }
         let days = |id| known.days(id, NOW + 19 * DAY);
         assert_eq!((days("first"), days("last"), days(OTHERS)), (19, 0, 0));
+    }
+
+    /// An application in a loop: one entry of each kind, whatever it runs.
+    #[test]
+    fn a_flood_between_two_passes() {
+        let app = node(10);
+        let mut w = World::with(&app);
+        let word = |n: u32| {
+            let letter = |n: u32| char::from(b'a' + (n % 26) as u8);
+            format!("tool-{}{}{}", letter(n), letter(n / 26), letter(n / 676))
+        };
+        let line = |n: u32| format!("id; {}; {} '{}'", word(n), word(n + 1), "y".repeat(3000));
+        let all: Vec<ProcInfo> = (0..2000)
+            .map(|n| shell(900 + n, &app, &["sh", "-c", &line(n)]))
+            .collect();
+        let all: Vec<Captured> = all.iter().map(|s| captured(s, &[&app])).collect();
+        let mut new = New {
+            app: w.apps.seen[&(10, 10)].clone().unwrap(),
+            service: &app,
+            signs: Vec::new(),
+            ran: Vec::new(),
+        };
+        for c in &all {
+            one_start(&w.cfg, c, &app, true, false, &mut new);
+        }
+        assert_eq!((new.signs.len(), new.ran.len()), (1, MOST_NEW));
+        assert_eq!(w.severity(&app, "id"), HIGH);
     }
 
     #[test]
