@@ -28,10 +28,10 @@ cd "$(dirname "$0")/.."
 
 # Move these to the last release of the previous minor version with each
 # minor release (docs/COMPATIBILITY.md).
-OLD=v0.5.3
-OLD_SCHEMA=10
-OLD_SUMS=7a546b06e789540fbc1ee31137ec2e4dd007a210a0a2a021f8e3a8815eb67648
-OLD_CONFIG=9b7a922dc74adbdfadd98492e7ade756c36efdf211745331ac6c97fa46c9c364
+OLD=v0.6.5
+OLD_SCHEMA=11
+OLD_SUMS=67203cd558d8a3e76148499d84560f4833a8ab430de1c602d14cbc3c84cd094c
+OLD_CONFIG=e7885c7c33c4a2a40fdfdee9d2cec0218756bb17cf07c833b1514312ff16d446
 # ubuntu:24.04, postgres:17-alpine
 UBUNTU="ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
 POSTGRES="postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325"
@@ -479,7 +479,7 @@ run() {
     incident b canary 4
     [ "$RESPONSE" = isolate ] || fail "armed host-b answered with '$RESPONSE'"
     wait_for 15 "host-b isolated" isolated b
-    docker exec "$N-b" tripvex-agent release >/dev/null
+    docker exec "$N-b" tripvex-agent release --yes >/dev/null
     connected b || fail "host-b is still isolated after release"
     incident b watched 6
     audit_verifies
