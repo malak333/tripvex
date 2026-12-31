@@ -33,6 +33,13 @@ and versions follow [Semantic Versioning](https://semver.org/).
   processor time while many files are written. It raises its own limit of open
   files to 65536 if that is allowed.
 
+### Fixed
+
+- In every profile: a link in a user's home directory, or a program of a user in a
+  namespace of their own, can no longer make the agent wait for a file system that
+  does not answer. Links need Linux 5.6 or later for this; on older kernels the
+  agent looks at them as before. Watch the server for `agent.offline` there.
+
 ## [0.6.5] - 2026-12-31
 
 Upgrade the agents. The server needs no upgrade for this.

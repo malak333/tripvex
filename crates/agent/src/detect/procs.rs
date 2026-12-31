@@ -2763,7 +2763,7 @@ fn as_applet(p: &mut ProcInfo, applet: &str) {
 #[cfg(target_os = "linux")]
 pub(super) fn leads_to(program: &str) -> Option<String> {
     let real = |p: &str| {
-        let p = std::fs::canonicalize(p).ok()?;
+        let p = super::fim::real(p.as_ref()).ok()?;
         Some(p.to_string_lossy().into_owned())
     };
     if program.contains('/') {
@@ -3319,6 +3319,29 @@ fn is_copy_of(exe: &str, running: &std::path::Path, installed: &std::path::Path)
         && read(installed).is_some_and(|b| read(running) == Some(b))
 }
 
+/// Does this program run from memory, as its path says? A file can have such a
+/// name in a file system that a user made, and that never answers.
+#[cfg(target_os = "linux")]
+fn in_memory(exe: &std::path::Path) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    static MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let device = |p: &std::path::Path| Some(super::extended::places::at_once(p)?.id.0);
+    let memory = MEMORY.get_or_init(|| {
+        // SAFETY: a name that ends in a NUL byte; the new descriptor is owned
+        // by the File alone.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"tripvex".as_ptr(),
+                libc::MFD_CLOEXEC,
+            )
+        };
+        let f = (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd as i32) })?;
+        device(format!("/proc/self/fd/{}", f.as_raw_fd()).as_ref())
+    });
+    memory.is_some() && device(exe) == *memory
+}
+
 /// One process from `/proc/<pid>`, or None once it has gone.
 #[cfg(target_os = "linux")]
 pub fn read_proc(pid: u32, users: &HashMap<u32, String>) -> Option<ProcInfo> {
@@ -3339,7 +3362,10 @@ pub fn read_proc(pid: u32, users: &HashMap<u32, String>) -> Option<ProcInfo> {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     const LXC_ATTACH: &str = "/usr/bin/lxc-attach";
-    if is_copy_of(&exe, &dir.join("exe"), LXC_ATTACH.as_ref()) {
+    if exe.starts_with("/memfd:")
+        && in_memory(&dir.join("exe"))
+        && is_copy_of(&exe, &dir.join("exe"), LXC_ATTACH.as_ref())
+    {
         exe = LXC_ATTACH.to_string();
     }
     let user = std::fs::metadata(&dir)

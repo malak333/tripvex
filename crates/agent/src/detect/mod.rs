@@ -684,7 +684,7 @@ impl cm::Host for LiveHost {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let m = std::fs::metadata(path).ok()?;
+            let m = fim::look(path.as_ref()).ok()?;
             Some((m.ctime().max(0) as u64) * 1000 + (m.ctime_nsec().max(0) as u64) / 1_000_000)
         }
         #[cfg(not(unix))]

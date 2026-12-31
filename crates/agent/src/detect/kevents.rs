@@ -803,7 +803,16 @@ mod linux {
         }
 
         fn add(&self, path: &std::path::Path, mask: u32, names: Option<HashSet<String>>) {
-            let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+            use std::os::fd::AsRawFd;
+            let at = match super::super::fim::hold_outside(libc::AT_FDCWD, path, 0) {
+                Some(Err(_)) => return,
+                at => at.and_then(Result::ok),
+            };
+            let by = at.as_ref().map_or_else(
+                || path.to_path_buf(),
+                |f| format!("/proc/self/fd/{}", f.as_raw_fd()).into(),
+            );
+            let Ok(c) = CString::new(by.as_os_str().as_encoded_bytes()) else {
                 return;
             };
             // SAFETY: a NUL-terminated path.
@@ -874,7 +883,7 @@ mod linux {
             return;
         };
         for (dir, names) in dirs {
-            if dir.is_dir() {
+            if super::super::fim::look(dir).is_ok_and(|m| m.is_dir()) {
                 ino.add(
                     dir,
                     FIM_MASK,

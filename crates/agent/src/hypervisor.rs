@@ -65,7 +65,7 @@ impl ClusterFs {
     /// Does `path` name something there, itself or as a link? Also when that
     /// is missing, so only the one plain link that Proxmox VE makes is followed.
     pub fn is_named_by(&self, path: &Path) -> bool {
-        let link = std::fs::read_link(path);
+        let link = crate::detect::fim::link(path);
         let p = link.as_deref().unwrap_or(path);
         p.starts_with(&self.dir) && !p.components().any(|c| c == Component::ParentDir)
     }
