@@ -195,6 +195,9 @@ agent_field() { get agents | pyq "[a.get('$2') for a in d['agents'] if a['id'] =
 newer() { local t="$1"; shift; get agents | pyq "1 / all(any(a['id'] == 'host-' + h and a['last_seen'] > $t for a in d['agents']) for h in '$*'.split())"; }
 # These hosts report now, not some time ago.
 reporting() { wait_for 60 "a heartbeat of host $*" newer "$(date +%s)" "$@"; }
+# Only a heartbeat says so. An alert that was waiting for the approval can
+# arrive before the first one, and counts as heard from.
+says_if_armed() { [ "$(agent_field "$1" armed)" != None ]; }
 agent_running() { docker exec "$N-$1" pidof tripvex-agent; }
 agent_stopped() { ! agent_running "$1"; }
 service() { docker exec "$N-$1" /etc/init.d/tripvex-agent "$2" >/dev/null; }
@@ -428,6 +431,7 @@ run() {
     installer c agent --server https://srv:8443 --ca-file /tls/ca.pem
     docker exec "$N-c" sh -c "sed -i -e 's|^heartbeat_secs = .*|heartbeat_secs = 1|' -e 's|^interval_secs = .*|interval_secs = 1|' /etc/tripvex/agent.toml"
     join c
+    wait_for 60 "host-c saying whether it is armed" says_if_armed c
     [ "$(agent_field c armed)" = False ] || fail "a new host is armed"
     incident a watched 5; SINCE=$INC
 
