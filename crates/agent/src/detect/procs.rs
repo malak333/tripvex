@@ -225,14 +225,46 @@ fn known_service(name: &str, cmdline: &str) -> Option<bool> {
 fn listed_as(a: &ProcInfo) -> Vec<String> {
     let name = norm_name(&a.name);
     let program = norm_name(program_name(&a.exe));
-    let is_one = known_service(&program, "").is_some() && !runs_any_code(&program);
-    if !is_one || program == name {
+    if unnamed_node(&name, &program) {
+        return vec![program, name];
+    }
+    let its_own = !program.is_empty() && !runs_any_code(&program) && !is_shell(&program);
+    if !its_own || program == name {
         vec![name]
-    } else if known_service(&name, &a.cmdline).is_some() {
+    } else if known_service(&program, "").is_none() || known_service(&name, &a.cmdline).is_some() {
         vec![name, program]
     } else {
         vec![program, name]
     }
+}
+
+/// Node.js calls itself this from version 24 on, until the application gives
+/// it a title.
+fn unnamed_node(name: &str, program: &str) -> bool {
+    matches!(name, "mainthread" | "node-mainthread") && matches!(program, "node" | "nodejs")
+}
+
+/// Did the administrator name this one (`detect.service_names`), by its
+/// process or its program? One that runs any code is not what it runs: `npm`
+/// is node too, and its work is to start shells.
+fn named_by_config(name: &str, program: &str, cfg: &Config) -> bool {
+    let by_program = !program.is_empty() && !runs_any_code(program) || unnamed_node(name, program);
+    let mut names = cfg.detect.service_names.iter().map(|s| norm_name(s));
+    names.any(|s| s == name || by_program && s == program)
+}
+
+/// Those running that `detect.service_names` covers by their program alone,
+/// for the log. (Until 0.8.0 it went by the process name.)
+pub fn named_by_program(procs: &[ProcInfo], cfg: &Config) -> Vec<String> {
+    if cfg.detect.service_names.is_empty() {
+        return Vec::new();
+    }
+    let newly = |p: &&ProcInfo| {
+        let (name, program) = (norm_name(&p.name), norm_name(program_name(&p.exe)));
+        named_by_config(&name, &program, cfg) && !named_by_config(&name, "", cfg)
+    };
+    let say = |p: &ProcInfo| format!("{} (pid {}, {})", p.name, p.pid, p.exe);
+    procs.iter().filter(newly).map(say).collect()
 }
 
 /// Who started a service: the system, or somebody with an account here?
@@ -262,11 +294,7 @@ struct Service {
 fn service(a: &ProcInfo, by: StartedBy, cfg: &Config) -> Option<Service> {
     let name = norm_name(&a.name);
     let program = norm_name(program_name(&a.exe));
-    let extra = cfg
-        .detect
-        .service_names
-        .iter()
-        .any(|s| norm_name(s) == name);
+    let extra = named_by_config(&name, &program, cfg);
     // Anyone can name a program of their own "nginx", and package scripts are
     // named after the service they belong to. (Whatever started the script is
     // still looked at.)
@@ -5529,6 +5557,58 @@ mod tests {
         let f = evaluate(&sh, &[&node], &cfg);
         assert_eq!(rules(&f), vec!["proc.service_shell"]);
         assert_eq!(f[0].severity, Severity::Critical);
+    }
+
+    /// Node.js 24 no longer calls itself "node".
+    #[test]
+    fn service_names_match_the_program_as_well() {
+        use StartedBy::*;
+        let shell = |argv: &[&str]| started(11, 10, argv);
+        let sh = shell(&["sh", "-c", "id"]);
+        let mut cfg = Config::default();
+        cfg.detect.service_names = vec!["node".into()];
+        for name in ["node", "MainThread", "node-MainThread"] {
+            let app = p(10, 1, name, "/usr/local/bin/node", "node server.js");
+            for (by, sev) in [
+                (System, Severity::Critical),
+                (Person, Severity::High),
+                (Unsure, Severity::High),
+            ] {
+                let f = evaluate_by(&sh, &[&app], &[by], &cfg);
+                assert_eq!(rules(&f), ["proc.service_shell"], "{name}");
+                assert_eq!(f[0].severity, sev, "{name}");
+            }
+            let entry = &evaluate(&sh, &[&app], &cfg)[0].evidence["allow_entry"];
+            assert!(entry.contains("service = \"node\""), "{entry}");
+            // An entry from before the update still fits.
+            let mut cfg = allowing("node", "df -h", "exact");
+            cfg.detect.service_names = vec!["node".into()];
+            let f = evaluate(&shell(&["sh", "-c", "df -h"]), &[&app], &cfg);
+            assert_eq!(rules(&f), [shells::ALLOWED_RULE], "{name}");
+        }
+        // Node too, and no service: starting shells is npm's work.
+        for (name, exe) in [
+            ("npm start", "/usr/local/bin/node"),
+            ("next-server", "/usr/local/bin/node"),
+            ("MainThread", "/usr/bin/python3.12"),
+            ("mainthread", ""),
+        ] {
+            let app = p(10, 1, name, exe, name);
+            assert!(evaluate(&sh, &[&app], &cfg).is_empty(), "{name}");
+        }
+        cfg.detect.service_names = vec!["python3".into()];
+        let f2b = p(10, 1, "fail2ban-server", "/usr/bin/python3", "x");
+        assert!(evaluate(&sh, &[&f2b], &cfg).is_empty());
+        // A program of its own, which gave itself a title.
+        cfg.detect.service_names = vec!["MyApp".into()];
+        let app = p(10, 1, "worker 3", "/opt/myapp/myapp", "worker 3");
+        let f = evaluate(&sh, &[&app], &cfg);
+        assert_eq!(f[0].severity, Severity::Critical);
+
+        let named = p(12, 1, "myapp", "/opt/myapp/myapp", "myapp");
+        let new = named_by_program(&[app.clone(), named, f2b], &cfg);
+        assert_eq!(new, ["worker 3 (pid 10, /opt/myapp/myapp)"]);
+        assert!(named_by_program(&[app], &Config::default()).is_empty());
     }
 
     #[test]

@@ -260,7 +260,8 @@ pub struct DetectCfg {
     /// Failed logins from one source (within 10 minutes) that make a
     /// following successful login count as a brute-force success.
     pub bruteforce_threshold: usize,
-    /// Extra service process names whose shell children are flagged.
+    /// Extra services whose shell children are flagged, by the name of the
+    /// process or of its program.
     pub service_names: Vec<String>,
     /// Extra process names treated as known attack tools.
     pub bad_process_names: Vec<String>,

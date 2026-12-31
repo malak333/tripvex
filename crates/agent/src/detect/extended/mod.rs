@@ -435,6 +435,13 @@ pub fn wants_arguments(program: &str, ppid: u32) -> bool {
             } else {
                 String::new()
             },
+            // (Only this setting goes by it.)
+            exe: match cfg.detect.service_names.is_empty() {
+                true => String::new(),
+                false => std::fs::read_link(format!("/proc/{}/exe", pid))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            },
             name,
             ..Default::default()
         })
