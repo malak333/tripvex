@@ -275,6 +275,8 @@ fn plain_line(h: &[u8], at: usize) -> String {
                 .iter()
                 .position(|c| matches!(c, b'"' | b'\''))
                 .unwrap_or(z - i);
+            // (`cut` has to find the place, whatever stands in front of it.)
+            let len = if i < at && at < i + len { at - i } else { len };
             parts.push((i, String::from_utf8_lossy(&h[i..i + len]).into_owned()));
             i += len;
         }
@@ -293,14 +295,16 @@ fn cut(parts: &[(usize, String)], at: usize) -> String {
         out.push_str(s);
     }
     let printable = |c: char| if c.is_control() { ' ' } else { c };
-    let out: Vec<char> = out.chars().map(printable).collect();
+    let out: String = out.chars().map(printable).collect();
+    let here = out.char_indices().nth(here).map_or(out.len(), |(i, _)| i);
     // The two sides on their own: what counts must not pass for the value of
-    // the name in front of it (`$pass=system($_GET["c"])`).
-    let side = |s: &[char]| {
-        let s: String = s.iter().collect();
-        mask::lines(std::iter::once(s.as_str()), mask::Style::Plain).concat()
-    };
-    let before = side(&out[here.saturating_sub(3000)..here]);
+    // the name in front of it (`$pass=system($_GET["c"])`). Not in the middle
+    // of quotes: that turns those behind it around.
+    let mut quoted = mask::quotes(&out).into_iter();
+    let quoted = quoted.find(|(a, b)| *a < here && here <= *b);
+    let here = quoted.map_or(here, |(a, _)| a);
+    let side = |s: &str| mask::lines(std::iter::once(s), mask::Style::Plain).concat();
+    let before = side(&out[..here]);
     let line = format!("{}{}", before, side(&out[here..]));
     let skip = if line.chars().count() <= SHOWN {
         0
@@ -2142,6 +2146,32 @@ mod tests {
             assert!(s.contains("system($_GET['c'])"), "{} {}", n, s);
             assert!(s.chars().count() <= SHOWN);
         }
+    }
+
+    /// Text in other languages, and calls that stand in quotes.
+    #[test]
+    fn passwords_beside_a_call_are_not_shown() {
+        let shown = |name: &str, l: &str| {
+            let c = judge(name, &bytes(l.as_bytes()));
+            c.orders.first().map(|o| o.line.clone()).unwrap_or_default()
+        };
+        for n in 0..50 {
+            let l = format!("<% /* {} */ Process pass=Runtime.getRuntime().exec(request.getParameter(\"c\")); %>", "\u{4e2d}".repeat(n));
+            let s = shown("a.jsp", &l);
+            assert!(s.contains("request.getParameter"), "{} {}", n, s);
+            let l = format!(
+                "N={}; eval $QUERY_STRING; DB_PASSWORD=correcthorse2",
+                "\u{e9}".repeat(n)
+            );
+            let s = shown("a.sh", &l);
+            assert!(s.contains("eval $QUERY_STRING"), "{} {}", n, s);
+            assert!(!s.contains("horse2"), "{} {}", n, s);
+        }
+        let s = shown(
+            "a.sh",
+            r#"echo "$(eval $QUERY_STRING)"; password="hunter2""#,
+        );
+        assert!(!s.is_empty() && !s.contains("hunter2"), "{}", s);
     }
 
     fn bytes(s: &[u8]) -> Bytes {

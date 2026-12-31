@@ -1043,6 +1043,15 @@ pub fn looks_up_accounts(p: &ProcInfo) -> bool {
     is_one_of(p, FOR_HASHES, SYSTEM)
 }
 
+/// Can one of these programs be what it started? `sudo` starts any program,
+/// also one that opens that file to look like it: then its name is among what
+/// `sudo` was told to do. (Somebody's own program can still do it unseen.)
+pub fn may_check(p: &ProcInfo) -> bool {
+    const FOR_OTHERS: &[&str] = &["sudo", "sudo-rs", "su", "su-rs", "runuser", "doas"];
+    let named = || ACCOUNT_CHECKS.iter().any(|c| p.cmdline.contains(c));
+    looks_up_accounts(p) && !(is_one_of(p, FOR_OTHERS, SYSTEM) && named())
+}
+
 /// Is this what the file is there for?
 pub fn meant_for(by: &ProcInfo, file: &Watched) -> bool {
     let is = |list, dirs| is_one_of(by, list, dirs);

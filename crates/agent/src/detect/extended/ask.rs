@@ -596,13 +596,29 @@ fn with_earlier(last: &mut Finding, first: &Finding) {
     if !first.evidence.contains_key("old_sha256") {
         return;
     }
-    let (one, two) = (first.changed_lines.as_str(), last.changed_lines.as_str());
-    let (n, m) = (one.chars().count(), two.chars().count());
-    // Neither pushes the other out.
-    let room = |other: usize| super::MOST_LINES - other.min(super::MOST_LINES / 2);
-    let some = |l: &str, room| super::room_for(l.lines().map(String::from).collect(), 0, room);
-    let both = [some(one, room(m)), some(two, room(n))];
-    last.changed_lines = both.join("\n").trim().to_string();
+    // Compared with the same as the first, the last one has it all.
+    let more = first.evidence.get("old_sha256") != last.evidence.get("old_sha256");
+    if more {
+        let (one, two) = (first.changed_lines.as_str(), last.changed_lines.as_str());
+        let (n, m) = (one.chars().count(), two.chars().count());
+        // Neither pushes the other out.
+        let room = |other: usize| super::MOST_LINES - other.min(super::MOST_LINES / 2);
+        let some = |l: &str, room| super::room_for(l.lines().map(String::from).collect(), 0, room);
+        let both = [some(one, room(m)), some(two, room(n))];
+        last.changed_lines = both.join("\n").trim().to_string();
+        for k in ["lines_added", "lines_removed"] {
+            let n = |f: &Finding| f.evidence.get(k)?.parse::<usize>().ok();
+            if let Some(a) = n(first) {
+                let all = a + n(last).unwrap_or(0);
+                last.evidence.insert(k.into(), all.to_string());
+            }
+        }
+    }
+    // (Said only where the owner changed.)
+    let owner = first.evidence.get("new_owner");
+    if let Some(v) = owner.filter(|_| !last.evidence.contains_key("new_owner")) {
+        last.evidence.insert("new_owner".into(), v.clone());
+    }
     for k in ["old_sha256", "old_mode", "old_owner"] {
         if let Some(v) = first.evidence.get(k) {
             last.evidence.insert(k.into(), v.clone());
@@ -612,12 +628,23 @@ fn with_earlier(last: &mut Finding, first: &Finding) {
     if let Some(c) = new {
         last.evidence.insert("change".into(), c.clone());
     }
-    for k in ["lines_added", "lines_removed"] {
-        let n = |f: &Finding| f.evidence.get(k)?.parse::<usize>().ok();
-        if let Some(a) = n(first) {
-            let all = a + n(last).unwrap_or(0);
-            last.evidence.insert(k.into(), all.to_string());
-        }
+    // Configuration management wrote to it last, but somebody else before.
+    if last.expected && !first.expected {
+        last.expected = false;
+        last.title = first.title.clone();
+        last.detail = first.detail.clone();
+        let of_run = |k: &str| k.starts_with("config_management") || k.starts_with("writer");
+        last.evidence.retain(|k, _| !of_run(k));
+        let writer = first
+            .evidence
+            .iter()
+            .filter(|(k, _)| k.starts_with("writer"));
+        last.evidence
+            .extend(writer.map(|(k, v)| (k.clone(), v.clone())));
+        let why = "somebody else changed it shortly before";
+        last.evidence
+            .entry("not_config_management".into())
+            .or_insert_with(|| why.into());
     }
     if !last.detail.ends_with(AGAIN) {
         last.detail.push_str(AGAIN);
@@ -2186,6 +2213,51 @@ mod tests {
         let of = |k: &str| f.evidence[k].as_str();
         assert_eq!((of("old_sha256"), of("lines_added")), ("a", "3"));
         assert_eq!(f.detail.matches("more than once").count(), 1);
+
+        // Both compared with the same: the second has all of it.
+        let two = "+ one\n+ two";
+        let mut h = vec![change("a", two.into(), 2), change("a", two.into(), 2)];
+        one_each(&mut h);
+        let f = &h[0].finding;
+        assert_eq!(
+            (f.changed_lines.as_str(), &*f.evidence["lines_added"]),
+            (two, "2")
+        );
+
+        // Who owns it is said by the first alone.
+        let mut one = change("a", "+ x".into(), 1);
+        one.finding = one
+            .finding
+            .ev("old_owner", "root (0)")
+            .ev("new_owner", "501");
+        let mut h = vec![one, change("b", "+ y".into(), 1)];
+        one_each(&mut h);
+        assert_eq!(h[0].finding.evidence["new_owner"], "501");
+
+        // Configuration management wrote to it after somebody else, or before.
+        let puppet = |old: &str| {
+            let mut h = change(old, "+ # managed".into(), 1);
+            h.finding.expected = true;
+            h.finding.title += " (by Puppet, allowed configuration management)";
+            h.finding = h
+                .finding
+                .ev("config_management", "Puppet")
+                .ev("writer", "puppet");
+            h
+        };
+        let mut other = change("a", "+ run this".into(), 1);
+        other.finding = other.finding.ev("writer", "vi");
+        for mut h in [
+            vec![other.clone(), puppet("b")],
+            vec![puppet("0"), other.clone()],
+        ] {
+            one_each(&mut h);
+            let f = &h[0].finding;
+            assert!(!f.expected && !f.title.contains("Puppet"), "{}", f.title);
+            assert!(f.changed_lines.contains("+ run this") && f.changed_lines.contains("managed"));
+            assert!(!f.evidence.contains_key("config_management"));
+            assert_eq!(f.evidence["writer"], "vi");
+        }
 
         // However much the other one wrote.
         let much = vec!["+ # x".repeat(20); 60].join("\n");

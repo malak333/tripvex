@@ -666,6 +666,8 @@ impl Hint {
 #[derive(Default)]
 pub struct Firewall {
     looked: Option<Instant>,
+    /// Look at the next chance, however short ago the last look was.
+    due: bool,
     /// How long that took: with a great many rules it is not done often.
     took: Duration,
     /// The last look got no answer.
@@ -747,6 +749,15 @@ fn rules() -> Option<String> {
 }
 
 impl Firewall {
+    pub fn look_soon(&mut self) {
+        self.due = true;
+    }
+
+    /// Is it still to be seen what became of a change?
+    pub fn waits(&self) -> bool {
+        self.due || self.open_since.is_some() || self.hints.iter().any(Hint::sure)
+    }
+
     /// Did this agent read the rules since this was asked last?
     pub fn asked(&mut self) -> bool {
         std::mem::take(&mut self.asked)
@@ -803,7 +814,7 @@ impl Firewall {
         };
         // (By then the command has done what it does.)
         let soon = self.touched.is_some_and(|t| t.elapsed().as_secs() >= 2);
-        if !self.rested() || !(long || soon || self.ripe(now)) {
+        if !self.rested() || !(self.due || long || soon || self.ripe(now)) {
             return None;
         }
         self.read(now, memory)
@@ -812,6 +823,7 @@ impl Firewall {
     fn read(&mut self, now: Instant, memory: &mut Memory) -> Option<Finding> {
         self.changed_at = self.touched.take();
         self.asked = true;
+        self.due = false;
         let text = rules();
         self.took = now.elapsed();
         let first = self.looked.replace(now).is_none();
@@ -1232,8 +1244,14 @@ mod tests {
         let (m, f) = (&mut t.m, &mut t.f);
         let at = |s: u64| t.t + Duration::from_secs(s);
         f.judge(Some([All, All]), true, at(0), m);
+        assert!(!f.waits());
+        f.look_soon();
+        assert!(f.waits());
+        f.due = false;
         assert!(f.judge(Some([Nothing, All]), false, at(60), m).is_none());
+        assert!(f.waits(), "it may be switched on again");
         let one = f.judge(Some([Nothing, All]), false, at(80), m).unwrap();
+        assert!(!f.waits());
         assert!(one.title.ends_with("over IPv4"), "{}", one.title);
         assert!(f.judge(Some([Nothing, All]), false, at(120), m).is_none());
     }

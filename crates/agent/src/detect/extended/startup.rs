@@ -543,6 +543,8 @@ struct Change<'a> {
     users: bool,
     /// It leads to a file that only root can change.
     systems: bool,
+    /// Where the file is, past all links. (Not if it lies outside.)
+    real: Option<&'a Path>,
 }
 
 impl Change<'_> {
@@ -595,11 +597,15 @@ impl Change<'_> {
             severity,
             what: self.place.what,
         };
-        // (Not through a link: it can lead to where nobody answers.)
-        let at = self
-            .new
-            .and_then(|_| places::stat(Path::new(self.path)).ok());
-        let at = at.and_then(|m| fim::changed(&m));
+        // (`stat` goes through no link: it can lead to where nobody answers.
+        // The file has changed, or the link to it.)
+        let at = [Some(Path::new(self.path)), self.real]
+            .into_iter()
+            .flatten();
+        let at = at.filter(|_| self.new.is_some());
+        let at = at
+            .filter_map(|p| fim::changed(&places::stat(p).ok()?))
+            .max();
         let (was, is) = (without_lines(old), without_lines(new));
         let mut f = fim::finding_at(&watch, self.path, was, is, at);
         if new == NOTHING {
@@ -731,6 +737,7 @@ pub struct Startup {
     system: Reader,
     system_seen: bool,
     scripts_at: Option<(Instant, u64)>,
+    scripts_due: bool,
     /// What is remembered is not what it was.
     pub changed: bool,
 }
@@ -822,6 +829,7 @@ impl Startup {
                             new: Some(&look.print),
                             users: false,
                             systems: true,
+                            real: Some(&real),
                         };
                         let f = c.judge(text);
                         let f =
@@ -849,6 +857,7 @@ impl Startup {
                             new: None,
                             users: false,
                             systems: true,
+                            real: None,
                         };
                         out.extend(c.judge(|| None));
                     }
@@ -867,7 +876,8 @@ impl Startup {
     pub fn package_scripts(&mut self, root: &Path) -> Vec<Finding> {
         const EVERY: Duration = Duration::from_secs(300);
         let now = tripvex_common::now();
-        if self.scripts_at.is_some_and(|(t, _)| t.elapsed() < EVERY) {
+        let due = std::mem::take(&mut self.scripts_due);
+        if !due && self.scripts_at.is_some_and(|(t, _)| t.elapsed() < EVERY) {
             return Vec::new();
         }
         let since = self
@@ -911,6 +921,7 @@ impl Startup {
     /// The files of users, in these homes. Called in every pass of the agent.
     pub fn look_at_everything(&mut self) {
         self.all_at = None;
+        self.scripts_due = true;
     }
 
     pub fn homes(
@@ -1042,6 +1053,7 @@ impl Startup {
                     new: Some(&look.print),
                     users: true,
                     systems: real.is_ok_and(|r| SHARED.iter().any(|d| r.starts_with(d))),
+                    real: real.ok().map(|r| r.as_path()),
                 };
                 // A home that was just made has the files every home starts
                 // with.
@@ -1076,6 +1088,7 @@ impl Startup {
                     new: None,
                     users: true,
                     systems: false,
+                    real: None,
                 }
                 .judge(|| None)
             }));
@@ -1484,6 +1497,14 @@ mod tests {
         });
         h.write("var/lib/dpkg/info/x.postinst", "#!/bin/sh\ntrue\n");
         assert!(h.startup.package_scripts(&h.dir).is_empty());
+        // Not again so soon, unless everything has to be looked at.
+        let at = |h: &Host| h.startup.scripts_at.unwrap().0;
+        let last = at(&h);
+        h.startup.package_scripts(&h.dir);
+        assert_eq!(at(&h), last);
+        h.startup.look_at_everything();
+        h.startup.package_scripts(&h.dir);
+        assert!(at(&h) > last);
     }
 
     const BOTH: On = On {
@@ -2004,6 +2025,18 @@ mod tests {
         let own = std::fs::symlink_metadata(&link).unwrap().ctime() as u64;
         let at = crate::util::timestamp(own);
         assert_eq!(f.evidence["changed_at"], at);
+        // One that leads to another file of the same user: that one's.
+        h.write("home/ann/dot/x", "true\n");
+        h.remove("home/ann/.bashrc");
+        symlink("dot/x", &link).unwrap();
+        h.homes();
+        std::thread::sleep(Duration::from_millis(1100));
+        h.write("home/ann/dot/x", "true\nfalse\n");
+        let (_, _, f) = h.one();
+        let of = |p: &Path| std::fs::symlink_metadata(p).unwrap().ctime() as u64;
+        let at = crate::util::timestamp(of(&h.dir.join("home/ann/dot/x")));
+        assert_eq!(f.evidence["changed_at"], at);
+        assert_ne!(at, crate::util::timestamp(of(&link)));
         h.remove("home/ann/.bashrc");
         for (_, _, f) in h.homes() {
             assert!(!f.evidence.contains_key("changed_at"));

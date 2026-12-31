@@ -148,14 +148,17 @@ pub struct Memory {
     keeps_out: Option<firewall::Both>,
     /// The settings an agent left in the usual state directory were looked at.
     config_moved: bool,
+    /// It is still to be seen whether the firewall stays open.
+    #[serde(skip)]
+    firewall_waits: bool,
     #[serde(skip)]
     changed: bool,
 }
 
 impl Memory {
-    /// Is the package manager still being asked about something?
+    /// Is something that was seen still being looked into?
     pub fn waits(&self) -> bool {
-        self.held.iter().any(|h| !h.told)
+        self.firewall_waits || self.held.iter().any(|h| !h.told)
     }
 
     /// A new baseline: all of it is learned again. How the agent was set
@@ -681,7 +684,11 @@ impl Extended {
             // (Not at once: a start is not always heard of first.)
             let settled = above.is_some() || o.at.elapsed() >= secrets::LATEST;
             if settled && o.by.exe.is_empty() && o.by.name.is_empty() {
-                let logins = self.logins.iter().map(|(_, p)| p);
+                // (Not if its number went to one that ran nothing.)
+                let same = |p: &&ProcInfo| {
+                    kevents::started_by(p.pid).is_none_or(|(_, programs)| programs > 0)
+                };
+                let logins = self.logins.iter().map(|(_, p)| p).filter(same);
                 let known = || {
                     logins
                         .clone()
@@ -770,6 +777,7 @@ impl Extended {
     pub fn look_at_everything(&mut self) {
         self.walked_at = None;
         self.startup.look_at_everything();
+        self.firewall.look_soon();
     }
 
     /// Is it time to look at all files again?
@@ -818,6 +826,7 @@ impl Extended {
         if active(firewall::RULE) {
             out.extend(self.firewall.look(memory));
         }
+        memory.firewall_waits = active(firewall::RULE) && self.firewall.waits();
         if active(traces::DNS_RULE) {
             out.extend(traces::name_servers(memory, &places::Places::now(), all));
         }
@@ -1112,7 +1121,7 @@ fn what_it_was<'a, I: Iterator<Item = &'a ProcInfo>>(
             ..parent.clone()
         }),
         // Anybody can open that file. What a shell started can be anything.
-        (1, Some(exe)) if secrets::looks_up_accounts(parent) => Some(ProcInfo {
+        (1, Some(exe)) if secrets::may_check(parent) => Some(ProcInfo {
             pid,
             ppid: at,
             name: crate::util::basename(&exe).to_string(),
@@ -1433,6 +1442,19 @@ mod tests {
         assert!(was(55, check).is_none(), "something of the job");
         assert!(was(60, check).is_none(), "in a circle");
         assert!(was(70, check).is_none(), "nobody knows it");
+
+        // What `sudo` started looks up the account, or is what it was told to
+        // start.
+        for (cmdline, check) in [
+            ("sudo -u alice true", true),
+            ("sudo cat /usr/sbin/unix_chkpwd /etc/shadow", false),
+        ] {
+            let mut sudo = p(41, "/usr/bin/sudo");
+            sudo.cmdline = cmdline.into();
+            let ran = Some("/usr/sbin/unix_chkpwd".to_string());
+            let is = what_it_was(54, by, ran, || std::iter::once(&sudo));
+            assert_eq!(is.is_some(), check, "{}", cmdline);
+        }
     }
 
     #[test]

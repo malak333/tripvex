@@ -552,9 +552,11 @@ key, and the agent reads those reports as well. Without kernel audit (in most
 containers and WSL) only the file's owner and the time are known, and `writer` says
 why. On macOS and Windows, and with `file_writers = false`, there is no `writer`. A file
 on a network file system that was changed on another machine has no writer here.
-The start-up files in the home directories of ordinary users, which only the extended
-profile watches, have none either. (Its hooks, such as `/etc/update-motd.d`, and root's
-own start-up files are watched for this like the others.)
+Of what only the extended profile watches, the hooks (such as `/etc/update-motd.d`) and
+the start-up files of root's shell are watched for this like the others. The start-up
+files in the homes of ordinary users have no writer, and files of which only some lines
+run something (`/etc/default`, `/etc/sysconfig`, `sysctl`, and the settings of ssh, git
+and vim) have one only with `allow.config_management`.
 
 A directory you list in `watch.files` is not watched for this, only files you list by
 name: there can be any amount of writing in a directory tree. If the kernel loses audit

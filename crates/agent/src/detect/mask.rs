@@ -727,7 +727,7 @@ fn closing(l: &str, from: usize) -> Option<usize> {
 
 /// The parts of a line in quotes: where each opens and closes. The one in
 /// "it's" does neither.
-fn quotes(l: &str) -> Vec<Range> {
+pub fn quotes(l: &str) -> Vec<Range> {
     let mut out: Vec<Range> = Vec::new();
     let (mut word, mut last) = (0, None);
     let mut unclosed = Vec::new();
@@ -841,6 +841,26 @@ fn value(l: &str, from: usize, whole: bool, escapes: bool) -> Range {
         rest.find(ends).unwrap_or(rest.len())
     };
     (from, from + end)
+}
+
+/// Where the word starts that `at` is in.
+fn start_of_word(l: &str, at: usize) -> usize {
+    let c = l[..at].char_indices().rev().find(|(_, c)| splits(*c));
+    c.map_or(0, |(i, c)| i + c.len_utf8())
+}
+
+/// What a shell makes of `a\ b\;c`. (What it would have run without the
+/// backslash is no command: `\$(`.)
+fn without_escapes(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut c = v.chars();
+    while let Some(ch) = c.next() {
+        match ch {
+            '\\' => out.extend(c.next().filter(|n| !matches!(n, '$' | '`' | '(' | '<'))),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// So many names are looked at in one line. Whoever writes more of them wants
@@ -1318,16 +1338,15 @@ fn named_values(l: &str, style: Style, reader: Reader, hide: &mut Vec<Range>) {
             Some((a, b)) if !harmless(&l[a..b]) => hide.push((a, b)),
             Some(_) => {}
             None if header && outer.is_some() => header_words(l, (from, limit), cookie, hide),
-            // (`a\ b\;c`, as `at` writes it, is one value and no command.)
+            // (`a\ b\;c`, as `at` writes it, is one value. Not if it is handed
+            // to a shell, or looks like a command: then only its first part.)
             None if reader == Reader::Shell && outer.is_none() => {
-                let mut escaped = false;
-                let bare = l[word.0..word.1].chars().filter(|c| {
-                    let marks = escaped || *c == '\\';
-                    escaped = !escaped && *c == '\\';
-                    !marks
-                });
-                let bare: String = bare.collect();
-                if word.0 < word.1 && !harmless(&bare) && !is_command(&bare) {
+                let text = without_escapes(&l[word.0..word.1]);
+                let open = start_of_word(l, start);
+                let one = quoted_as(l, style, open, word.1) == Quoted::Setting;
+                if !one || is_command(&text) {
+                    hide_value(l, value(l, from, false, false), hide);
+                } else if word.0 < word.1 && !harmless(&text) {
                     hide.push(word);
                 }
             }
@@ -1614,7 +1633,14 @@ fn in_words(l: &str, words: &[Range], hide: &mut Vec<Range>) {
             // (`set TOKEN (command)` runs that.)
             let next = l[name.1..v.0].chars().all(|c| matches!(c, ' ' | '\t'));
             if next && !text(v).starts_with('=') && secret_name(text(name)) {
-                hide_value(l, bare(l, *v), hide);
+                let one = bare(l, *v);
+                let all = value(l, v.0, false, true);
+                let text = without_escapes(&l[all.0..all.1]);
+                if one == *v && !harmless(&text) && !is_command(&text) {
+                    hide.push(all);
+                } else {
+                    hide_value(l, one, hide);
+                }
             }
         }
     }
@@ -1886,8 +1912,35 @@ mod tests {
                 "DB_PASSWORD=[hidden]; export DB_PASSWORD",
             ),
             (
-                r"DB_PASSWORD=p@ss\;w0\ rd; export DB_PASSWORD",
+                r"DB_PASSWORD=p@ss\;w0rd; export DB_PASSWORD",
                 "DB_PASSWORD=[hidden]; export DB_PASSWORD",
+            ),
+            (
+                r"set -gx DB_PASSWORD correct\ horse\ battery",
+                "set -gx DB_PASSWORD [hidden]",
+            ),
+            (
+                r"setenv DB_PASSWORD p@ss\&w0rd",
+                "setenv DB_PASSWORD [hidden]",
+            ),
+            // What could be run stays, also where another shell reads it.
+            (
+                r"eval TOKEN=1\;program\ -s\ host.example.com/x\|other",
+                r"eval TOKEN=[hidden];program\ -s\ host.example.com/x\|other",
+            ),
+            (
+                r"echo TOKEN=1\;program\ x | sh",
+                r"echo TOKEN=[hidden];program\ x | sh",
+            ),
+            (r"TOKEN=x\ /tmp/.x/run", r"TOKEN=[hidden] /tmp/.x/run"),
+            // As `at` keeps it.
+            (
+                r"JAVA_OPTS=-Ddb.password=hunter2\ -Durl=https://example.com/; export JAVA_OPTS",
+                r"JAVA_OPTS=-Ddb.password=[hidden] -Durl=https://example.com/; export JAVA_OPTS",
+            ),
+            (
+                r"DB_SECRET=hunter2\;url=https://example.com/",
+                r"DB_SECRET=[hidden];url=https://example.com/",
             ),
             (r"TOKEN=x\\ program", "TOKEN=[hidden] program"),
             (r"TOKEN=x\\;program", "TOKEN=[hidden];program"),

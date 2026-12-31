@@ -607,6 +607,7 @@ impl Copies {
             });
         }
         let mut c = describe(holds(w.rule, path), w.rule, &before, &after);
+        c.since = was.clone();
         if was != old || is != new {
             c.what
                 .push("it changed more than once, and this is all of it together".into());
@@ -631,6 +632,8 @@ struct Change {
     lines: Vec<String>,
     /// In words.
     what: Vec<String>,
+    /// The checksum of what it was compared with.
+    since: String,
 }
 
 impl Change {
@@ -640,6 +643,9 @@ impl Change {
                 .insert("lines_added".into(), self.added.to_string());
             f.evidence
                 .insert("lines_removed".into(), self.removed.to_string());
+        }
+        if !self.since.is_empty() {
+            f.evidence.insert("old_sha256".into(), self.since.clone());
         }
         f.changed_lines = self.lines.join("\n");
         let n = |n: usize, did: &str| match n {
@@ -1265,6 +1271,30 @@ mod tests {
         assert_eq!(fs[0].changed_lines, "- Port 24");
         c.learn(&st);
         assert_eq!(std::fs::read_dir(d.join("copies")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A finding says what its lines were compared with.
+    #[test]
+    fn a_file_that_changes_again_before_it_is_read() {
+        let d = tmpdir("again");
+        let f = d.join("job");
+        let mut st = State::default();
+        let mut c = copies(&d, vec![watch(&d, "fim.cron")]);
+        std::fs::write(&f, "a\n").unwrap();
+        see(&mut st, &f);
+        c.learn(&st);
+        let first = sha256_hex(b"a\n");
+        for (text, then) in [("a\nb\n", "a\nb\nc\n"), ("a\nb\nc\n", "a\nb\nc\n")] {
+            std::fs::write(&f, text).unwrap();
+            let old = see(&mut st, &f);
+            std::fs::write(&f, then).unwrap();
+            let mut fs = [finding("fim.cron", &f, &old)];
+            c.explain(&mut fs);
+            c.learn(&st);
+            assert_eq!(fs[0].changed_lines, "+ b\n+ c");
+            assert_eq!(fs[0].evidence["old_sha256"], first);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
