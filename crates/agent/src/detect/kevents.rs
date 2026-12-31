@@ -96,6 +96,9 @@ mod other {
         Vec::new()
     }
     pub fn self_touch(_path: &str) {}
+    pub fn forked_from(_pid: u32) -> Option<u32> {
+        None
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -595,6 +598,7 @@ mod linux {
     const CN_IDX_PROC: u32 = 1;
     const CN_VAL_PROC: u32 = 1;
     const PROC_CN_MCAST_LISTEN: u32 = 1;
+    const PROC_EVENT_FORK: u32 = 0x1;
     const PROC_EVENT_EXEC: u32 = 0x2;
     const NLMSG_HDR: usize = 16;
     const CN_MSG: usize = 20;
@@ -677,42 +681,86 @@ mod linux {
             .map(|s| u32::from_ne_bytes([s[0], s[1], s[2], s[3]]))
     }
 
-    /// The process ids of the exec events in one datagram.
-    pub(crate) fn exec_pids(buf: &[u8]) -> Vec<u32> {
-        let mut out = Vec::new();
+    /// The process events in one datagram.
+    fn proc_events(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
         let mut off = 0;
-        while off + NLMSG_HDR <= buf.len() {
-            let Some(len) = u32_at(buf, off).map(|l| l as usize) else {
-                break;
-            };
+        std::iter::from_fn(move || loop {
+            let len = u32_at(buf, off)? as usize;
             if len < NLMSG_HDR || off + len > buf.len() {
-                break;
+                return None;
             }
             let msg = &buf[off + NLMSG_HDR..off + len];
+            off += (len + 3) & !3;
             if msg.len() >= CN_MSG
                 && u32_at(msg, 0) == Some(CN_IDX_PROC)
                 && u32_at(msg, 4) == Some(CN_VAL_PROC)
             {
-                let ev = &msg[CN_MSG..];
-                if u32_at(ev, 0) == Some(PROC_EVENT_EXEC) {
-                    // what, cpu, timestamp (u64) and then the event. Kernels
-                    // from before 2.6.19 had a struct timespec there, which
-                    // is 16 bytes on 64-bit: an exec'd process is its own
-                    // thread-group leader (pid == tgid), which tells them
-                    // apart.
-                    for at in [16, 24] {
-                        if let (Some(pid), Some(tgid)) = (u32_at(ev, at), u32_at(ev, at + 4)) {
-                            if pid != 0 && pid == tgid {
-                                out.push(tgid);
-                                break;
-                            }
-                        }
-                    }
-                }
+                return Some(&msg[CN_MSG..]);
             }
-            off += (len + 3) & !3;
+        })
+    }
+
+    /// The process that turned into another program, if this event says that.
+    fn execd(ev: &[u8]) -> Option<u32> {
+        if u32_at(ev, 0) != Some(PROC_EVENT_EXEC) {
+            return None;
         }
-        out
+        // what, cpu, timestamp (u64) and then the event. Kernels from before
+        // 2.6.19 had a struct timespec there, which is 16 bytes on 64-bit: an
+        // exec'd process is its own thread-group leader (pid == tgid), which
+        // tells them apart.
+        [16, 24].into_iter().find_map(|at| {
+            let (pid, tgid) = (u32_at(ev, at)?, u32_at(ev, at + 4)?);
+            (pid != 0 && pid == tgid).then_some(tgid)
+        })
+    }
+
+    /// (process, the one that started it), if this event says that. Not of a
+    /// new thread, and not before 2.6.19.
+    fn forked(ev: &[u8]) -> Option<(u32, u32)> {
+        if u32_at(ev, 0) != Some(PROC_EVENT_FORK) {
+            return None;
+        }
+        let (parent, child, tgid) = (u32_at(ev, 20)?, u32_at(ev, 24)?, u32_at(ev, 28)?);
+        (parent != 0 && child != 0 && child == tgid).then_some((child, parent))
+    }
+
+    /// Which process started which, for the last few thousand. (process,
+    /// parent, when); no parent: it runs a program of its own by now.
+    #[derive(Default)]
+    struct Forks(VecDeque<(u32, Option<u32>, Instant)>);
+
+    impl Forks {
+        const MOST: usize = 8192;
+        const FOR: Duration = Duration::from_secs(60);
+
+        fn note(&mut self, pid: u32, parent: Option<u32>, now: Instant) {
+            if self.0.len() >= Self::MOST {
+                self.0.pop_front();
+            }
+            self.0.push_back((pid, parent, now));
+        }
+
+        fn parent(&self, pid: u32, now: Instant) -> Option<u32> {
+            let (_, parent, at) = self.0.iter().rfind(|(p, ..)| *p == pid)?;
+            parent.filter(|_| now.saturating_duration_since(*at) < Self::FOR)
+        }
+    }
+
+    static FORKS: Mutex<Forks> = Mutex::new(Forks(VecDeque::new()));
+
+    /// The process that started this one, if it still ran the program of that
+    /// one when it was last heard of. It may be gone by now.
+    pub fn forked_from(pid: u32) -> Option<u32> {
+        let forks = FORKS.lock().unwrap_or_else(|e| e.into_inner());
+        forks.parent(pid, Instant::now())
+    }
+
+    fn note_fork(pid: u32, parent: Option<u32>) {
+        if CONNECTOR_TRUSTED.load(Ordering::Relaxed) {
+            let mut forks = FORKS.lock().unwrap_or_else(|e| e.into_inner());
+            forks.note(pid, parent, Instant::now());
+        }
     }
 
     fn exec_thread(fd: i32, cfg: Config) {
@@ -748,7 +796,14 @@ mod linux {
                 users = crate::detect::accounts::uid_names();
                 users_at = Instant::now();
             }
-            for pid in exec_pids(&buf[..n as usize]) {
+            for ev in proc_events(&buf[..n as usize]) {
+                if let Some((pid, parent)) = forked(ev) {
+                    note_fork(pid, Some(parent));
+                }
+                let Some(pid) = execd(ev) else {
+                    continue;
+                };
+                note_fork(pid, None);
                 if !CONNECTOR_TRUSTED.load(Ordering::Relaxed) {
                     let mut seen = CONNECTOR_SEEN.lock().unwrap_or_else(|e| e.into_inner());
                     if seen.len() >= 256 {
@@ -1356,6 +1411,10 @@ mod linux {
     mod tests {
         use super::*;
 
+        fn exec_pids(buf: &[u8]) -> Vec<u32> {
+            proc_events(buf).filter_map(execd).collect()
+        }
+
         fn exec_datagram(pid: u32, at: usize) -> Vec<u8> {
             let mut ev = vec![0u8; at + 8];
             ev[0..4].copy_from_slice(&PROC_EVENT_EXEC.to_ne_bytes());
@@ -1455,6 +1514,40 @@ mod linux {
             let mut fork = exec_datagram(9, 16);
             fork[NLMSG_HDR + CN_MSG] = 1; // PROC_EVENT_FORK
             assert!(exec_pids(&fork).is_empty());
+        }
+
+        #[test]
+        fn who_started_a_process_that_runs_nothing_of_its_own() {
+            let event = |parent: [u32; 2], child: [u32; 2]| {
+                let mut ev = vec![0u8; 32];
+                ev[..4].copy_from_slice(&PROC_EVENT_FORK.to_ne_bytes());
+                for (i, v) in parent.iter().chain(&child).enumerate() {
+                    ev[16 + 4 * i..20 + 4 * i].copy_from_slice(&v.to_ne_bytes());
+                }
+                ev
+            };
+            // Started by a thread of 100.
+            assert_eq!(forked(&event([101, 100], [200, 200])), Some((200, 100)));
+            assert_eq!(forked(&event([100, 100], [201, 100])), None, "a thread");
+            assert_eq!(forked(&event([5, 0], [100, 100])), None, "before 2.6.19");
+            assert_eq!(forked(&event([1, 1], [2, 2])[..28]), None);
+            assert_eq!(forked(&[]), None);
+
+            let (mut f, t) = (Forks::default(), Instant::now());
+            f.note(200, Some(100), t);
+            f.note(201, Some(200), t);
+            assert_eq!(f.parent(200, t), Some(100));
+            assert_eq!(f.parent(201, t), Some(200));
+            assert_eq!(f.parent(100, t), None);
+            assert_eq!(f.parent(200, t + Forks::FOR), None, "long ago");
+            f.note(200, None, t);
+            assert_eq!(f.parent(200, t), None, "it runs its own program now");
+            f.note(200, Some(300), t);
+            assert_eq!(f.parent(200, t), Some(300), "the number came round");
+            for n in 0..2 * Forks::MOST as u32 {
+                f.note(1000 + n, Some(1), t);
+            }
+            assert_eq!(f.0.len(), Forks::MOST);
         }
 
         /// (Only where the kernel lets the test listen: as root with

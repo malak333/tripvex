@@ -195,14 +195,14 @@ fn belongs_there(w: &Watch, path: &str, file: &std::fs::File, meta: &std::fs::Me
     let Some(home) = home_of(&w.path, path) else {
         return true;
     };
-    let Ok(of_home) = std::fs::metadata(&home) else {
+    let Ok(of_home) = fim::look(&home) else {
         return false;
     };
     // (Not so for root: /Users/Shared is root's, and anyone writes there.)
     if meta.uid() != 0 && meta.uid() == of_home.uid() {
         return true;
     }
-    let inside = || match (opened_path(file, path), std::fs::canonicalize(&home)) {
+    let inside = || match (opened_path(file, path), fim::real(&home)) {
         (Some(p), Ok(h)) => p.starts_with(h),
         _ => false,
     };

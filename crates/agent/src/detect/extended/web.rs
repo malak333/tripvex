@@ -14,6 +14,7 @@ use super::orders::{self, Bytes, Content, Kind, Lang};
 use super::places::{self, Places};
 use super::Memory;
 use crate::config::Config;
+use crate::detect::mask::Style;
 use crate::detect::procs::{self, Captured};
 use crate::util::clip;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -932,7 +933,7 @@ fn report_strong(
         .key(format!("{}|{}|{}", w.path.display(), new.len(), mark))
         .detail(format!("{}{}", detail, found(w)));
     if let Some(l) = line {
-        f = f.ev("code", l);
+        f.changed_lines = super::new_lines(std::iter::once(l.as_str()), Style::Plain);
     }
     Some(f)
 }
@@ -1872,7 +1873,7 @@ mod tests {
             "nobody is banned for it"
         );
         assert_eq!(f[0].evidence["service_pid"], "40");
-        assert!(!f[0].evidence.contains_key("code"));
+        assert_eq!(f[0].changed_lines, "");
         w.note(written("/var/www/html/conf.php", page), t);
         assert!(w.judged(t, &mut m).is_empty(), "there may be more to come");
         let f = w.judged(later, &mut m);
@@ -2006,7 +2007,7 @@ mod tests {
         let f = all(&mut w, &mut m, &files);
         assert_eq!(f[0].severity, Severity::High);
         assert!(f[0].title.ends_with("/part25.php"), "{}", f[0].title);
-        assert_eq!(f[0].evidence["code"], "system($_GET['c']); ?>");
+        assert_eq!(f[0].changed_lines, "+ system($_GET['c']); ?>");
         // Behind others that lie where uploads go.
         let f = all(
             &mut w,
@@ -2042,7 +2043,7 @@ mod tests {
         assert!(one(&mut w, &mut m, "date.php", SHELL).is_empty());
         let more = "<?php system($_GET['c']); ?>\n<?php eval($_POST['x']);";
         let f = one(&mut w, &mut m, "date.php", more);
-        assert_eq!(f[0].evidence["code"], "eval($_POST['x']);");
+        assert_eq!(f[0].changed_lines, "+ eval($_POST['x']);");
         // Settings that were harmless.
         assert_eq!(
             one(&mut w, &mut m, ".htaccess", "Options -Indexes").len(),

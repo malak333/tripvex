@@ -5,8 +5,9 @@
 
 use super::commands;
 use super::places::{self, Places};
-use super::{hooks, shown, Dirs};
+use super::{hooks, new_lines, Dirs};
 use crate::detect::fim::{self, Watch};
+use crate::detect::mask::Style;
 use crate::util::clip;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -603,7 +604,7 @@ impl Change<'_> {
                 self.place.what, self.path
             );
             f.detail = format!(
-                "The {} at {} has a new line that starts a program or loads code (`lines` in the evidence). Intruders use this to come back, and ordinary tools use it too: check who added it.",
+                "The {} at {} has a new line that starts a program or loads code (`changed_lines` in the evidence). Intruders use this to come back, and ordinary tools use it too: check who added it.",
                 self.place.what, self.path
             );
         }
@@ -621,8 +622,11 @@ impl Change<'_> {
             f.detail = format!("{} Look at this one: {}.", f.detail, why);
         }
         if !lines.is_empty() {
-            let lines: Vec<String> = lines.iter().take(5).map(|l| clip(&shown(l), 200)).collect();
-            f = f.ev("lines", lines.join("\n"));
+            let style = match how {
+                How::Shell => Style::Shell,
+                _ => Style::Plain,
+            };
+            f.changed_lines = new_lines(lines.iter().take(5).map(String::as_str), style);
         }
         Some(f)
     }
@@ -1562,7 +1566,7 @@ mod tests {
         );
         let (s, _, f) = h.one();
         assert_eq!(s, Medium);
-        assert!(f.detail.contains("Look at this one") && f.evidence["lines"].contains("curl"));
+        assert!(f.detail.contains("Look at this one") && f.changed_lines.contains("curl"));
         // The line was reported. What comes after it is a change of its own.
         h.write(
             "home/ann/.bashrc",

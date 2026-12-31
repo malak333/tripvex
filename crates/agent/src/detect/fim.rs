@@ -530,6 +530,8 @@ pub fn look(path: &Path) -> std::io::Result<std::fs::Metadata> {
 }
 
 /// `fs::canonicalize` for such a path.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub use std::fs::canonicalize as real;
 #[cfg(target_os = "linux")]
 pub fn real(path: &Path) -> std::io::Result<PathBuf> {
     use std::os::fd::AsRawFd;
