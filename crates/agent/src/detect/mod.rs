@@ -18,8 +18,11 @@ pub mod net;
 pub mod origin;
 pub mod playbook;
 pub mod procs;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod pve;
 pub mod shells;
 pub mod updates;
+pub mod usual;
 
 use crate::config::{Config, Profile};
 use crate::state::State;
@@ -229,7 +232,14 @@ impl Engine {
         let sessions = logins::sessions(&plist);
         self.logins.syslog_running = logins::syslog_daemon(&plist);
         self.logins.fail2ban_seen |= bans::fail2ban_running(&plist);
-        out.extend(self.logins.scan(&self.cfg, &sessions));
+        let now = tripvex_common::now();
+        out.extend(sign_ins(
+            &self.cfg,
+            &mut self.state,
+            &mut self.logins,
+            &sessions,
+            now,
+        ));
 
         out.extend(self.fim.scan_canaries(&mut self.state));
         out.extend(honeytokens::scan(&self.cfg, &mut self.state));
@@ -701,6 +711,27 @@ impl Engine {
     }
 }
 
+/// The login rules, with what is known of each account.
+fn sign_ins(
+    cfg: &Config,
+    state: &mut State,
+    logins: &mut logins::LoginMon,
+    sessions: &[tripvex_common::Session],
+    now: u64,
+) -> Vec<Finding> {
+    let on = logins::UNUSUAL.iter().any(|r| rule_active(cfg, r));
+    let today = usual::day(now).filter(|_| on);
+    let known = &mut state.extended.sign_ins;
+    if let Some(d) = today.filter(|d| known.wake(*d)) {
+        known.locals(accounts::can_log_in().into_iter(), d);
+    }
+    let out = logins.scan_with(cfg, sessions, known, today);
+    if known.take_changed() {
+        state.touch();
+    }
+    out
+}
+
 /// Added to what a module list shows when unloads may have gone unrecorded.
 const AUDIT_WAS_INTERRUPTED: &str = "Kernel audit was stopped or restarted, or the agent's audit rules were removed, at about that time, so an ordinary unload would not have been recorded either. A shutdown can do this, and so can restarting auditd and the firewall together. If neither was happening, find out who did it and treat the host as suspect: a rootkit that hides itself looks the same.";
 
@@ -931,6 +962,12 @@ pub(super) fn rule_active(cfg: &Config, rule: &str) -> bool {
     set.unwrap_or(cfg.detect.profile != Profile::HighCertainty || HIGH_CERTAINTY.contains(&rule))
 }
 
+/// Will this finding be an alert, once the overrides are applied?
+pub(super) fn will_alert(cfg: &Config, f: &Finding) -> bool {
+    let set = cfg.rules.get(&f.rule).and_then(|r| r.severity);
+    rule_active(cfg, &f.rule) && set.unwrap_or(f.severity) >= cfg.alert.min_severity
+}
+
 /// Apply the detection profile and per-rule overrides, and attach the
 /// "what to check" steps.
 pub fn apply_rule_overrides(cfg: &Config, findings: Vec<Finding>) -> Vec<Finding> {
@@ -956,6 +993,52 @@ pub fn apply_rule_overrides(cfg: &Config, findings: Vec<Finding>) -> Vec<Finding
 mod tests {
     use super::*;
     use crate::config::RuleCfg;
+
+    /// Nothing is remembered while nobody asks for it, and nothing reported
+    /// that was not learned first: also after an update.
+    #[cfg(not(windows))] // (There it is the event log that tells of logins.)
+    #[test]
+    fn what_is_known_of_accounts_is_kept_with_the_state() {
+        let session = |host: &str| tripvex_common::Session {
+            user: "alice".into(),
+            line: format!("pts/{}", host.len()),
+            host: host.into(),
+        };
+        let day = |n: u64| 1_800_000_000 + n * 86_400;
+        let kept = |s: &State| serde_json::to_string(&s.extended.sign_ins).unwrap();
+        let mut cfg = Config::default();
+        let mut state: State = serde_json::from_str(r#"{"extended":{"learned":true}}"#).unwrap();
+        let empty = kept(&state);
+        let pass = |cfg: &Config, state: &mut State, host: &str, now: u64| {
+            let mut m = logins::LoginMon::default();
+            sign_ins(cfg, state, &mut m, &[], now);
+            let f = sign_ins(cfg, state, &mut m, &[session(host)], now);
+            f.into_iter().map(|f| f.rule).collect::<Vec<_>>()
+        };
+        assert_eq!(pass(&cfg, &mut state, "192.0.2.1", day(0)), ["auth.login"]);
+        assert_eq!(kept(&state), empty);
+        cfg.detect.profile = Profile::Extended;
+        // The clock is not set yet.
+        pass(&cfg, &mut state, "192.0.2.1", 86_400);
+        assert_eq!(kept(&state), empty);
+        for d in 1..20 {
+            // Each time the agent was started again.
+            state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+            let f = pass(&cfg, &mut state, "192.0.2.1", day(d));
+            assert_eq!(f, ["auth.login"]);
+        }
+        // Those who never came are known, too.
+        #[cfg(target_os = "linux")]
+        assert!(kept(&state).contains("\"root\":"));
+        let learned = serde_json::to_string(&state).unwrap();
+        let f = pass(&cfg, &mut state, "203.0.113.9", day(20));
+        assert_eq!(f, ["auth.new_network"]);
+        let mut state: State = serde_json::from_str(&learned).unwrap();
+        state.reset_baseline();
+        assert_eq!(kept(&state), empty);
+        let f = pass(&cfg, &mut state, "203.0.113.9", day(20));
+        assert_eq!(f, ["auth.login"]);
+    }
 
     /// CentOS 6 stops auditd before the firewall, which unloads its modules:
     /// a shutdown isolated the host.

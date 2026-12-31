@@ -160,6 +160,8 @@ pub struct Memory {
     config: Option<Settings>,
     /// Start-up files, where `detect::fim` does not look.
     startup: Option<startup::Seen>,
+    /// Where each account signs in from (for `detect::logins`).
+    pub(in crate::detect) sign_ins: super::usual::Usual,
     /// What the firewall kept out.
     keeps_out: Option<firewall::Both>,
     /// The settings an agent left in the usual state directory were looked at.
