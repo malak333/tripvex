@@ -213,6 +213,8 @@ pub struct Memory {
     /// What `arguments` told, and the rules in there whose first pass is over.
     by_arguments: Told,
     looked: BTreeSet<String>,
+    /// The last day on which the agent ran.
+    runs_on: u64,
     /// The day on which `by_arguments` was last compared with all that runs.
     seen_running: u64,
     /// What was told about reads of credentials, where `readers` is not it,
@@ -271,6 +273,27 @@ impl Memory {
         let before = self.held.len();
         self.held.extend(new);
         self.changed |= self.held.len() != before;
+    }
+
+    /// Days on which the agent did not run are none on which something was gone.
+    /// (Nor are those by which a clock was ahead: that is taken back.)
+    pub(super) fn runs_today(&mut self, today: u64) {
+        if today < told::SANE_DAY || today == self.runs_on {
+            return;
+        }
+        let missed = match today.checked_sub(self.runs_on) {
+            Some(days) => days as i64 - 1,
+            None => today as i64 - self.runs_on as i64,
+        };
+        if self.runs_on != 0 && missed != 0 {
+            self.by_arguments.shift(missed);
+            self.told_secrets.shift(missed);
+            self.removals.told.shift(missed);
+            self.told.shift(missed);
+            self.apps.shift(missed);
+        }
+        self.runs_on = today;
+        self.changed = true;
     }
 
     /// The rules about secrets have seen by now what jobs and applications do

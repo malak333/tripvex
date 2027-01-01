@@ -12,8 +12,9 @@ use tripvex_common::{Finding, Severity};
 
 /// So much of a book belongs to one user at most.
 const MOST_OF_ONE: usize = 100;
-/// What was not seen for so many days is told again.
-const AGAIN_DAYS: u64 = 30;
+/// What was not seen for so many days is told again: five weeks, for what runs
+/// on the first of a month, or on its first Sunday.
+pub(super) const AGAIN_DAYS: u64 = 35;
 /// So many findings of one rule about one user are reported in a day.
 const A_DAY: u32 = 10;
 /// Before this day (in 2023) the clock has not been set.
@@ -156,6 +157,15 @@ impl Told {
         self.changed |= last != Some(day);
         self.seen.push_back((what, day));
         tell
+    }
+
+    /// As if all of it had been seen so many days later.
+    pub(super) fn shift(&mut self, days: i64) {
+        // (0: that day is not known.)
+        for (_, day) in self.seen.iter_mut().filter(|(_, day)| *day != 0) {
+            *day = day.saturating_add_signed(days).max(1);
+        }
+        self.changed = true;
     }
 
     /// How many of this user begin like this?
@@ -382,6 +392,22 @@ mod tests {
 
     const DAY: u64 = 20_800;
 
+    /// On the first of each month, and on its first Sunday.
+    #[test]
+    fn a_job_that_runs_once_a_month_is_told_once() {
+        let mut t = Told::default();
+        let mut day = 20_819; // 2027-01-01
+        let mut told = |job: &str, day: u64| usize::from(t.tell("root", job, day));
+        let mut n = 0;
+        for month in [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+            n += told("first", day);
+            // (1970-01-04 was one.)
+            n += told("sunday", day + (10 - day % 7) % 7);
+            day += month;
+        }
+        assert_eq!(n, 2);
+    }
+
     #[test]
     fn how_many_begin_like_this() {
         let mut t = Told::default();
@@ -461,12 +487,14 @@ mod tests {
             .filter(|d| t.tell("root", "chisel", DAY + d))
             .count();
         assert_eq!(told, 1, "every day");
-        assert!(!t.tell("root", "chisel", DAY + 39 + 30));
-        assert!(t.tell("root", "chisel", DAY + 69 + 31), "it is back");
-        assert!(!t.tell("root", "chisel", DAY + 69 + 31));
+        let day = DAY + 39 + AGAIN_DAYS;
+        assert!(!t.tell("root", "chisel", day));
+        let day = day + AGAIN_DAYS + 1;
+        assert!(t.tell("root", "chisel", day), "it is back");
+        assert!(!t.tell("root", "chisel", day));
         // Only a new day is worth a new state file.
         t.changed = false;
-        t.tell("root", "chisel", DAY + 100);
+        t.tell("root", "chisel", day);
         assert!(!t.changed);
         t.tell("root", "chisel", DAY + 101);
         assert!(t.changed);
@@ -490,7 +518,7 @@ mod tests {
         assert!(t.tell("root", "a", DAY + 9000), "far ahead");
         assert!(!t.tell("root", "a", DAY + 2));
         assert!(!t.tell("root", "a", DAY + 3));
-        assert!(t.tell("root", "a", DAY + 3 + 31));
+        assert!(t.tell("root", "a", DAY + 3 + AGAIN_DAYS + 1));
     }
 
     #[test]

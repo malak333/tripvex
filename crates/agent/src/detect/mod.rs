@@ -176,6 +176,7 @@ impl Engine {
     pub fn tick(&mut self) -> Vec<Finding> {
         let mut out = Vec::new();
         fix_first_seen(&mut self.state, tripvex_common::now(), CLOCK_PATIENCE);
+        self.state.extended.runs_today(extended::today());
 
         // Started since the last pass, captured as they started.
         let started = kevents::take_execs(&self.cfg);

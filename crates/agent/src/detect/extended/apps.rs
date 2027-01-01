@@ -20,6 +20,7 @@ use crate::detect::procs::{self, norm_name, program_name, Captured, Home};
 use crate::detect::shells::{self, versioned};
 use crate::util::{basename, clip};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -105,6 +106,16 @@ impl Known {
         id
     }
 
+    /// As if all of it had been so many days later (`Memory::runs_today`).
+    pub(super) fn shift(&mut self, days: i64) {
+        self.ran.shift(days);
+        for a in self.apps.values_mut().filter(|a| a.since != 0) {
+            a.since = a.since.saturating_add_signed(days * 86_400).max(1);
+            a.last = a.last.saturating_add_signed(days);
+        }
+        self.changed = true;
+    }
+
     /// For how many days it has been watched. (Of the `OTHERS` nobody knows.)
     fn days(&self, id: &str, now: u64) -> u64 {
         let a = self.apps.get(id).filter(|a| a.since != 0 && id != OTHERS);
@@ -118,7 +129,7 @@ impl Known {
 // --------------------------------------------------- which process is one
 
 /// An application, as it was when it was first seen to take connections.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct App {
     id: String,
     home: Home,
@@ -476,6 +487,7 @@ impl Apps {
                 Home::System(_) => None,
                 _ => self.seen.values().flatten().find(|o| o.home == home),
             };
+            let near = near.cloned();
             if near.is_none() && runs_what_it_is_told(a) {
                 return Some(None);
             }
@@ -484,10 +496,18 @@ impl Apps {
                 return None;
             }
             on.sort_by_key(|(_, port)| *port);
-            let id = match near {
-                Some(o) => o.id.clone(),
-                None => known.meet(id_of(&home, a, on.first().map(|o| o.1)), now),
-            };
+            // Two that take connections in one container are one application:
+            // the one that is known longest. Which was there first is chance.
+            let mut id = id_of(&home, a, on.first().map(|o| o.1));
+            let order = |id: &str| (Reverse(known.days(id, now)), id.to_string());
+            match &near {
+                Some(o) if order(&o.id) <= order(&id) => id = o.id.clone(),
+                _ => id = known.meet(id, now),
+            }
+            let others = self.seen.values_mut().flatten();
+            for o in others.filter(|o| near.is_some() && o.home == home && o.id != id) {
+                Arc::make_mut(o).id = id.clone();
+            }
             let address = |(ip, port): &(String, u16)| match ip.contains(':') {
                 true => format!("[{}]:{}", ip, port),
                 false => format!("{}:{}", ip, port),
@@ -1328,21 +1348,17 @@ impl Apps {
             };
             n.signs.retain(|(s, ..)| is_new(&format!("!{}", s.name)));
             n.ran.retain(|(key, ..)| is_new(key));
-            if learns {
-                for (key, ..) in n.ran.drain(..) {
-                    apps.ran.tell(&id, &key, day);
-                }
-            }
-            // It fetches from one more of many addresses.
             n.ran.retain(|(key, ..)| {
                 let tool = key.split(' ').next().unwrap_or("");
+                // It fetches from one more of many addresses. (Not noted: that
+                // would push out what else it runs.)
                 let any = TO_A_HOST.contains(&tool)
                     && key.contains(' ')
                     && apps.ran.known(&id, &format!("{} ", tool)) >= ADDRESSES;
-                if any {
+                if learns && !any {
                     apps.ran.tell(&id, key, day);
                 }
-                !any
+                !learns && !any
             });
             if n.signs.is_empty() && n.ran.is_empty() {
                 continue;
@@ -1691,6 +1707,7 @@ fn finding(
 
 #[cfg(test)]
 mod tests {
+    use super::super::told::AGAIN_DAYS;
     use super::*;
     use crate::detect::extended::anything;
     use crate::detect::extended::starts::tests::p;
@@ -2231,7 +2248,7 @@ awk -F : -v q='/etc/shadow' '$1 == q' /srv/shop/a
         assert_eq!(w.severity(&app, "uname -a"), None);
         w.lives(&app, 20);
         assert_eq!(w.severity(&app, "uname -a"), None);
-        w.lives(&app, 31);
+        w.lives(&app, AGAIN_DAYS + 1);
         assert_eq!(w.severity(&app, "uname -a"), MEDIUM);
         assert_eq!(w.severity(&app, "id -u"), MEDIUM);
         assert_eq!(w.severity(&app, "id"), HIGH);
@@ -2662,9 +2679,91 @@ awk -F : -v q='/etc/shadow' '$1 == q' /srv/shop/a
             id_of(&Home::Unit("a@1.service".into()), &app, None),
             "a@#.service"
         );
+        // Two that are started side by side in one container, every night anew:
+        // which of them has the lower number, or is there first, is chance.
+        for changes in [false, true] {
+            let mut w = World::new();
+            for d in 1..=28u32 {
+                let (app, mut other) = (node(1000 + 100 * d), node(1001 + 100 * d));
+                other.exe = "/usr/local/bin/python3.12".into();
+                other.cmdline = "python3 /app/worker.py".into();
+                if changes && d % 2 == 1 {
+                    other.pid = app.pid - 1;
+                }
+                w.now += DAY;
+                let home = || container(d as u8);
+                if changes && d % 3 == 1 {
+                    w.serve(&[(&other, home())]);
+                }
+                w.serve(&[(&app, home()), (&other, home())]);
+                let of = |p: &ProcInfo| w.apps.of(p.pid, p.start).map(|a| a.id.clone());
+                assert_eq!(of(&app), of(&other));
+                // (Every now and then, and for the first time on the last day.)
+                let lines: &[&str] = match d {
+                    2 | 15 | 21 | 26 => &["id", "pg_dump app", "git rev-parse HEAD"],
+                    28 => &["lsblk"],
+                    _ => &[],
+                };
+                for l in lines {
+                    let told = w.severity(&app, l);
+                    let want = match (d, *l) {
+                        (2, "id") | (28, _) => MEDIUM,
+                        _ => None,
+                    };
+                    assert_eq!(told, want, "{} on day {}", l, d);
+                }
+            }
+        }
         // Two long names that begin alike.
         let long = |end: &str| Home::Unit(format!("{}{}.service", "x".repeat(80), end));
         assert_ne!(id_of(&long("a"), &app, None), id_of(&long("b"), &app, None));
+    }
+
+    /// The host was switched off for two months.
+    #[test]
+    fn a_host_that_was_off_still_knows_its_applications() {
+        let app = node(10);
+        let mut w = World::with(&app);
+        assert_eq!(w.severity(&app, "lscpu"), MEDIUM);
+        for off in [0, 60] {
+            w.now += off * DAY;
+            w.memory.runs_today(w.now / DAY);
+            w.serve(&[(&app, container(1))]);
+        }
+        assert_eq!(w.severity(&app, "lscpu"), None);
+        assert_eq!(w.severity(&app, "id"), HIGH, "no longer a first week");
+    }
+
+    /// What it fetches from ever new addresses is one thing, and takes no room
+    /// of what else it does.
+    #[test]
+    fn many_addresses_are_one_thing() {
+        let app = node(10);
+        let mut w = World::new();
+        w.serve(&[(&app, container(1))]);
+        let mut n = 0;
+        let mut fetches = |w: &mut World, hosts: u32| {
+            let all = (0..hosts).map(|_| {
+                n += 1;
+                let host: String = [n / 676, n / 26, n]
+                    .iter()
+                    .map(|i| char::from(b'a' + (i % 26) as u8))
+                    .collect();
+                format!("curl -s https://{}.example.com/feed", host)
+            });
+            let all: Vec<String> = all.collect();
+            all.iter().map(|l| w.runs(&app, l).len()).sum::<usize>()
+        };
+        w.runs(&app, "pg_dump app");
+        w.runs(&app, "id");
+        fetches(&mut w, 110);
+        w.lives(&app, 8);
+        for _ in 0..4 {
+            assert_eq!(fetches(&mut w, 110), 0);
+            assert_eq!(w.severity(&app, "pg_dump app"), None);
+            assert_eq!(w.severity(&app, "id"), None);
+            w.lives(&app, 7);
+        }
     }
 
     #[test]

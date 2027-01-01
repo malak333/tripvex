@@ -251,7 +251,7 @@ of Proxmox VE and Kubernetes.
   reports no new commands. Only days on which it ran count. After two weeks
   without it, learning starts again.
 - After that, a command it has not run before is **medium**, once, and again
-  only after 30 days without it. At most three such findings a day for each
+  only after 35 days without it. At most three such findings a day for each
   application; then one says that there were more.
 - **High** is what hardly anybody but an intruder runs through an application:
   `id` alone, `/etc/shadow`, private SSH keys or a shell's history on the
@@ -260,15 +260,16 @@ of Proxmox VE and Kubernetes.
   Two smaller signs within ten minutes are high as well, such as `whoami` and
   then `cat /etc/passwd`. In the first 7 days these are reported as medium, and
   what was reported then counts as known: the same sign is not reported again
-  until 30 days have passed without it. So read the alerts of the first week.
+  until 35 days have passed without it. So read the alerts of the first week.
 - A command that had ended before it could be read is never high. Neither is
   text that a visitor may have typed: a search for `/etc/shadow`, or an uploaded
   file called `.bash_history`. Nor is a wait until a port answers, here or on
   another machine.
 
 An application is remembered by the name of its unit, or in a container by its
-program, what that runs and its lowest port. An update or a new container of the
-same application does not start the learning again.
+program, what that runs and its lowest port. Several that take connections in one
+container count as one application, the one known longest. An update or a new
+container of the same application does not start the learning again.
 
 **False alarms.** Mostly there is nothing to do: the same command is not
 reported again. These are to be expected:
@@ -279,7 +280,7 @@ reported again. These are to be expected:
   application's container.
 - What an application runs only when it starts is new at its first restart after
   the 7 days. That is one finding, medium unless it is on the list above.
-- A command that keeps coming back because it runs less than once in 30 days:
+- A command that keeps coming back because it runs less than once a month:
   name it in `[[allow.service_shells]]`. The alert shows the entry, unless the
   command has a password in it. **Add one only if you know that the application
   runs that command.**
@@ -338,7 +339,7 @@ On Linux, `proc.service_program` is high when a network service starts
   (`/proc/1/environ`), a `.env`, a `wp-config.php`, a shell history, or a file
   with a login in somebody's home.
 
-Each file is reported once, and again after 30 days without it.
+Each file is reported once, and again after 35 days without it.
 
 **What a visitor may have typed is medium:** what `grep` is to look for, names
 behind other text, and paths with `/../`. An application whose search box runs
@@ -476,8 +477,8 @@ the kernel when a program starts, so a command that ends within these seconds
 program start into its Security log, but normally does not. If it does, the
 agent (extended profile) reads them there and judges each like a process it saw
 itself, with up to three parents. What is known only from that log is high at
-most, says so in `seen_in`, and is reported once in 30 days for the same
-command, program and parent.
+most, says so in `seen_in`, and is reported once for the same command, program
+and parent, and again after 35 days without it.
 
 The agent does not switch this on. `tripvex-agent check` says how it is set, and
 what to type in an administrator's prompt:
@@ -541,13 +542,13 @@ are text that whoever sent the file could choose: they are shown, but never make
 a finding high. What was in the log before the agent was first started is not
 reported; what came while it was stopped is.
 
-- The same threat in the same file is reported once in 30 days, and again if the
-  outcome is worse. Several files with the same threat are one finding. There
+- The same threat in the same file is reported once, and again after 35 days
+  without it or if the outcome is worse. Several files with the same threat are one finding. There
   are at most ten findings of each severity a day, then a summary: somebody who
   uploads files all night cannot bury the rest.
 - A part of Defender that is off is reported once, and again only after it was
   on. A new exclusion, a changed setting and a change that was refused are
-  reported once, and again only after 30 days without them. If another antivirus
+  reported once, and again only after 35 days without them. If another antivirus
   product is installed, Windows switches Defender off: that is one finding.
 - Other antivirus products are not read.
 
@@ -898,6 +899,11 @@ begins for the rules that are new in it.
 | Where each account signs in from (`auth.new_network`) | 14 days, and 5 days with a login | Not reported |
 | Which accounts nobody uses (`auth.unused_account`) | 60 days | Not reported |
 
+**What was reported once** comes back after 35 days without it. Days on which the
+agent did not run don't count. So what runs once a month is reported once, and a
+host that was switched off for weeks does not report again what it has had all
+along.
+
 What these rules rate low is most likely harmless: a package's own file, for
 example. A `severity` that you set for a rule does not raise those, it only
 replaces the higher ones.
@@ -1015,7 +1021,7 @@ prompt, not in a job: cron, timers and CI runners that start a script are left
 out. Whole directories (`tar`, `cp -r`), a `grep -r` for some other word,
 backups, package managers, editors and the programs the files are for do not
 count. A session is told once, a service or a program once until it was not seen
-for 30 days.
+for 35 days.
 
 **False alarm:** somebody who moves a server or sets up a new laptop file by
 file does the same. Nothing has to be changed; the next session is judged anew.
@@ -1049,7 +1055,7 @@ when:
 **Snapshots.** When three or more of one place are deleted, the agent looks at
 what is left: it runs `zfs list`, or counts the snapshots in the directory.
 Clean-up jobs always leave some, so they stay silent or are reported once as
-medium, and again only if they delete far more than before, or after 30 days
+medium, and again only if they delete far more than before, or after 35 days
 without it. A dataset that is destroyed as a whole counts as one, whatever was
 in it. Medium, and once:
 

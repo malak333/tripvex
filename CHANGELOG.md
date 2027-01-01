@@ -139,7 +139,7 @@ In the extended profile:
   the program on disk: one started from `/tmp` is now `proc.suspicious_path`
   too.
 - `proc.lolbin` on Windows reports the same command of the same program and user
-  once in 30 days, not at every start.
+  once, and again after 35 days without it, not at every start.
 - `proc.fileless` has its own steps in the alert.
 
 ### Fixed
