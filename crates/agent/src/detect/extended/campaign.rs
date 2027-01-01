@@ -5,7 +5,7 @@
 //! rated high: a file with such a name in a place where nobody else can put
 //! one. Text that merely mentions a name, such as a search for it, is nothing.
 
-use super::arguments::Told;
+use super::arguments::Said;
 use super::places::Places;
 use super::{code, programs, starts};
 use crate::detect::procs::{self, norm_name};
@@ -172,7 +172,7 @@ pub fn by_root(_places: &Places, _path: &str) -> bool {
 // --------------------------------------------------------------- processes
 
 /// A program that is called like this, or that prints such a word.
-pub fn process(p: &ProcInfo, by_root: &dyn Fn(&str) -> bool) -> Option<Told> {
+pub fn process(p: &ProcInfo, by_root: &dyn Fn(&str) -> bool) -> Option<Said> {
     let words: Vec<&str> = p.cmdline.split_whitespace().collect();
     let script = code::script(&starts::name_of(p), words.get(1..).unwrap_or_default());
     let file = [Some(p.exe.as_str()), script]
@@ -222,7 +222,7 @@ pub fn process(p: &ProcInfo, by_root: &dyn Fn(&str) -> bool) -> Option<Told> {
         .ev("campaign", TOOL)
         .ev("campaign_name", &name)
         .ev("script", script.map(|s| clip(s, 300)).unwrap_or_default());
-    Some(Told {
+    Some(Said {
         finding,
         key,
         hide: Vec::new(),

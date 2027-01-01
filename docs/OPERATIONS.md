@@ -548,7 +548,7 @@ and by host change that:
 |---|---|
 | `also_rules` | These rules too, whatever their severity |
 | `only_rules` | Only these rules, at `min_severity` or higher |
-| `except_rules` | Never these rules, also if they are critical |
+| `except_rules` | Never these rules, also if they are critical. A finding in which another rule found something too (`also` in its evidence) still arrives |
 | `only_hosts` | Only these hosts, by host name or agent id |
 | `except_hosts` | Never these hosts |
 

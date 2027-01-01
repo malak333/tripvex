@@ -4,7 +4,7 @@
 //! That must not make the agent forget what it knows of others, nor bury what
 //! somebody else does. So everything here is kept by user.
 
-use super::{Book, MAX_BOOK};
+use super::MAX_BOOK;
 use crate::util::clip;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -12,8 +12,9 @@ use tripvex_common::{Finding, Severity};
 
 /// So much of a book belongs to one user at most.
 const MOST_OF_ONE: usize = 100;
-/// What was not seen for so many days is told again.
-const AGAIN_DAYS: u64 = 30;
+/// What was not seen for so many days is told again: five weeks, for what runs
+/// on the first of a month, or on its first Sunday.
+pub(super) const AGAIN_DAYS: u64 = 35;
 /// So many findings of one rule about one user are reported in a day.
 const A_DAY: u32 = 10;
 /// Before this day (in 2023) the clock has not been set.
@@ -59,52 +60,26 @@ fn share_of(entry: &str) -> &str {
 
 /// Room for one more of this user. Past their share their own oldest goes, and
 /// when all is full the oldest of whoever has the most.
-fn make_room<T>(all: &mut VecDeque<T>, user: &str, text: impl Fn(&T) -> &str) {
+fn make_room(all: &mut VecDeque<(String, u64)>, user: &str) {
     let user = clip(&user.replace('|', "/"), 64);
-    let of = |e: &T, who: &str| share_of(text(e)) == who;
     loop {
-        let own = all.iter().filter(|e| of(e, share(&user))).count();
+        let own = (all.iter().filter(|(w, _)| share_of(w) == share(&user))).count();
         let whose = if own >= MOST_OF_ONE {
             share(&user).to_string()
         } else if all.len() >= MAX_BOOK {
             let mut have: HashMap<&str, usize> = HashMap::new();
-            for e in all.iter() {
-                *have.entry(share_of(text(e))).or_default() += 1;
+            for (w, _) in all.iter() {
+                *have.entry(share_of(w)).or_default() += 1;
             }
             let most = have.into_iter().max_by_key(|(who, n)| (*n, *who));
             most.map_or_else(String::new, |(who, _)| who.to_string())
         } else {
             return;
         };
-        let oldest = all.iter().position(|e| of(e, &whose));
+        let oldest = all.iter().position(|(w, _)| share_of(w) == whose);
         if oldest.and_then(|i| all.remove(i)).is_none() {
             return;
         }
-    }
-}
-
-impl Book {
-    /// `learn` for something that a user does: of one user a book keeps at
-    /// most `MOST_OF_ONE`. (Not for a book that `learn` is used with.)
-    #[allow(dead_code)] // proc.tunnel, proc.app_shell, cred.metadata, vm.mass_removed
-    pub(super) fn learn_of(&mut self, user: &str, what: &str) -> bool {
-        let what = entry(user, what);
-        if let Some(at) = self.seen.iter().position(|s| *s == what) {
-            if let Some(s) = self.seen.remove(at) {
-                self.seen.push_back(s);
-            }
-            return false;
-        }
-        make_room(&mut self.seen, user, |s| s.as_str());
-        self.changed = true;
-        self.seen.push_back(what);
-        true
-    }
-
-    /// Was this noted with `learn_of` before? (It is not noted now.)
-    #[allow(dead_code)] // (as above)
-    pub(super) fn knows_of(&self, user: &str, what: &str) -> bool {
-        self.seen.contains(&entry(user, what))
     }
 }
 
@@ -123,7 +98,6 @@ pub struct Told {
 impl Told {
     /// Is this to be told? It is noted that it was seen today, so whoever only
     /// learns calls this too, and tells nothing.
-    #[allow(dead_code)] // proc.tunnel, backup.destroyed ...
     pub(in crate::detect) fn tell(&mut self, user: &str, key: &str, today: u64) -> bool {
         self.tell_if(user, key, today, || true)
     }
@@ -150,12 +124,21 @@ impl Told {
         if let Some(i) = at {
             self.seen.remove(i);
         } else {
-            make_room(&mut self.seen, user, |(w, _)| w.as_str());
+            make_room(&mut self.seen, user);
         }
         let day = if today == 0 { last.unwrap_or(0) } else { today };
         self.changed |= last != Some(day);
         self.seen.push_back((what, day));
         tell
+    }
+
+    /// As if all of it had been seen so many days later.
+    pub(super) fn shift(&mut self, days: i64) {
+        // (0: that day is not known.)
+        for (_, day) in self.seen.iter_mut().filter(|(_, day)| *day != 0) {
+            *day = day.saturating_add_signed(days).max(1);
+        }
+        self.changed = true;
     }
 
     /// How many of this user begin like this?
@@ -302,7 +285,8 @@ fn who(share: &str) -> String {
 // ---------------------------------------------------------- one for a start
 
 /// One start, one finding: where several rules report the same process, the
-/// most severe finding stays, with what the others know (`also`: their ids).
+/// most severe finding stays, with what the others know (`also`: their ids,
+/// `also_found`: their titles). Two of one rule are about two things.
 ///
 /// `new`: the rules this is for. `with`: older ones that such a finding is
 /// joined with. Between two of those nothing changes. `seen`: the processes
@@ -332,14 +316,20 @@ pub(super) fn one_per_start(
     }
     let mut gone = HashSet::new();
     for group in groups.into_values() {
-        // The first of the most severe; an older rule's before others.
-        let best = |i: &usize| (found[*i].severity, is(with, &found[*i]), usize::MAX - *i);
+        // The first of the most severe; an older rule's before others. (Nobody
+        // has a use for a decoy: that says more than what was started.)
+        let best = |i: &usize| {
+            let f = &found[*i];
+            let decoy = f.rule == super::decoys::RULE;
+            (f.severity, decoy, is(with, f), usize::MAX - *i)
+        };
         let Some(stays) = group.iter().copied().max_by_key(best) else {
             continue;
         };
         let old = is(with, &found[stays]);
         for i in group {
-            if i == stays || old && is(with, &found[i]) {
+            let same = found[i].rule == found[stays].rule;
+            if i == stays || same || old && is(with, &found[i]) {
                 continue;
             }
             let other = found[i].clone();
@@ -358,6 +348,10 @@ pub(super) fn one_per_start(
             }
             let mut once = HashSet::new();
             also.retain(|a| *a != f.rule && once.insert(a.clone()));
+            let titles = [f.evidence.get("also_found"), Some(&other.title)];
+            let titles: Vec<&str> = titles.into_iter().flatten().map(String::as_str).collect();
+            let titles = titles.join("; ");
+            f.evidence.insert("also_found".into(), titles);
             for (k, v) in other.evidence {
                 f.evidence.entry(k).or_insert(v);
             }
@@ -382,6 +376,22 @@ mod tests {
 
     const DAY: u64 = 20_800;
 
+    /// On the first of each month, and on its first Sunday.
+    #[test]
+    fn a_job_that_runs_once_a_month_is_told_once() {
+        let mut t = Told::default();
+        let mut day = 20_819; // 2027-01-01
+        let mut told = |job: &str, day: u64| usize::from(t.tell("root", job, day));
+        let mut n = 0;
+        for month in [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+            n += told("first", day);
+            // (1970-01-04 was one.)
+            n += told("sunday", day + (10 - day % 7) % 7);
+            day += month;
+        }
+        assert_eq!(n, 2);
+    }
+
     #[test]
     fn how_many_begin_like_this() {
         let mut t = Told::default();
@@ -395,51 +405,54 @@ mod tests {
 
     #[test]
     fn nobody_pushes_out_what_is_known_of_others() {
-        let mut b = Book::default();
-        assert!(b.learn_of("root", "x") && !b.learn_of("root", "x"));
-        assert!(b.learn_of("ann", "x"), "of somebody else");
-        assert!(b.learn_of("", "x") && !b.learn_of("", "x"), "not known who");
+        let mut t = Told::default();
+        assert!(t.tell("root", "x", DAY) && !t.tell("root", "x", DAY));
+        assert!(t.tell("ann", "x", DAY), "of somebody else");
+        assert!(
+            t.tell("", "x", DAY) && !t.tell("", "x", DAY),
+            "not known who"
+        );
         for i in 0..MAX_BOOK {
-            b.learn_of("ann", &format!("n{}", i));
+            t.tell("ann", &format!("n{}", i), DAY);
             // Of a container's numbers there is no end.
-            b.learn_of(&format!("container-uid:{}", i), "n");
-            b.learn_of(&format!("{}", 100_000 + i), "n");
+            t.tell(&format!("container-uid:{}", i), "n", DAY);
+            t.tell(&format!("{}", 100_000 + i), "n", DAY);
         }
-        assert!(b.knows_of("root", "x") && b.knows_of("", "x"));
-        assert!(!b.knows_of("ann", "x"), "their own oldest goes");
-        assert_eq!(b.seen.len(), 3 * MOST_OF_ONE + 2);
+        assert_eq!((t.known("root", "x"), t.known("", "x")), (1, 1));
+        assert_eq!(t.known("ann", "x"), 0, "their own oldest goes");
+        assert_eq!(t.seen.len(), 3 * MOST_OF_ONE + 2);
         // What is seen again stays.
-        let mut b = Book::default();
+        let mut t = Told::default();
         for i in 0..5 * MOST_OF_ONE {
-            b.learn_of("ann", &format!("n{}", i));
-            assert_eq!(b.learn_of("ann", "daily"), i == 0);
+            t.tell("ann", &format!("n{}", i), DAY);
+            assert_eq!(t.tell("ann", "daily", DAY), i == 0);
         }
         // Many users: those with the most make room.
         for u in 0..40 {
             for i in 0..MOST_OF_ONE {
-                b.learn_of(&format!("u{}", u), &format!("n{}", i));
+                t.tell(&format!("u{}", u), &format!("n{}", i), DAY);
             }
         }
-        assert_eq!(b.seen.len(), MAX_BOOK);
-        let mut b = Book::default();
-        b.learn_of("root", "x");
+        assert_eq!(t.seen.len(), MAX_BOOK);
+        let mut t = Told::default();
+        t.tell("root", "x", DAY);
         for u in 0..40 {
             for i in 0..MOST_OF_ONE {
-                b.learn_of(&format!("u{}", u), &format!("n{}", i));
+                t.tell(&format!("u{}", u), &format!("n{}", i), DAY);
             }
         }
-        assert!(b.knows_of("root", "x"));
+        assert_eq!(t.known("root", "x"), 1);
     }
 
     #[test]
     fn names_with_a_bar_and_long_texts() {
-        let mut b = Book::default();
-        assert!(b.learn_of("a", "b|c") && b.learn_of("a|b", "c"));
+        let mut t = Told::default();
+        assert!(t.tell("a", "b|c", DAY) && t.tell("a|b", "c", DAY));
         let long = "x".repeat(2000);
-        assert!(b.learn_of("a", &format!("{}1", long)));
-        assert!(b.learn_of("a", &format!("{}2", long)), "begins alike");
-        assert!(!b.learn_of("a", &format!("{}2", long)));
-        assert!(b.seen.iter().all(|s| s.chars().count() <= 500));
+        assert!(t.tell("a", &format!("{}1", long), DAY));
+        assert!(t.tell("a", &format!("{}2", long), DAY), "begins alike");
+        assert!(!t.tell("a", &format!("{}2", long), DAY));
+        assert!(t.seen.iter().all(|(s, _)| s.chars().count() <= 500));
     }
 
     #[test]
@@ -461,12 +474,14 @@ mod tests {
             .filter(|d| t.tell("root", "chisel", DAY + d))
             .count();
         assert_eq!(told, 1, "every day");
-        assert!(!t.tell("root", "chisel", DAY + 39 + 30));
-        assert!(t.tell("root", "chisel", DAY + 69 + 31), "it is back");
-        assert!(!t.tell("root", "chisel", DAY + 69 + 31));
+        let day = DAY + 39 + AGAIN_DAYS;
+        assert!(!t.tell("root", "chisel", day));
+        let day = day + AGAIN_DAYS + 1;
+        assert!(t.tell("root", "chisel", day), "it is back");
+        assert!(!t.tell("root", "chisel", day));
         // Only a new day is worth a new state file.
         t.changed = false;
-        t.tell("root", "chisel", DAY + 100);
+        t.tell("root", "chisel", day);
         assert!(!t.changed);
         t.tell("root", "chisel", DAY + 101);
         assert!(t.changed);
@@ -490,7 +505,7 @@ mod tests {
         assert!(t.tell("root", "a", DAY + 9000), "far ahead");
         assert!(!t.tell("root", "a", DAY + 2));
         assert!(!t.tell("root", "a", DAY + 3));
-        assert!(t.tell("root", "a", DAY + 3 + 31));
+        assert!(t.tell("root", "a", DAY + 3 + AGAIN_DAYS + 1));
     }
 
     #[test]
@@ -612,5 +627,25 @@ mod tests {
         assert_eq!(join(vec![none("n.one"), none("n.two")], &[]).len(), 2);
         let again = vec![f("n.one", m, 7), f("n.two", h, 7)];
         assert_eq!(join(again, &[(7, 1), (7, 2)]).len(), 2);
+    }
+
+    #[test]
+    fn a_decoy_is_named() {
+        let (m, h) = (Severity::Medium, Severity::High);
+        // Two findings of one rule are about two things: two decoys.
+        let decoy = super::super::decoys::RULE;
+        let (new, with) = (&[decoy, "n.one"], &["o.one"]);
+        let join = |found: Vec<Finding>| one_per_start(found, new, with, [(7, 1)].into_iter());
+        let two = ["a", "b"].map(|p| f(decoy, h, 7).ev("path", p));
+        let got = join(two.to_vec());
+        assert_eq!(
+            got.iter().map(|f| &f.evidence["path"]).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        // Nobody has a use for a decoy: that says more than what was started.
+        let got = join(vec![f("o.one", h, 7), f("n.one", m, 7), f(decoy, h, 7)]);
+        assert_eq!((got.len(), got[0].rule.as_str()), (1, decoy));
+        assert_eq!(got[0].evidence["also"], "o.one, n.one");
+        assert_eq!(got[0].evidence["also_found"], "o.one; n.one");
     }
 }

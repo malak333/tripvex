@@ -8,13 +8,13 @@
 //! costs anything unless one of its rules is on.
 
 #[cfg(test)]
-mod anything;
+pub(super) mod anything;
 mod apps;
 mod arguments;
 mod ask;
 mod campaign;
-mod code;
-mod commands;
+pub(super) mod code;
+pub(super) mod commands;
 pub mod decoys;
 mod defenses;
 mod encryption;
@@ -28,7 +28,7 @@ mod orders;
 pub mod places;
 mod programs;
 mod recovery;
-mod secrets;
+pub(super) mod secrets;
 mod sends;
 mod starts;
 mod startup;
@@ -110,6 +110,7 @@ const TOGETHER_WITH: &[&str] = &[
     "proc.lolbin",
     "proc.piped_shell",
     "proc.suspicious_path",
+    "proc.service_dropped_exe",
     "proc.fileless",
     "proc.deleted_exe",
     "proc.hidden_exe",
@@ -213,6 +214,8 @@ pub struct Memory {
     /// What `arguments` told, and the rules in there whose first pass is over.
     by_arguments: Told,
     looked: BTreeSet<String>,
+    /// The last day on which the agent ran.
+    runs_on: u64,
     /// The day on which `by_arguments` was last compared with all that runs.
     seen_running: u64,
     /// What was told about reads of credentials, where `readers` is not it,
@@ -271,6 +274,31 @@ impl Memory {
         let before = self.held.len();
         self.held.extend(new);
         self.changed |= self.held.len() != before;
+    }
+
+    /// Days on which the agent did not run are none on which something was gone.
+    /// (Nor are those by which a clock was ahead: that is taken back.)
+    pub(super) fn runs_today(&mut self, today: u64) {
+        if today < told::SANE_DAY || today == self.runs_on {
+            return;
+        }
+        let missed = match today.checked_sub(self.runs_on) {
+            Some(days) => days as i64 - 1,
+            None => today as i64 - self.runs_on as i64,
+        };
+        if self.runs_on != 0 && missed != 0 {
+            self.by_arguments.shift(missed);
+            self.told_secrets.shift(missed);
+            self.removals.told.shift(missed);
+            self.told.shift(missed);
+            self.apps.shift(missed);
+            // (Nor did it learn anything on them.)
+            if self.told_since != 0 {
+                self.told_since = self.told_since.saturating_add_signed(missed).max(1);
+            }
+        }
+        self.runs_on = today;
+        self.changed = true;
     }
 
     /// The rules about secrets have seen by now what jobs and applications do
@@ -862,14 +890,10 @@ impl Extended {
         let new = fresh.iter().filter(|_| !self.first);
         let new = started.iter().chain(new);
         let new = new.filter(|c| !procs::allowed(&c.p, cfg));
-        let on = (active(recovery::RULE), active(guests::RULE));
-        if on.0 || on.1 {
+        if active(recovery::RULE) || active(guests::RULE) {
             let (r, g) = (&mut self.recovery, &mut self.guests);
-            let found = removed(r, g, new, all, tripvex_common::now(), memory);
-            out.extend(found.into_iter().filter(|f| match f.rule == guests::RULE {
-                true => on.1,
-                false => on.0,
-            }));
+            let now = tripvex_common::now();
+            out.extend(removed(r, g, new, all, now, memory, active));
         }
         if active(NEW_PROGRAM_RULE) {
             let known = started.iter().chain(fresh.iter().filter(|_| !self.first));
@@ -948,9 +972,18 @@ impl Extended {
                     above = None;
                 }
             }
-            self.secrets.note(o, |by| match start {
-                Some(c) if !c.ancestors.is_empty() => c.ancestors.clone(),
-                _ => above.unwrap_or_else(|| ancestors(by, all)),
+            self.secrets.note(o, |by| {
+                let known = start.map(|c| c.ancestors.clone());
+                let known = known.filter(|a| !a.is_empty()).or(above);
+                let known = known.unwrap_or_default();
+                if known.first().is_some_and(was_read) {
+                    return known;
+                }
+                let started_by = |pid| kevents::started_by(pid).map(|(by, _)| by);
+                match ancestors(by, all, started, started_by) {
+                    none if none.is_empty() => known,
+                    found => found,
+                }
             });
         }
         let start_up = startup_rules(cfg);
@@ -1383,6 +1416,7 @@ fn removed<'a>(
     all: &[ProcInfo],
     now: u64,
     memory: &mut Memory,
+    on: impl Fn(&str) -> bool,
 ) -> Vec<Finding> {
     for c in new {
         recovery.started(c, now);
@@ -1396,6 +1430,8 @@ fn removed<'a>(
     let mut found = recovery.judged(now, guests.is_node());
     found.extend(guests.judged(disks, now, &mut memory.removals.node));
     memory.removals_wait = recovery.waits() || guests.waits();
+    // (Before they are noted: what is switched off makes nothing worse.)
+    found.retain(|f| on(&f.f.rule));
     recovery.tell(found, memory, now)
 }
 
@@ -1483,12 +1519,39 @@ fn what_it_was<'a, I: Iterator<Item = &'a ProcInfo>>(
     }
 }
 
-fn ancestors(p: &ProcInfo, all: &[ProcInfo]) -> Vec<ProcInfo> {
+/// Of a process that ended while it was looked at only the program is known:
+/// not what it ran, nor who started it.
+fn was_read(p: &ProcInfo) -> bool {
+    p.start > 0 || !p.cmdline.is_empty()
+}
+
+/// What stands above a process, past those that are gone: of `php`, `sh -c`
+/// and `cat` only the first may still be there. `started_by`: who started it.
+fn ancestors(
+    p: &ProcInfo,
+    all: &[ProcInfo],
+    started: &[Captured],
+    started_by: impl Fn(u32) -> Option<u32>,
+) -> Vec<ProcInfo> {
     let up = |pid: u32| all.iter().find(|q| q.pid == pid);
-    std::iter::successors(up(p.ppid), |q| up(q.ppid).filter(|n| n.pid != q.pid))
-        .take(3)
-        .cloned()
-        .collect()
+    let mut at = p.ppid;
+    for _ in 0..4 {
+        if let Some(q) = up(at) {
+            let more = |q: &&ProcInfo| up(q.ppid).filter(|n| n.pid != q.pid);
+            let above = std::iter::successors(Some(q), more);
+            return above.take(3).cloned().collect();
+        }
+        let gone = started.iter().rfind(|c| c.p.pid == at);
+        if let Some(c) = gone.filter(|c| c.ancestors.first().is_some_and(was_read)) {
+            let above = std::iter::once(&c.p).chain(&c.ancestors);
+            return above.cloned().collect();
+        }
+        match started_by(at) {
+            Some(by) => at = by,
+            None => break,
+        }
+    }
+    Vec::new()
 }
 
 /// The users that web services run as.
@@ -1584,6 +1647,19 @@ mod tests {
         assert!(m.knows_the_host(19_908));
         m.start_over();
         assert!(!m.knows_the_host(19_909));
+    }
+
+    /// It was installed, and the host switched off for the winter.
+    #[test]
+    fn days_without_the_agent_teach_nothing() {
+        let mut m = Memory::default();
+        let days = (20_000..20_003).chain(20_100..20_107);
+        let knows = days.map(|day| {
+            m.runs_today(day);
+            m.knows_the_host(day)
+        });
+        let knows: Vec<bool> = knows.collect();
+        assert_eq!(knows.iter().position(|k| *k), Some(8));
     }
 
     #[test]
@@ -1865,6 +1941,38 @@ mod tests {
             let is = what_it_was(54, by, ran, || std::iter::once(&sudo));
             assert_eq!(is.is_some(), check, "{}", cmdline);
         }
+    }
+
+    #[test]
+    fn who_started_it_is_found_past_those_that_are_gone() {
+        let p = |pid: u32, ppid: u32, cmdline: &str| ProcInfo {
+            pid,
+            ppid,
+            start: 5,
+            cmdline: cmdline.into(),
+            ..Default::default()
+        };
+        let (init, php) = (p(1, 0, "init"), p(7, 1, "php -S"));
+        let all = [init.clone(), php.clone()];
+        let sh = starts::tests::captured(p(20, 7, "sh -c"), &[php, init]);
+        let husk = starts::tests::captured(p(20, 7, "sh -c"), &[ProcInfo::default()]);
+        let nobody = |_| None;
+        let forks = |pid| match pid {
+            22 => Some(21),
+            21 => Some(20),
+            20 => Some(7),
+            _ => None,
+        };
+        let of = |ppid: u32, started: &[Captured], by: &dyn Fn(u32) -> Option<u32>| {
+            let above = ancestors(&p(30, ppid, "cat"), &all, started, by);
+            above.iter().map(|a| a.pid).collect::<Vec<_>>()
+        };
+        assert_eq!(of(7, &[], &nobody), [7, 1]);
+        assert_eq!(of(20, &[sh], &nobody), [20, 7, 1]);
+        assert!(of(20, &[], &nobody).is_empty());
+        assert_eq!(of(20, &[husk], &forks), [7, 1]);
+        assert_eq!(of(22, &[], &forks), [7, 1]);
+        assert!(of(30, &[], &|pid| Some(pid)).is_empty(), "in a circle");
     }
 
     #[test]

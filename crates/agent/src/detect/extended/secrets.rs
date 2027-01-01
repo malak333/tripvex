@@ -7,7 +7,7 @@
 //! or a chroot give it another one.
 
 mod joined;
-pub mod names;
+pub(in crate::detect) mod names;
 
 use super::code::{self, Given as Runs};
 use super::places::{self, Places};
@@ -1671,8 +1671,13 @@ impl Secrets {
                 f.severity <= *severity && (told.contains("hashes") || !kinds.contains("hashes"))
             });
             let keys = |keys: Vec<String>, learn: &mut dyn FnMut(String) -> bool| {
+                // (0.8.0 did not know the logins of AI tools: a job that it knew
+                // is not new because of them.)
+                let ai = |k: &String| k.ends_with("|ai");
+                let only = keys.iter().all(ai);
                 // (All of them, and not only up to the first new one.)
-                keys.into_iter().filter(|k| learn(k.clone())).count() > 0
+                let new = keys.into_iter().filter(|k| learn(k.clone()));
+                new.filter(|k| only || !ai(k)).count() > 0
             };
             let sessions = &mut self.sessions;
             let new = match again {
@@ -2126,6 +2131,7 @@ mod tests {
     fn who_reads_password_hashes() {
         let shadow = |cmd: &str, exe: &str| rated(cmd, exe, &["/etc/shadow"]);
         assert_eq!(shadow("cp /etc/shadow /root/.s", "/usr/bin/cp"), HIGH);
+        assert_eq!(shadow("cp /etc/shadow /root/.s", "/usr/bin/gnucp"), HIGH);
         assert_eq!(shadow("base64 -w0 /etc/shadow", "/usr/bin/base64"), HIGH);
         assert_eq!(shadow("dd if=/etc/shadow of=/tmp/x", "/usr/bin/dd"), HIGH);
         assert_eq!(
@@ -2648,6 +2654,30 @@ mod tests {
         let held = s.held();
         assert_eq!(held.len(), MAX_HELD + 1);
         assert_eq!(held.last().unwrap().0.file.kind, "hashes");
+    }
+
+    /// 0.8.0 did not watch the logins of AI tools, so what it kept of a nightly
+    /// job does not name them.
+    #[test]
+    fn after_the_update_a_known_job_is_not_reported_again() {
+        let mut m = Memory::default();
+        let mut night = |files: &[&str]| {
+            let mut s = Secrets::default();
+            for f in files {
+                let p = by("python3 /usr/local/bin/keep.py", "/usr/bin/python3");
+                let above = vec![
+                    by("/bin/sh -c /usr/local/bin/keep.py", "/usr/bin/dash"),
+                    by("/usr/sbin/cron -f", "/usr/sbin/cron"),
+                ];
+                s.note(opened(p, f), |_| above);
+            }
+            let f = judged(&mut s, &mut m, Instant::now());
+            f.iter().map(|f| f.severity).collect::<Vec<_>>()
+        };
+        assert_eq!(night(&[KEY, AWS, KUBE]), [Severity::High]);
+        assert_eq!(night(&[KEY, AWS, KUBE]), []);
+        assert_eq!(night(&[KEY, AWS, KUBE, AI]), []);
+        assert_eq!(night(&[KEY, AWS, KUBE, AI, "/home/ann/.netrc"]).len(), 1);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! pipe they read, which file lies behind their standard input) is noted as
 //! they start, and put together in the next pass.
 
-use super::arguments::Told;
+use super::arguments::Said;
 use super::code;
 use super::places::{self, Places};
 use super::starts::{arguments, called};
@@ -803,7 +803,7 @@ fn contacts(p: &ProcInfo) -> Vec<String> {
 
 /// A program is told to contact a site where anybody can leave something for
 /// somebody else, and nobody knows who.
-pub fn dropped(p: &ProcInfo) -> Option<Told> {
+pub fn dropped(p: &ProcInfo) -> Option<Said> {
     let (host, (site, collects)) = contacts(p)
         .into_iter()
         .find_map(|h| drop_site(&h).map(|s| (h, s)))?;
@@ -824,7 +824,7 @@ pub fn dropped(p: &ProcInfo) -> Option<Told> {
         .ev("destination", &host)
         .ev("site", site);
     let key = format!("{name}|{site}");
-    Some(Told {
+    Some(Said {
         finding,
         key,
         hide: Vec::new(),

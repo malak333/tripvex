@@ -17,7 +17,7 @@ use super::extended::{self, same_program, today, without_numbers};
 use super::procs::{self, norm_name, Captured};
 use super::{rule_active, same_key, told_once};
 use crate::config::Config;
-use events::{Aside, Event, Read};
+use events::{Aside, Channel, Event, Read};
 use serde::{Deserialize, Serialize};
 use starts::Start;
 use std::cell::RefCell;
@@ -82,7 +82,7 @@ pub struct Windows {
     warned: Option<Instant>,
     /// When it was last seen that the log is still the same.
     checked: Option<Instant>,
-    security: Aside<Option<Read>>,
+    security: Aside<Result<Read, u32>>,
     listed: HashMap<u32, Listed>,
     /// The last start of each process number, to name parents that are gone.
     recent: HashMap<u32, (Instant, ProcInfo)>,
@@ -91,8 +91,11 @@ pub struct Windows {
     policy: Aside<Option<bool>>,
     asked: Option<Instant>,
     records: Option<bool>,
-    log: Aside<Option<Read>>,
+    log: Aside<Result<Read, u32>>,
     next_defender: Option<Instant>,
+    /// Looks in a row that Defender's log did not answer.
+    unheard: u32,
+    unheard_told: Option<Instant>,
     /// Defender's service was last seen then.
     protected: Option<Instant>,
 }
@@ -130,6 +133,8 @@ impl Windows {
             records: None,
             log: Aside::default(),
             next_defender: None,
+            unheard: 0,
+            unheard_told: None,
             protected: None,
         }
     }
@@ -152,42 +157,34 @@ impl Windows {
             self.last = None;
             return Vec::new();
         }
-        let Some(last) = self.last else {
-            // What was before is not looked at.
-            if let Some(read) = self.look_for_starts(0, true) {
-                self.last = Some(read.events.first().map_or(0, |e| e.record));
+        const SECURITY: [&str; 2] = ["Microsoft-Windows-Security-Auditing", "EventID=4688"];
+        // (It may have been cleared, and counts from the beginning again.)
+        let check = self.checked.is_none_or(|t| t.elapsed() > MINUTE);
+        let last = self.last;
+        let read = self.security.ask(&format!("{:?}", last), WAIT, move || {
+            let mut log = Channel::new("Security", SECURITY[0], SECURITY[1]);
+            events::look(&mut log, last, check, MOST_STARTS)
+        });
+        let Some(read) = read else {
+            // It is still being read, which a later pass finds done. (Or
+            // somebody holds the service: no look takes so long.)
+            if self.security.waits() > MINUTE {
+                self.behind = self.behind.max(2);
+                self.looked(None);
             }
             return Vec::new();
         };
-        let Some(read) = self.look_for_starts(last, false) else {
-            return Vec::new();
-        };
-        self.last = read.events.iter().map(|e| e.record).max().or(self.last);
-        if read.events.is_empty() && self.checked.is_none_or(|t| t.elapsed() > MINUTE) {
-            // It may have been cleared, and counts from the beginning again.
+        if check {
             self.checked = Some(Instant::now());
-            let newest = self.look_for_starts(0, true);
-            let newest = newest.and_then(|r| r.events.first().map(|e| e.record));
-            if newest.is_some_and(|n| n < last) {
-                self.last = Some(0);
-            }
         }
+        self.looked(read.as_ref().ok());
+        let Ok(read) = read else { return Vec::new() };
+        self.last = Some(read.last);
         read.events
     }
 
-    /// `None`: the log is still being read, which a later pass finds done, or
-    /// cannot be.
-    fn look_for_starts(&mut self, after: u64, newest: bool) -> Option<Read> {
-        let query = events::query("Microsoft-Windows-Security-Auditing", "EventID=4688", after);
-        let most = if newest { 1 } else { MOST_STARTS };
-        let question = format!("{} {}", most, query);
-        let ask = move || events::read("Security", &query, newest, most);
-        let read = self.security.ask(&question, WAIT, ask)?;
-        self.looked(read.as_ref());
-        read
-    }
-
     /// When to look into the log again, and what the operator has to know.
+    /// `None`: it does not answer.
     fn looked(&mut self, read: Option<&Read>) {
         let nothing = read.is_none_or(|r| r.more && r.events.is_empty());
         let pause = match read {
@@ -470,11 +467,19 @@ impl Windows {
             return out;
         }
         let last = memory.of_windows().0.defender.last;
-        let read = self.look(last);
+        let read = self.log.ask(&format!("{:?}", last), WAIT, move || {
+            let mut log = Channel::new(defender::LOG, defender::PROVIDER, defender::IDS);
+            events::look(&mut log, last, true, 500)
+        });
+        let none = matches!(read, Some(Err(events::NO_LOG)));
+        self.heard(read.as_ref().is_some_and(|r| r.is_ok()) || none);
         // (It does not exist everywhere: seldom asked for then.)
-        let often = if read.is_some() { 1 } else { 20 };
+        let often = if none { 20 } else { 1 };
         self.next_defender = Some(Instant::now() + often * DEFENDER_EVERY);
-        let (mut events, last) = read.unwrap_or((Vec::new(), last));
+        let (mut events, last) = match read {
+            Some(Ok(read)) => (read.events, Some(read.last)),
+            _ => (Vec::new(), last),
+        };
         events.retain(|e| if e.id < 5000 { found } else { off });
         let (windows, told, daily) = memory.of_windows();
         windows.changed |= windows.defender.last != last || windows.waits();
@@ -489,28 +494,14 @@ impl Windows {
         out
     }
 
-    /// Events of Defender after this record, and the last one now.
-    fn look(&mut self, last: Option<u64>) -> Option<(Vec<Event>, Option<u64>)> {
-        let mut read = |after: u64, newest: bool, most: usize| {
-            let query = events::query(defender::PROVIDER, defender::IDS, after);
-            let question = format!("{} {}", most, query);
-            let ask = move || events::read(defender::LOG, &query, newest, most);
-            self.log.ask(&question, WAIT, ask).flatten()
-        };
-        let newest = read(0, true, 1)?.events.first().map_or(0, |e| e.record);
-        let from = match last {
-            // What was before the agent is not news.
-            None => return Some((Vec::new(), Some(newest))),
-            // The log was cleared.
-            Some(last) if newest < last => 0,
-            Some(last) => last,
-        };
-        if newest == from {
-            return Some((Vec::new(), Some(from)));
+    /// Did Defender's log answer?
+    fn heard(&mut self, answer: bool) {
+        self.unheard = if answer { 0 } else { self.unheard + 1 };
+        let told = self.unheard_told;
+        if self.unheard >= 3 && told.is_none_or(|t| t.elapsed() > 60 * MINUTE) {
+            self.unheard_told = Some(Instant::now());
+            crate::warn!("Microsoft Defender's log cannot be read, or takes too long: what Defender finds, and that it is switched off, is not reported until it can");
         }
-        let events = read(from, false, 500)?.events;
-        let last = events.iter().map(|e| e.record).max().unwrap_or(from);
-        Some((events, Some(last)))
     }
 
     fn still_on(
@@ -687,10 +678,10 @@ fn recording(starts: Option<bool>, with_commands: bool) -> Vec<String> {
         (Some(false), _) => &[
             "program starts: Windows does not record them, so commands that end within a few seconds are not seen.",
             "  To change that, in an administrator's prompt:",
-            "    auditpol /set /subcategory:{0CCE922B-69AE-11D9-BED3-505054503030} /success:enable",
+            "    auditpol /set \"/subcategory:{0CCE922B-69AE-11D9-BED3-505054503030}\" /success:enable",
             COMMANDS,
-            "    wevtutil sl Security /ms:536870912",
-            "  The last line gives the log room (512 MB): the commands of Tripvex alone fill about 100 MB a day.",
+            "    wevtutil sl Security /ms:134217728",
+            "  The last line gives the log room (128 MB): the commands of Tripvex alone fill about 100 MB a day. A larger one takes longer to search for logins, at every pass.",
             PASSWORDS,
             "  In a domain, set both in Group Policy: a local setting is overwritten there.",
         ],
@@ -811,6 +802,7 @@ mod tests {
                 events: vec![Event::default(); n],
                 more,
                 took: Duration::from_millis(took),
+                ..Read::default()
             });
             let now = Instant::now();
             w.looked(read.as_ref());

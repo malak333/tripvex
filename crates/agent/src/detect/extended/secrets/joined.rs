@@ -6,7 +6,7 @@
 //! each file says all there is to say.
 
 use super::super::told::share;
-use super::super::{same_program, today};
+use super::super::{same_program, today, was_read};
 use super::names;
 use super::*;
 use crate::detect::procs::Captured;
@@ -68,6 +68,8 @@ pub fn behind(
         }
         match what_runs(&name, a, &above[i + 1..]) {
             Runs::Script(_) | Runs::Module(_) => script = true,
+            // (It was over before anybody looked: most likely a `sh -c`.)
+            _ if shell(&name) && !was_read(a) => {}
             Runs::Input | Runs::Nothing if shell(&name) => {
                 // What a shell runs in its first moments is in its start-up
                 // files, or comes through a pipe. (In 1/100 s.)
@@ -205,8 +207,15 @@ impl Joined {
             let files = kinds.entry(counts_as(f)).or_default();
             files.push(f.path.display().to_string());
         }
+        // (Of a `cat` that is gone the user is not known: most likely that of
+        // what started it.)
+        let mut by = r.by.clone();
+        if by.user.is_empty() {
+            let known = r.above.iter().find(|a| !a.user.is_empty());
+            by.user = known.map_or_else(String::new, |a| a.user.clone());
+        }
         for (kind, files) in kinds {
-            self.add(&who, &r.by, (kind, &files.join(", ")), (new, typed), told);
+            self.add(&who, &by, (kind, &files.join(", ")), (new, typed), told);
         }
     }
 
@@ -671,6 +680,24 @@ mod tests {
         let mut job = below("python3 -c x", "/usr/bin/python3.13");
         job[2] = up(3, "/usr/sbin/CRON -f", "/usr/sbin/cron");
         assert_eq!(cat(&job, &[KEY, AWS, KUBE]), None);
+
+        // What is left of a `sh -c` that ended meanwhile is no login, and a
+        // `cat` that is gone belongs to the user of what started it.
+        let husk = |pid: u32| ProcInfo {
+            pid,
+            name: "dash".into(),
+            exe: "/usr/bin/dash".into(),
+            ..Default::default()
+        };
+        let mut h = Host::default();
+        for (i, f) in [KEY, AWS, KUBE].iter().enumerate() {
+            let fpm = up(7, "php-fpm: pool www", "/usr/sbin/php-fpm8.4");
+            h.user = (i == 1).then_some("");
+            let told = h.cat(&[husk(100 + i as u32), fpm], &[f]);
+            assert_eq!(told, if i == 2 { HIGH } else { None });
+        }
+        let who = behind(&[husk(9)], &by("cat x", "/usr/bin/cat"), &|_| false);
+        assert_eq!(who, (None, false));
 
         // The first moments of a shell are its start-up files.
         let mut young = login(5);

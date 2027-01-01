@@ -15,7 +15,7 @@ const RULES: [&str; 3] = [campaign::RULE, sends::DROP_RULE, tunnels::RULE];
 const COMES_UP: Duration = Duration::from_secs(600);
 
 /// What one of these rules says about a start.
-pub struct Told {
+pub struct Said {
     pub finding: Finding,
     /// The same thing again, whichever process it is.
     pub key: String,
@@ -23,7 +23,7 @@ pub struct Told {
     pub hide: Vec<String>,
 }
 
-impl Told {
+impl Said {
     /// How this is noted. `sure`: as something bad.
     fn what(&self, sure: bool) -> String {
         let sure = if sure { "|sure" } else { "" };
@@ -106,7 +106,7 @@ impl Here<'_> {
 
     /// What the rules that are `on` say of one program. `p`: what runs, where
     /// the dynamic loader was asked to start it.
-    fn found(&self, on: [bool; 3], started: &ProcInfo, p: &ProcInfo) -> Vec<Told> {
+    fn found(&self, on: [bool; 3], started: &ProcInfo, p: &ProcInfo) -> Vec<Said> {
         if procs::allowed(p, self.cfg) || procs::allowed(started, self.cfg) {
             return Vec::new();
         }
@@ -118,7 +118,7 @@ impl Here<'_> {
         found.into_iter().flatten().collect()
     }
 
-    fn tunnel(&self, started: &ProcInfo, p: &ProcInfo) -> Option<Told> {
+    fn tunnel(&self, started: &ProcInfo, p: &ProcInfo) -> Option<Said> {
         // (That rule has it already.)
         let told = rule_active(self.cfg, "proc.attack_tool");
         if told && procs::attack_tool(started, self.cfg).is_some() {
@@ -138,7 +138,7 @@ impl Here<'_> {
         &self,
         p: &ProcInfo,
         above: &[ProcInfo],
-        t: Told,
+        t: Said,
         memory: &mut Memory,
     ) -> Option<Finding> {
         let sure = t.finding.severity >= Severity::High;
@@ -174,12 +174,15 @@ impl Here<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::starts::tests::p;
+    use super::super::told::AGAIN_DAYS;
     use super::super::{Extended, RULES};
     use super::*;
     use crate::state::State;
     use tripvex_common::Severity::*;
 
     const DAY: u64 = 20_800;
+    /// Seen for forty days, then gone for long enough.
+    const BACK: u64 = DAY + 39 + AGAIN_DAYS + 1;
 
     fn extended() -> Config {
         Config::parse("[detect]\nprofile = \"extended\"").unwrap()
@@ -232,12 +235,12 @@ mod tests {
             (1..40).map(|d| found(DAY + d, &mut m).len()).sum::<usize>(),
             0
         );
-        assert_eq!(found(DAY + 39 + 31, &mut m), [High]);
+        assert_eq!(found(BACK, &mut m), [High]);
         // Another number in the name is nothing new, another user is.
         let other = [start("/usr/local/bin/artx-2", "artx-2", "root")];
-        assert!(judged(&cfg, DAY + 71, &other, &mut m).is_empty());
+        assert!(judged(&cfg, BACK + 1, &other, &mut m).is_empty());
         let other = [start("/usr/local/bin/artx-2", "artx-2", "ann")];
-        assert_eq!(judged(&cfg, DAY + 71, &other, &mut m).len(), 1);
+        assert_eq!(judged(&cfg, BACK + 1, &other, &mut m).len(), 1);
     }
 
     /// A state file of 0.8.0 knows none of this.
@@ -256,6 +259,28 @@ mod tests {
         assert!(judged(&cfg, DAY + 1, &bad, &mut m).is_empty());
         m.start_over();
         assert_eq!(judged(&cfg, DAY + 1, &bad, &mut m)[0].severity, Medium);
+    }
+
+    /// Switched off over the summer: nothing was gone, nobody looked. Nor does
+    /// a clock that is ahead for an hour change anything.
+    #[test]
+    fn a_host_that_was_off_for_a_month_knows_its_own_tunnel() {
+        let cfg = extended();
+        let mut m: Memory = serde_json::from_str("{\"learned\":true}").unwrap();
+        let own = || start("/opt/x", "x client 192.0.2.7:80 R:socks", "root");
+        let mut look = |today: u64, started: &[Captured]| {
+            m.runs_today(today);
+            judged(&cfg, today, started, &mut m).len()
+        };
+        // The first look after the update, and each day after that.
+        assert_eq!(look(DAY, &[own()]), 1);
+        assert_eq!((1..10).map(|d| look(DAY + d, &[own()])).sum::<usize>(), 0);
+        for day in [DAY + 100, DAY + 900, DAY + 101] {
+            assert_eq!(look(day, &[own()]), 0, "{}", day);
+        }
+        // It was gone for so long while the agent ran.
+        assert_eq!((102..140).map(|d| look(DAY + d, &[])).sum::<usize>(), 0);
+        assert_eq!(look(DAY + 140, &[own()]), 1);
     }
 
     #[test]
@@ -311,7 +336,7 @@ mod tests {
             let mut on = |day| severities(&cfg, day, start("/opt/x", cmd, "root"), &mut m);
             assert_eq!(on(DAY), [want]);
             assert!((1..40).all(|d| on(DAY + d).is_empty()));
-            assert_eq!(on(DAY + 39 + 31), [want]);
+            assert_eq!(on(BACK), [want]);
         }
     }
 

@@ -270,6 +270,23 @@ pub fn encoded(cmdline: &str) -> Option<String> {
         .find_map(|program| encoded_in(words.get(program + 1..)?))
 }
 
+/// Is this all it does: show a page in the browser? Tools made with Node.js do
+/// so in this way. Within quotes only `$` and a backtick do something, and no
+/// quote of any kind is left in there.
+pub fn opens_a_page(code: &str) -> bool {
+    let Some((verb, rest)) = code.trim().split_once(' ') else {
+        return false;
+    };
+    let quoted = ['"', '\'']
+        .iter()
+        .find_map(|q| rest.trim().strip_prefix(*q)?.strip_suffix(*q));
+    let address = quoted.unwrap_or("").to_ascii_lowercase();
+    let starts = ["start", "start-process", "saps"];
+    starts.contains(&verb.to_ascii_lowercase().as_str())
+        && (address.starts_with("http://") || address.starts_with("https://"))
+        && (address.bytes()).all(|b| b.is_ascii_graphic() && !b"\"'`$".contains(&b))
+}
+
 fn encoded_in(words: &[String]) -> Option<String> {
     let mut words = words.iter();
     while let Some(w) = words.next() {
@@ -628,6 +645,30 @@ mod tests {
             "",
         ] {
             assert_eq!(encoded(cmd), None, "{}", cmd);
+        }
+    }
+
+    #[test]
+    fn what_only_opens_a_page() {
+        for code in [
+            "Start \"http://localhost:5173/\"",
+            "start-process 'https://auth.example.com/login?state=a;b&c=(d)'",
+        ] {
+            assert!(opens_a_page(code), "{}", code);
+        }
+        for code in [
+            "Start \"http://192.0.2.1/$(iex x)\"",
+            "Start \"http://192.0.2.1/`\"; iex x\"",
+            "Start \"http://192.0.2.1/\"; iex \"x\"",
+            "Start \"http://192.0.2.1/\u{201d}; iex x #\"",
+            "Start \"http://192.0.2.1/\" -Wait",
+            "Start \"calc.exe\"",
+            "Start http://192.0.2.1/",
+            "iex \"http://192.0.2.1/\"",
+            "Start \"",
+            "Start",
+        ] {
+            assert!(!opens_a_page(code), "{}", code);
         }
     }
 

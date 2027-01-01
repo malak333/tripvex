@@ -933,6 +933,8 @@ mod tests {
         m: Memory,
         up: BTreeMap<u32, u64>,
         now: u64,
+        /// The rule that is switched off.
+        off: &'static str,
     }
 
     impl Drop for Node {
@@ -962,6 +964,7 @@ mod tests {
                 m: Memory::default(),
                 up: guests.map(|g| (g, 0)).collect(),
                 now: T,
+                off: "",
                 dir,
             };
             n.storages("zfspool: local-zfs\n\tpool rpool/data\n\tcontent images,rootdir\n");
@@ -1072,6 +1075,7 @@ mod tests {
                 &all,
                 self.now,
                 &mut self.m,
+                |rule| self.off != rule,
             )
         }
 
@@ -1134,6 +1138,20 @@ mod tests {
         };
         seen_as_roots(&c.p);
         c
+    }
+
+    #[test]
+    fn a_rule_that_is_off_makes_nothing_worse() {
+        for (off, want) in [("", High), (RULE, Medium)] {
+            let mut n = Node::new("off", 100..104);
+            n.off = off;
+            n.stop(100..104);
+            assert_eq!(n.wait(60).len(), usize::from(off.is_empty()));
+            let c = command(1, "/usr/sbin/zfs destroy rpool/srv@a,b,c,d,e");
+            let mut f = n.started(&[c]);
+            f.extend(n.wait(60));
+            assert_eq!(rated(&f), [(BACKUP_RULE, want)]);
+        }
     }
 
     #[test]
@@ -1352,7 +1370,7 @@ mod tests {
         n.started(&[command(1, "/usr/sbin/lvremove -f vg/a vg/b vg/c vg/d vg/e")]);
         let f = n.wait(60);
         assert_eq!(rated(&f), [(BACKUP_RULE, High)]);
-        assert!(f[0].evidence["also"].contains("guests stopped"));
+        assert!(f[0].evidence["together_with"].contains("guests stopped"));
     }
 
     #[test]

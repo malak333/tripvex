@@ -131,7 +131,8 @@ In every profile:
 - Windows: `allow.process_paths` no longer distinguishes upper and lower case,
   as Windows itself does not.
 - Windows: command lines are read from the kernel, whole, and no longer by
-  starting PowerShell for each (Windows 7 and 8 still do).
+  starting PowerShell for each (Windows 7 and 8 still do). The agent does not
+  wait for a process that holds up the answer, and names it in its log.
 
 In the extended profile:
 
@@ -139,8 +140,15 @@ In the extended profile:
   the program on disk: one started from `/tmp` is now `proc.suspicious_path`
   too.
 - `proc.lolbin` on Windows reports the same command of the same program and user
-  once in 30 days, not at every start.
+  once, and again after 35 days without it, not at every start.
 - `proc.fileless` has its own steps in the alert.
+
+On the server:
+
+- Notifiers also go by the rules that are named in a finding's `also`: where
+  several rules of the extended profile report the same start, the agent sends
+  one finding. `only_rules = ["honeytoken.*"]` gets it if a decoy was read, and
+  `except_rules` does not drop it because of the other rule.
 
 ### Fixed
 
@@ -154,8 +162,32 @@ In the extended profile:
   network, and a host that acts on it was cut off: `/bin/sh -c "python3 -c
   'import socket; ...'"` (the shell's own path was taken for the shell the code
   starts), health checks with PHP's `fsockopen`, Ruby's `TCPSocket` or
-  PowerShell's `TcpClient` that only see whether a port answers, and those that
-  ask a service of the same host through bash's `/dev/tcp`.
+  PowerShell's `TcpClient` that only see whether a port answers, bash lines that
+  wait until a port of another machine answers
+  (`until (echo > /dev/tcp/db/5432) 2>/dev/null; do sleep 1; done`), and those
+  that ask a service of the same host through bash's `/dev/tcp`.
+- **A visitor could cut a host off by typing something.** Where an application
+  passes text on to `grep`, `curl`, `git` or the like, a reverse shell or a
+  `stratum+tcp://` address in that text was `proc.reverse_shell` or
+  `proc.attack_tool`, both critical, and `curl ... | sh` in it was `proc.lolbin`.
+  These rules now look at what a line runs, not at the text in it: in quotes,
+  in a here document, or what a script or `sh -c '... "$1"' sh TEXT` is given.
+  The same in a line within the line (`docker exec web sh -c "grep '...' x"`,
+  `eval`, `ssh`).
+  They also find some lines they missed: with other file numbers
+  (`exec 196<>/dev/tcp/...`), `python3 -c` and `perl -e` that run what comes from
+  the connection, and `busybox nc -e`.
+- `proc.service_program` was high when a service was asked to search for
+  `/etc/passwd` or the like, and again for each such search. That is medium now,
+  and told once for each file.
+- On Ubuntu 26.04, where `cp` and others are links to `gnucp`, the rules of the
+  extended profile did not know them by that name.
+- `proc.lolbin` was high when a tool made with Node.js opened a page in the
+  browser on Windows (`vite`, the login of a command line tool): that starts
+  PowerShell with an encoded command. It is left alone if opening one web address
+  is all it does.
+- Windows: the agent's log says so when the Security log takes too long to search
+  for logins.
 - The evidence `ran` of `proc.service_shell` says so when the program it names
   may have been started by another process.
 - `cred.read` on systems without fanotify missed files that were named relative

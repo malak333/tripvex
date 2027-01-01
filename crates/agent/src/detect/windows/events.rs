@@ -4,7 +4,7 @@
 use crate::detect::bans::{civil, utc};
 use crate::detect::logins::xml_tag;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// One event, from its XML.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -123,18 +123,128 @@ fn time(s: &str) -> Option<u64> {
 }
 
 /// What a look into a log brought.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Read {
     pub events: Vec<Event>,
     /// There are more than were asked for, or than there was time for.
     pub more: bool,
+    /// After this record the next look begins.
+    pub last: u64,
     pub took: Duration,
+}
+
+/// What gives out the events of a log: Windows, or a test. What goes wrong has
+/// Windows' number.
+pub trait Log {
+    /// From now on those after this record. `None`: from the newest back.
+    fn seek(&mut self, after: Option<u64>) -> Result<(), u32>;
+    /// The next ones as XML, at most so many. An empty list: that was all.
+    fn next(&mut self, most: usize, wait: Duration) -> Result<Vec<String>, u32>;
+}
+
+/// There is no such log.
+pub const NO_LOG: u32 = 15007;
+/// So many are asked for at a time.
+const AT_ONCE: usize = 16;
+const MOST_TIME: Duration = Duration::from_secs(30);
+
+/// The events after the record `last`, the oldest first. Without `last` there
+/// are none: what was before is no news. `check`: has the log been cleared, and
+/// counts from the beginning again?
+///
+/// All in one question. The answer to a second one would come too late each
+/// time where the log is slow.
+pub fn look(log: &mut impl Log, last: Option<u64>, check: bool, most: usize) -> Result<Read, u32> {
+    let began = Instant::now();
+    let mut read = match last {
+        Some(last) => after(log, last, most)?,
+        None => Read {
+            last: newest(log)?,
+            ..Read::default()
+        },
+    };
+    if check && last.is_some() && read.events.is_empty() && newest(log)? < read.last {
+        read = after(log, 0, most)?;
+    }
+    read.took = began.elapsed();
+    Ok(read)
+}
+
+/// The number of the last record, or 0 if there is none. That is not the same
+/// as no answer: after 0 everything is new.
+fn newest(log: &mut impl Log) -> Result<u64, u32> {
+    const INVALID_DATA: u32 = 13;
+    log.seek(None)?;
+    match log.next(1, MOST_TIME)?.first() {
+        Some(xml) => event(xml).map(|e| e.record).ok_or(INVALID_DATA),
+        None => Ok(0),
+    }
+}
+
+fn after(log: &mut impl Log, last: u64, most: usize) -> Result<Read, u32> {
+    // (Whoever starts programs with command lines as long as can be must not
+    // fill the memory: the rest is read next time.)
+    const MOST_TEXT: usize = 8 << 20;
+    /// More than 2 MiB in one answer, or something that is no event.
+    const OF_THESE: [u32; 3] = [1734, 13, 15005];
+    let (began, mut size) = (Instant::now(), 0);
+    let mut out = Read {
+        last,
+        ..Read::default()
+    };
+    let (mut at_once, mut over) = (AT_ONCE, 0);
+    log.seek(Some(last))?;
+    loop {
+        if out.events.len() >= most || size >= MOST_TEXT || began.elapsed() >= MOST_TIME {
+            out.more = true;
+            return Ok(out);
+        }
+        let left = MOST_TIME.saturating_sub(began.elapsed());
+        let error = match log.next(at_once, left) {
+            Ok(none) if none.is_empty() => return Ok(out),
+            Ok(events) => {
+                for xml in events {
+                    size += xml.len();
+                    let Some(e) = event(&xml) else { continue };
+                    out.last = out.last.max(e.record);
+                    out.events.push(e);
+                }
+                if over > 0 {
+                    crate::warn!("Windows' event log: one record or more after number {} cannot be read and was left out", out.last);
+                    over = 0;
+                }
+                continue;
+            }
+            Err(error) => error,
+        };
+        // Fewer at a time, and then past it: the same question would fail for
+        // as long as the log has these. (The numbers between belong to other
+        // events.)
+        if at_once > 1 {
+            at_once /= 2;
+        } else if OF_THESE.contains(&error) && over < 1 << 20 {
+            over = (2 * over).max(1);
+        } else if out.events.is_empty() {
+            return Err(error);
+        } else {
+            out.more = true;
+            return Ok(out);
+        }
+        if let Err(error) = log.seek(Some(out.last + over)) {
+            out.more = true;
+            return if out.events.is_empty() {
+                Err(error)
+            } else {
+                Ok(out)
+            };
+        }
+    }
 }
 
 /// Which events: those of one provider after this record. The provider is
 /// named because other accounts than the system's may write to a log too,
 /// under a name of their own.
-pub fn query(provider: &str, ids: &str, after: u64) -> String {
+fn query(provider: &str, ids: &str, after: u64) -> String {
     format!(
         "*[System[Provider[@Name='{}'] and ({}) and EventRecordID>{}]]",
         provider, ids, after
@@ -143,30 +253,42 @@ pub fn query(provider: &str, ids: &str, after: u64) -> String {
 
 /// Asks Windows something in a thread of its own. Whoever holds the service
 /// that is to answer (it can be done) must not hold this agent too. What is
-/// still to be answered: the question, and where the answer will be.
-pub struct Aside<T>(Option<(String, Receiver<T>)>);
+/// still to be answered: the question, where the answer will be, and when it was
+/// asked.
+pub struct Aside<T> {
+    asked: Option<(String, Receiver<T>, Instant)>,
+    given_up: u32,
+}
 
 impl<T> Default for Aside<T> {
     fn default() -> Self {
-        Aside(None)
+        Aside {
+            asked: None,
+            given_up: 0,
+        }
     }
 }
 
 impl<T: Send + 'static> Aside<T> {
     /// `None`: no answer in time. While one is still due nothing else is
-    /// asked, so there is never more than one thread. It is taken up when the
-    /// same is asked again: a large log can take longer than a pass may.
+    /// asked. It is taken up when the same is asked again: a large log can take
+    /// longer than a pass may. One that never comes is given up, three times at
+    /// most: each leaves a thread behind.
     pub fn ask(
         &mut self,
         question: &str,
         wait: Duration,
         what: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        if let Some((asked, late)) = self.0.take() {
+        const GIVE_UP: Duration = Duration::from_secs(300);
+        if let Some((asked, late, since)) = self.asked.take() {
             match late.try_recv() {
                 Ok(answer) if asked == question => return Some(answer),
+                Err(TryRecvError::Empty) if since.elapsed() > GIVE_UP && self.given_up < 3 => {
+                    self.given_up += 1;
+                }
                 Err(TryRecvError::Empty) => {
-                    self.0 = Some((asked, late));
+                    self.asked = Some((asked, late, since));
                     return None;
                 }
                 _ => {}
@@ -177,77 +299,112 @@ impl<T: Send + 'static> Aside<T> {
             let _ = tx.send(what());
         });
         let answer = asked.ok().and_then(|_| rx.recv_timeout(wait).ok());
-        self.0 = answer.is_none().then(|| (question.to_string(), rx));
+        let since = Instant::now();
+        self.asked = (answer.is_none()).then(|| (question.to_string(), rx, since));
         answer
+    }
+
+    /// For how long an answer has been due.
+    pub fn waits(&self) -> Duration {
+        let since = self.asked.as_ref().map(|(.., since)| since.elapsed());
+        since.unwrap_or_default()
     }
 }
 
-/// Events of a log that fit a query, the oldest first; with `newest` only the
-/// last one of all. `None`: the log cannot be read, or does not exist.
+/// One of Windows' logs, and what is read of it.
+pub struct Channel {
+    name: &'static str,
+    provider: &'static str,
+    ids: &'static str,
+    #[cfg(windows)]
+    found: Option<Handle>,
+}
+
 #[cfg(windows)]
-pub fn read(log: &str, query: &str, newest: bool, most: usize) -> Option<Read> {
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NO_MORE_ITEMS};
-    use windows_sys::Win32::System::EventLog::{
-        EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryForwardDirection,
-        EvtQueryReverseDirection, EVT_HANDLE,
-    };
-    // (Whoever starts programs with command lines as long as can be must not
-    // fill the memory: the rest is read next time.)
-    const MOST_TEXT: usize = 8 << 20;
-    const MOST_TIME: Duration = Duration::from_secs(30);
-    let (began, mut size) = (std::time::Instant::now(), 0);
-    struct Handle(EVT_HANDLE);
-    impl Drop for Handle {
-        fn drop(&mut self) {
-            // SAFETY: a handle that Windows gave out, closed once.
-            unsafe { EvtClose(self.0) };
+struct Handle(windows_sys::Win32::System::EventLog::EVT_HANDLE);
+
+#[cfg(windows)]
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: a handle that Windows gave out, closed once.
+        unsafe { windows_sys::Win32::System::EventLog::EvtClose(self.0) };
+    }
+}
+
+impl Channel {
+    pub fn new(name: &'static str, provider: &'static str, ids: &'static str) -> Channel {
+        Channel {
+            name,
+            provider,
+            ids,
+            #[cfg(windows)]
+            found: None,
         }
     }
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (log, query) = (wide(log), wide(query));
-    let direction = match newest {
-        true => EvtQueryReverseDirection,
-        false => EvtQueryForwardDirection,
-    };
-    // SAFETY: both texts end with a zero and live until the call returns.
-    let found = unsafe {
-        let flags = EvtQueryChannelPath | direction;
-        EvtQuery(0, log.as_ptr(), query.as_ptr(), flags)
-    };
-    if found == 0 {
-        return None;
+}
+
+#[cfg(windows)]
+impl Log for Channel {
+    fn seek(&mut self, after: Option<u64>) -> Result<(), u32> {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::EventLog::{
+            EvtQuery, EvtQueryChannelPath, EvtQueryForwardDirection, EvtQueryReverseDirection,
+        };
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let query = wide(&query(self.provider, self.ids, after.unwrap_or(0)));
+        let log = wide(self.name);
+        let direction = match after {
+            Some(_) => EvtQueryForwardDirection,
+            None => EvtQueryReverseDirection,
+        };
+        self.found = None;
+        // SAFETY: both texts end with a zero and live until the call returns.
+        let (found, error) = unsafe {
+            let flags = EvtQueryChannelPath | direction;
+            let found = EvtQuery(0, log.as_ptr(), query.as_ptr(), flags);
+            (found, GetLastError())
+        };
+        if found == 0 {
+            return Err(error);
+        }
+        self.found = Some(Handle(found));
+        Ok(())
     }
-    let found = Handle(found);
-    let mut out = Read::default();
-    loop {
-        let mut handles: [EVT_HANDLE; 32] = [0; 32];
-        let ask = if newest { 1 } else { handles.len() as u32 };
-        let mut n = 0;
-        let left = MOST_TIME.saturating_sub(began.elapsed()).as_millis() as u32;
+
+    fn next(&mut self, most: usize, wait: Duration) -> Result<Vec<String>, u32> {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_NO_MORE_ITEMS};
+        use windows_sys::Win32::System::EventLog::{EvtNext, EVT_HANDLE};
+        let Some(found) = &self.found else {
+            return Ok(Vec::new());
+        };
+        let mut handles: [EVT_HANDLE; AT_ONCE] = [0; AT_ONCE];
+        let ask = most.min(AT_ONCE) as u32;
+        let (wait, mut n) = (wait.as_millis() as u32, 0);
         // SAFETY: room for `ask` handles, and how many there were.
         let (ok, error) = unsafe {
-            let ok = EvtNext(found.0, ask, handles.as_mut_ptr(), left, 0, &mut n);
+            let ok = EvtNext(found.0, ask, handles.as_mut_ptr(), wait, 0, &mut n);
             (ok != 0, GetLastError())
         };
-        out.took = began.elapsed();
         if !ok {
-            out.more = error != ERROR_NO_MORE_ITEMS;
-            return Some(out);
+            return match error {
+                ERROR_NO_MORE_ITEMS => Ok(Vec::new()),
+                error => Err(error),
+            };
         }
-        // (All are closed, also those that are not read.)
-        let handles = handles.into_iter().take(n as usize);
-        for h in handles.map(Handle).collect::<Vec<_>>() {
-            if out.events.len() >= most || size >= MOST_TEXT || began.elapsed() >= MOST_TIME {
-                (out.more, out.took) = (true, began.elapsed());
-                return Some(out);
-            }
-            let Some(xml) = as_xml(h.0) else { continue };
-            size += xml.len();
-            out.events.extend(event(&xml));
-        }
-        if newest || n == 0 {
-            return Some(out);
-        }
+        let handles = handles.into_iter().take(n as usize).map(Handle);
+        Ok(handles.map(|h| as_xml(h.0).unwrap_or_default()).collect())
+    }
+}
+
+#[cfg(not(windows))]
+impl Log for Channel {
+    fn seek(&mut self, after: Option<u64>) -> Result<(), u32> {
+        let _ = query(self.provider, self.ids, after.unwrap_or(0));
+        Err(NO_LOG)
+    }
+
+    fn next(&mut self, _: usize, _: Duration) -> Result<Vec<String>, u32> {
+        Err(NO_LOG)
     }
 }
 
@@ -305,11 +462,6 @@ pub fn records_starts() -> Option<bool> {
 }
 
 #[cfg(not(windows))]
-pub fn read(_: &str, _: &str, _: bool, _: usize) -> Option<Read> {
-    None
-}
-
-#[cfg(not(windows))]
 pub fn records_starts() -> Option<bool> {
     None
 }
@@ -317,7 +469,6 @@ pub fn records_starts() -> Option<bool> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::time::Instant;
 
     /// An event as Windows prints it. `data`: name and value, as in the XML.
     pub fn xml(provider: &str, id: u32, record: u64, time: &str, data: &[(&str, &str)]) -> String {
@@ -389,6 +540,106 @@ pub mod tests {
         assert!(e.get("CommandLine").contains("<Data Name='Parent'>"));
     }
 
+    /// A log as Windows gives it out: never more than 2 MiB at once.
+    #[derive(Default)]
+    struct Kept {
+        /// Number and length.
+        all: Vec<(u64, usize)>,
+        /// What goes wrong: with everything, and with one record.
+        fails: Option<u32>,
+        bad: Option<(u64, u32)>,
+        at: Vec<(u64, usize)>,
+        asked: u32,
+    }
+
+    impl Kept {
+        fn of(all: impl Iterator<Item = (u64, usize)>) -> Kept {
+            Kept {
+                all: all.collect(),
+                ..Kept::default()
+            }
+        }
+    }
+
+    impl Log for Kept {
+        fn seek(&mut self, after: Option<u64>) -> Result<(), u32> {
+            self.at = self.all.clone();
+            match after {
+                Some(n) => self.at.retain(|(r, _)| *r > n),
+                None => self.at.reverse(),
+            }
+            Ok(())
+        }
+
+        fn next(&mut self, most: usize, _: Duration) -> Result<Vec<String>, u32> {
+            self.asked += 1;
+            assert!(self.asked < 1000, "it never ends");
+            let next = &self.at[..most.min(self.at.len())];
+            let bad = self.bad.filter(|(n, _)| next.iter().any(|(r, _)| r == n));
+            if let Some(error) = self.fails.or(bad.map(|(_, e)| e)) {
+                return Err(error);
+            }
+            if next.iter().map(|(_, len)| len).sum::<usize>() > 2 << 20 {
+                return Err(1734);
+            }
+            let text = |(n, len): (u64, usize)| {
+                let line = "A".repeat(len);
+                xml("P", 1, n, "2026-12-31T12:00:00Z", &[("x", &line)])
+            };
+            Ok(self.at.drain(..most.min(self.at.len())).map(text).collect())
+        }
+    }
+
+    /// What is read of it pass by pass, from record 1 on.
+    fn passes(log: &mut Kept, most: usize) -> Vec<Vec<u64>> {
+        let (mut last, mut out) = (1, Vec::new());
+        while let Ok(read) = look(log, Some(last), true, most) {
+            out.push(read.events.iter().map(|e| e.record).collect());
+            last = read.last;
+            if !read.more {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn long_command_lines_do_not_stop_it() {
+        // All that are asked for at once are too much, whatever their length.
+        for len in [10, 66_000, 200_000, 1_500_000] {
+            let mut log = Kept::of((1..100).map(|n| (n, len)));
+            let read = passes(&mut log, 2000);
+            assert!(read.concat().iter().copied().eq(2..100), "{}", len);
+        }
+        // One that cannot be read is left out, and what follows is not.
+        let mut log = Kept::of([1, 2, 3, 900, 2000, 2001].map(|n| (n, 10)).into_iter());
+        log.bad = Some((900, 15005));
+        assert_eq!(passes(&mut log, 2000), [[2, 3, 2000, 2001]]);
+        log.bad = Some((2001, 13));
+        assert_eq!(passes(&mut log, 2000), [[2, 3, 900, 2000]]);
+    }
+
+    #[test]
+    fn no_answer_is_no_empty_log() {
+        let mut log = Kept::of((1..50).map(|n| (n, 10)));
+        log.fails = Some(1722);
+        for last in [None, Some(7)] {
+            assert_eq!(look(&mut log, last, true, 9).unwrap_err(), 1722);
+        }
+        log.fails = None;
+        let read = look(&mut log, None, true, 9).unwrap();
+        assert_eq!((read.events.len(), read.last), (0, 49), "no news");
+        assert_eq!(look(&mut log, Some(49), true, 9).unwrap().last, 49);
+        // It was cleared, and counts from the beginning again.
+        for (check, want) in [(false, 0), (true, 49)] {
+            let read = look(&mut log, Some(70), check, 99).unwrap();
+            assert_eq!(read.events.len(), want);
+        }
+        let mut log = Kept::default();
+        assert_eq!(look(&mut log, None, true, 9).unwrap().last, 0);
+        assert_eq!(look(&mut log, Some(70), true, 9).unwrap().last, 0);
+    }
+
     #[test]
     fn who_does_not_answer_holds_nobody() {
         let mut a = Aside::default();
@@ -420,16 +671,33 @@ pub mod tests {
         };
         assert_eq!(a.ask("b", Duration::ZERO, slow), None);
         assert_eq!(later(&mut a, "c"), 4);
+        // Somebody stopped the service, which answers new questions later.
+        let (_keep, rx) = channel::<()>();
+        let hangs = move || {
+            let _ = rx.recv();
+            6
+        };
+        assert_eq!(a.ask("b", Duration::ZERO, hangs), None);
+        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs));
+        a.asked.as_mut().unwrap().2 = ago(200).unwrap();
+        assert_eq!(a.ask("b", long, || 7), None);
+        assert!(a.waits() >= Duration::from_secs(200));
+        a.asked.as_mut().unwrap().2 = ago(400).unwrap();
+        assert_eq!(a.ask("b", long, || 7), Some(7));
+        assert_eq!((a.waits(), a.given_up), (Duration::ZERO, 1));
     }
 
     /// Under Wine there is little behind these calls: only that they return.
     #[cfg(windows)]
     #[test]
     fn windows_answers() {
-        if let Some(r) = read("System", "*", true, 1) {
-            assert!(r.events.len() <= 1);
+        for name in ["System", "No Such Log"] {
+            let mut log = Channel::new(name, "x", "EventID=1");
+            for last in [None, Some(0)] {
+                let read = look(&mut log, last, true, 1);
+                assert!(read.is_err() || read.is_ok_and(|r| r.events.is_empty()));
+            }
         }
-        assert!(read("No Such Log", "*", true, 1).is_none_or(|r| r.events.is_empty()));
         let _ = records_starts();
     }
 }

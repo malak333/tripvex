@@ -222,6 +222,9 @@ pub struct LoginMon {
     pub syslog_running: bool,
     #[cfg(windows)]
     bookmarks: HashMap<&'static str, u64>,
+    /// When it was last said that a log takes too long.
+    #[cfg(windows)]
+    slow_told: Option<std::time::Instant>,
     /// Proxmox VE's access.log, on a node of it.
     #[cfg(target_os = "linux")]
     pve_log: Option<Tail>,
@@ -905,14 +908,26 @@ impl LoginMon {
         self.pve_log = Some(log);
     }
 
+    /// What it prints. Windows searches the log from its beginning, so one that
+    /// was given a lot of room can take longer than this agent waits.
+    #[cfg(windows)]
+    fn wevtutil(&mut self, args: &[&str]) -> Option<String> {
+        use std::time::Duration;
+        let o = crate::util::run_cmd("wevtutil", args, Duration::from_secs(10))?;
+        let told = self.slow_told;
+        if !o.ended && told.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
+            self.slow_told = Some(std::time::Instant::now());
+            crate::warn!("Windows' log {} takes longer than 10 seconds to search: logins and new accounts are not seen. Give it less room, for example 128 MB for the Security log: wevtutil sl Security /ms:134217728", args[1]);
+        }
+        o.ok.then_some(o.stdout)
+    }
+
     #[cfg(windows)]
     fn scan_logs(&mut self, cfg: &Config, out: &mut Vec<Finding>) {
         for (log, from, ids) in WINDOWS_EVENTS {
             let Some(last) = self.bookmarks.get(log).copied() else {
                 // First pass: start from the newest record, do not replay history.
-                if let Some(o) =
-                    crate::util::cmd_stdout("wevtutil", &["qe", log, "/c:1", "/rd:true", "/f:xml"])
-                {
+                if let Some(o) = self.wevtutil(&["qe", log, "/c:1", "/rd:true", "/f:xml"]) {
                     let id = xml_tag(&o, "EventRecordID")
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0);
@@ -921,8 +936,7 @@ impl LoginMon {
                 continue;
             };
             let q = windows_query(from, ids, last);
-            let Some(o) = crate::util::cmd_stdout("wevtutil", &["qe", log, &q, "/f:xml", "/c:500"])
-            else {
+            let Some(o) = self.wevtutil(&["qe", log, &q, "/f:xml", "/c:500"]) else {
                 continue;
             };
             let mut max = last;
