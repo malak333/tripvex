@@ -1346,8 +1346,11 @@ fn names_secrets(
         true => Severity::High,
         false => Severity::Medium,
     };
+    // (Text about a file, which anybody can type, must not hide that somebody
+    // reads it later.)
     let key = format!(
-        "shows|{}|{}",
+        "{}|{}|{}",
+        if typed || !seen { "names" } else { "shows" },
         norm_name(&service.name),
         without_numbers(&file)
     );
@@ -2011,6 +2014,9 @@ pub mod tests {
             told += judged("/usr/bin/grep", &cmd, &[apache()], &mut m).len();
         }
         assert_eq!(told, 1);
+        // It does not hide that the file is read after that.
+        let f = judged("/usr/bin/cat", "cat /etc/passwd", &[apache()], &mut m);
+        assert_eq!(f.first().map(|f| f.1), HIGH);
         for (exe, cmd) in [
             ("/usr/bin/grep", "grep . /etc/passwd"),
             ("/usr/bin/gnucat", "cat /etc/shadow"),

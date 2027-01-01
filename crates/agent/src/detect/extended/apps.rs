@@ -240,10 +240,11 @@ const FOR_PEOPLE: &[&str] = &[
     "guacd",
     "nomad",
 ];
-/// So do these, or they run commands for whoever watches the host. Only where
-/// root put the program there: anybody can call theirs `sshd`. (Then also next
-/// to an application. Who is root in its container gains nothing by it: a
-/// program that takes no connections is not looked at either.)
+/// So do these, or they run commands for whoever watches the host, or listen
+/// for others (systemd in a container, for `ssh.socket`). Only where root put
+/// the program there: anybody can call theirs `sshd`. (Then also next to an
+/// application. Who is root in its container gains nothing by it: a program
+/// that takes no connections is not looked at either.)
 const DAEMONS: &[&str] = &[
     "sshd",
     "sshd-session",
@@ -260,6 +261,7 @@ const DAEMONS: &[&str] = &[
     "splunkd",
     "k3s",
     "kubelet",
+    "systemd",
 ];
 
 fn runtime(a: &ProcInfo) -> bool {
@@ -2754,6 +2756,19 @@ awk -F : -v q='/etc/shadow' '$1 == q' /srv/shop/a
             let worst = found.iter().map(|f| f.severity).max();
             assert_eq!(worst.filter(|s| *s > Severity::Medium), want, "{}", line);
         }
+    }
+
+    /// In a container with systemd, which listens for others (`ssh.socket`).
+    #[test]
+    fn what_systemd_starts_next_to_an_application_is_not_its_own() {
+        let (app, init) = (node(10), p(5, 1, "/usr/lib/systemd/systemd", "/sbin/init"));
+        let mut w = World::with(&app);
+        for _ in 0..2 {
+            w.now += DAY;
+            w.serve(&[(&app, container(1)), (&init, container(1))]);
+        }
+        assert_eq!(w.severity(&init, "id"), None);
+        assert_eq!(w.severity(&app, "id"), HIGH);
     }
 
     /// A mail, or a page, with what somebody typed in it.

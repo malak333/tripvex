@@ -292,6 +292,10 @@ impl Memory {
             self.removals.told.shift(missed);
             self.told.shift(missed);
             self.apps.shift(missed);
+            // (Nor did it learn anything on them.)
+            if self.told_since != 0 {
+                self.told_since = self.told_since.saturating_add_signed(missed).max(1);
+            }
         }
         self.runs_on = today;
         self.changed = true;
@@ -1643,6 +1647,19 @@ mod tests {
         assert!(m.knows_the_host(19_908));
         m.start_over();
         assert!(!m.knows_the_host(19_909));
+    }
+
+    /// It was installed, and the host switched off for the winter.
+    #[test]
+    fn days_without_the_agent_teach_nothing() {
+        let mut m = Memory::default();
+        let days = (20_000..20_003).chain(20_100..20_107);
+        let knows = days.map(|day| {
+            m.runs_today(day);
+            m.knows_the_host(day)
+        });
+        let knows: Vec<bool> = knows.collect();
+        assert_eq!(knows.iter().position(|k| *k), Some(8));
     }
 
     #[test]
