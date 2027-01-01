@@ -56,7 +56,7 @@ enabled = true   # add one extended rule to the high-certainty profile
 | `proc.hidden_exe` | high | A program with a hidden name, or in a hidden directory, runs from `/usr`, `/bin`, `/sbin`, `/lib*`, `/etc`, `/boot` or `/dev`, such as `/usr/bin/.sshd`. Home directories, `/opt`, `/srv`, `/var`, `/usr/local`, `/usr/src` and the Nix store are left out: harmless programs have such paths there. `/dev/shm` is `proc.suspicious_path`'s | Linux |
 | `proc.service_program` | high; medium for programs that are not remarkable by themselves (web tier only) | A network service starts a program without a shell in between. High for what someone new on a machine starts first (`id`, `crontab`, `nc`, ...), a program in an upload folder or among the files the web server hands out where the service itself can write, a script in a temp or upload directory, and an interpreter that gets its program on the command line or through a pipe. Also high, once for each file: `cat`, `grep` and the like on [a file with secrets](#files-with-secrets-that-a-service-shows). `timeout`, `xargs`, `nice` and the like, the dynamic loader and busybox are looked through: the program they start counts. Everything else a web server starts for the first time is reported once, at medium, and is known from then on; what already runs when the agent is first started is known, too. A known tool (`curl`, `wget`, `cp`, `tar`, ...) is reported again when it names a script in a web, upload or temp directory, or saves something from an address that is new. Where the arguments could not be read because the program had already ended, the finding says so and is medium at most, unless the program itself or the place it lies in is the reason. Applications that call `ffmpeg`, `convert` or `git` directly are reported once like this. For Windows see [Short commands on Windows](#short-commands-on-windows) | Linux, Windows |
 | `cred.dump` | high; medium if the command had no administrator rights or that could not be told any more, and for what already ran when the agent was first started | A command copies the passwords that Windows keeps: the memory of LSASS (`procdump -ma lsass`, `comsvcs.dll` with `MiniDump` or its number, `sqldumper`, `createdump`, `rdrleakdiag` and others that are given the process id of LSASS), the SAM or the LSA secrets (`reg save hklm\sam`), or the database of a domain (`ntdsutil ... ifm`, a copy of `ntds.dit`). Backup and support tools can do the same: the same command of the same user, started by the same program, is reported once | Windows |
-| `malware.found` | high if it could not be removed, somebody allowed it, or it was running or set to start by itself; medium otherwise | Microsoft Defender found malware. The agent reads Defender's own log and waits up to a minute for what became of it, and as long again if a first try to remove it failed. Medium is what was only lying there and is gone, or lies in an archive that Defender cannot take it out of: anybody can upload a file. Also medium: no outcome in the log, unwanted software, suspicious behaviour without a name, and the harmless test file (EICAR). See [Microsoft Defender](#microsoft-defender) | Windows |
+| `malware.found` | high if it could not be removed, somebody allowed it, or it was running or set to start by itself; medium otherwise | Microsoft Defender found malware. The agent reads Defender's own log and waits up to a minute for what became of it, and as long again if a first try to remove it failed. Medium is what was only lying there and is gone, or lies in an archive that Defender cannot take it out of: anybody can upload a file. Always medium: what Defender itself rates low or moderate, unwanted software, suspicious behaviour without a name, and the harmless test file (EICAR). Also medium: no outcome in the log. See [Microsoft Defender](#microsoft-defender) | Windows |
 | `proc.new_program` | medium; low in a home directory, but not in hidden folders other than those of known developer tools, for what pip installed, and for `configure` in a source tree | A program runs that was put on this host within the last 10 minutes, wherever it lies, also in `/usr/bin`, and also if it was deleted or renamed after it started. Not reported if a package owns it, if a compiler, build tool or package manager started it, for a package's own scripts and git's hooks, and in temp directories, which are `proc.suspicious_path`'s. Java, Node.js, Python, Perl, Ruby, PHP and .NET count as a build only with a build tool or a project file: what a server or a script writes and starts is reported. Left out are `/nix`, `/gnu` and `/snap`, and in `/run` what container engines, NixOS and removable disks have there. A program that `fim.program_changed` reports as new, too, is one finding, unless you have set a `severity` for one of the two rules. If you replace the agent itself by hand, it is reported like any other program. A package that is installed, used and removed again within seconds is reported, too: its records are gone by the time they are read. Tools from npm, gem, composer and pipx are medium at their first start, once each. A script counts only in containers, where the kernel reports it by its own name; elsewhere scripts are found in the directories that `fim.program_changed` watches. Not seen: a program that is gone within a few thousandths of a second, and where process starts are polled, one that ends or is deleted between two looks. In the system's own directories it is reported once for each time it was written. Elsewhere it is known by its path without the numbers, commits and random ids in it, so the next version in `/opt/app-1.3` or `/srv/app/releases/a3f9c1e` is not reported again. A new Python virtual environment is reported once for each tool started from it | Linux |
 | `proc.upload` | medium; low for `ssh`, `scp`, `sftp` and `rsync` | `curl`, `wget`, `nc`, `socat`, `telnet` or `openssl s_client` sends an archive, a database dump or a key, or what `tar`, `gzip`, `mysqldump` and the like write into a pipe. A file is told by its name or by its first bytes, so an archive called `notes.txt` counts. Reported once for each user, program and destination: backups and deployments do the same. Only transfers by these programs are found, not those a script makes itself | Linux |
 | `proc.tunnel` | high (tools of intruders), medium (what administrators use as well) | A program was started that makes a tunnel through this host. High: chisel and ligolo-ng, whatever the program is called, and Neo-reGeorg, suo5 and yuze. Medium: `ssh -R`, `ssh -w`, `ssh -D` for others, `sshuttle`, `plink`, `socat`, cloudflared, frp, gost, bore, ngrok, localtunnel, rathole, SoftEther. Reported once for each user, program and destination. See [Tunnels](#tunnels) | all (macOS: never high) |
@@ -258,7 +258,9 @@ of Proxmox VE and Kubernetes.
   screen, `sudo -l`, a search for setuid programs, a shell without a command, a
   download that is run at once, a command written so that filters do not see it.
   Two smaller signs within ten minutes are high as well, such as `whoami` and
-  then `cat /etc/passwd`. In the first 7 days these are reported as medium.
+  then `cat /etc/passwd`. In the first 7 days these are reported as medium, and
+  what was reported then counts as known: the same sign is not reported again
+  until 30 days have passed without it. So read the alerts of the first week.
 - A command that had ended before it could be read is never high. Neither is
   text that a visitor may have typed: a search for `/etc/shadow`, or an uploaded
   file called `.bash_history`.
@@ -327,36 +329,42 @@ changes, or make the change with configuration management named in
 ### Files with secrets that a service shows
 
 An intruder who can run code in a web application reads its passwords first.
-`proc.service_program` is high when a network service has `cat`, `grep` or the
-like show the environment of a process (`/proc/1/environ`), or a `.env`, a
-`wp-config.php`, a shell history or a login file in a home. A visitor may have
-chosen the name or put the file there, so it does not count if there is no such
-file, if it lies in an upload or temp directory, or where the service can write
-outside the web server's directories. It is medium if the file was named
-relative to a directory that could not be seen any more, and in the first eight
-days after the installation or update. Other names (`config.php`, `settings.py`)
-are medium, like any program that is new. There are at most ten a day for each
-account.
+On Linux, `proc.service_program` is high when a network service starts `cat`,
+`grep` or the like on one of these: the environment of a process
+(`/proc/1/environ`), a `.env`, a `wp-config.php`, a shell history, or a file with
+a login in somebody's home.
+
+A visitor may have chosen the name, or put the file there. So it does not count:
+
+- if there is no such file;
+- if the file lies in an upload or temp directory;
+- if it lies outside the web server's directories, in a place where the service
+  can write.
+
+It is medium in the first eight days after the installation or update, and if
+the command gave only a relative name and the directory could not be seen any
+more. Other names (`config.php`, `settings.py`) are medium, like any program that
+is new. For each account there are at most ten findings of each severity a day.
 
 ### Programs in memory
 
-`proc.fileless` compares a program in memory byte for byte with the program of
-the processes that started it, with the container tools in the usual system
-directories, and with what the same process ran before, if only root can have
-put that there. If one of them is the same, there is no finding. Otherwise it is
-one of two:
+`proc.fileless` compares a program in memory byte for byte with others that it
+may be a copy of: the program of the processes that started it, the container
+tools in the usual system directories, and what the same process ran before, if
+only root can have put that there. If one of them is the same, there is no
+finding. Otherwise it is one of two:
 
 - **high**, "Fileless execution": it is a copy of none of these, or the program
   it is a copy of was removed while the copy runs. A program larger than 256 MB
   is never taken for a copy: no container tool is.
 - **medium**, "Program in memory that could not be checked" (`compared: no` in
-  the evidence): the agent looked again and still could not say. It spends only
-  a part of its time on comparing (what root starts has a share of its own,
-  which others cannot use up), and it does not look into file systems that may
-  never answer. It is also medium if everything that saw the same files, such as
-  the whole container, had ended by then. If the agent can compare later and it
-  is no copy, a high finding follows. There is one such alert for each user and
-  `alert.dedup_secs`.
+  the evidence): the agent looked again and still could not say. Comparing takes
+  time, and the agent spends only a part of its own on that. (What root starts
+  has a share that others cannot use up.) It does not look into file systems that
+  may never answer. It is also medium if everything that saw the same files, such
+  as the whole container, had ended by then. If the agent can compare later and
+  it is no copy, a high finding follows. There is one such alert for each user
+  within `alert.dedup_secs`.
 
 After an alert, copy the program while it still runs:
 `cp /proc/<pid>/exe <file>`.
@@ -388,17 +396,16 @@ started with.
 - **Medium** is what administrators use too: remote support, a home server, a
   database behind a jump host. Of ssh only what lets **others** in counts:
   `ssh -L` and `ssh -D 1080` serve this host alone and are not reported.
-- Also **medium**: the arguments look like chisel's or ligolo-ng's, and that is
-  not certain. They could not be read one by one, because the program had ended
-  or because the system gives only the whole line (macOS), where the name of a
-  file can look the same; there are words among them that the tool has no use
-  for; or there are more of them than the agent reads (256 arguments, 16 KB).
+- Also **medium**: the arguments look like chisel's or ligolo-ng's, but that is
+  not certain. This is so if the program had ended before its arguments were
+  read, on macOS, which gives only the whole line, if there are words among them
+  that the tool has no use for, and if there are more than the agent reads (256
+  arguments, 16 KB).
 
 Tunnels of the medium kind that run when the agent first looks are learned and
 not reported. One of the high kind is reported once, as medium, with "already
-running" in the text. On a host that has just started this first look lasts
-until it has been up for ten minutes, so that services that come up after the
-agent count too.
+running" in the text. On a host that has just started, this first look lasts
+until the host has been up for ten minutes: some services start after the agent.
 
 The same tunnel is reported once, and again when it was gone for more than 30
 days. It is another one if it gets to the same host in another way (`HostName`,
@@ -412,16 +419,19 @@ destination changes all the time, put the path of the program into
 `allow.process_paths` (one that only root can write to: whatever else is put
 there is not reported either), or set `[rules."proc.tunnel"]` to
 `severity = "low"`. A new container that runs chisel is high: only you know that
-it is meant to be there. From the image `jpillora/chisel` up to version 1.11
-this rule reports it, once. In 1.13 the program has the tool's own name, so
-`proc.attack_tool` reports it, each time it starts.
+it is meant to be there. This rule reports it once. If the program is called
+`chisel`, `proc.attack_tool` reports it instead, each time it starts.
 
-**What it does not see:** a tunnel that is set in a file (`RemoteForward` in
-`ssh_config`) or in the environment, or built into a program; a tool that was
-changed to take other arguments; frp, ngrok, localtunnel, rathole, `sshuttle`
-and `plink` under another name, and on macOS every medium one; one of another
-name that ended before it could be read; the listening agent of ligolo-ng
-(`-bind`); and WireGuard, OpenVPN and Tailscale.
+What it does not see:
+
+- A tunnel that is set in a file (`RemoteForward` in `ssh_config`) or in the
+  environment, or that is built into a program.
+- A tool that was changed to take other arguments.
+- frp, ngrok, localtunnel, rathole, `sshuttle` and `plink` under another name. On
+  macOS that goes for every tool of the medium kind.
+- A program with another name that ended before its arguments were read.
+- The agent of ligolo-ng when it waits for connections (`-bind`).
+- WireGuard, OpenVPN and Tailscale.
 
 ### Names of an attack tool
 
@@ -477,8 +487,8 @@ Group Policy, which overwrites local settings.
 
 The agent then sees many commands for the first time, also those of your own
 management tools and updaters: each that looks like an attack is reported once.
-If this host isolates itself at `high`, set `response.action = "alert"` for a
-week or so after you switch it on.
+If this host contains itself at `high`, run `tripvex-agent disarm` before you
+switch it on, and `tripvex-agent arm` a week or so later.
 
 What the rules make of it:
 
@@ -488,7 +498,9 @@ What the rules make of it:
   `C:\Users\Public`, the temporary files of ASP.NET). It is medium if nothing
   shows that the system started the service, such as a web server on your own
   desktop. ASP.NET's compilers and Windows' error reports are not reported.
-- A shell of a web server that the system did not start is medium.
+- `proc.service_shell` is high at most for a shell that had ended, and medium if
+  nothing shows that the system started the web server. A shell that still runs is
+  rated as [everywhere else](#which-programs-count-as-a-service).
 - A program from a temp folder that has ended is not reported by
   `proc.suspicious_path`: installers and updates do that all day.
 
@@ -578,8 +590,9 @@ take data out or to see whether a command ran. The rule reads the arguments of
 programs such as `curl`, `wget`, `nc`, `openssl`, `dig`, `nslookup` and `ping`.
 It does not see a program that has the address built in, a script that puts it
 together, or a site that is not on the list. Pastebins and large file services
-are not on it: too many people use them. Where the agent learns of a start from
-fanotify alone, `dig`, `ping` and `aria2c` can be gone before they are read.
+are not on it: too many people use them. Where the agent hears of a start from
+fanotify alone, as in some containers, `dig`, `ping` and `aria2c` have often
+ended before their arguments are read.
 
 A false alarm comes once, so you can leave it at that, or set
 `[rules."net.drop_site"]` to `severity = "low"`.
@@ -723,10 +736,10 @@ findings, because Windows logs it twice.
 **False alarms.** Mostly there is nothing to do: the network is known now. An
 old account that is needed a few times a year gives one `auth.unused_account`
 each time. Only where everybody logs in from fixed addresses, put these into
-`allow.login_sources`. A listed address is never a new network, but an SSH or
-remote desktop login from anywhere else is then `auth.unknown_source`, **high**:
-a host that isolates itself on high findings goes offline when somebody logs in
-while travelling.
+`allow.login_sources`. A listed address is never a new network. But an SSH or
+remote desktop login from anywhere else is then `auth.unknown_source`, which is
+**high**: a host that isolates itself at `high` goes offline when somebody logs
+in while travelling.
 
 What this does not see:
 
@@ -788,7 +801,7 @@ it is the jump host's address.
 | `web.script_written` | high if the script runs what a visitor sends it, or lies in a directory for uploads; medium for an ordinary script; low for protection files, scripts without code and cache directories | Linux: a web server, PHP or Tomcat, or a program one of them started, puts a script where a web server can run it, which is how web shells get onto a host. It is found however it gets there: written, uploaded, renamed or linked. Code hidden in a picture and settings that make the web server run other files (`.htaccess`, `.user.ini`) count, too. A script that runs what a visitor sends it is always named on its own, also in the middle of an update; in a cache directory it is medium. Medium otherwise: applications that update themselves or install add-ons do this. More than 20 files in one go are one finding at medium, and the next update of the same application is not reported again. For a high finding `changed_lines` has the line that runs the visitor's input, with long strings blanked; for the others no content is sent |
 | `fs.mass_encryption` | high | Linux: 20 or more files that people or programs had can't be read any more within a minute: they were overwritten with content that looks encrypted, or an encrypted copy was written next to them and the original was then deleted, emptied or overwritten (up to 5 minutes later). Counted for each program of each user, or for everything one process started. The finding names the process and the directory with the most files; if several programs took part it lists them and names no single process. Copies and restores of encrypted files, new encrypted dumps, video segments, compressed files and pictures do not count. Also reported: `openssl`, `gpg`, `age`, `ccrypt`, `7z` or `zip` started 20 times within a minute to encrypt files they are given by name, once for each such command. It does not contain the host at the default `response.min_severity`, so [keep backups the host cannot reach](RESPONSE.md) |
 | `cred.read` | high, medium, low | Linux: password hashes, private keys and the credentials of cloud and database clients are opened by a program that has no use for them. Watched are `/etc/shadow` and its copies, the SSH host keys, the TLS keys in `/etc/ssl/private`, `/etc/pki/tls/private` and `/etc/letsencrypt`, and in every home the credential files, the logins of AI tools (Claude Code, Codex, Gemini, Copilot, OpenCode, Cursor) and each private key in `~/.ssh`, whatever its name. High for a copy of the password hashes by name (`cp /etc/shadow`), every time, and for one program or script that reads three or more different kinds of credentials. Also high, once: three kinds that one login session, service or program shows or copies [one after the other](#several-kinds-one-after-the-other). Medium for other tools that show, copy or pack files, and for code on a command line, from a pipe or at a prompt (`python3 -c`, `perl -e`, `bash -c`) that reads one of them. Low, and once, for package managers, security checks (`lynis`, `rkhunter`, `chkrootkit`, `tiger`, `debsecan`), `dracut`, `git` over `/etc` and searches through whole directories for something else (`grep -r word /etc`). The programs these files are for (`sshd`, `sudo`, `ssh`, `aws`, `kubectl`, `nginx`, `certbot`, ...) are not reported if they lie in the system's directories. A backup is reported once, a tool once for each file and script that starts it (at a prompt: once in a session). A program that reads several kinds is reported once for each version of it if only root can change it, and otherwise every time. `tripvex-agent check` from a copy of the agent that is not the installed one is reported, too. Add programs of yours to `allow.process_names` or `allow.process_paths` |
-| `cred.metadata` | high, medium | Linux: a command (`curl`, `wget`, `ffmpeg`, `python3 -c`, ...) asks for the cloud keys of this machine: the role's credentials at 169.254.169.254 or the like, of AWS, Google Cloud, Azure and Alibaba Cloud. High only if a network service that the system started does it, the address is the real one, and the kernel says that this machine is in that cloud (medium in the first eight days after the installation or update). Otherwise medium: whoever can have a web application fetch an address can choose this one, also where there is nothing to be had. Reported once for each cloud and script, service or session. A request for something else there (`/latest/meta-data/instance-id`) is not reported. The provider's own libraries, command line tools and agents ask from inside their process and are not seen. If it is a script of yours, there is nothing to do; if not, end the role's sessions in the cloud console |
+| `cred.metadata` | high, medium | Linux: a command (`curl`, `wget`, `ffmpeg`, `python3 -c`, ...) asks for the cloud keys of this machine: the role's credentials at 169.254.169.254 or the like, of AWS, Google Cloud, Azure and Alibaba Cloud. High only if a network service or an application that the system started does it, the address is the real one, and the kernel says that this machine is in that cloud (medium in the first eight days after the installation or update). Otherwise medium: whoever can have a web application fetch an address can choose this one, also where there is nothing to be had. Reported once for each cloud and script, service or session. A request for something else there (`/latest/meta-data/instance-id`) is not reported. The provider's own libraries, command line tools and agents ask from inside their process and are not seen. If it is a script of yours, there is nothing to do; if not, end the role's sessions in the cloud console |
 | `backup.destroyed` | high; medium if some are left, or if it could not be checked | Linux: snapshots or backups are deleted so that nothing is left to go back to, which is what ransomware does right before it encrypts. High if root deleted three or more snapshots of a ZFS dataset, or of the same thing in a directory of btrfs snapshots, and none is left while the data itself is still there; if the only dataset or pool named after backups was destroyed; if, on a Proxmox VE node, three or more guests that still exist (or two, if that was all) lost their last local backup and no other storage for backups is set up; or if a medium one comes within ten minutes of something else of this kind, such as guests that are stopped. Medium for five or more deletions within ten minutes with `zfs`, `btrfs`, `lvremove`, `snapper`, `timeshift`, `restic`, `borg` or the client of Proxmox Backup Server, for commands that delete a whole repository, and for five or more backups deleted in Proxmox. See [Backups and guests](#backups-and-guests) |
 | `vm.mass_removed` | high; medium for guests that were only stopped, that were not in use, or if it rests on a log that others than root can write | On a Proxmox VE node, three or more guests are destroyed, or their disks deleted, within ten minutes: high if at least one of them had been in use for more than eight days, and until the day before. Three or more guests, and at least half of those that ran (or ten), are stopped within ten minutes: medium, high together with deleted snapshots or backups. It does not matter whether this was done in the web interface, over the API, with `qm`, `pct` or `zfs`, or by ending their processes. See [Backups and guests](#backups-and-guests) |
 | `fim.launchd` | medium | LaunchDaemons / LaunchAgents (macOS) |
@@ -833,10 +846,11 @@ the extended profile has can be critical and so contain a host at the default
 are high at most.
 
 **If you have set `response.min_severity = "high"`, the extended profile
-contains hosts for everything that is rated high above.** Some of that is
+contains hosts for everything that is rated high on this page.** Some of that is
 everyday work:
 
-- a program replaced by hand in `/usr/bin`;
+- a new local account, or one that joins the group `docker`; an edit of
+  `sshd_config`; a program replaced by hand in `/usr/bin`;
 - an update of a web application or an add-on whose scripts run what an
   administrator sends them (`web.script_written`, once for each script);
 - a private key, a cloud login and a third file with a login shown or copied
@@ -845,6 +859,9 @@ everyday work:
 - a terminal that an application offers in the browser, when it is first used
   (`proc.app_shell`);
 - a chisel tunnel of your own, when it is new (`proc.tunnel`);
+- a backup with an account of its own that reads a decoy of yours
+  (`honeytoken.touched`), and on Windows a backup or support tool that copies
+  LSASS's memory or `ntds.dit`, the first time (`cred.dump`);
 - three or more long-used guests of a Proxmox VE node that are retired or built
   again, or all snapshots of a dataset deleted (`vm.mass_removed`,
   `backup.destroyed`): see [Backups and guests](#backups-and-guests).
@@ -961,11 +978,11 @@ A web server, database or other service is known by its name
 and so does not cut the host off with the default settings. If a shell under
 such an application should do that, name its process or its program in
 `detect.service_names`. `node` covers the Node.js programs that the system
-started, also with Node.js 24, which calls its process `MainThread`. (One that
-gives itself a title, such as `next-server`, has to be named by that.) First
-allow the commands it is known to run ([Applications that run
-commands](#applications-that-run-commands)): the agent's log names at its start
-which services the entry covers.
+started, also with Node.js 24, which calls its process `MainThread`. One that
+gives itself a title, such as `next-server`, has to be named by that. The agent's
+log names at its start the running programs that an entry covers only by the name
+of their file. First allow the commands that the application is known to run
+([Applications that run commands](#applications-that-run-commands)).
 
 ### Several kinds one after the other
 
@@ -976,7 +993,7 @@ time.
 
 | What came together | Rated |
 |---|---|
-| At a prompt, also over SSH: three kinds that the kernel named, one of them password hashes, a private key, or a login for AWS, Google Cloud, Azure or Vault | high; medium in the first eight days if a script did any of it |
+| At a prompt, also over SSH: three kinds that the kernel named, one of them password hashes, a private key (not that of a TLS certificate), or a login for AWS, Google Cloud, Azure or Vault | high; medium in the first eight days if a script did any of it |
 | At a prompt, one of the three known only by its name, or none that opens other machines: only containers, clusters, databases and the like | medium |
 | By a service, a program, a shell without a terminal (many CI runners feed one), or commands given to `ssh` (`ssh host cat ...`): three kinds, one of them as in the first row. The third can be one that is known only by its name | high; medium in the first eight days |
 | The same without one as in the first row | medium |
@@ -993,10 +1010,13 @@ for 30 days.
 file does the same. Nothing has to be changed; the next session is judged anew.
 A tool that does it all the time goes into `allow.process_paths`.
 
-**What it does not see:** more than ten minutes between two files, a program of
-somebody's own that opens them itself (from three kinds on, `cred.read` reports
-that one), and whoever packs or copies the directories as a whole. That is
-medium, as each of them alone is.
+What it does not see:
+
+- Whoever lets more than ten minutes pass between two files.
+- Whoever packs or copies the directories as a whole. That is medium, as each
+  file alone is.
+- A program that somebody brought along and that opens the files itself. From
+  three kinds on, `cred.read` reports that program.
 
 ### Backups and guests
 
@@ -1005,11 +1025,15 @@ an intruder with a stolen password looks like an administrator. Of commands only
 root's can be high: what other users or containers call `zfs` is medium at most.
 
 **Before planned work, disarm the node for a while**:
-`tripvex-agent disarm --for 2h`. It still alerts, and is not isolated. That is
-for retiring guests that were in use, for stopping most guests for maintenance,
-and for jobs (Terraform, Packer, Ansible) that destroy three or more long-used
-guests to build them again. With `response.min_severity = "high"` such a job
-takes the node off the network otherwise.
+`tripvex-agent disarm --for 2h`. It still alerts, and is not isolated. With
+`response.min_severity = "high"` the node is taken off the network otherwise,
+when:
+
+- three or more guests that were in use are retired, or destroyed by a job
+  (Terraform, Packer, Ansible) that builds them again;
+- most guests are stopped for maintenance, and within the same ten minutes five
+  or more snapshots or backups are deleted. Guests that are only stopped are
+  medium.
 
 **Snapshots.** When three or more of one place are deleted, the agent looks at
 what is left: it runs `zfs list`, or counts the snapshots in the directory.
@@ -1025,8 +1049,9 @@ in it. Medium, and once:
 
 Not counted: `restic forget --keep-*`, `borg prune`, `snapper cleanup` and other
 retention, dry runs, the snapshots that Proxmox makes for replication, migration
-and backups, Docker's own layers, and a script that makes one btrfs snapshot of
-each subvolume for a backup and deletes them afterwards.
+and backups, and Docker's own layers. A script that makes one btrfs snapshot of
+each subvolume for a backup and deletes them afterwards is not high by itself:
+with five or more subvolumes it is one medium finding.
 
 **Guests.** On a Proxmox VE node the agent also reads the task log
 (`/var/log/pve/tasks/index`), the list of storages, and the names of the files
@@ -1037,21 +1062,25 @@ for such work.
 
 Guests that are not older than eight days are never high, and not reported at
 all if they were created on the node. (Clones and restored guests are one medium
-finding: Proxmox's log does not say which guest a clone became.) Guests that
-were stopped are told of once for each Proxmox user and time of day (in blocks
-of three hours), so a lab that is switched off every evening is one alert.
+finding: Proxmox's log does not say which guest a clone became.)
+
+Stopped guests are reported once for each Proxmox user and time of day, in blocks
+of three hours. So a lab that is switched off every evening is one alert.
 Virtual machines that the kernel ended for want of memory are not counted, nor
 are guests that were moved to another node.
 
-**False alarms.** Two everyday jobs are high once: a script that deletes the old
-local backups before it makes new ones, and one that moves backups off the node
-when they are older than a day, if none stays and no other storage for backups
-is set up in Proxmox. Set up the other storage in Proxmox, or run the job once
-while the node is disarmed: for the same guests it is not told again.
-`[rules."vm.mass_removed"]` with `severity = "medium"` keeps the alert and never
-isolates the node. For a tool there are `allow.process_names` and
-`allow.process_paths`, but both go by the name alone: on a host with backups
-that matter it is better to disarm it for the work.
+**False alarms.** Two everyday jobs are high once, if no other storage for
+backups is set up in Proxmox:
+
+- a script that deletes the old local backups before it makes new ones;
+- a script that moves all backups off the node when they are older than a day.
+
+Set up the other storage in Proxmox, or run the job once while the node is
+disarmed: for the same guests it is not reported again.
+`[rules."backup.destroyed"]` with `severity = "medium"` keeps the alert and never
+isolates the node; the same goes for `[rules."vm.mass_removed"]` and a job that
+destroys guests. `allow.process_names` and `allow.process_paths` are no good
+here: with `zfs` in there, an intruder's `zfs` is not seen either.
 
 What they do not see:
 
@@ -1062,7 +1091,8 @@ What they do not see:
 - A local backup that has been there for less than a day, and nodes with only
   one or two guests. (Two guests that lose all backups there are on the node are
   seen.)
-- One snapshot or guest every few minutes.
+- Whoever takes their time: one snapshot or guest, and the next more than five
+  minutes later.
 - Snapshots of guests that are deleted through Proxmox (web interface, API,
   `qm delsnapshot`), and a backup that is restored over a guest that exists.
   Both need the right to do so in Proxmox.
@@ -1077,8 +1107,7 @@ What they do not see:
   and a dataset with backups that was given another name first. Root can do all
   of that, so these rules catch those who do not expect them.
 - Short commands where the kernel does not report program starts.
-- After the agent was restarted, guests that are stopped less than an hour
-  later, if they had been started within that hour.
+- Guests that are stopped less than an hour after they were started.
 - Whether the disks of stopped guests are encrypted.
 
 ### What changed in a file
@@ -1343,12 +1372,12 @@ finding:
 - a tool that runs in a container, or as somebody who is neither root nor the
   tool's own account.
 
-What happens again and again is not told again and again. A job that stops a
-tool at about the same time of day is reported the first time; after that only
-if the tool stays off two hours longer than when it was reported, or was not
-stopped at that time for 30 days. The same goes for a virus scanner that is only
-started for the scan of the night. No tool is reported more than three times in
-30 days; further times are only in the agent's log.
+A job that stops a tool at about the same time every day is reported the first
+time. After that it is reported only if the tool stays off two hours longer than
+when it was reported, or if the job had not run at that time for 30 days. The
+same goes for a virus scanner that is only started for the scan of the night. No
+tool is reported more than three times in 30 days; further times are only in the
+agent's log.
 
 **After a finding**, ask who switched it off and switch it on again. Then look a
 few times whether it stays on: something may be switching it off again and
@@ -1364,10 +1393,11 @@ after a boot, it is reported about five minutes after the agent's start, with
 
 What it does not see:
 
-- A tool that still runs but was told to do nothing: rules taken out of its
-  configuration, a sensor in "bypass" mode, single AppArmor profiles or SELinux
-  domains made permissive, kernel audit rules that say what not to record, or
-  one rule put in the place of all others.
+- A tool that still runs but was told to do nothing. Rules were taken out of its
+  configuration, for example, or a sensor is in "bypass" mode, or single AppArmor
+  profiles or SELinux domains are permissive.
+- Kernel audit that still has a rule, but not those that were there: all but one
+  were removed, or a rule says what not to record.
 - What was off before the agent was first started, and interruptions shorter
   than 90 seconds, also if there are many.
 - Someone with root who puts another program in the tool's place under the same
@@ -1375,8 +1405,11 @@ What it does not see:
   (`agent.stopped`, and the server notices the silence).
 - Who did it, if it was `kill` typed at a prompt: that is part of the shell and
   no program.
-- Kernel audit where the agent does not use it (`detect.kernel_audit`). It is
-  reported, and not switched on again before the agent's next start.
+- Kernel audit that is switched off where the agent does not use it
+  (`detect.kernel_audit = "off"`, or the host does not allow it).
+
+Where the agent does use kernel audit, it reports that somebody switched it off,
+but does not switch it on again before its own next start.
 
 ## Honeytokens
 
@@ -1456,21 +1489,24 @@ Tripvex runs a pass every 5 seconds (`agent.interval_secs`). On Linux it
 also listens to the kernel, with interfaces that exist from 2.6.13 to
 current kernels and need no drivers, eBPF or kernel headers:
 
-- **Process starts** come from the kernel's process-events connector
-  (netlink). Each new program is captured the moment it starts, with its
-  parents, so one that exits before the next pass is still judged by every
-  process rule. A start that looks suspicious brings the next pass forward.
-  On Linux 5.0 and later, fanotify also reports every file opened to be
-  executed; it holds on to the file, so even a program that exits within a
-  millisecond is known by its path. A shell is read as soon as either reports
-  it. The connector names processes as the initial PID namespace sees them: an
-  agent in another one (a WSL distribution, a container) checks this at start
-  and, if so, captures starts from fanotify alone. So does one that gets no connector at all (a
-  container with its own network, a kernel built without it). There, only the
-  command lines of shells, `pkill` and `killall` are read at once; that of any
-  other program, BusyBox's `pkill` included, only by the next pass, if it still
-  runs. A program that lasts a millisecond or two can also be missed there right
-  after a shell that replaced itself with another (`ssh host 'bash script.sh'`).
+- **Process starts** come from the kernel's process-events connector (netlink).
+  Each new program is captured the moment it starts, with its parents, so one
+  that exits before the next pass is still judged by every process rule. A start
+  that looks suspicious brings the next pass forward. On Linux 5.0 and later,
+  fanotify also reports every file opened to be executed; it holds on to the
+  file, so even a program that exits within a millisecond is known by its path.
+  A shell is read as soon as either reports it. The connector names processes as
+  the initial PID namespace sees them: an agent in another one (a WSL
+  distribution, a container) checks this at start and, if so, captures starts
+  from fanotify alone. So does one that gets no connector at all (a container
+  with its own network, a kernel built without it). There, only the command
+  lines of shells, `pkill` and `killall` are read at once, and in the extended
+  profile those of programs whose arguments decide (`curl`, `ssh`, `tar`,
+  `systemctl`, BusyBox and the like) and of what a service or an application
+  starts. That of any other program (in the default profile that of BusyBox's
+  `pkill`, too) is read only by the next pass, if it still runs. A program that
+  lasts a millisecond or two can also be missed there right after a shell that
+  replaced itself with another (`ssh host 'bash script.sh'`).
 - **Changes to watched files** (inotify) bring the integrity and account
   checks forward instead of waiting `detect.fim_interval_secs`. Where kernel
   audit is available, its watch rules also name the process that wrote each one

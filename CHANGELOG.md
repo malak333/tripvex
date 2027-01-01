@@ -35,8 +35,8 @@ a host: most for a few minutes, `proc.app_shell` and the rules about secrets for
     Go and the like starts a command that it has not started before (medium), or
     does what an intruder does first (high).
   - `cred.metadata`, high or medium: a command fetches the cloud keys of the
-    machine. High only for a network service on a machine that really is in that
-    cloud.
+    machine. High only for a network service or an application, on a machine that
+    really is in that cloud.
   - `honeytoken.touched`, high or medium: somebody reads a decoy that you
     planted for other accounts than root, with the new setting
     `[[honeytokens.extra]]`. Nothing is planted without it. **Take the setting
@@ -57,34 +57,36 @@ a host: most for a few minutes, `proc.app_shell` and the rules about secrets for
     SSH, the web interface and API of Proxmox VE, and on Windows remote desktop
     and network logons. Logins that are reported anyway say in their evidence
     whether the network is new.
-  - `defense.tool_off` (Linux and Windows), medium: auditd, the system log,
-    fail2ban, CrowdSec, Falco, Wazuh and other tools that protect a host,
-    SELinux, AppArmor or kernel audit were at work and have been off for 90
-    seconds, however that was done. On Windows: Microsoft Defender was switched
-    off or told to look away.
+  - `defense.tool_off` (Linux and Windows), medium: something that protects the
+    host was at work and has been off for 90 seconds, however that was done. It
+    knows auditd, the system log, fail2ban, CrowdSec, Falco, Wazuh and others,
+    SELinux, AppArmor and kernel audit. On Windows: Microsoft Defender was
+    switched off or told to look away.
   - `cred.dump` (Windows), high or medium: a command copies the memory of LSASS,
     the SAM or a domain's `ntds.dit`.
   - `malware.found` (Windows), high or medium: what Microsoft Defender found.
-    High if it could not be removed, was allowed, or was running.
+    High if it could not be removed, was allowed, or was running; never high for
+    what Defender itself rates low or moderate.
   - `backup.destroyed`, high or medium: snapshots or backups are deleted so that
     none are left (ZFS, btrfs, LVM, snapper, timeshift, restic, borg, Proxmox
     Backup Server's client, and the local backups of a Proxmox VE node).
     Ransomware does this right before it encrypts.
   - `vm.mass_removed` (Proxmox VE), high or medium: several guests are destroyed
     or stopped within ten minutes, also through the web interface or the API.
-    **If you retire or rebuild guests with a job, or stop most of them for
-    maintenance, run `tripvex-agent disarm --for 2h` before it**: where
-    `response.min_severity = "high"` is set, the agent isolates the node
-    otherwise.
+    **Does a job of yours destroy guests to build them again, or do you retire
+    several? Run `tripvex-agent disarm --for 2h` before it.** Otherwise the agent
+    isolates the node, where `response.min_severity = "high"` is set. Guests that
+    are only stopped are medium, and high if five or more snapshots or backups
+    are deleted in the same ten minutes.
 - Rules of the extended profile that find more:
   - `cred.read` also reports three kinds of credentials that one login session,
     service or program reads one after the other within ten minutes. **On a host
     that acts on high this can contain it.** It also watches the logins of AI
     tools (Claude Code, Codex, Gemini, Copilot, OpenCode, Cursor).
-  - `proc.service_program` is high when a network service has a `.env`, a
-    `wp-config.php`, a shell history or the environment of a process shown, and
-    the file is there (medium in the first eight days). It also works on
-    Windows.
+  - `proc.service_program` is high when a network service uses `cat`, `grep` or
+    the like on a file with secrets: a `.env`, a `wp-config.php`, a shell history
+    or the environment of a process (Linux; medium in the first eight days). The
+    rule now also works on Windows, for the other programs it knows.
   - `proc.attack_tool` knows the "potato" tools, PetitPotam, AdaptixC2,
     Neo-reGeorg, fscan and Impacket's scripts, and as medium nmap, nuclei and
     ffuf.
@@ -105,13 +107,19 @@ a host: most for a few minutes, `proc.app_shell` and the rules about secrets for
 In every profile:
 
 - `detect.service_names` also matches the name of the program's file, and not
-  only that of the process. **If you have `node` in there, applications that run
-  with Node.js 24 are now covered, and so is a program that gives its process
-  another name: every shell they start is critical, and isolates an armed
-  host.** The agent logs once at its start which running programs are covered in
-  this way. Before you update such a host, add an `[[allow.service_shells]]`
-  entry for each command that these applications are known to run, for example
-  `service = "node"`, `command = "/usr/bin/git rev-parse HEAD"`.
+  only that of the process. Two kinds of programs are newly covered:
+  - with `node` in there, applications that run with Node.js 24, which calls its
+    process `MainThread`;
+  - a compiled program in there that gives its process another name. (An
+    application in Node.js, Python or another interpreter that does so still has
+    to be named by that name.)
+
+  **Every shell that these start is now critical and isolates an armed host**, if
+  the system started the application. Before you update such a host, add an
+  `[[allow.service_shells]]` entry for each command that the applications are
+  known to run, for example `service = "node"`,
+  `command = "/usr/bin/git rev-parse HEAD"`. The agent logs at its start which
+  running programs are covered in this way.
 - Login logs are read before the list of sessions. If both show the same login,
   the finding is the one from the log, which names the method.
 - Windows: an event counts only if it comes from the system's own provider.

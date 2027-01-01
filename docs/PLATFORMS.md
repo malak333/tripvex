@@ -258,7 +258,8 @@ them, the agent logs it, and changes under directories are not excused.
 | What | What was run | What was not |
 |---|---|---|
 | `auth.new_network`, `auth.unused_account` on Windows, and the provider names in the queries for events | Tests with recorded event texts | A Windows machine |
-| The same for the web interface and API of Proxmox VE | Ubuntu 24.04 with a stand-in for `pvedaemon` under systemd, and log lines in the format of pve-http-server | A Proxmox VE node |
+| `cred.dump`, `malware.found`, the Windows part of `defense.tool_off`, and program starts from Windows' Security log | Tests with the texts of such events; the calls that read the logs under Wine, which has no Security log | A Windows machine |
+| `auth.new_network` and `auth.unused_account` for the web interface and API of Proxmox VE | Ubuntu 24.04 with a stand-in for `pvedaemon` under systemd, and log lines in the format of pve-http-server | A Proxmox VE node |
 
 ## Not released yet: CrowdSec, Proxmox VE and NixOS
 

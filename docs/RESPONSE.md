@@ -226,8 +226,8 @@ nothing else will be done about them.
 
 With `response.min_severity = "high"` and the extended profile, a high
 `vm.mass_removed` or `backup.destroyed` isolates the node. That is what they are
-for. Before you retire, rebuild or stop several guests, run
-`tripvex-agent disarm --for 2h`. See
+for. Before you retire or rebuild several guests, or stop them and delete
+many snapshots or backups, run `tripvex-agent disarm --for 2h`. See
 [Backups and guests](RULES.md#backups-and-guests).
 
 **One changed SSH key isolates the whole cluster.** Root's

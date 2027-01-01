@@ -184,7 +184,7 @@ fim_interval_secs = 30
 bruteforce_threshold = 5
 # Extra process or program names whose shell children are flagged as critical.
 # (Applications in Node.js, Python or Go that are not named here are watched by
-# proc.app_shell in the extended profile, which is never critical.)
+# proc.app_shell in the extended profile on Linux, which is never critical.)
 service_names = []
 # Extra process names treated as known attack tools.
 bad_process_names = []
