@@ -50,7 +50,7 @@ pub fn name_of(p: &ProcInfo) -> String {
         return norm_name(&p.name);
     }
     if !many_programs(&file) {
-        return file;
+        return without_gnu(file);
     }
     let mut words = p.cmdline.split_whitespace();
     let mut first = applet(words.next().unwrap_or(""));
@@ -63,8 +63,114 @@ pub fn name_of(p: &ProcInfo) -> String {
     }
 }
 
+/// On Ubuntu 26.04 `cp` is a link to `gnucp`, and so are `mv`, `rm` and
+/// others; the package has all of the coreutils by such names.
+fn without_gnu(n: String) -> String {
+    const COREUTILS: &[&str] = &[
+        "b2sum",
+        "base32",
+        "base64",
+        "basenc",
+        "cat",
+        "chcon",
+        "chgrp",
+        "chmod",
+        "chown",
+        "chroot",
+        "cksum",
+        "comm",
+        "cp",
+        "csplit",
+        "cut",
+        "date",
+        "dd",
+        "df",
+        "dir",
+        "du",
+        "echo",
+        "env",
+        "expand",
+        "fmt",
+        "fold",
+        "groups",
+        "head",
+        "hostid",
+        "id",
+        "install",
+        "join",
+        "kill",
+        "link",
+        "ln",
+        "logname",
+        "ls",
+        "md5sum",
+        "mkdir",
+        "mkfifo",
+        "mknod",
+        "mktemp",
+        "mv",
+        "nice",
+        "nl",
+        "nohup",
+        "nproc",
+        "numfmt",
+        "od",
+        "paste",
+        "pinky",
+        "pr",
+        "printenv",
+        "printf",
+        "pwd",
+        "readlink",
+        "realpath",
+        "rm",
+        "rmdir",
+        "runcon",
+        "seq",
+        "sha1sum",
+        "sha224sum",
+        "sha256sum",
+        "sha384sum",
+        "sha512sum",
+        "shred",
+        "shuf",
+        "sleep",
+        "sort",
+        "split",
+        "stat",
+        "stdbuf",
+        "stty",
+        "sum",
+        "sync",
+        "tac",
+        "tail",
+        "tee",
+        "test",
+        "timeout",
+        "touch",
+        "tr",
+        "truncate",
+        "tsort",
+        "tty",
+        "uname",
+        "unexpand",
+        "uniq",
+        "unlink",
+        "uptime",
+        "users",
+        "vdir",
+        "wc",
+        "who",
+        "whoami",
+        "yes",
+    ];
+    let plain = n.strip_prefix("gnu").filter(|p| COREUTILS.contains(p));
+    plain.map(str::to_string).unwrap_or(n)
+}
+
 /// The name without what a distribution adds to it.
 fn plain_name(n: String) -> String {
+    let n = without_gnu(n);
     // `coreutils --coreutils-prog-shebang=cat /usr/bin/cat x`
     if let Some((_, prog)) = n
         .strip_prefix("--coreutils-prog")
@@ -851,7 +957,7 @@ fn service_program(
         }),
         None => alarming(c, &told, service, whose)
             .or_else(|| {
-                let (severity, why) = shows_secrets(&told, p, service, whose, memory)?;
+                let (severity, why) = names_secrets(&told, p, service, whose, memory)?;
                 shows = Some(severity);
                 Some(why)
             }),
@@ -1109,21 +1215,6 @@ fn alarming(
             name
         ));
     }
-    let sensitive = [
-        "/etc/passwd",
-        "/etc/shadow",
-        "/etc/sudoers",
-        "/root/",
-        "/.ssh",
-        "/.aws",
-        "/proc/self/environ",
-    ];
-    if let Some(a) = args
-        .iter()
-        .find(|a| sensitive.iter().any(|s| a.contains(s)))
-    {
-        return Some(format!("Its arguments name {}", clip(a, 100)));
-    }
     if name == "find"
         && args
             .iter()
@@ -1165,16 +1256,37 @@ fn alarming(
     }
 }
 
-/// It shows a file that has secrets in it, going by the name. Some applications
-/// look into their own settings like this: once for each file.
-fn shows_secrets(
+/// A file that nobody but an intruder or an administrator has to do with.
+fn sensitive(path: &str) -> bool {
+    [
+        "/etc/passwd",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/root/",
+        "/proc/self/environ",
+    ]
+    .iter()
+    .any(|s| path.starts_with(s))
+        || ["/.ssh/", "/.aws/"]
+            .iter()
+            .any(|d| format!("{}/", path).contains(d))
+}
+
+/// It names a sensitive file, or shows one that has secrets in it, going by
+/// the name. Some applications look into their own settings like this: once
+/// for each file.
+///
+/// What a visitor may have typed is medium, and so is what could not be
+/// looked at.
+fn names_secrets(
     told: &Told,
     p: &ProcInfo,
     service: &ProcInfo,
     whose: &dyn Fn(&ProcInfo, &str) -> Whose,
     memory: &mut Memory,
 ) -> Option<(Severity, String)> {
-    if told.given.is_some() || !names::displays(&told.name, &p.cmdline) {
+    if told.given.is_some() {
         return None;
     }
     // A visitor can choose a name, and have the application show it: of a file
@@ -1189,7 +1301,7 @@ fn shows_secrets(
             }
     };
     let dir = std::cell::OnceCell::new();
-    let (file, seen) = told.args.iter().find_map(|a| {
+    let secret = |a: &str| {
         let path = names::path_of(a)?;
         if path.starts_with("/proc/") && path.ends_with("/environ") {
             return Some((path, true));
@@ -1206,9 +1318,31 @@ fn shows_secrets(
             },
         };
         own(&whole).then_some((whole, true))
+    };
+    // `-d@/etc/passwd`, `if=/etc/shadow`
+    let glued = |a: &str| match a.find('/') {
+        Some(i) if a.starts_with('-') || a[..i].ends_with(['=', '@']) => names::path_of(&a[i..]),
+        _ => names::path_of(a),
+    };
+    let shows = names::displays(&told.name, &p.cmdline);
+    let certain = names::files_of_line(&told.name, &told.args);
+    let (file, seen, typed) = told.args.iter().find_map(|a| {
+        // (`x/../../etc/passwd`: where that leads, a visitor may have chosen.)
+        let typed = !certain.contains(a) || a.contains("/../");
+        if let Some(path) = glued(a).filter(|f| sensitive(f)) {
+            let system = ["/etc/", "/root/", "/proc/"]
+                .iter()
+                .any(|d| path.starts_with(d));
+            let foreign = !system && !own(&path);
+            return Some((path, true, typed || foreign));
+        }
+        let (file, seen) = secret(a).filter(|_| shows)?;
+        Some((file, seen, !certain.contains(a)))
     })?;
     let today = today();
-    let severity = match seen && memory.knows_the_host(today) {
+    // (Of these the agent knew before it kept a memory.)
+    let known = sensitive(&file) || memory.knows_the_host(today);
+    let severity = match seen && !typed && known {
         true => Severity::High,
         false => Severity::Medium,
     };
@@ -1221,15 +1355,16 @@ fn shows_secrets(
     let room = || daily.room(SERVICE_RULE, severity, &p.user, today);
     let new = memory.told_secrets.tell_if(&p.user, &key, today, room);
     new.then(|| {
-        let why = format!(
-            "It shows {}, a file with passwords, keys or what somebody typed{}",
-            clip(&file, 100),
-            match seen {
-                true => "",
-                false => " (in which directory, and whether it is there, could not be seen)",
-            }
-        );
-        (severity, why)
+        let what = match shows && !sensitive(&file) {
+            true => "It shows a file with passwords, keys or what somebody typed",
+            false => "Its arguments name a file that an intruder looks for",
+        };
+        let how = match (typed, seen) {
+            (true, _) => " (this may also be text that a visitor typed)",
+            (_, false) => " (in which directory, and whether it is there, could not be seen)",
+            _ => "",
+        };
+        (severity, format!("{}: {}{}", what, clip(&file, 100), how))
     })
 }
 
@@ -1757,6 +1892,9 @@ pub mod tests {
             // Its own name counts, whatever it calls itself.
             ("/usr/bin/id", "convert", "id"),
             ("/usr/bin/convert", "convert a b", "convert"),
+            ("/usr/bin/gnucp", "cp a b", "cp"),
+            ("/usr/bin/gnuid", "gnuid", "id"),
+            ("/usr/bin/gnuplot", "gnuplot a", "gnuplot"),
         ] {
             let name = if name == "kmod" { "insmod" } else { name };
             assert_eq!(called(exe, cmd), name, "{} {}", exe, cmd);
@@ -1821,6 +1959,66 @@ pub mod tests {
         let many = (b'a'..=b'z').map(|c| format!("cat /var/www/{}/.env", char::from(c)));
         let told = many.map(|cmd| judged("/usr/bin/cat", &cmd, &[apache()], &mut m).pop());
         assert_eq!(told.filter(|f| f.as_ref().map(|f| f.1) == HIGH).count(), 10);
+    }
+
+    /// A search box: what somebody typed there is no file.
+    #[test]
+    fn what_a_visitor_looks_for() {
+        for (exe, cmd) in [
+            (
+                "/usr/bin/grep",
+                "grep -rn -- /root/.bash_history /var/www/docs",
+            ),
+            ("/usr/bin/grep", "grep -rn -- cat /etc/passwd /var/www/docs"),
+            ("/usr/bin/grep", "grep -rn -- cat /etc/passwd"),
+            (
+                "/usr/bin/grep",
+                "grep -F /proc/self/environ /var/log/app/access.log",
+            ),
+            ("/usr/bin/grep", "grep -rl /var/www/shop/.env /var/www/docs"),
+            (
+                "/usr/bin/grep",
+                "grep -rn how do i read /proc/1/environ in linux /var/www/docs",
+            ),
+            (
+                "/usr/bin/rg",
+                "rg --json -e /root/.aws/credentials /var/www/docs",
+            ),
+            (
+                "/usr/bin/jq",
+                "jq --arg q /proc/1/environ .[] /var/www/docs/a",
+            ),
+            (
+                "/usr/bin/sed",
+                "sed -n s#/proc/1/environ#x#p /var/www/docs/a",
+            ),
+            (
+                "/usr/bin/cat",
+                "cat /var/www/docs/../../../proc/self/environ",
+            ),
+            ("/usr/bin/cat", "cat /var/www/files/a /etc/passwd"),
+            ("/usr/bin/convert", "convert a -annotate /etc/passwd b"),
+            ("/usr/bin/curl", "curl -d see /etc/passwd http://127.0.0.1/"),
+        ] {
+            assert_eq!(severity(exe, cmd), MEDIUM, "{}", cmd);
+        }
+        // Everybody types something else: told once.
+        let mut m = old_memory();
+        let mut told = 0;
+        for n in 0..200 {
+            let user = char::from(b'a' + n % 26);
+            let cmd = format!("grep -rn -- add {}{} to /etc/passwd /var/www/docs", user, n);
+            told += judged("/usr/bin/grep", &cmd, &[apache()], &mut m).len();
+        }
+        assert_eq!(told, 1);
+        for (exe, cmd) in [
+            ("/usr/bin/grep", "grep . /etc/passwd"),
+            ("/usr/bin/gnucat", "cat /etc/shadow"),
+            ("/usr/bin/cp", "cp /home/ann/.ssh/id_rsa x"),
+            ("/usr/bin/tar", "tar -C / -cf- /etc/shadow"),
+        ] {
+            assert_eq!(severity(exe, cmd), HIGH, "{}", cmd);
+        }
     }
 
     #[test]

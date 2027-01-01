@@ -7,7 +7,7 @@
 //! or a chroot give it another one.
 
 mod joined;
-pub mod names;
+pub(in crate::detect) mod names;
 
 use super::code::{self, Given as Runs};
 use super::places::{self, Places};

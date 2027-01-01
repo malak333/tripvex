@@ -14,6 +14,13 @@ const DISPLAYS: &[&str] = &[
     "base64", "base32", "xxd", "od", "hexdump", "hd", "rev",
 ];
 
+/// Put a file somewhere else, pack it or send it.
+const HANDS_ON: &[&str] = &[
+    "cp", "mv", "ln", "dd", "tee", "install", "split", "paste", "tar", "bsdtar", "zip", "7z",
+    "7za", "7zz", "7zr", "gzip", "xz", "zstd", "bzip2", "rsync", "scp", "gpg", "chmod", "chown",
+    "touch", "rm", "ls", "stat", "find", "diff", "wc",
+];
+
 /// The settings of applications, with their passwords in it.
 const SETTINGS: &[&str] = &[
     ".env",
@@ -44,6 +51,127 @@ pub fn displays(name: &str, cmdline: &str) -> bool {
                 .any(|w| w.starts_with("--in-place"))
     };
     DISPLAYS.contains(&name) && !(name == "sed" && changes())
+}
+
+/// The first word these are given is what to look for or to do, and that can be
+/// what a visitor typed.
+pub const PATTERN_FIRST: &[&str] = &[
+    "grep", "egrep", "fgrep", "rg", "ag", "ack", "awk", "gawk", "mawk", "sed", "jq", "yq",
+];
+
+/// Is this program given text to look for, to show or to pass on?
+pub fn reads_text(program: &str) -> bool {
+    const PASSES_ON: &[&str] = &["echo", "printf", "logger", "curl", "wget", "mail", "git"];
+    PATTERN_FIRST.contains(&program) || PASSES_ON.contains(&program)
+}
+
+/// The files among these arguments, which are known one by one: for a program
+/// that looks for something, not what it looks for. What is not certain is
+/// left out. (`-E` is not `-e`: not in lower case.)
+pub fn files<'a>(program: &str, args: &[&'a str]) -> Vec<&'a str> {
+    let at = files_at(program, args);
+    at.into_iter().map(|i| args[i]).collect()
+}
+
+/// The same, as places in `args`.
+pub fn files_at(program: &str, args: &[&str]) -> Vec<usize> {
+    // The options that have a value, in the same word or the next; those that
+    // give the pattern; and long ones with a value. `None`: of a long one it
+    // is not known.
+    let (value, pattern, long): (&str, &str, Option<&[&str]>) = match program {
+        "grep" | "egrep" | "fgrep" => (
+            "mABCdD",
+            "ef",
+            Some(&[
+                "max-count",
+                "after-context",
+                "before-context",
+                "context",
+                "binary-files",
+                "devices",
+                "directories",
+                "label",
+                "include",
+                "exclude",
+                "exclude-from",
+                "exclude-dir",
+                "group-separator",
+            ]),
+        ),
+        "awk" | "gawk" | "mawk" => ("Fvil", "fE", None),
+        "sed" => ("l", "ef", Some(&["line-length"])),
+        "jq" | "yq" => ("L", "f", None),
+        _ if PATTERN_FIRST.contains(&program) => ("mABCgGtTjMrEd", "ef", None),
+        _ => return (0..args.len()).collect(),
+    };
+    let (mut plain, mut skip, mut given) = (Vec::new(), 1, false);
+    let mut it = 0..args.len();
+    while let Some(i) = it.next() {
+        let Some(option) = args[i].strip_prefix('-').filter(|o| !o.is_empty()) else {
+            plain.push(i);
+            continue;
+        };
+        if option == "-" {
+            plain.extend(it.by_ref());
+        } else if let Some(name) = option.strip_prefix('-') {
+            let (name, glued) = match name.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (name, false),
+            };
+            let gives = [
+                "regexp",
+                "file",
+                "expression",
+                "from-file",
+                "exec",
+                "source",
+            ];
+            let takes = match (gives.contains(&name), name) {
+                (true, _) => 1,
+                // (jq's have a name and a value.)
+                (_, "arg" | "argjson" | "slurpfile" | "rawfile") => 2,
+                _ => usize::from(long.is_some_and(|l| l.contains(&name))),
+            };
+            given |= gives.contains(&name);
+            for _ in (0..takes).filter(|_| !glued) {
+                it.next();
+            }
+            // (The next word may be its value, and the pattern the one after.)
+            skip += usize::from(takes == 0 && !glued && long.is_none());
+        } else if let Some(i) = option.find(|c| value.contains(c) || pattern.contains(c)) {
+            given |= option[i..].starts_with(|c| pattern.contains(c));
+            if i + 1 == option.len() {
+                it.next();
+            }
+        }
+    }
+    plain.split_off(plain.len().min(skip - usize::from(given)))
+}
+
+/// The same where only the whole command line is known, with spaces between:
+/// what looks like several words can be one, and a visitor may have typed it.
+/// So nothing counts behind the first word that can be text.
+pub fn files_of_line<'a>(program: &str, args: &[&'a str]) -> Vec<&'a str> {
+    let mut rest = files(program, args);
+    // (`grep -rn cat /etc/passwd /srv/docs` looks for three words.)
+    let everywhere = || {
+        let all = |a: &&str| match a.strip_prefix("--") {
+            Some(long) => long.contains("recursive"),
+            None => a.starts_with('-') && a.contains(['r', 'R']),
+        };
+        matches!(program, "rg" | "ag" | "ack") || program.ends_with("grep") && args.iter().any(all)
+    };
+    let sure = match () {
+        _ if PATTERN_FIRST.contains(&program) => usize::from(rest.len() == 1 && !everywhere()),
+        _ if DISPLAYS.contains(&program) || HANDS_ON.contains(&program) => {
+            let number = |a: &str| a.len() < 2 || a.bytes().all(|b| b.is_ascii_digit());
+            let no_text = |a: &&&str| a.starts_with('-') || number(a);
+            rest.iter().take_while(no_text).count() + 1
+        }
+        _ => 0,
+    };
+    rest.truncate(sure);
+    rest
 }
 
 /// A path as people write it: without quotes, `//`, `/./` and `x/../`. `None`:
@@ -191,6 +319,56 @@ mod tests {
             "/srv/a/.env.example",
         ] {
             assert!(!surely(f), "{}", f);
+        }
+    }
+
+    #[test]
+    fn what_is_looked_for_is_no_file() {
+        let words = |l: &'static str| l.split(' ').collect::<Vec<_>>();
+        for (line, want) in [
+            ("grep -rn TEXT docs", "docs"),
+            ("grep -r -n TEXT docs", "docs"),
+            ("grep -rln -- TEXT docs", "docs"),
+            ("grep -rn -m 20 TEXT docs", "docs"),
+            ("grep -rn -m20 TEXT docs", "docs"),
+            ("grep -rni --include=*.md TEXT docs", "docs"),
+            ("grep -rni --include *.md TEXT docs", "docs"),
+            ("grep -A 2 -B 2 TEXT docs", "docs"),
+            ("grep -rn -e TEXT docs", "docs"),
+            ("grep -rne TEXT docs", "docs"),
+            ("grep --regexp=TEXT docs", "docs"),
+            ("grep -rn docs -e TEXT", "docs"),
+            ("grep --color x /etc/shadow", "/etc/shadow"),
+            ("grep TEXT", ""),
+            // (What `--sort` is given is not known here.)
+            ("rg --sort path TEXT docs", "docs"),
+            ("rg --json -n TEXT docs", ""),
+            ("rg -n TEXT docs", "docs"),
+            ("awk -F : -v q=TEXT {print} docs", "docs"),
+            ("awk -f x.awk docs", "docs"),
+            ("sed -n -e TEXT docs", "docs"),
+            ("sed -n TEXT docs", "docs"),
+            ("jq --arg q TEXT .[] docs", "docs"),
+            ("cat a b", "a b"),
+            ("grep -", ""),
+            ("grep -\u{e9} -m", ""),
+        ] {
+            let w = words(line);
+            assert_eq!(files(w[0], &w[1..]).join(" "), want, "{}", line);
+        }
+        // Only the whole line is known: where the text ends is not.
+        for (line, want) in [
+            ("grep DB_ /srv/.env", "/srv/.env"),
+            ("grep -rn -- cat /etc/passwd /srv/docs", ""),
+            ("grep -rn -- cat /etc/passwd", ""),
+            ("rg cat /etc/passwd", ""),
+            ("cat /etc/passwd", "/etc/passwd"),
+            ("head -c 5 /etc/passwd", "-c 5 /etc/passwd"),
+            ("cat uploads/a /etc/passwd", "uploads/a"),
+            ("mail -s see /etc/passwd ann", ""),
+        ] {
+            let w = words(line);
+            assert_eq!(files_of_line(w[0], &w[1..]).join(" "), want, "{}", line);
         }
     }
 

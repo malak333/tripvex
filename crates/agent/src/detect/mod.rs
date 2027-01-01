@@ -11,6 +11,7 @@ pub mod failures;
 pub mod fim;
 pub mod honeytokens;
 pub mod kevents;
+mod line;
 pub mod logins;
 pub mod mask;
 pub mod memory;

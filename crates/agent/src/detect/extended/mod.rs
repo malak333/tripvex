@@ -8,13 +8,13 @@
 //! costs anything unless one of its rules is on.
 
 #[cfg(test)]
-mod anything;
+pub(super) mod anything;
 mod apps;
 mod arguments;
 mod ask;
 mod campaign;
-mod code;
-mod commands;
+pub(super) mod code;
+pub(super) mod commands;
 pub mod decoys;
 mod defenses;
 mod encryption;
@@ -28,7 +28,7 @@ mod orders;
 pub mod places;
 mod programs;
 mod recovery;
-mod secrets;
+pub(super) mod secrets;
 mod sends;
 mod starts;
 mod startup;

@@ -154,8 +154,23 @@ In the extended profile:
   network, and a host that acts on it was cut off: `/bin/sh -c "python3 -c
   'import socket; ...'"` (the shell's own path was taken for the shell the code
   starts), health checks with PHP's `fsockopen`, Ruby's `TCPSocket` or
-  PowerShell's `TcpClient` that only see whether a port answers, and those that
-  ask a service of the same host through bash's `/dev/tcp`.
+  PowerShell's `TcpClient` that only see whether a port answers, bash lines that
+  wait until a port of another machine answers
+  (`until (echo > /dev/tcp/db/5432) 2>/dev/null; do sleep 1; done`), and those
+  that ask a service of the same host through bash's `/dev/tcp`.
+- **A visitor could cut a host off by typing something.** Where an application
+  passes text on to `grep`, `curl`, `git` or the like, a reverse shell or a
+  `stratum+tcp://` address in that text was `proc.reverse_shell` or
+  `proc.attack_tool`, both critical, and `curl ... | sh` in it was `proc.lolbin`.
+  These rules now look at what a line runs, not at the text in it. They also
+  find some lines they missed: with other file numbers
+  (`exec 196<>/dev/tcp/...`), and `python3 -c` and `perl -e` that run what comes
+  from the connection.
+- `proc.service_program` was high when a service was asked to search for
+  `/etc/passwd` or the like, and again for each such search. That is medium now,
+  and told once for each file.
+- On Ubuntu 26.04, where `cp` and others are links to `gnucp`, the rules of the
+  extended profile did not know them by that name.
 - The evidence `ran` of `proc.service_shell` says so when the program it names
   may have been started by another process.
 - `cred.read` on systems without fanotify missed files that were named relative

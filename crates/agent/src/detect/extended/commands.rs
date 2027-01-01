@@ -25,7 +25,7 @@ pub fn text_of(b: &[u8]) -> String {
 
 /// One command of a line, and what stands before it.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Cmd<'a> {
+pub(in crate::detect) struct Cmd<'a> {
     /// "", ";", "&", "|", "$(", "<(", "`" ...
     pub(super) after: &'static str,
     pub(super) words: Vec<&'a str>,
@@ -94,12 +94,12 @@ fn commands_of(line: &str) -> Vec<Cmd<'_>> {
     out
 }
 
-pub(super) fn base(w: &str) -> &str {
+pub(in crate::detect) fn base(w: &str) -> &str {
     w.rsplit('/').next().unwrap_or(w)
 }
 
 /// `NAME=value`
-pub(super) fn assigns(w: &str) -> bool {
+pub(in crate::detect) fn assigns(w: &str) -> bool {
     w.split_once('=').is_some_and(|(n, _)| {
         !n.is_empty()
             && !n.starts_with(|c: char| c.is_ascii_digit())
@@ -110,13 +110,20 @@ pub(super) fn assigns(w: &str) -> bool {
 /// Words that only change how the command after them is run.
 pub(super) const AHEAD: &[&str] = &[
     "sudo", "doas", "env", "command", "builtin", "nohup", "setsid", "exec", "time", "nice",
-    "ionice", "then", "do", "else", "!", "if", "while", "busybox", "stdbuf", "timeout", "eval",
-    "-",
+    "ionice", "then", "do", "else", "elif", "!", "if", "while", "until", "busybox", "stdbuf",
+    "timeout", "eval", "-",
 ];
 
 impl<'a> Cmd<'a> {
+    pub(in crate::detect) fn of(words: Vec<&'a str>) -> Cmd<'a> {
+        Cmd {
+            words,
+            ..Cmd::default()
+        }
+    }
+
     /// The program and its arguments, without what stands ahead of it.
-    pub(super) fn program(&self) -> Option<(&'a str, &[&'a str])> {
+    pub(in crate::detect) fn program(&self) -> Option<(&'a str, &[&'a str])> {
         let mut i = 0;
         while let Some(w) = self.words.get(i) {
             let ahead = AHEAD.contains(&base(w));
@@ -130,8 +137,11 @@ impl<'a> Cmd<'a> {
                     .get(i)
                     .is_some_and(|o| o.starts_with('-') && o.len() > 1)
             {
-                // `sudo -u ann x`
-                let value = matches!(self.words[i], "-u" | "-g" | "-n");
+                // `sudo -u ann x`, `nice -n 5 x`; but `sudo -n x`
+                let value = match self.words[i] {
+                    "-n" => matches!(base(w), "nice" | "ionice"),
+                    o => matches!(o, "-u" | "-g"),
+                };
                 i += 1 + usize::from(value);
             }
             // `timeout 5 x`
