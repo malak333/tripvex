@@ -95,3 +95,7 @@ held the key. Create more users and keys for exact attribution.
 `GET /api/v1/decoys` lists every canary, where it is planted and how often it
 was used. DNS tokens are shown shortened so the list cannot be used to forge
 hits. `tripvex-agent uninstall` and package removal take every decoy back out.
+
+Decoys of `[[honeytokens.extra]]` (Linux, extended profile) are reported by a
+rule of their own, `honeytoken.touched`: root may read them, other accounts may
+not. See [Decoys for other accounts](RULES.md#decoys-for-other-accounts).

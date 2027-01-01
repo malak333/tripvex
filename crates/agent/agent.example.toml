@@ -102,6 +102,7 @@ users = []
 # If non-empty, a remote login from any other source is flagged (high).
 # IPs, IPv4 CIDRs ("10.0.0.0/8") or prefixes ("192.168.1."). Password logins
 # from these are never reported as guessed or as from a banned address.
+# Listed sources are never reported as a new network.
 login_sources = []
 # Process names / executable path prefixes that process rules ignore.
 process_names = []
@@ -157,6 +158,15 @@ enabled = true
 # real (permissionless) AWS key. Someone who steals and uses one is caught
 # even if they never touch this host again.
 canaries = true
+# Decoys where an account other than root can read them (extended profile,
+# Linux). Whoever breaks into a web application looks for passwords with its
+# account, and finds this one. Put it where that account can go and what the web
+# server does NOT hand out: never into a document root. Keep these entries below
+# the settings of [honeytokens]. See "Decoys for other accounts" in
+# docs/RULES.md.
+# [[honeytokens.extra]]
+# path = "/var/backups/site-settings.env"
+# readable_by = "www-data"      # a group on this host, or "everyone"
 
 [detect]
 # "high_certainty" (default): only detections that are almost never benign:
@@ -172,7 +182,9 @@ fim_interval_secs = 30
 # Failed logins from one source within 10 minutes after which a successful
 # login from that source is treated as a brute-force success (high).
 bruteforce_threshold = 5
-# Extra service process names whose shell children are flagged as critical.
+# Extra process or program names whose shell children are flagged as critical.
+# (Applications in Node.js, Python or Go that are not named here are watched by
+# proc.app_shell in the extended profile, which is never critical.)
 service_names = []
 # Extra process names treated as known attack tools.
 bad_process_names = []
