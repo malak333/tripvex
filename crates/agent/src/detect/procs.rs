@@ -600,12 +600,15 @@ fn started_by(a: &ProcInfo) -> StartedBy {
     StartedBy::Unsure
 }
 
-/// What Windows says about the rights a process runs with. `read` gets what
-/// it answered.
+/// What Windows says about the rights a process runs with. `size`: the bytes
+/// of the answer. Where it always has the same number, Windows wants to be
+/// given just that number, and answers nothing where there is room for more.
+/// `read` gets what it answered.
 #[cfg(windows)]
 fn token<T>(
     pid: u32,
     class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
+    size: usize,
     read: impl FnOnce(&[u64; 32]) -> T,
 ) -> Option<T> {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -616,9 +619,10 @@ fn token<T>(
     // Larger than the largest answer asked for here: a TOKEN_USER with its SID
     // (68 bytes at most).
     let mut buf = [0u64; 32];
+    let size = size.min(std::mem::size_of_val(&buf)) as u32;
     let mut ok = 0;
-    // SAFETY: plain Win32 calls. The buffer has the size it is given with, and
-    // the handles are closed.
+    // SAFETY: plain Win32 calls. The buffer is no smaller than what it is given
+    // with, and the handles are closed.
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
@@ -627,7 +631,6 @@ fn token<T>(
         let mut token = std::ptr::null_mut();
         if OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0 {
             let mut n = 0;
-            let size = std::mem::size_of_val(&buf) as u32;
             ok = GetTokenInformation(token, class, buf.as_mut_ptr().cast(), size, &mut n);
             CloseHandle(token);
         }
@@ -640,7 +643,7 @@ fn token<T>(
 #[cfg(windows)]
 fn account_of(pid: u32) -> Option<Vec<u8>> {
     use windows_sys::Win32::Security::{GetLengthSid, TokenUser, TOKEN_USER};
-    token(pid, TokenUser, |buf| {
+    token(pid, TokenUser, usize::MAX, |buf| {
         // SAFETY: Windows filled in a TOKEN_USER, for which the buffer is
         // aligned, and its SID lies in the same buffer.
         unsafe {
@@ -654,9 +657,10 @@ fn account_of(pid: u32) -> Option<Vec<u8>> {
 /// Does it run with the rights of an administrator, switched on?
 #[cfg(windows)]
 pub(super) fn elevated(pid: u32) -> Option<bool> {
-    // (A TOKEN_ELEVATION is one number of 32 bits.)
-    let class = windows_sys::Win32::Security::TokenElevation;
-    token(pid, class, |buf| buf[0] as u32 != 0)
+    use windows_sys::Win32::Security::{TokenElevation, TOKEN_ELEVATION};
+    // (One number of 32 bits.)
+    let size = std::mem::size_of::<TOKEN_ELEVATION>();
+    token(pid, TokenElevation, size, |buf| buf[0] as u32 != 0)
 }
 
 #[cfg(not(windows))]
@@ -6787,7 +6791,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_says_what_rights_a_process_has() {
-        assert!(elevated(std::process::id()).is_some());
+        let me = std::process::id();
+        let why = std::io::Error::last_os_error;
+        assert!(account_of(me).is_some(), "{}", why());
+        assert!(elevated(me).is_some(), "{}", why());
         assert!(elevated(u32::MAX).is_none());
     }
 

@@ -700,4 +700,48 @@ pub mod tests {
         }
         let _ = records_starts();
     }
+
+    /// And that it means what it says. (Wine keeps no such log.)
+    #[cfg(windows)]
+    #[test]
+    fn a_real_windows_is_understood() {
+        use super::super::defender;
+        if std::path::Path::new(r"C:\windows\system32\winecfg.exe").exists() {
+            return;
+        }
+        // It writes down each of its own starts.
+        let kernel = "Microsoft-Windows-Kernel-General";
+        let mut log = Channel::new("System", kernel, "EventID=12");
+        let last = look(&mut log, None, true, 1).unwrap().last;
+        let read = look(&mut log, Some(last - 1), true, 9).unwrap();
+        let e = &read.events[0];
+        assert_eq!((e.provider.as_str(), e.id, e.record), (kernel, 12, last));
+        let (at, now) = (e.time / 1000, tripvex_common::now());
+        assert!(at <= now + 60 && at + 366 * 86400 > now, "{}", e.time);
+        assert!(!e.get("StartTime").is_empty());
+        assert_eq!((read.events.len(), read.last, read.more), (1, last, false));
+        // What the rules ask for is a question it can answer.
+        let security = "Microsoft-Windows-Security-Auditing";
+        for (name, provider, ids) in [
+            ("Security", security, "EventID=4688"),
+            (defender::LOG, defender::PROVIDER, defender::IDS),
+        ] {
+            let read = look(&mut Channel::new(name, provider, ids), None, true, 1);
+            // (Not everybody may, and not every Windows has Defender.)
+            let fine = |e: &u32| [5, NO_LOG].contains(e);
+            assert!(
+                read.as_ref().err().is_none_or(fine),
+                "{}: {:?}",
+                name,
+                read.err()
+            );
+        }
+        if crate::detect::procs::elevated(std::process::id()) == Some(true) {
+            assert!(
+                records_starts().is_some(),
+                "{}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
 }
