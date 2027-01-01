@@ -29,7 +29,7 @@ a host: most for a few minutes, `proc.app_shell` and the rules about secrets for
 
 ### Added
 
-- 11 new detection rules in the extended profile (Linux, unless it says
+- 13 new detection rules in the extended profile (Linux, unless it says
   otherwise):
   - `proc.app_shell`, high or medium: an application in Node.js, Python, Java,
     Go and the like starts a command that it has not started before (medium), or
@@ -66,6 +66,16 @@ a host: most for a few minutes, `proc.app_shell` and the rules about secrets for
     the SAM or a domain's `ntds.dit`.
   - `malware.found` (Windows), high or medium: what Microsoft Defender found.
     High if it could not be removed, was allowed, or was running.
+  - `backup.destroyed`, high or medium: snapshots or backups are deleted so that
+    none are left (ZFS, btrfs, LVM, snapper, timeshift, restic, borg, Proxmox
+    Backup Server's client, and the local backups of a Proxmox VE node).
+    Ransomware does this right before it encrypts.
+  - `vm.mass_removed` (Proxmox VE), high or medium: several guests are destroyed
+    or stopped within ten minutes, also through the web interface or the API.
+    **If you retire or rebuild guests with a job, or stop most of them for
+    maintenance, run `tripvex-agent disarm --for 2h` before it**: where
+    `response.min_severity = "high"` is set, the agent isolates the node
+    otherwise.
 - Rules of the extended profile that find more:
   - `cred.read` also reports three kinds of credentials that one login session,
     service or program reads one after the other within ten minutes. **On a host

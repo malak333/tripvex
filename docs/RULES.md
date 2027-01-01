@@ -789,6 +789,8 @@ it is the jump host's address.
 | `fs.mass_encryption` | high | Linux: 20 or more files that people or programs had can't be read any more within a minute: they were overwritten with content that looks encrypted, or an encrypted copy was written next to them and the original was then deleted, emptied or overwritten (up to 5 minutes later). Counted for each program of each user, or for everything one process started. The finding names the process and the directory with the most files; if several programs took part it lists them and names no single process. Copies and restores of encrypted files, new encrypted dumps, video segments, compressed files and pictures do not count. Also reported: `openssl`, `gpg`, `age`, `ccrypt`, `7z` or `zip` started 20 times within a minute to encrypt files they are given by name, once for each such command. It does not contain the host at the default `response.min_severity`, so [keep backups the host cannot reach](RESPONSE.md) |
 | `cred.read` | high, medium, low | Linux: password hashes, private keys and the credentials of cloud and database clients are opened by a program that has no use for them. Watched are `/etc/shadow` and its copies, the SSH host keys, the TLS keys in `/etc/ssl/private`, `/etc/pki/tls/private` and `/etc/letsencrypt`, and in every home the credential files, the logins of AI tools (Claude Code, Codex, Gemini, Copilot, OpenCode, Cursor) and each private key in `~/.ssh`, whatever its name. High for a copy of the password hashes by name (`cp /etc/shadow`), every time, and for one program or script that reads three or more different kinds of credentials. Also high, once: three kinds that one login session, service or program shows or copies [one after the other](#several-kinds-one-after-the-other). Medium for other tools that show, copy or pack files, and for code on a command line, from a pipe or at a prompt (`python3 -c`, `perl -e`, `bash -c`) that reads one of them. Low, and once, for package managers, security checks (`lynis`, `rkhunter`, `chkrootkit`, `tiger`, `debsecan`), `dracut`, `git` over `/etc` and searches through whole directories for something else (`grep -r word /etc`). The programs these files are for (`sshd`, `sudo`, `ssh`, `aws`, `kubectl`, `nginx`, `certbot`, ...) are not reported if they lie in the system's directories. A backup is reported once, a tool once for each file and script that starts it (at a prompt: once in a session). A program that reads several kinds is reported once for each version of it if only root can change it, and otherwise every time. `tripvex-agent check` from a copy of the agent that is not the installed one is reported, too. Add programs of yours to `allow.process_names` or `allow.process_paths` |
 | `cred.metadata` | high, medium | Linux: a command (`curl`, `wget`, `ffmpeg`, `python3 -c`, ...) asks for the cloud keys of this machine: the role's credentials at 169.254.169.254 or the like, of AWS, Google Cloud, Azure and Alibaba Cloud. High only if a network service that the system started does it, the address is the real one, and the kernel says that this machine is in that cloud (medium in the first eight days after the installation or update). Otherwise medium: whoever can have a web application fetch an address can choose this one, also where there is nothing to be had. Reported once for each cloud and script, service or session. A request for something else there (`/latest/meta-data/instance-id`) is not reported. The provider's own libraries, command line tools and agents ask from inside their process and are not seen. If it is a script of yours, there is nothing to do; if not, end the role's sessions in the cloud console |
+| `backup.destroyed` | high; medium if some are left, or if it could not be checked | Linux: snapshots or backups are deleted so that nothing is left to go back to, which is what ransomware does right before it encrypts. High if root deleted three or more snapshots of a ZFS dataset, or of the same thing in a directory of btrfs snapshots, and none is left while the data itself is still there; if the only dataset or pool named after backups was destroyed; if, on a Proxmox VE node, three or more guests that still exist (or two, if that was all) lost their last local backup and no other storage for backups is set up; or if a medium one comes within ten minutes of something else of this kind, such as guests that are stopped. Medium for five or more deletions within ten minutes with `zfs`, `btrfs`, `lvremove`, `snapper`, `timeshift`, `restic`, `borg` or the client of Proxmox Backup Server, for commands that delete a whole repository, and for five or more backups deleted in Proxmox. See [Backups and guests](#backups-and-guests) |
+| `vm.mass_removed` | high; medium for guests that were only stopped, that were not in use, or if it rests on a log that others than root can write | On a Proxmox VE node, three or more guests are destroyed, or their disks deleted, within ten minutes: high if at least one of them had been in use for more than eight days, and until the day before. Three or more guests, and at least half of those that ran (or ten), are stopped within ten minutes: medium, high together with deleted snapshots or backups. It does not matter whether this was done in the web interface, over the API, with `qm`, `pct` or `zfs`, or by ending their processes. See [Backups and guests](#backups-and-guests) |
 | `fim.launchd` | medium | LaunchDaemons / LaunchAgents (macOS) |
 | `fim.scheduled_task` | medium | `System32\Tasks` (Windows) |
 | `fim.hosts` | low | hosts file |
@@ -816,6 +818,9 @@ what an intruder does before and after that, and what other people do as well:
   `auth.new_network`, `auth.unused_account`.
 - **Something that protects the host was switched off, or traces were removed**:
   `defense.tool_off`, `net.firewall_off`, `log.emptied`, `log.history_cleared`.
+- **Backups, snapshots or the guests of a Proxmox VE node are deleted**, or
+  files are encrypted: `backup.destroyed`, `vm.mass_removed`,
+  `fs.mass_encryption`.
 - **Programs that do not belong here**: `proc.new_program`,
   `fim.program_changed`, `proc.fileless`, `proc.attack_tool`,
   `proc.campaign_name`, and on Windows what Microsoft Defender found
@@ -839,7 +844,10 @@ everyday work:
   (`cred.read`);
 - a terminal that an application offers in the browser, when it is first used
   (`proc.app_shell`);
-- a chisel tunnel of your own, when it is new (`proc.tunnel`).
+- a chisel tunnel of your own, when it is new (`proc.tunnel`);
+- three or more long-used guests of a Proxmox VE node that are retired or built
+  again, or all snapshots of a dataset deleted (`vm.mass_removed`,
+  `backup.destroyed`): see [Backups and guests](#backups-and-guests).
 
 So on such a host run `tripvex-agent disarm` before you switch the extended
 profile on, and before an update that brings new rules. Leave it like that for
@@ -858,6 +866,7 @@ begins for the rules that are new in it.
 | What protects the host (`defense.tool_off`) | 10 minutes at work | A tool that stops is not missed |
 | What each application runs (`proc.app_shell`) | 7 days on which it runs | New commands are not reported, the signs of an intruder are medium |
 | Who reads secrets: several kinds one after the other (`cred.read`), cloud keys (`cred.metadata`), files that a service shows (`proc.service_program`) | 8 days | Medium in place of high. Only what somebody types at a prompt can be high from the start |
+| Which guests are in use on a Proxmox VE node (`vm.mass_removed`) | 8 days from the start of the guest, also before the update | Medium if they are destroyed |
 | Where each account signs in from (`auth.new_network`) | 14 days, and 5 days with a login | Not reported |
 | Which accounts nobody uses (`auth.unused_account`) | 60 days | Not reported |
 
@@ -988,6 +997,89 @@ A tool that does it all the time goes into `allow.process_paths`.
 somebody's own that opens them itself (from three kinds on, `cred.read` reports
 that one), and whoever packs or copies the directories as a whole. That is
 medium, as each of them alone is.
+
+### Backups and guests
+
+`backup.destroyed` and `vm.mass_removed` go by what is left, not by who did it:
+an intruder with a stolen password looks like an administrator. Of commands only
+root's can be high: what other users or containers call `zfs` is medium at most.
+
+**Before planned work, disarm the node for a while**:
+`tripvex-agent disarm --for 2h`. It still alerts, and is not isolated. That is
+for retiring guests that were in use, for stopping most guests for maintenance,
+and for jobs (Terraform, Packer, Ansible) that destroy three or more long-used
+guests to build them again. With `response.min_severity = "high"` such a job
+takes the node off the network otherwise.
+
+**Snapshots.** When three or more of one place are deleted, the agent looks at
+what is left: it runs `zfs list`, or counts the snapshots in the directory.
+Clean-up jobs always leave some, so they stay silent or are reported once as
+medium, and again only if they delete far more than before, or after 30 days
+without it. A dataset that is destroyed as a whole counts as one, whatever was
+in it. Medium, and once:
+
+- a dataset with backups that is destroyed while others with such names are
+  still beside it;
+- the last snapshots of a dataset, if as many datasets were destroyed in the
+  same minutes (copies of containers or test databases).
+
+Not counted: `restic forget --keep-*`, `borg prune`, `snapper cleanup` and other
+retention, dry runs, the snapshots that Proxmox makes for replication, migration
+and backups, Docker's own layers, and a script that makes one btrfs snapshot of
+each subvolume for a backup and deletes them afterwards.
+
+**Guests.** On a Proxmox VE node the agent also reads the task log
+(`/var/log/pve/tasks/index`), the list of storages, and the names of the files
+in the backup directories on local disks. If others than root can write the task
+log, it is not enough for a high finding: then the guests must also have run and
+be gone. What happened while the agent was not running is medium: people stop it
+for such work.
+
+Guests that are not older than eight days are never high, and not reported at
+all if they were created on the node. (Clones and restored guests are one medium
+finding: Proxmox's log does not say which guest a clone became.) Guests that
+were stopped are told of once for each Proxmox user and time of day (in blocks
+of three hours), so a lab that is switched off every evening is one alert.
+Virtual machines that the kernel ended for want of memory are not counted, nor
+are guests that were moved to another node.
+
+**False alarms.** Two everyday jobs are high once: a script that deletes the old
+local backups before it makes new ones, and one that moves backups off the node
+when they are older than a day, if none stays and no other storage for backups
+is set up in Proxmox. Set up the other storage in Proxmox, or run the job once
+while the node is disarmed: for the same guests it is not told again.
+`[rules."vm.mass_removed"]` with `severity = "medium"` keeps the alert and never
+isolates the node. For a tool there are `allow.process_names` and
+`allow.process_paths`, but both go by the name alone: on a host with backups
+that matter it is better to disarm it for the work.
+
+What they do not see:
+
+- `rm` of backups anywhere but in the backup directories of a Proxmox VE node on
+  local disks. Backups on file servers and Proxmox Backup Server only when they
+  are deleted through Proxmox or with its client on this host, not on the server
+  itself.
+- A local backup that has been there for less than a day, and nodes with only
+  one or two guests. (Two guests that lose all backups there are on the node are
+  seen.)
+- One snapshot or guest every few minutes.
+- Snapshots of guests that are deleted through Proxmox (web interface, API,
+  `qm delsnapshot`), and a backup that is restored over a guest that exists.
+  Both need the right to do so in Proxmox.
+- What is left in a repository of borg, restic or Proxmox Backup Server, or in a
+  volume group: a command that deletes all of it is medium, with the hint to
+  look yourself.
+- A ZFS pool or thin pool with all guests in it that is destroyed with one
+  command. It counts as one of the five datasets or volumes that make a medium
+  finding.
+- Snapshots deleted by a program that does not use these commands (snapper's own
+  service, Docker, podman, machinectl) or by a copy of them under another name,
+  and a dataset with backups that was given another name first. Root can do all
+  of that, so these rules catch those who do not expect them.
+- Short commands where the kernel does not report program starts.
+- After the agent was restarted, guests that are stopped less than an hour
+  later, if they had been started within that hour.
+- Whether the disks of stopped guests are encrypted.
 
 ### What changed in a file
 
