@@ -172,6 +172,8 @@ On the server:
   `proc.attack_tool`, both critical, and `curl ... | sh` in it was `proc.lolbin`.
   These rules now look at what a line runs, not at the text in it: in quotes,
   in a here document, or what a script or `sh -c '... "$1"' sh TEXT` is given.
+  The same in a line within the line (`docker exec web sh -c "grep '...' x"`,
+  `eval`, `ssh`).
   They also find some lines they missed: with other file numbers
   (`exec 196<>/dev/tcp/...`), `python3 -c` and `perl -e` that run what comes from
   the connection, and `busybox nc -e`.
