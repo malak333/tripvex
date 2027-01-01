@@ -1099,7 +1099,8 @@ mod linux {
     mod tests {
         use super::*;
         use std::io::Write;
-        use std::process::{Child, Command};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Child, Command, Stdio};
         use tripvex_common::Severity;
 
         /// A file in memory, as one can be run from: open for reading only.
@@ -1167,8 +1168,10 @@ mod linux {
             fn new(program: &Path) -> Runs {
                 loop {
                     let mut c = Command::new(program);
+                    // (The same program for all goes by this name.)
+                    c.arg0("sh").stdin(Stdio::piped());
                     // (Another test can have forked while it was written.)
-                    match c.arg("60").spawn() {
+                    match c.spawn() {
                         Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {}
                         c => return Runs(c.unwrap()),
                     }
@@ -1184,12 +1187,13 @@ mod linux {
             }
         }
 
-        /// `sleep` under another name, and running.
+        /// A shell in another place, which waits for its first line. (Where
+        /// `sleep` is one program with many others, it ends at once under a
+        /// name it does not know, such as that of a file in memory.)
         fn app(d: &Dir) -> (PathBuf, Vec<u8>, Runs) {
-            let sleep = ["/usr/bin/sleep", "/bin/sleep"].iter();
-            let content = sleep.clone().find_map(|p| std::fs::read(p).ok()).unwrap();
-            // (Some systems have one program for all, which goes by its name.)
-            let path = d.0.join("sleep");
+            let shells = ["/bin/dash", "/bin/bash", "/bin/sh"].iter();
+            let content = shells.clone().find_map(|p| std::fs::read(p).ok()).unwrap();
+            let path = d.0.join("sh");
             put(&path, &content);
             let runs = Runs::new(&path);
             (path, content, runs)
@@ -1412,8 +1416,8 @@ mod linux {
         #[test]
         fn too_large_for_a_tool() {
             let d = Dir::temp("large");
-            let path = d.0.join("sleep");
-            let (_, content, _) = app(&Dir::temp("large-sleep"));
+            let path = d.0.join("sh");
+            let (_, content, _) = app(&Dir::temp("large-sh"));
             put(&path, &content);
             // (Nothing of the rest is on the disk, or in memory.)
             let large = |f: &std::fs::File| f.set_len(MOST + 1).unwrap();
@@ -1698,8 +1702,7 @@ mod linux {
             assert!(std::ptr::eq(own, if root { &ROOTS } else { &OTHERS }));
             if root {
                 let mut c = Command::new("sleep");
-                std::os::unix::process::CommandExt::uid(&mut c, 65534);
-                let c = Runs(c.arg("60").spawn().unwrap());
+                let c = Runs(c.arg("60").uid(65534).spawn().unwrap());
                 assert!(std::ptr::eq(purse_of(c.0.id()), &OTHERS));
             }
         }

@@ -601,8 +601,9 @@ mod tests {
         }
 
         fn below(name: &str, folder: &str) -> Try {
-            let dir =
-                std::env::temp_dir().join(format!("tripvex-extra-{}-{}", name, std::process::id()));
+            // (A Mac's lies behind a link.)
+            let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            let dir = temp.join(format!("tripvex-extra-{}-{}", name, std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let at = dir.join(folder);
             std::fs::create_dir_all(&at).unwrap();
