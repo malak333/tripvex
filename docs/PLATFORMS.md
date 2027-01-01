@@ -253,6 +253,14 @@ mode (CentOS 6 and 7), and multicast mode. Old kernels are also untested:
 directory watch rules need 2.6.25 or later, so on CentOS 5 the kernel refuses
 them, the agent logs it, and changes under directories are not excused.
 
+## Not released yet: the new rules of the extended profile
+
+| What | What was run | What was not |
+|---|---|---|
+| `auth.new_network`, `auth.unused_account` on Windows, and the provider names in the queries for events | Tests with recorded event texts | A Windows machine |
+| `cred.dump`, `malware.found`, the Windows part of `defense.tool_off`, and program starts from Windows' Security log | Tests with the texts of such events; the calls that read the logs under Wine, which has no Security log | A Windows machine |
+| `auth.new_network` and `auth.unused_account` for the web interface and API of Proxmox VE | Ubuntu 24.04 with a stand-in for `pvedaemon` under systemd, and log lines in the format of pve-http-server | A Proxmox VE node |
+
 ## Not released yet: CrowdSec, Proxmox VE and NixOS
 
 | What | What was run | What was not |
@@ -281,8 +289,12 @@ Both hosts are in the lab: `pve9` and `nixos` in
   host isolated twice by 0.4.3 or older), import a backup of your own or run
   `netsh advfirewall reset`, which returns the firewall to Windows defaults.
 - **Windows event-log rules** need the default Security auditing of logon
-  events. Account lock on Windows disables the account but does not log off
-  an existing session; isolation cuts its network path.
+  events. Commands that end within a few seconds are seen only if the audit
+  policy for process creation is on (extended profile; `tripvex-agent check`
+  says how, and [Short commands on Windows](RULES.md#short-commands-on-windows)
+  what it brings). Defender's log is read as it is. Account lock on Windows
+  disables the account but does not log off an existing session; isolation cuts
+  its network path.
 - **Honeytoken read detection** on Linux comes from the kernel (fanotify,
   or inotify before 2.6.37) and works on `noatime` mounts. On macOS and
   Windows it needs access times: not available on `noatime` mounts or, by
@@ -293,5 +305,9 @@ Both hosts are in the lab: `pve9` and `nixos` in
   **`allow.config_management`** need kernel audit (Linux). Without it an alert says
   what changed and when, but not who did it, and no change is excused as
   configuration management.
+- **Tunnels and names of an attack tool** (`proc.tunnel`, `proc.campaign_name`):
+  macOS gives only the whole command line, so `proc.tunnel` is never high there.
+  On Windows the agent does not check who owns a file, so `proc.campaign_name`
+  stays medium.
 - **The server** is supported on Linux. It also runs on macOS, for trying
   things out.

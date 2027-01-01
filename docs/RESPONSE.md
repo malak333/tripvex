@@ -224,6 +224,12 @@ It then doesn't isolate the node, shut it down, or lock the account named in the
 finding, armed or not. Each alert says why. **Look at those alerts at once**:
 nothing else will be done about them.
 
+With `response.min_severity = "high"` and the extended profile, a high
+`vm.mass_removed` or `backup.destroyed` isolates the node. That is what they are
+for. Before you retire or rebuild several guests, or stop them and delete
+many snapshots or backups, run `tripvex-agent disarm --for 2h`. See
+[Backups and guests](RULES.md#backups-and-guests).
+
 **One changed SSH key isolates the whole cluster.** Root's
 `authorized_keys` is one file for all nodes, and a change to it is critical: an
 `ssh-copy-id root@node`, or an attacker who adds a key, makes every armed node
