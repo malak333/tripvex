@@ -1154,13 +1154,13 @@ impl Recovery {
                     r.0 != kind && !(one(r.0) && one(kind)) && now.abs_diff(r.1) < WINDOW
                 });
             if let Some((_, _, title)) = other.filter(|_| counts) {
-                f.evidence.insert("also".into(), title.clone());
+                f.evidence.insert("together_with".into(), title.clone());
                 if f.severity == Severity::Medium {
                     f.severity = Severity::High;
                     // (That it was told as medium hides nothing.)
                     key.push_str("|high");
                     f.key.push_str("|high");
-                    f.detail.push_str(" By itself this could be somebody tidying up. But it comes within ten minutes of something else of that kind (`also` in the evidence), and together they are what happens before files or guests are encrypted.");
+                    f.detail.push_str(" By itself this could be somebody tidying up. But it comes within ten minutes of something else of that kind (`together_with` in the evidence), and together they are what happens before files or guests are encrypted.");
                 }
             }
             let (today, daily) = (now / 86_400, &mut memory.daily);
@@ -1904,7 +1904,7 @@ mod tests {
         );
         let f = h.pass(T + 253);
         assert_eq!((f.len(), f[0].severity), (1, High));
-        assert!(f[0].evidence["also"].starts_with("5 snapshots deleted"));
+        assert!(f[0].evidence["together_with"].starts_with("5 snapshots deleted"));
         // That one of them is known hides nothing.
         h.run("root", "borg delete /srv/borg", T + 86_400);
         assert_eq!(h.told(T + 86_413)[0].0, Medium);

@@ -899,6 +899,12 @@ begins for the rules that are new in it.
 | Where each account signs in from (`auth.new_network`) | 14 days, and 5 days with a login | Not reported |
 | Which accounts nobody uses (`auth.unused_account`) | 60 days | Not reported |
 
+**One start is one finding.** Where several rules report the same process, the
+most severe finding stays. Its evidence has the ids of the others in `also` and
+their titles in `also_found`. Notifiers go by those ids too
+([OPERATIONS.md](OPERATIONS.md#which-alerts-go-where)). What a shell starts is
+another process, and can be a finding of its own.
+
 **What was reported once** comes back after 35 days without it. Days on which the
 agent did not run don't count. So what runs once a month is reported once, and a
 host that was switched off for weeks does not report again what it has had all

@@ -142,6 +142,13 @@ In the extended profile:
   once, and again after 35 days without it, not at every start.
 - `proc.fileless` has its own steps in the alert.
 
+On the server:
+
+- Notifiers also go by the rules that are named in a finding's `also`: where
+  several rules of the extended profile report the same start, the agent sends
+  one finding. `only_rules = ["honeytoken.*"]` gets it if a decoy was read, and
+  `except_rules` does not drop it because of the other rule.
+
 ### Fixed
 
 - `proc.fileless` decides by the content of a program in memory and by who can

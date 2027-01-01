@@ -312,7 +312,8 @@ fn who(share: &str) -> String {
 // ---------------------------------------------------------- one for a start
 
 /// One start, one finding: where several rules report the same process, the
-/// most severe finding stays, with what the others know (`also`: their ids).
+/// most severe finding stays, with what the others know (`also`: their ids,
+/// `also_found`: their titles). Two of one rule are about two things.
 ///
 /// `new`: the rules this is for. `with`: older ones that such a finding is
 /// joined with. Between two of those nothing changes. `seen`: the processes
@@ -342,14 +343,20 @@ pub(super) fn one_per_start(
     }
     let mut gone = HashSet::new();
     for group in groups.into_values() {
-        // The first of the most severe; an older rule's before others.
-        let best = |i: &usize| (found[*i].severity, is(with, &found[*i]), usize::MAX - *i);
+        // The first of the most severe; an older rule's before others. (Nobody
+        // has a use for a decoy: that says more than what was started.)
+        let best = |i: &usize| {
+            let f = &found[*i];
+            let decoy = f.rule == super::decoys::RULE;
+            (f.severity, decoy, is(with, f), usize::MAX - *i)
+        };
         let Some(stays) = group.iter().copied().max_by_key(best) else {
             continue;
         };
         let old = is(with, &found[stays]);
         for i in group {
-            if i == stays || old && is(with, &found[i]) {
+            let same = found[i].rule == found[stays].rule;
+            if i == stays || same || old && is(with, &found[i]) {
                 continue;
             }
             let other = found[i].clone();
@@ -368,6 +375,10 @@ pub(super) fn one_per_start(
             }
             let mut once = HashSet::new();
             also.retain(|a| *a != f.rule && once.insert(a.clone()));
+            let titles = [f.evidence.get("also_found"), Some(&other.title)];
+            let titles: Vec<&str> = titles.into_iter().flatten().map(String::as_str).collect();
+            let titles = titles.join("; ");
+            f.evidence.insert("also_found".into(), titles);
             for (k, v) in other.evidence {
                 f.evidence.entry(k).or_insert(v);
             }
@@ -640,5 +651,25 @@ mod tests {
         assert_eq!(join(vec![none("n.one"), none("n.two")], &[]).len(), 2);
         let again = vec![f("n.one", m, 7), f("n.two", h, 7)];
         assert_eq!(join(again, &[(7, 1), (7, 2)]).len(), 2);
+    }
+
+    #[test]
+    fn a_decoy_is_named() {
+        let (m, h) = (Severity::Medium, Severity::High);
+        // Two findings of one rule are about two things: two decoys.
+        let decoy = super::super::decoys::RULE;
+        let (new, with) = (&[decoy, "n.one"], &["o.one"]);
+        let join = |found: Vec<Finding>| one_per_start(found, new, with, [(7, 1)].into_iter());
+        let two = ["a", "b"].map(|p| f(decoy, h, 7).ev("path", p));
+        let got = join(two.to_vec());
+        assert_eq!(
+            got.iter().map(|f| &f.evidence["path"]).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        // Nobody has a use for a decoy: that says more than what was started.
+        let got = join(vec![f("o.one", h, 7), f("n.one", m, 7), f(decoy, h, 7)]);
+        assert_eq!((got.len(), got[0].rule.as_str()), (1, decoy));
+        assert_eq!(got[0].evidence["also"], "o.one, n.one");
+        assert_eq!(got[0].evidence["also_found"], "o.one; n.one");
     }
 }
