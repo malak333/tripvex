@@ -114,6 +114,30 @@ pub(super) const AHEAD: &[&str] = &[
     "timeout", "eval", "-",
 ];
 
+/// Is the next word the value of this option? `sudo -u ann x`, `nice -n 5 x`,
+/// but `sudo -n x`.
+fn takes_value(ahead: &str, option: &str) -> bool {
+    let (short, long): (&str, &[&str]) = match ahead {
+        "sudo" | "doas" => (
+            "ugCDhpRrTtU",
+            &["user", "group", "host", "prompt", "chdir", "role", "type"],
+        ),
+        "env" => ("uC", &["unset", "chdir"]),
+        "nice" => ("n", &["adjustment"]),
+        "ionice" => ("cnpPu", &["class", "classdata"]),
+        "stdbuf" => ("ioe", &["input", "output", "error"]),
+        "timeout" => ("ks", &["kill-after", "signal"]),
+        "time" => ("fo", &["format", "output"]),
+        "exec" => ("a", &[]),
+        _ => ("", &[]),
+    };
+    match option.strip_prefix("--") {
+        Some(name) => long.contains(&name),
+        // (`sudo -nu ann`; in `-uann` it has it already.)
+        None => option.find(|c| short.contains(c)) == option.len().checked_sub(1),
+    }
+}
+
 impl<'a> Cmd<'a> {
     pub(in crate::detect) fn of(words: Vec<&'a str>) -> Cmd<'a> {
         Cmd {
@@ -137,12 +161,7 @@ impl<'a> Cmd<'a> {
                     .get(i)
                     .is_some_and(|o| o.starts_with('-') && o.len() > 1)
             {
-                // `sudo -u ann x`, `nice -n 5 x`; but `sudo -n x`
-                let value = match self.words[i] {
-                    "-n" => matches!(base(w), "nice" | "ionice"),
-                    o => matches!(o, "-u" | "-g"),
-                };
-                i += 1 + usize::from(value);
+                i += 1 + usize::from(takes_value(base(w), self.words[i]));
             }
             // `timeout 5 x`
             if base(w) == "timeout" {

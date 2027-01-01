@@ -170,10 +170,11 @@ On the server:
   passes text on to `grep`, `curl`, `git` or the like, a reverse shell or a
   `stratum+tcp://` address in that text was `proc.reverse_shell` or
   `proc.attack_tool`, both critical, and `curl ... | sh` in it was `proc.lolbin`.
-  These rules now look at what a line runs, not at the text in it. They also
-  find some lines they missed: with other file numbers
-  (`exec 196<>/dev/tcp/...`), and `python3 -c` and `perl -e` that run what comes
-  from the connection.
+  These rules now look at what a line runs, not at the text in it: in quotes,
+  in a here document, or what a script or `sh -c '... "$1"' sh TEXT` is given.
+  They also find some lines they missed: with other file numbers
+  (`exec 196<>/dev/tcp/...`), `python3 -c` and `perl -e` that run what comes from
+  the connection, and `busybox nc -e`.
 - `proc.service_program` was high when a service was asked to search for
   `/etc/passwd` or the like, and again for each such search. That is medium now,
   and told once for each file.

@@ -3,9 +3,11 @@
 
 use super::extended::code::{self, Given};
 use super::extended::commands::{assigns, base, Cmd};
+use super::extended::secrets::names::reads_text;
 use super::procs::{is_shell, norm_name};
 use super::shells;
 use std::ops::Range;
+use tripvex_common::ProcInfo;
 
 /// A word without its quotes.
 #[derive(Default, Clone, Debug)]
@@ -17,6 +19,10 @@ pub(super) struct Word {
     pub(super) slash: bool,
     /// It is a redirection, or begins with one.
     redirects: bool,
+    /// It is `<<`: lines follow that are its input.
+    document: bool,
+    /// Some of it stands in quotes.
+    quotes: bool,
     any: bool,
 }
 
@@ -30,11 +36,16 @@ pub(super) struct Simple {
     last: bool,
     /// What it prints is the next command: `$(cat x)`, and not `a=$(cat x)`.
     runs: bool,
-    /// What stands in quotes in it, in characters of the line.
-    quoted: Vec<Range<usize>>,
+    /// What stands in quotes in it: where, in characters of the line, and in
+    /// which of its words.
+    quoted: Vec<(Range<usize>, usize)>,
+    /// Its here document, unless a shell reads it: then those are commands.
+    here: String,
 }
 
 pub(super) const MOST_COMMANDS: usize = 32;
+/// So many lines within a line.
+const DEEP: u32 = 4;
 
 /// The commands of a line that a shell was given.
 pub(super) fn split(line: &str) -> Vec<Simple> {
@@ -46,11 +57,15 @@ pub(super) fn split(line: &str) -> Vec<Simple> {
 fn commands(line: &str, most: usize) -> Vec<Simple> {
     let mut out = Vec::new();
     for s in parts(line, most) {
-        // `eval 'id; uname'`
-        let eval = s.words.first().is_some_and(|w| w.text == "eval");
-        let rest = s.words.iter().skip(1).map(|w| w.text.as_str());
-        let rest = rest.collect::<Vec<_>>().join(" ");
-        match eval && !rest.is_empty() {
+        // `eval 'id; uname'`, `trap 'id; uname' EXIT`
+        let words = match s.words.first().map(|w| w.text.as_str()) {
+            Some("eval") => &s.words[1..],
+            Some("trap") if s.words.len() > 2 => &s.words[1..2],
+            _ => &[],
+        };
+        let rest: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        let rest = rest.join(" ");
+        match !matches!(rest.as_str(), "" | "-") {
             true => out.extend(parts(&rest, most)),
             false => out.push(s),
         }
@@ -59,7 +74,7 @@ fn commands(line: &str, most: usize) -> Vec<Simple> {
 }
 
 fn parts(line: &str, most: usize) -> Vec<Simple> {
-    let mut out = pieces(line, most);
+    let mut out = pieces(line, most, DEEP);
     // `{ id; }`
     for s in &mut out {
         let brackets = s.words.iter().take_while(|w| w.text == "{").count();
@@ -71,7 +86,9 @@ fn parts(line: &str, most: usize) -> Vec<Simple> {
 
 /// (`commands_of` does not know quotes: made for configuration files, it would
 /// take the `|` in `ffmpeg -i "concat:/tmp/a.ts|/tmp/b.ts"` for a pipe.)
-fn pieces(line: &str, most: usize) -> Vec<Simple> {
+///
+/// `deep`: so many here documents within here documents are read.
+fn pieces(line: &str, most: usize, deep: u32) -> Vec<Simple> {
     fn end(out: &mut [Simple], w: &mut Word) {
         let w = std::mem::take(w);
         if let Some(s) = out.last_mut().filter(|_| w.any) {
@@ -86,6 +103,9 @@ fn pieces(line: &str, most: usize) -> Vec<Simple> {
     let mut from = 0;
     // What was open around `$(`, "`" and `(`: inside, quotes begin anew.
     let mut around: Vec<(char, Option<char>)> = Vec::new();
+    // The first command of this line of the text, and what is open in it where
+    // `<<` is something else: `((1<<2))`, `${x:-<<y}`.
+    let (mut first, mut sums, mut braces) = (0, false, 0);
     let mut i = 0;
     while i < c.len() && out.len() <= most {
         let n = c.get(i + 1).copied().unwrap_or(' ');
@@ -124,11 +144,31 @@ fn pieces(line: &str, most: usize) -> Vec<Simple> {
                 i += 1;
             }
             (Some(_), x) => w.text.push(x),
+            // `$'it\'s'`
+            (None, '$') if n == '\'' => {
+                w.text.push('$');
+                w.any = true;
+                w.quotes = true;
+                from = i + 2;
+                i = from;
+                while i < c.len() && c[i] != '\'' {
+                    i += usize::from(c[i] == '\\' && i + 1 < c.len());
+                    w.text.push(c[i]);
+                    i += 1;
+                }
+                let at = out.last().map_or(0, |s| s.words.len());
+                let quoted = (from..i.min(c.len()), at);
+                out.last_mut()
+                    .into_iter()
+                    .for_each(|s| s.quoted.push(quoted.clone()));
+            }
             (None, q @ ('\'' | '"')) => {
                 quote = Some(q);
                 w.any = true;
+                w.quotes = true;
             }
             (None, '\\') => {
+                w.quotes = true;
                 if n != '\n' {
                     w.slash |= w.any && n.is_ascii_alphanumeric();
                     w.text.push(n);
@@ -141,10 +181,12 @@ fn pieces(line: &str, most: usize) -> Vec<Simple> {
                 sep = Some(("<(", 2));
             }
             (None, '(') => {
+                sums |= n == '(';
                 around.push(('(', None));
                 sep = Some((";", 1));
             }
             (None, ')') => {
+                sums &= n != ')';
                 match around.pop() {
                     Some((_, q)) => quote = q,
                     // `case $f in /srv/*) echo x;; esac`: a pattern.
@@ -191,8 +233,14 @@ fn pieces(line: &str, most: usize) -> Vec<Simple> {
                 w.text.push(x);
                 w.any = true;
                 w.redirects = true;
+                w.document |= x == '<' && n == '<' && !sums && braces == 0;
             }
             (None, x) => {
+                match x {
+                    '{' if w.text.ends_with('$') => braces += 1,
+                    '}' if braces > 0 => braces -= 1,
+                    _ => {}
+                }
                 w.open |= matches!(x, '?' | '*' | '[' | '{' | '$');
                 w.text.push(x);
                 w.any = true;
@@ -201,7 +249,7 @@ fn pieces(line: &str, most: usize) -> Vec<Simple> {
         if before.is_some() && quote.is_none() {
             out.last_mut()
                 .into_iter()
-                .for_each(|s| s.quoted.push(from..i));
+                .for_each(|s| s.quoted.push((from..i, s.words.len())));
         }
         if let Some((after, len)) = sep {
             // (`"$(curl ...)"`: nothing stands before it in its quotes.)
@@ -216,12 +264,16 @@ fn pieces(line: &str, most: usize) -> Vec<Simple> {
                 let words = last.words.iter().map(|w| w.text.as_str()).collect();
                 runs &= Cmd::of(words).program().is_none();
             }
+            if c[i] == '\n' {
+                i = here_documents(&c, i, &mut out, first, (most, deep));
+                (first, sums, braces) = (out.len(), false, 0);
+            }
             out.push(Simple {
                 after,
                 runs,
                 ..Default::default()
             });
-            i += len;
+            i = c.len().min(i + len);
             from = i;
             continue;
         }
@@ -232,6 +284,80 @@ fn pieces(line: &str, most: usize) -> Vec<Simple> {
     }
     end(&mut out, &mut w);
     out
+}
+
+/// Reads the here documents of the commands from `first` on, which begin after
+/// the line break at `at`. Returns the place of the one that ends them.
+fn here_documents(
+    c: &[char],
+    mut at: usize,
+    out: &mut Vec<Simple>,
+    first: usize,
+    (most, deep): (usize, u32),
+) -> usize {
+    let all = out.len();
+    for j in first.min(all)..all {
+        let words = out[j].words.iter().enumerate();
+        let begins: Vec<(String, bool)> = words
+            .filter(|(_, w)| w.document)
+            .filter_map(|(i, w)| {
+                let (_, sign, end) = redirection(&w.text)?;
+                let next = || out[j].words.get(i + 1);
+                let (end, quotes) = match end.trim_start_matches('-') {
+                    "" => next().map(|n| (n.text.as_str(), n.quotes))?,
+                    end => (end, w.quotes),
+                };
+                (sign == "<<").then(|| (end.to_string(), quotes))
+            })
+            .collect();
+        for (end, quotes) in begins {
+            // (Without its end it is all that follows.)
+            let from = c.len().min(at + 1);
+            let (mut to, mut next) = (c.len(), c.len());
+            let mut line = from;
+            while line < c.len() {
+                let len = c[line..].iter().position(|x| *x == '\n');
+                let stop = len.map_or(c.len(), |n| line + n);
+                let text = c[line..stop].iter().skip_while(|x| **x == '\t');
+                if text.copied().eq(end.chars()) {
+                    (to, next) = (line, stop);
+                    break;
+                }
+                line = stop + 1;
+            }
+            let body: String = c[from..to].iter().collect();
+            let mut pipe = (j..all).take_while(|k| *k == j || out[*k].after == "|");
+            let commands = deep > 0 && pipe.any(|k| Part::of(&out[k]).takes_lines());
+            let left = most.saturating_sub(out.len());
+            let inside = match commands {
+                true => pieces(&body, left, deep - 1),
+                // `$(id)` in it is run.
+                false if !quotes && deep > 0 && body.contains(['$', '`']) => {
+                    let text = format!("\"{}\"", body.replace('"', "\\\""));
+                    let found = pieces(&text, left, deep - 1).into_iter().skip(1);
+                    found.filter(|s| s.after != ")").collect()
+                }
+                false => Vec::new(),
+            };
+            if !commands {
+                out[j].quoted.push((from..to, usize::MAX));
+                out[j].here.push_str(&body);
+            }
+            out.extend(inside.into_iter().map(|mut s| {
+                s.runs &= commands;
+                s.after = if s.after.is_empty() { ";" } else { s.after };
+                match commands {
+                    true => s.quoted.iter_mut().for_each(|(r, _)| {
+                        *r = r.start + from..r.end + from;
+                    }),
+                    false => s.quoted.clear(),
+                }
+                s
+            }));
+            at = next;
+        }
+    }
+    at
 }
 
 /// A redirection: the descriptor, its sign and what follows in the same word.
@@ -271,6 +397,73 @@ pub(super) fn inner(words: &[&str]) -> Option<String> {
     args.get(at + 1).map(|l| l.to_string())
 }
 
+/// The same where another program is told to start the shell, as a place in
+/// `words`: `docker exec x sh -c LINE`.
+fn line_in(words: &[&str]) -> Option<usize> {
+    let cmd = Cmd::of(words.to_vec());
+    let (p, args) = cmd.program()?;
+    let first = words.len() - args.len() - 1;
+    let shell = |w: &str| is_shell(&norm_name(base(w))) || matches!(base(w), "su" | "runuser");
+    let text = reads_text(&norm_name(base(p)));
+    let at = (first..words.len()).find(|i| shell(words[*i]))?;
+    let c = |a: &&str| a.starts_with('-') && !a.starts_with("--") && a.contains('c');
+    let c = words[at + 1..].iter().position(c).filter(|_| !text)?;
+    Some(at + c + 2).filter(|i| *i < words.len())
+}
+
+/// The line that a shell was given, where its arguments are known one by one.
+/// What follows is for that line, and can be what a visitor typed:
+/// `sh -c 'grep -- "$1" /srv/docs' sh TEXT`.
+pub(super) fn exact<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let Given::Code(_) = code::shell(args) else {
+        return None;
+    };
+    let c = |a: &&str| a.starts_with('-') && !a.starts_with("--") && a.contains('c');
+    let after = args.iter().skip(args.iter().position(c)? + 1);
+    after.copied().find(|a| !a.starts_with('-'))
+}
+
+/// The command line of a process, for the functions here. Of a shell whose
+/// arguments were read one by one, only the line.
+pub(super) fn of_process(p: &ProcInfo) -> String {
+    let read = p.shell.as_deref().filter(|s| !s.argv.is_empty());
+    let read = read.filter(|s| is_shell(&norm_name(&s.name)) && is_unix(&norm_name(&p.name)));
+    let args: Vec<&str> = read.map_or(Vec::new(), |s| {
+        s.argv.iter().skip(1).map(String::as_str).collect()
+    });
+    match exact(&args) {
+        Some(line) => format!("sh -c {}", line),
+        None => p.cmdline.clone(),
+    }
+}
+
+/// A shell that reads such lines. (`bash-static`, `ksh93`)
+pub(super) fn is_unix(name: &str) -> bool {
+    let like = |s: &&str| {
+        let more = name.strip_prefix(*s);
+        more.is_some_and(|m| !m.starts_with(char::is_alphabetic))
+    };
+    ["bash", "ksh", "zsh"].iter().any(like)
+        || matches!(name, "rbash" | "mksh" | "lksh" | "yash" | "posh")
+        || is_shell(name) && !matches!(name, "cmd" | "powershell" | "pwsh")
+}
+
+/// What ssh was told to run on the other side.
+pub(super) fn of_ssh(cmdline: &str) -> Option<&str> {
+    const VALUED: &str = "BbcDEeFIiJLlmOopQRSWw";
+    let mut words = cmdline.split_whitespace().skip(1);
+    while let Some(w) = words.next() {
+        let Some(options) = w.strip_prefix('-') else {
+            let host = w.as_ptr() as usize - cmdline.as_ptr() as usize;
+            return Some(&cmdline[host + w.len()..]);
+        };
+        if options.find(|c| VALUED.contains(c)) == options.len().checked_sub(1) {
+            words.next();
+        }
+    }
+    None
+}
+
 /// The line in the command line of a shell, which has lost its own quotes:
 /// `bash -lc LINE`. `None`: it runs a script, and the rest is for that.
 pub(super) fn of_shell(cmdline: &str) -> Option<&str> {
@@ -291,39 +484,128 @@ pub(super) fn of_shell(cmdline: &str) -> Option<&str> {
 }
 
 /// The line with `_` for what stands in quotes, except where a shell is given
-/// it: `echo 'x | sh' | wc -c` runs no second shell.
+/// it: `echo 'x | sh' | wc -c` runs no second shell. The name of a program
+/// loses its quotes: `'curl' x`.
 pub(super) fn without_text(line: &str) -> String {
-    let mut hide: Vec<Range<usize>> = Vec::new();
-    for s in pieces(line, usize::MAX) {
-        let shell = |w: &Word| w.text == "eval" || is_shell(&norm_name(base(&w.text)));
-        if !s.words.iter().any(shell) {
-            hide.extend(s.quoted);
+    let all = pieces(line, usize::MAX, DEEP);
+    let parts: Vec<Part> = all.iter().map(Part::of).collect();
+    let mut hide: Vec<(Range<usize>, bool)> = Vec::new();
+    for (i, s) in all.iter().enumerate() {
+        let words: Vec<&str> = s.words.iter().map(|w| w.text.as_str()).collect();
+        let next = parts[i + 1..].iter().take_while(|c| c.after == "|");
+        let says = parts[i].says().is_some() && next.into_iter().any(Part::takes_lines);
+        let at = line_in(&words);
+        let program = Cmd::of(words.clone());
+        let program = program.program().map(|(_, a)| words.len() - a.len() - 1);
+        let runs = |word: usize| match words.first() {
+            Some(&"eval") => true,
+            Some(&"trap") => word == 1,
+            _ => at == Some(word),
+        };
+        for (r, word) in &s.quoted {
+            let lines = s
+                .words
+                .get(*word)
+                .is_some_and(|w| w.text.starts_with("<<<"))
+                || (word.checked_sub(1).and_then(|w| s.words.get(w)))
+                    .is_some_and(|w| w.text == "<<<");
+            if !(says || runs(*word) || lines && parts[i].takes_lines()) {
+                hide.push((r.clone(), program == Some(*word)));
+            }
         }
+    }
+    hide.sort_by_key(|(r, _)| r.start);
+    let c: Vec<char> = line.chars().collect();
+    for (r, plain) in &mut hide {
+        let sign = |c: &char| c.is_alphanumeric() || "_./-${}".contains(*c);
+        let around = (r.start.checked_sub(1).map(|i| c[i]), c.get(r.end).copied());
+        let quotes = around.0 == around.1 && matches!(around.0, Some('"' | '\''));
+        *plain &= quotes && r.start < r.end && c[r.clone()].iter().all(sign);
     }
     let mut hide = hide.into_iter().peekable();
     let mut out = String::with_capacity(line.len());
-    for (i, c) in line.chars().enumerate() {
-        while hide.next_if(|r| r.end <= i).is_some() {}
-        let hidden = hide.peek().is_some_and(|r| r.start <= i);
-        out.push(if hidden { '_' } else { c });
+    for (i, c) in c.iter().enumerate() {
+        while hide
+            .next_if(|(r, plain)| r.end + usize::from(*plain) <= i)
+            .is_some()
+        {}
+        match hide.peek() {
+            Some((r, false)) if r.start <= i => out.push('_'),
+            // (Its quotes stand around it.)
+            Some((r, true)) if i + 1 == r.start || i == r.end => {}
+            _ => out.push(*c),
+        }
     }
     out
 }
 
-/// The programs of a line with their arguments, and whether what each prints
-/// goes to a shell.
-pub(super) fn programs(line: &str) -> Vec<(String, Vec<String>, bool)> {
+/// A program of a line.
+pub(super) struct Runs {
+    pub(super) name: String,
+    pub(super) args: Vec<String>,
+    /// What the line gives it to read: `echo TEXT | python3`.
+    pub(super) reads: String,
+    /// What it prints goes to a shell.
+    pub(super) sent_on: bool,
+}
+
+/// The programs of a line.
+pub(super) fn programs(line: &str) -> Vec<Runs> {
     let all = commands(line, usize::MAX);
     let all: Vec<Part> = all.iter().map(Part::of).collect();
     let mut out = Vec::new();
     for (i, c) in all.iter().enumerate() {
         let cmd = Cmd::of(c.words.clone());
         if let Some((p, args)) = cmd.program() {
-            let sent_on = sent_on(&all[i + 1..]);
-            let args = args.iter().map(|a| a.to_string()).collect();
-            out.push((norm_name(base(p)), args, sent_on));
+            let name = norm_name(base(p));
+            let reads = match code::interpreter(&name) {
+                true => given_text(&all, i).join("\n"),
+                false => String::new(),
+            };
+            out.push(Runs {
+                name,
+                args: args.iter().map(|a| a.to_string()).collect(),
+                reads,
+                sent_on: sent_on(&all[i + 1..]),
+            });
         }
     }
+    out
+}
+
+/// What the line itself gives the shell or interpreter `i` to run: on its
+/// standard input, or in a file that it wrote before.
+fn given_text(all: &[Part], i: usize) -> Vec<String> {
+    let c = &all[i];
+    let cmd = Cmd::of(c.words.clone());
+    let Some((p, args)) = cmd.program() else {
+        return Vec::new();
+    };
+    let name = norm_name(base(p));
+    let script = match is_shell(&name) {
+        true => code::script(&name, args),
+        false if code::interpreter(&name) => code::script(&name, args),
+        false => Some(p).filter(|p| p.contains('/')),
+    };
+    let mut out: Vec<String> = Vec::new();
+    if let Some(f) = script {
+        let wrote = |k: &&Part| k.to.iter().any(|r| r.sign.starts_with('>') && r.to == f);
+        out.extend(all[..i].iter().filter(wrote).filter_map(Part::says));
+        return out;
+    }
+    let code = matches!(code::given(&name, args), Some((Given::Input, _)));
+    if !code && !c.takes_lines() {
+        return out;
+    }
+    let text = c.to.iter().filter(|r| r.sign == "<<<");
+    out.extend(text.map(|r| r.to.to_string()));
+    out.extend(Some(c.here.to_string()).filter(|h| !h.is_empty()));
+    for k in (1..=i).rev().take_while(|k| all[*k].after == "|") {
+        out.extend(all[k - 1].says());
+    }
+    // `python3 <(echo '...')`
+    let next = all.get(i + 1).filter(|n| n.after == "<(");
+    out.extend(next.and_then(Part::says));
     out
 }
 
@@ -337,8 +619,8 @@ pub(super) enum Sockets {
     /// this host something, as images without curl do to see whether they are
     /// well.
     Harmless,
-    /// It opens a connection to another machine and leaves it open. What for
-    /// is not in the line.
+    /// It opens a connection to another machine and leaves it open for what it
+    /// runs then. What for is not in the line.
     Opens,
     /// It sends something to another machine, or reads what that sends.
     Talks,
@@ -354,9 +636,6 @@ fn sent_on(after: &[Part]) -> bool {
 
 const DEVICES: [&str; 2] = ["/dev/tcp/", "/dev/udp/"];
 
-/// So many lines within a line.
-const DEEP: u32 = 4;
-
 pub(super) fn sockets(line: &str) -> Sockets {
     sockets_in(line, DEEP)
 }
@@ -370,24 +649,22 @@ fn sockets_in(line: &str, deep: u32) -> Sockets {
     let mut worst = Sockets::Harmless;
     for (i, c) in all.iter().enumerate() {
         // `bash -c '...'`, `echo '...' | sh`, `sh <<< '...'`
-        let sent = sent_on(&all[i + 1..]);
-        let here = c.to.iter().filter(|r| r.sign == "<<<" && c.runs());
-        let lines = inner(&c.words)
-            .into_iter()
-            .chain(c.says().filter(|_| sent))
-            .chain(here.map(|r| r.to.to_string()));
-        for l in lines {
+        let line = line_in(&c.words).map(|i| c.words[i].to_string());
+        let code = Cmd::of(c.words.clone());
+        let code = code
+            .program()
+            .is_some_and(|(p, _)| code::interpreter(&norm_name(base(p))));
+        let given = if code {
+            Vec::new()
+        } else {
+            given_text(&all, i)
+        };
+        for l in line.into_iter().chain(given) {
             worst = worst.max(sockets_in(&l, deep - 1));
         }
         for r in &c.to {
             if let Some(host) = host(r.to) {
-                // (The end of a shell in the line closes it: `timeout 1 bash
-                // -c 'exec 3<>/dev/tcp/db/5432'` asks for the port.)
-                let found = one_socket(&all, i, r, host);
-                worst = worst.max(match found == Sockets::Opens && deep < DEEP {
-                    true => Sockets::Harmless,
-                    false => found,
-                });
+                worst = worst.max(one_socket(&all, i, r, host));
             }
         }
         // `. /dev/tcp/192.0.2.1/443`, `a=/dev/tcp/192.0.2.1/443; sh <$a`
@@ -425,7 +702,11 @@ fn one_socket(all: &[Part], i: usize, r: &Redirection, host: &str) -> Sockets {
         .into_iter()
         .all(|j| !(only || all[j].uses(r)) || harmless(j))
     {
-        match c.is_exec() && !this_host(host) && !closed() {
+        // (The end of the shell closes it too: `timeout 1 bash -c 'exec
+        // 3<>/dev/tcp/db/5432 && echo up'` asks for the port.)
+        let more = |c: &Part| !(c.harmless() || c.ends_group());
+        let more = all[i + 1..].iter().any(more);
+        match c.is_exec() && more && !this_host(host) && !closed() {
             true => Sockets::Opens,
             false => Sockets::Harmless,
         }
@@ -464,6 +745,7 @@ struct Part<'a> {
     prints_command: bool,
     words: Vec<&'a str>,
     to: Vec<Redirection<'a>>,
+    here: &'a str,
 }
 
 impl<'a> Part<'a> {
@@ -490,6 +772,7 @@ impl<'a> Part<'a> {
             prints_command: s.runs,
             words,
             to,
+            here: &s.here,
         }
     }
 
@@ -535,7 +818,32 @@ impl<'a> Part<'a> {
     fn says(&self) -> Option<String> {
         let cmd = Cmd::of(self.words.clone());
         let (p, args) = cmd.program()?;
-        matches!(base(p), "echo" | "printf").then(|| args.join(" "))
+        match base(p) {
+            "echo" | "printf" => Some(args.join(" ")),
+            "cat" | "tee" if !self.here.is_empty() => Some(self.here.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Is this a shell that runs what it reads?
+    fn takes_lines(&self) -> bool {
+        let cmd = Cmd::of(self.words.clone());
+        let Some((p, args)) = cmd.program() else {
+            return matches!(self.words.first(), Some(&"sudo" | &"doas"));
+        };
+        let shell = |w: &str| is_shell(&norm_name(base(w)));
+        if reads_text(&norm_name(base(p))) {
+            return false;
+        }
+        // (`docker exec -i x sh`)
+        let args = match shell(p) {
+            true => args,
+            false => match args.iter().position(|a| shell(a)) {
+                Some(i) => &args[i + 1..],
+                None => return base(p) == "su",
+            },
+        };
+        code::shell(args) == Given::Input
     }
 
     /// Is this nothing to send, and nothing to read? To open a socket for it
@@ -543,7 +851,9 @@ impl<'a> Part<'a> {
     fn harmless(&self) -> bool {
         let cmd = Cmd::of(self.words.clone());
         let Some((p, args)) = cmd.program() else {
-            return !self.prints_command;
+            // `$(</dev/tcp/...)` reads it.
+            let reads = self.substituted() && self.to.iter().any(|r| r.sign == "<");
+            return !self.prints_command && !reads;
         };
         match base(p) {
             "echo" | "printf" => !args.iter().any(|a| a.contains(['$', '`'])),
@@ -601,6 +911,13 @@ mod tests {
             ("eval 'a | sh'", "eval 'a | sh'"),
             ("echo 'never ends", "echo 'never ends"),
             ("a '' b", "a '' b"),
+            ("'a' 'b' | \"c\"", "a '_' | c"),
+            ("echo 'a | b' | sh", "echo 'a | b' | sh"),
+            ("sh x 'a | b' && y", "sh x '_____' && y"),
+            ("sh -c 'a \"$1\"' sh 'b | c'", "sh -c 'a \"$1\"' sh '_____'"),
+            ("x $'a\\'b' c", "x $'____' c"),
+            ("x <<E; y\na | 'b'\nE\nz", "x <<E; y\n________E\nz"),
+            ("sh <<E\na | x 'b'\nE\nz", "sh <<E\na | x '_'\nE\nz"),
         ] {
             assert_eq!(without_text(line), want, "{}", line);
         }
@@ -622,6 +939,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn here_documents_are_input() {
+        let of = |line: &str| {
+            let all = split(line).into_iter().map(|s| {
+                let words: Vec<&str> = s.words.iter().map(|w| w.text.as_str()).collect();
+                words.join(" ")
+            });
+            all.collect::<Vec<_>>().join(" ; ")
+        };
+        for (line, want) in [
+            ("cat <<E\nid\nE\nx", "cat <<E ; x"),
+            ("cat << 'E' > y; x\nid `id` $(id)\nE", "cat << E > y ; x"),
+            (
+                "cat <<E\na $(id) \"b\" `who`\nE\nx",
+                "cat <<E ; id ; who ; x",
+            ),
+            ("sh <<E\nid\nE\nx", "sh <<E ; id ; x"),
+            ("cat <<E | sh -s a\nid\nE\nx", "cat <<E ; sh -s a ; id ; x"),
+            ("cat <<E | grep sh\nid\nE", "cat <<E ; grep sh"),
+            ("cat <<E\nit never ends", "cat <<E"),
+            ("sh <<<'id'\nx", "sh <<<id ; x"),
+        ] {
+            assert_eq!(of(line), want, "{}", line);
+        }
+    }
+
+    #[test]
+    fn what_ssh_runs() {
+        for (line, want) in [
+            ("ssh web2 id -u", Some(" id -u")),
+            ("ssh -4p 22 -oX=y -i k ann@web2 id", Some(" id")),
+            ("ssh web2", Some("")),
+            ("ssh -V", None),
+            ("ssh -p", None),
+        ] {
+            assert_eq!(of_ssh(line), want, "{}", line);
+        }
+    }
+
     /// Anybody can start a program with such a line.
     #[test]
     fn any_line_is_read_in_time() {
@@ -630,6 +986,7 @@ mod tests {
             without_text(l);
             programs(l);
             of_shell(l);
+            of_ssh(l);
         };
         anything::texts(include_str!("line.rs"), |_, t| all(t));
         for part in [
@@ -639,6 +996,12 @@ mod tests {
             "{}>",
             "'",
             "}</dev/tcp/a;",
+            "sh<<a\n",
+            "a<<$(`\n",
+            "sh;",
+            "x>y|",
+            "echo /dev/tcp/>y;./y;",
+            "echo /dev/tcp/|sh|",
         ] {
             let began = std::time::Instant::now();
             all(&part.repeat(4096));
