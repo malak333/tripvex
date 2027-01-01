@@ -13,6 +13,7 @@ use crate::util::basename;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tripvex_common::{Finding, ProcInfo, Severity};
 
@@ -1515,7 +1516,9 @@ pub fn lolbin(name: &str, cmdline: &str) -> Option<&'static str> {
     let has = |s: &str| c.contains(s);
     match name {
         "powershell" | "pwsh" => {
-            if has("frombase64string") || commands::encoded(cmdline).is_some() {
+            let code = commands::encoded(cmdline);
+            let hides = code.is_some_and(|code| !commands::opens_a_page(&code));
+            if has("frombase64string") || hides {
                 return Some("PowerShell running an encoded command");
             }
             if has("downloadstring") || has("downloadfile") || commands::cradle(cmdline) {
@@ -3925,12 +3928,58 @@ fn created(process: windows_sys::Win32::Foundation::HANDLE) -> u64 {
     (steps / 10_000).saturating_sub(11_644_473_600_000)
 }
 
+/// Asks about a process in a thread of its own. `None`: no answer in time.
+///
+/// A command line lies in the memory of the process itself, and that can be a
+/// file on a server that says nothing. The kernel then waits for it, and would
+/// have this agent wait as well. What hangs is not asked again, and where too
+/// many do nothing is.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn in_time<T: Send + 'static>(
+    p: &ProcInfo,
+    ask: impl FnOnce(&ProcInfo) -> T + Send + 'static,
+) -> Option<T> {
+    const WAIT: Duration = Duration::from_millis(500);
+    const MOST: usize = 32;
+    /// Those that have not answered yet.
+    static ASKED: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+    let asked = || ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let id = (p.pid, p.start);
+    {
+        let mut asked = asked();
+        if asked.len() >= MOST || asked.contains(&id) {
+            return None;
+        }
+        asked.push(id);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let q = p.clone();
+    let thread = std::thread::Builder::new().spawn(move || {
+        let answer = ask(&q);
+        asked().retain(|a| *a != id);
+        let _ = tx.send(answer);
+    });
+    if thread.is_err() {
+        asked().retain(|a| *a != id);
+        return None;
+    }
+    let answer = rx.recv_timeout(WAIT).ok();
+    if answer.is_none() {
+        let others = match asked().len() >= MOST {
+            true => ", nor any other before some of these have ended",
+            false => "",
+        };
+        crate::warn!("{} (pid {}) holds up whoever asks for its command line. Rules that go by that do not see this process{}", p.name, p.pid, others);
+    }
+    answer
+}
+
 /// The command line of any process, if it takes no more than a question.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn ask_kernel(p: &mut ProcInfo) {
     #[cfg(windows)]
     if p.cmdline.is_empty() {
-        if let Said::Line(l) = kernel_cmdline(p) {
+        if let Some(Said::Line(l)) = in_time(p, kernel_cmdline) {
             p.cmdline = l;
         }
     }
@@ -3962,10 +4011,10 @@ fn fill_cmdline(p: &mut ProcInfo) {
     if !p.cmdline.is_empty() || !INTERESTING.contains(&norm_name(&p.name).as_str()) {
         return;
     }
-    match kernel_cmdline(p) {
-        Said::Line(l) => p.cmdline = l,
-        Said::Nothing => {}
-        Said::CannotSay => ask_powershell(p),
+    match in_time(p, kernel_cmdline) {
+        Some(Said::Line(l)) => p.cmdline = l,
+        Some(Said::CannotSay) => ask_powershell(p),
+        Some(Said::Nothing) | None => {}
     }
 }
 
@@ -6510,6 +6559,19 @@ mod tests {
             of(&format!("powershell -e {}", code), false)[0].key,
             "proc.lolbin|10|1"
         );
+        // How the npm package `open` shows a page (10.1.0): for every `vite`,
+        // and for every login of a command line tool.
+        let open = |code: &str| {
+            format!("C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}", code)
+        };
+        for code in [
+            "UwB0AGEAcgB0ACAAIgBoAHQAdABwADoALwAvAGwAbwBjAGEAbABoAG8AcwB0ADoANQAxADcAMwAvACIA",
+            "UwB0AGEAcgB0ACAAIgBoAHQAdABwADoALwAvAGwAbwBjAGEAbABoAG8AcwB0ADoANQAxADcANAAvACIA",
+            "UwB0AGEAcgB0ACAAIgBoAHQAdABwAHMAOgAvAC8AYQB1AHQAaAAuAGUAeABhAG0AcABsAGUALgBjAG8AbQAvAGwAbwBnAGkAbgA/AHMAdABhAHQAZQA9AFoAawAzAHgAUQBwAEwAdwAmAGMAbwBkAGUAXwBjAGgAYQBsAGwAZQBuAGcAZQA9AGEAYgBjAFgAWQBaACIA",
+            "UwB0AGEAcgB0ACAAIgBoAHQAdABwAHMAOgAvAC8AYQB1AHQAaAAuAGUAeABhAG0AcABsAGUALgBjAG8AbQAvAGwAbwBnAGkAbgA/AHMAdABhAHQAZQA9AFQAVABxAFAAOAAxAGIAbgAmAGMAbwBkAGUAXwBjAGgAYQBsAGwAZQBuAGcAZQA9AGQAZQBmAFUAVgBXACIA",
+        ] {
+            assert!(of(&open(code), true).is_empty(), "{}", code);
+        }
         for quiet in [
             "powershell Get-Content x -Encoding UTF8",
             "powershell -ExecutionPolicy Bypass -File a.ps1",
@@ -6545,6 +6607,27 @@ mod tests {
         m.scan_with(&cfg, &mut [web(200)], &[], |_| None);
         assert_eq!(rules(&found(&mut m, 200, 100)), ["proc.service_shell"]);
         assert!(!before(&web(200), 100) && before(&web(100), 100));
+    }
+
+    #[test]
+    fn a_process_that_holds_up_the_answer() {
+        let (slow, other) = (p(9_000_001, 1, "x", "", ""), p(9_000_002, 1, "y", "", ""));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let began = Instant::now();
+        let hangs = move |_: &ProcInfo| {
+            let _ = rx.recv();
+            1
+        };
+        assert_eq!(in_time(&slow, hangs), None);
+        // Not asked again, and nobody else waits for it.
+        assert_eq!(in_time(&slow, |_| 2), None);
+        assert_eq!(in_time(&other, |p| p.pid), Some(9_000_002));
+        assert!(began.elapsed() < Duration::from_secs(20));
+        drop(tx);
+        while in_time(&slow, |_| 3) != Some(3) {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

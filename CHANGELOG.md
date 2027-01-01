@@ -131,7 +131,8 @@ In every profile:
 - Windows: `allow.process_paths` no longer distinguishes upper and lower case,
   as Windows itself does not.
 - Windows: command lines are read from the kernel, whole, and no longer by
-  starting PowerShell for each (Windows 7 and 8 still do).
+  starting PowerShell for each (Windows 7 and 8 still do). The agent does not
+  wait for a process that holds up the answer, and names it in its log.
 
 In the extended profile:
 
@@ -178,6 +179,12 @@ On the server:
   and told once for each file.
 - On Ubuntu 26.04, where `cp` and others are links to `gnucp`, the rules of the
   extended profile did not know them by that name.
+- `proc.lolbin` was high when a tool made with Node.js opened a page in the
+  browser on Windows (`vite`, the login of a command line tool): that starts
+  PowerShell with an encoded command. It is left alone if opening one web address
+  is all it does.
+- Windows: the agent's log says so when the Security log takes too long to search
+  for logins.
 - The evidence `ran` of `proc.service_shell` says so when the program it names
   may have been started by another process.
 - `cred.read` on systems without fanotify missed files that were named relative

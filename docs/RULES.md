@@ -47,7 +47,7 @@ enabled = true   # add one extended rule to the high-certainty profile
 | `proc.app_shell` | high; medium for a command that is only new, and in the first 7 days | An application that is its own server (Node.js, Python, Java, Go, ...) starts a command that it has not started before, or does what an intruder does first. See [Applications that are their own server](#applications-that-are-their-own-server) | Linux |
 | `proc.attack_tool` | critical (miners, mimikatz, implants), high (other offensive tools), medium (network scanners, and scripts whose name may be your own) | Process name matches a known tool, or a program is given a `stratum+tcp://` address to connect to (not one that only searches, shows or sends text). Among the tools are those that turn a service's account into SYSTEM on Windows (PrintSpoofer, GodPotato and the like) and the scripts of Impacket, run by Python (`secretsdump.py`, `wmiexec.py`, ...). Medium: `nmap`, `nuclei`, `ffuf`, and script names such as `psexec.py` if the command line has neither `user:password@host` nor `-hashes`. What is medium, and a script whose name may be your own, is reported once for the same file and user. Extend with `detect.bad_process_names` | all |
 | `proc.ransomware_prep` | critical / high | Shadow copies or the backup catalog are being deleted, or Windows recovery is being disabled. Critical when the Windows tool itself runs from its system folder (`vssadmin`, `wmic`, `wbadmin`, `bcdedit`); high when `cmd` or PowerShell has the command on its command line, or a program of that name runs from elsewhere | Windows |
-| `proc.lolbin` | high; medium for a script that was only saved (Windows) | Built-in tools abused to fetch or run code: PowerShell with an encoded command, however the switch is written (`-e`, `-enc`, `/ec`; `decoded` has the text), or with one that downloads something and runs it, `certutil -urlcache`, `mshta http`, `regsvr32 /i:http`, `bitsadmin /transfer`, and in a shell's command line a download or decoded data that is run at once: `curl ... \| sh`, `\| sudo bash`, `\| python3`, `base64 -d \| sh` (also `openssl` and `xxd`), `sh <(curl ...)`. The last is seen only while the shell that was given the line is still running: `bash -c "bash <(curl ...)"` replaces itself at once and is mostly missed, and typed at a prompt it is not seen. Data piped into anything else (`\| sha256sum`, `\| python3 -m json.tool`) is not reported, and neither is such a line in quotes, as text for another program. On Windows the same command, started by the same program for the same user, is reported once: management tools do this all day. Medium, Windows only: `curl.exe` or PowerShell saves a script, or a program in a folder where everybody can put files | all |
+| `proc.lolbin` | high; medium for a script that was only saved (Windows) | Built-in tools abused to fetch or run code: PowerShell with an encoded command, however the switch is written (`-e`, `-enc`, `/ec`; `decoded` has the text; not if all it does is open a web page in the browser, as tools made with Node.js do), or with one that downloads something and runs it, `certutil -urlcache`, `mshta http`, `regsvr32 /i:http`, `bitsadmin /transfer`, and in a shell's command line a download or decoded data that is run at once: `curl ... \| sh`, `\| sudo bash`, `\| python3`, `base64 -d \| sh` (also `openssl` and `xxd`), `sh <(curl ...)`. The last is seen only while the shell that was given the line is still running: `bash -c "bash <(curl ...)"` replaces itself at once and is mostly missed, and typed at a prompt it is not seen. Data piped into anything else (`\| sha256sum`, `\| python3 -m json.tool`) is not reported, and neither is such a line in quotes, as text for another program. On Windows the same command, started by the same program for the same user, is reported once: management tools do this all day. Medium, Windows only: `curl.exe` or PowerShell saves a script, or a program in a folder where everybody can put files | all |
 | `proc.fileless` | high; medium if it could not be checked | A process runs from an anonymous in-memory file (`memfd`). Container tools do this on purpose with a copy of themselves (`runc`, `crun`, podman, LXD, Incus, and `lxc-attach`, which is Proxmox's `pct exec`). So the agent compares the content with programs on disk: a copy is not reported, and every other rule judges it as the program it is a copy of. See [Programs in memory](#programs-in-memory) | Linux |
 | `proc.deleted_exe` | high | A process runs from a binary that was deleted, outside system directories; checked on every pass, so a program that deletes itself after starting is caught too | Linux |
 | `proc.suspicious_path` | high (medium for per-user temp on Windows) | A program runs from `/tmp`, `/dev/shm`, `/var/tmp`, `C:\Users\Public`, `C:\Windows\Temp`, the recycle bin, ... | all |
@@ -484,18 +484,20 @@ The agent does not switch this on. `tripvex-agent check` says how it is set, and
 what to type in an administrator's prompt:
 
 ```
-auditpol /set /subcategory:{0CCE922B-69AE-11D9-BED3-505054503030} /success:enable
+auditpol /set "/subcategory:{0CCE922B-69AE-11D9-BED3-505054503030}" /success:enable
 reg add HKLM\Software\Microsoft\Windows\CurrentVersion\Policies\System\Audit /v ProcessCreationIncludeCmdLine_Enabled /t REG_DWORD /d 1 /f
-wevtutil sl Security /ms:536870912
+wevtutil sl Security /ms:134217728
 ```
 
 The number stands for "Process Creation" in every language of Windows. The
 second line adds the command lines (Windows 8.1 and later); without it the agent
 sees only names, and most of these rules need the arguments. **Whoever can read
 the Security log can then read them, also passwords that were given on a command
-line.** The third gives the log 512 MB: the agent itself starts a few programs
-in each pass, which fill about 100 MB a day. In a domain, set the first two in
-Group Policy, which overwrites local settings.
+line.** The third gives the log 128 MB: the agent itself starts a few programs
+in each pass, which fill about 100 MB a day. Don't give it much more. Windows
+searches the whole log for new logins at every pass, and where that takes longer
+than 10 seconds they are missed; the agent's log says so. In a domain, set the
+first two in Group Policy, which overwrites local settings.
 
 The agent then sees many commands for the first time, also those of your own
 management tools and updaters: each that looks like an attack is reported once.
@@ -521,7 +523,10 @@ What it does not see:
 - What was started while the agent was stopped, and before Windows recorded it.
 - If more programs start than the agent can read (2,000 in a pass, or 8 MB of
   text), they are judged later, and the agent's log says so. It also says so if
-  the Security log cannot be read or takes too long.
+  the Security log or Defender's cannot be read or takes too long.
+- Windows itself may not record a program whose command line is near the limit of
+  32,767 characters. A program can also hold up whoever asks for its command
+  line; the agent goes on without it and names it in its log.
 - Tomcat and other servers that run as `java.exe` do not count as a web service
   on Windows. Name them in `detect.service_names`.
 - A program that asks Windows for passwords itself, without a command that
