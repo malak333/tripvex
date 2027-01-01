@@ -15,7 +15,7 @@ const RULES: [&str; 3] = [campaign::RULE, sends::DROP_RULE, tunnels::RULE];
 const COMES_UP: Duration = Duration::from_secs(600);
 
 /// What one of these rules says about a start.
-pub struct Told {
+pub struct Said {
     pub finding: Finding,
     /// The same thing again, whichever process it is.
     pub key: String,
@@ -23,7 +23,7 @@ pub struct Told {
     pub hide: Vec<String>,
 }
 
-impl Told {
+impl Said {
     /// How this is noted. `sure`: as something bad.
     fn what(&self, sure: bool) -> String {
         let sure = if sure { "|sure" } else { "" };
@@ -106,7 +106,7 @@ impl Here<'_> {
 
     /// What the rules that are `on` say of one program. `p`: what runs, where
     /// the dynamic loader was asked to start it.
-    fn found(&self, on: [bool; 3], started: &ProcInfo, p: &ProcInfo) -> Vec<Told> {
+    fn found(&self, on: [bool; 3], started: &ProcInfo, p: &ProcInfo) -> Vec<Said> {
         if procs::allowed(p, self.cfg) || procs::allowed(started, self.cfg) {
             return Vec::new();
         }
@@ -118,7 +118,7 @@ impl Here<'_> {
         found.into_iter().flatten().collect()
     }
 
-    fn tunnel(&self, started: &ProcInfo, p: &ProcInfo) -> Option<Told> {
+    fn tunnel(&self, started: &ProcInfo, p: &ProcInfo) -> Option<Said> {
         // (That rule has it already.)
         let told = rule_active(self.cfg, "proc.attack_tool");
         if told && procs::attack_tool(started, self.cfg).is_some() {
@@ -138,7 +138,7 @@ impl Here<'_> {
         &self,
         p: &ProcInfo,
         above: &[ProcInfo],
-        t: Told,
+        t: Said,
         memory: &mut Memory,
     ) -> Option<Finding> {
         let sure = t.finding.severity >= Severity::High;

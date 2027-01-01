@@ -419,7 +419,7 @@ not reported. One of the high kind is reported once, as medium, with "already
 running" in the text. On a host that has just started, this first look lasts
 until the host has been up for ten minutes: some services start after the agent.
 
-The same tunnel is reported once, and again when it was gone for more than 30
+The same tunnel is reported once, and again when it was gone for more than 35
 days. It is another one if it gets to the same host in another way (`HostName`,
 `ProxyCommand` or `-J` of ssh, `--proxy` of chisel). For one user there are at
 most ten findings of each severity a day; one more says that there were others.
@@ -432,7 +432,8 @@ destination changes all the time, put the path of the program into
 there is not reported either), or set `[rules."proc.tunnel"]` to
 `severity = "low"`. A new container that runs chisel is high: only you know that
 it is meant to be there. This rule reports it once. If the program is called
-`chisel`, `proc.attack_tool` reports it instead, each time it starts.
+`chisel`, `proc.attack_tool` reports it instead, each time it or the agent
+starts.
 
 What it does not see:
 
@@ -605,8 +606,10 @@ known port is not reported.
 Developers use the sites of `net.drop_site` to test, and intruders use them to
 take data out or to see whether a command ran. The rule reads the arguments of
 programs such as `curl`, `wget`, `nc`, `openssl`, `dig`, `nslookup` and `ping`.
-It does not see a program that has the address built in, a script that puts it
-together, or a site that is not on the list. Pastebins and large file services
+An address that is only part of a longer text in them, such as a header or a
+message that is sent, can count too. It does not see a program that has the address
+built in or reads it from a file (`curl -K`), a script that puts it together,
+`getent`, or a site that is not on the list. Pastebins and large file services
 are not on it: too many people use them. Where the agent hears of a start from
 fanotify alone, as in some containers, `dig`, `ping` and `aria2c` have often
 ended before their arguments are read.
@@ -868,6 +871,9 @@ everyday work:
 
 - a new local account, or one that joins the group `docker`; an edit of
   `sshd_config`; a program replaced by hand in `/usr/bin`;
+- in every profile, each package that is installed where etckeeper keeps `/etc`
+  in git (`proc.hidden_exe`: its hook lies in `/etc/.git/hooks`), and a
+  program that `go run` starts from `/tmp` (`proc.suspicious_path`);
 - an update of a web application or an add-on whose scripts run what an
   administrator sends them (`web.script_written`, once for each script);
 - a private key, a cloud login and a third file with a login shown or copied
@@ -896,7 +902,7 @@ begins for the rules that are new in it.
 
 | What it learns | How long | Until then |
 |---|---|---|
-| What was there before: programs, setuid programs, files that run something, tunnels | The first look | Not reported. Chisel and the like that already run are reported once, at medium |
+| What was there before: programs, setuid programs, files that run something, tunnels | The first look | Not reported. Chisel and the like that already run are reported once, at medium; if the program is called `chisel`, `proc.attack_tool` reports it at every start of the agent, high |
 | What protects the host (`defense.tool_off`) | 10 minutes at work | A tool that stops is not missed |
 | What each application runs (`proc.app_shell`) | 7 days on which it runs | New commands are not reported, the signs of an intruder are medium |
 | Who reads secrets: several kinds one after the other (`cred.read`), cloud keys (`cred.metadata`), files that a service shows (`proc.service_program`) | 8 days | Medium in place of high. Only what somebody types at a prompt can be high from the start |
@@ -1398,7 +1404,9 @@ finding:
   the agent waits up to half an hour longer. A shutdown on systems without
   systemd is treated the same way;
 - a tool that runs in a container, or as somebody who is neither root nor the
-  tool's own account.
+  tool's own account;
+- a tool in whose place root runs another program of the same name, anywhere but
+  in a temp folder. Somebody who is root can hide it like this.
 
 A job that stops a tool at about the same time every day is reported the first
 time. After that it is reported only if the tool stays off two hours longer than
@@ -1509,7 +1517,9 @@ the next start.
 
 An entry that you take out of the configuration is deleted at the next start,
 and `uninstall` deletes all of them. If somebody has put a file of their own
-there in the meantime, it stays.
+there in the meantime, it stays. With the rule, `honeytokens` or the extended
+profile off, the decoys stay where they are and nobody watches them: take the
+entries out first, and start the agent once.
 
 ## How detection works, and its limits
 

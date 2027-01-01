@@ -466,7 +466,6 @@ fn held_while(path: &Path, near: impl Fn() -> bool) -> Option<Held> {
 
 /// The first `max` bytes of the regular file there.
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // the output of Proxmox VE's tasks
 pub fn read_now(path: &Path, max: u64) -> Option<Vec<u8>> {
     let held = held_now(path)?;
     held.quick().filter(Quick::is_file)?;

@@ -4,7 +4,7 @@
 //! That must not make the agent forget what it knows of others, nor bury what
 //! somebody else does. So everything here is kept by user.
 
-use super::{Book, MAX_BOOK};
+use super::MAX_BOOK;
 use crate::util::clip;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -60,52 +60,26 @@ fn share_of(entry: &str) -> &str {
 
 /// Room for one more of this user. Past their share their own oldest goes, and
 /// when all is full the oldest of whoever has the most.
-fn make_room<T>(all: &mut VecDeque<T>, user: &str, text: impl Fn(&T) -> &str) {
+fn make_room(all: &mut VecDeque<(String, u64)>, user: &str) {
     let user = clip(&user.replace('|', "/"), 64);
-    let of = |e: &T, who: &str| share_of(text(e)) == who;
     loop {
-        let own = all.iter().filter(|e| of(e, share(&user))).count();
+        let own = (all.iter().filter(|(w, _)| share_of(w) == share(&user))).count();
         let whose = if own >= MOST_OF_ONE {
             share(&user).to_string()
         } else if all.len() >= MAX_BOOK {
             let mut have: HashMap<&str, usize> = HashMap::new();
-            for e in all.iter() {
-                *have.entry(share_of(text(e))).or_default() += 1;
+            for (w, _) in all.iter() {
+                *have.entry(share_of(w)).or_default() += 1;
             }
             let most = have.into_iter().max_by_key(|(who, n)| (*n, *who));
             most.map_or_else(String::new, |(who, _)| who.to_string())
         } else {
             return;
         };
-        let oldest = all.iter().position(|e| of(e, &whose));
+        let oldest = all.iter().position(|(w, _)| share_of(w) == whose);
         if oldest.and_then(|i| all.remove(i)).is_none() {
             return;
         }
-    }
-}
-
-impl Book {
-    /// `learn` for something that a user does: of one user a book keeps at
-    /// most `MOST_OF_ONE`. (Not for a book that `learn` is used with.)
-    #[allow(dead_code)] // proc.tunnel, proc.app_shell, cred.metadata, vm.mass_removed
-    pub(super) fn learn_of(&mut self, user: &str, what: &str) -> bool {
-        let what = entry(user, what);
-        if let Some(at) = self.seen.iter().position(|s| *s == what) {
-            if let Some(s) = self.seen.remove(at) {
-                self.seen.push_back(s);
-            }
-            return false;
-        }
-        make_room(&mut self.seen, user, |s| s.as_str());
-        self.changed = true;
-        self.seen.push_back(what);
-        true
-    }
-
-    /// Was this noted with `learn_of` before? (It is not noted now.)
-    #[allow(dead_code)] // (as above)
-    pub(super) fn knows_of(&self, user: &str, what: &str) -> bool {
-        self.seen.contains(&entry(user, what))
     }
 }
 
@@ -124,7 +98,6 @@ pub struct Told {
 impl Told {
     /// Is this to be told? It is noted that it was seen today, so whoever only
     /// learns calls this too, and tells nothing.
-    #[allow(dead_code)] // proc.tunnel, backup.destroyed ...
     pub(in crate::detect) fn tell(&mut self, user: &str, key: &str, today: u64) -> bool {
         self.tell_if(user, key, today, || true)
     }
@@ -151,7 +124,7 @@ impl Told {
         if let Some(i) = at {
             self.seen.remove(i);
         } else {
-            make_room(&mut self.seen, user, |(w, _)| w.as_str());
+            make_room(&mut self.seen, user);
         }
         let day = if today == 0 { last.unwrap_or(0) } else { today };
         self.changed |= last != Some(day);
@@ -432,51 +405,54 @@ mod tests {
 
     #[test]
     fn nobody_pushes_out_what_is_known_of_others() {
-        let mut b = Book::default();
-        assert!(b.learn_of("root", "x") && !b.learn_of("root", "x"));
-        assert!(b.learn_of("ann", "x"), "of somebody else");
-        assert!(b.learn_of("", "x") && !b.learn_of("", "x"), "not known who");
+        let mut t = Told::default();
+        assert!(t.tell("root", "x", DAY) && !t.tell("root", "x", DAY));
+        assert!(t.tell("ann", "x", DAY), "of somebody else");
+        assert!(
+            t.tell("", "x", DAY) && !t.tell("", "x", DAY),
+            "not known who"
+        );
         for i in 0..MAX_BOOK {
-            b.learn_of("ann", &format!("n{}", i));
+            t.tell("ann", &format!("n{}", i), DAY);
             // Of a container's numbers there is no end.
-            b.learn_of(&format!("container-uid:{}", i), "n");
-            b.learn_of(&format!("{}", 100_000 + i), "n");
+            t.tell(&format!("container-uid:{}", i), "n", DAY);
+            t.tell(&format!("{}", 100_000 + i), "n", DAY);
         }
-        assert!(b.knows_of("root", "x") && b.knows_of("", "x"));
-        assert!(!b.knows_of("ann", "x"), "their own oldest goes");
-        assert_eq!(b.seen.len(), 3 * MOST_OF_ONE + 2);
+        assert_eq!((t.known("root", "x"), t.known("", "x")), (1, 1));
+        assert_eq!(t.known("ann", "x"), 0, "their own oldest goes");
+        assert_eq!(t.seen.len(), 3 * MOST_OF_ONE + 2);
         // What is seen again stays.
-        let mut b = Book::default();
+        let mut t = Told::default();
         for i in 0..5 * MOST_OF_ONE {
-            b.learn_of("ann", &format!("n{}", i));
-            assert_eq!(b.learn_of("ann", "daily"), i == 0);
+            t.tell("ann", &format!("n{}", i), DAY);
+            assert_eq!(t.tell("ann", "daily", DAY), i == 0);
         }
         // Many users: those with the most make room.
         for u in 0..40 {
             for i in 0..MOST_OF_ONE {
-                b.learn_of(&format!("u{}", u), &format!("n{}", i));
+                t.tell(&format!("u{}", u), &format!("n{}", i), DAY);
             }
         }
-        assert_eq!(b.seen.len(), MAX_BOOK);
-        let mut b = Book::default();
-        b.learn_of("root", "x");
+        assert_eq!(t.seen.len(), MAX_BOOK);
+        let mut t = Told::default();
+        t.tell("root", "x", DAY);
         for u in 0..40 {
             for i in 0..MOST_OF_ONE {
-                b.learn_of(&format!("u{}", u), &format!("n{}", i));
+                t.tell(&format!("u{}", u), &format!("n{}", i), DAY);
             }
         }
-        assert!(b.knows_of("root", "x"));
+        assert_eq!(t.known("root", "x"), 1);
     }
 
     #[test]
     fn names_with_a_bar_and_long_texts() {
-        let mut b = Book::default();
-        assert!(b.learn_of("a", "b|c") && b.learn_of("a|b", "c"));
+        let mut t = Told::default();
+        assert!(t.tell("a", "b|c", DAY) && t.tell("a|b", "c", DAY));
         let long = "x".repeat(2000);
-        assert!(b.learn_of("a", &format!("{}1", long)));
-        assert!(b.learn_of("a", &format!("{}2", long)), "begins alike");
-        assert!(!b.learn_of("a", &format!("{}2", long)));
-        assert!(b.seen.iter().all(|s| s.chars().count() <= 500));
+        assert!(t.tell("a", &format!("{}1", long), DAY));
+        assert!(t.tell("a", &format!("{}2", long), DAY), "begins alike");
+        assert!(!t.tell("a", &format!("{}2", long), DAY));
+        assert!(t.seen.iter().all(|(s, _)| s.chars().count() <= 500));
     }
 
     #[test]

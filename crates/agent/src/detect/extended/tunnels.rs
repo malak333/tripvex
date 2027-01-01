@@ -5,7 +5,7 @@
 //! So arguments that no other program has count under any name. Known names
 //! only decide how the arguments are read. A name is never an excuse.
 
-use super::arguments::Told;
+use super::arguments::Said;
 use super::sends::{host, like_a_host, options, Word};
 use super::{code, starts};
 use crate::detect::procs::{self, norm_name};
@@ -872,7 +872,7 @@ pub fn masked(text: &str, hide: &[String]) -> String {
 /// name, if they could be read so. In a command line that is only one text, a
 /// file name with spaces in it looks like arguments, and in a web
 /// application visitors choose file names.
-pub fn opened(p: &ProcInfo, argv: Option<&[String]>) -> Option<Told> {
+pub fn opened(p: &ProcInfo, argv: Option<&[String]>) -> Option<Said> {
     let all: Vec<&str> = match argv {
         Some(a) => a.iter().map(String::as_str).collect(),
         None => p.cmdline.split_whitespace().collect(),
@@ -970,7 +970,7 @@ pub fn opened(p: &ProcInfo, argv: Option<&[String]>) -> Option<Told> {
     } else {
         t.to
     };
-    Some(Told {
+    Some(Said {
         finding,
         key: format!("{}|{who}|{which}{}", t.kind, t.through),
         hide,
