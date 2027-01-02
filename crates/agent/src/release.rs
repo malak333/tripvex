@@ -1087,13 +1087,14 @@ mod tests {
             };
             leave_note(&cfg, &note).unwrap();
         };
-        // (There is no such interface, so bringing it up fails.)
+        // (There is no such interface, so bringing it up fails. Windows takes
+        // none down: it has a firewall for certain.)
         let link = "link-down:tvx-none0";
         note(&[]);
         let mut st = State::load(dir);
         st.isolation = vec![link.into()];
         let did = take_notes(&cfg, &mut st).concat();
-        assert!(did.contains("interface tvx-none0"), "{did}");
+        assert_eq!(did.contains("interface tvx-none0"), cfg!(unix), "{did}");
         assert!(st.isolation.is_empty());
         // It noted that, and the command saved its own view after it.
         note(&["under-way"]);
@@ -1102,7 +1103,7 @@ mod tests {
         let did = take_notes(&cfg, &mut st).concat();
         assert_eq!(
             did.contains("interface tvx-none0"),
-            cfg!(not(target_os = "linux")),
+            cfg!(target_os = "macos"),
             "{did}"
         );
         assert!(st.isolation.is_empty() && !requested(&cfg));
@@ -1115,7 +1116,7 @@ mod tests {
         let did = take_notes(&cfg, &mut st).concat();
         assert_eq!(
             did.contains("interface tvx-none0"),
-            cfg!(not(target_os = "linux")),
+            cfg!(target_os = "macos"),
             "{did}"
         );
         assert!(st.isolation.is_empty() && !requested(&cfg));
