@@ -116,8 +116,10 @@ try {
     Start-Sleep 20
 
     Step "commands that end at once"
+    # (In the first ten minutes of a machine, what starts may belong to it.)
+    $rated = "(?:medium|high)"
     Start-Short "$work\relay.exe" "client 127.0.0.1:9 R:1080:socks"
-    $f = Wait-Line "a tunnel" "\[high\] proc\.tunnel: .*127\.0\.0\.1:9"
+    $f = Wait-Line "a tunnel" "\[$rated\] proc\.tunnel: .*127\.0\.0\.1:9"
     if ($f -notmatch "4688") { throw "not from the log: $f" }
     Start-Short "$work\artx-e2e.exe" ""
     Wait-Line "a name of an attack tool" "\[medium\] proc\.campaign_name: .*artx-e2e" | Out-Null
@@ -131,13 +133,13 @@ try {
     Step "many long command lines hide nothing"
     1..70 | ForEach-Object { Start-Short "$work\relay.exe" ("$_ " + "A" * 32000) }
     Start-Short "$work\relay.exe" "client 127.0.0.2:9 R:1080:socks"
-    Wait-Line "the one after them" "\[high\] proc\.tunnel: .*127\.0\.0\.2:9" | Out-Null
+    Wait-Line "the one after them" "\[$rated\] proc\.tunnel: .*127\.0\.0\.2:9" | Out-Null
 
     Step "a log that was cleared"
     wevtutil cl Security
     Wait-Line "told" "\[critical\] log\.cleared: " | Out-Null
     Start-Short "$work\relay.exe" "client 127.0.0.3:9 R:1080:socks"
-    Wait-Line "what follows" "\[high\] proc\.tunnel: .*127\.0\.0\.3:9" | Out-Null
+    Wait-Line "what follows" "\[$rated\] proc\.tunnel: .*127\.0\.0\.3:9" | Out-Null
 
     Step "nothing else"
     if ($running.HasExited) { throw "the agent ended by itself" }
