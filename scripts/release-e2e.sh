@@ -6,7 +6,8 @@
 # minute, the command releases the host by itself and leaves a note. The agent
 # still has the isolation in memory, so it must follow the note before it does
 # or saves anything else. And an account that somebody locks by hand after the
-# release stays locked.
+# release stays locked. The same if it hangs in the middle of isolating. And if
+# it is killed there, the next agent finishes isolating the host.
 #
 #   scripts/release-e2e.sh <dir with a Linux tripvex-agent>
 #
@@ -17,7 +18,7 @@ set -euo pipefail
 BIN="${1:?usage: scripts/release-e2e.sh <bin dir>}"
 IMAGE="${IMAGE:-ubuntu:24.04}"
 NAME="tvx-release-$$"
-CASES="goes-on stopped-after-days killed-after-days locked-by-hand"
+CASES="goes-on stopped-after-days killed-after-days locked-by-hand halfway halfway-again killed-halfway"
 WORK="$(mktemp -d)"
 cleanup() {
   for c in $CASES; do docker rm -f "$NAME-$c" >/dev/null 2>&1 || true; done
@@ -40,6 +41,7 @@ alert_only_days = 0
 # The server's address is this container's own: it is contained all the same.
 contain_server_host = true
 lock_account = false
+cooldown_secs = 1
 [honeytokens]
 dir = "/srv/honey"
 [detect]
@@ -59,6 +61,26 @@ start() {
   /tripvex-agent run --config /agent.toml >> /agent.log 2>&1 &
   P=$!
 }
+trip() { echo stolen >> "$(find /srv/honey -type f -name "*$1*" | head -n 1)"; }
+# The agent stops as soon as the rules are there, before it can note that.
+stop_halfway() {
+  if [ ! -e /usr/sbin/nft.real ]; then
+    mv /usr/sbin/nft /usr/sbin/nft.real
+    cat > /usr/sbin/nft <<'NFT'
+#!/bin/sh
+/usr/sbin/nft.real "$@"
+r=$?
+if [ "$1" = -f ] && [ -e /halfway ]; then
+  rm /halfway
+  kill -STOP "$PPID"
+fi
+exit $r
+NFT
+    chmod 755 /usr/sbin/nft
+  fi
+  touch /halfway
+}
+stopped() { grep -q '^State:.T' "/proc/$P/status"; }
 started() { [ "$(grep -c ' started: agent id' /agent.log)" -ge "$1" ]; }
 planted() { [ -n "$(find /srv/honey -type f -name '*passwords*' 2>/dev/null)" ]; }
 
@@ -71,6 +93,8 @@ if [ "$1" = locked-by-hand ]; then
   echo 'bob:correct horse' | chpasswd
   start
   wait_for 30 "the decoys" planted
+  # (Before that it does not catch the signal.)
+  wait_for 30 "the start of the agent" started 1
   kill -TERM "$P"
   wait "$P" || fail "the agent did not stop cleanly"
   sed -i 's/"locked_accounts":\[\]/"locked_accounts":["bob"]/; s/"lock_prior":{}/"lock_prior":{"bob":{"incident":"yyy"}}/' $S
@@ -81,10 +105,36 @@ start
 wait_for 30 "the decoys" planted
 # (What the first pass finds never isolates.)
 sleep 3
-echo stolen >> "$(find /srv/honey -type f -name '*passwords*' | head -n 1)"
+case "$1" in halfway | killed-halfway) stop_halfway ;; esac
+trip passwords
 wait_for 30 "the isolation" isolated
-# (The rules are there before the agent has them on record.)
-wait_for 30 "the record of the isolation" grep -q '"isolation":\["' $S
+case "$1" in
+halfway | killed-halfway)
+  wait_for 30 "the agent to hang" stopped ;;
+*)
+  # (The rules are there before the agent has them on record.)
+  wait_for 30 "the record of the isolation" grep -q '"isolation":\["[^u]' $S ;;
+esac
+if [ "$1" = halfway-again ]; then
+  sleep 2
+  stop_halfway
+  trip credentials
+  wait_for 30 "the agent to hang" stopped
+fi
+if [ "$1" = killed-halfway ]; then
+  kill -KILL "$P"
+  wait "$P" || true
+  nft delete table inet tripvex_isolate
+  start
+  wait_for 30 "the second agent" started 2
+  wait_for 30 "the isolation, by the second agent" isolated
+  sleep 6
+  /tripvex-agent release --yes --config /agent.toml > /release.log
+  grep -q ': incident ' /release.log || fail "not on record: $(cat /release.log)"
+  sleep 10
+  ! isolated || fail "isolated again after somebody released it"
+  exit 0
+fi
 
 # As with a file on a dead network mount: a pass doesn't come to an end while
 # the account list can't be read. When it can, there is an account more, so the
@@ -111,7 +161,11 @@ too_old() {
 }
 
 # (Unlocking an account needs the account list.)
-if [ "$1" = locked-by-hand ]; then kill -STOP "$P"; else hang; fi
+case "$1" in
+locked-by-hand) kill -STOP "$P" ;;
+halfway*) ;;
+*) hang ;;
+esac
 /tripvex-agent release --yes --config /agent.toml > /release.log
 grep -q 'did not react' /release.log || fail "the agent did not hang: $(cat /release.log)"
 ! isolated || fail "not released"
@@ -121,6 +175,9 @@ notes=(/var/lib/tripvex/release.already/*.json)
 case "$1" in
 goes-on)
   go_on ;;
+halfway*)
+  grep -q ': incident ' /release.log || fail "not on record: $(cat /release.log)"
+  kill -CONT "$P" ;;
 locked-by-hand)
   ! locked || fail "the account was not unlocked: $(cat /release.log)"
   # Whoever released the host locks the account after all.

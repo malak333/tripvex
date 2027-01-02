@@ -169,6 +169,26 @@ pub fn random_token() -> Result<String, String> {
     Ok(tripvex_common::hex(&b))
 }
 
+/// For a number that must not come twice, also if the database is restored
+/// from a backup in between: it is the last one or `from`, whichever is
+/// greater, plus `step`. (`step` also differs each time: if the clock was once
+/// ahead, `from` stays below the last one for a while.)
+pub struct Fresh {
+    pub from: u64,
+    pub step: u64,
+}
+
+pub fn fresh(now: u64) -> Result<Fresh, String> {
+    let mut b = [0u8; 8];
+    getrandom::getrandom(&mut b).map_err(|e| format!("os random source: {}", e))?;
+    Ok(Fresh {
+        from: now * 1_000_000,
+        // (At least so many: a server of an older version may be counting on
+        // from the last one at the same time.)
+        step: 1000 + u64::from_le_bytes(b) % 1_000_000,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

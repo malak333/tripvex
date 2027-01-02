@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 use tripvex_common::Command;
 
 pub const RELEASE: &str = "release_host";
+/// The answer to a release that was carried out before, on a host that is
+/// isolated now.
+const DONE_BEFORE: &str = "not carried out: this host carried out this release before, and has been isolated again since. Release the host again";
 /// The server gives a release up after this long without an answer. Whoever
 /// asked for it has seen that, and may have decided otherwise since.
 const RELEASE_FRESH: Duration = Duration::from_secs(90);
@@ -227,6 +230,10 @@ pub fn run(
     // A command acts once, however often it arrives (resent, or replayed).
     let key = c.payload();
     if let Some((_, r)) = state.done_commands.iter().find(|(k, _)| *k == key) {
+        // (Whoever reads "done" takes the host for connected.)
+        if c.kind == RELEASE && !state.isolation.is_empty() {
+            return ("skipped", DONE_BEFORE.into());
+        }
         return ("done", r.clone());
     }
     if let Some((_, r)) = state.failed_releases.iter().find(|(k, _)| *k == key) {
@@ -688,6 +695,15 @@ mod tests {
             assert_eq!((status, result.as_str()), answer);
             guard.lock().unwrap().answered(&c);
         }
+        // Nor does it say that the host is connected when it is not.
+        st.isolation = vec!["test-only".into()];
+        let (status, why) = run(&cfg, &mut st, &guard, &release(2, "i1"), &untold, None);
+        assert!(
+            status == "skipped" && why.contains("isolated again"),
+            "{status} {why}"
+        );
+        assert_eq!(st.isolation, ["test-only"]);
+        st.isolation.clear();
         let again = run(&cfg, &mut st, &guard, &release(5, "i1"), &untold, None).1;
         assert!(again.contains("(incident i2)"), "{again}");
 

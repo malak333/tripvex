@@ -316,6 +316,9 @@ so (`agent.isolation_undone`):
 - on a host without the table in `nftables`, something put its own rules first, as
   Docker does when it starts, or removed those in `iptables`.
 
+An agent that starts and finds that the last one ended while it was isolating the
+host finishes that, on every system, and says so in the same way.
+
 If the firewall fails three times in a row, the agent takes the network interfaces down,
 as it does where there is no firewall. The Tripvex server can't reach the host then, and
 raises `agent.quiet` after 15 minutes. The agent keeps trying, and once the firewall cuts
@@ -429,6 +432,12 @@ If something could not be undone, the command says what, gives the commands to d
 it by hand, and exits with an error. Run it again, or use those commands. The host
 shows as contained in the dashboard until the rules are gone; on Linux the agent sees
 that by itself.
+
+If the agent hangs, the command releases the host by itself after a minute. That
+also holds if the agent was just isolating the host: once it goes on, it follows
+the release. What the command did not list is a new incident and can isolate the
+host again, also if it happened before the release and the agent only gets to it
+afterwards.
 
 If the host isolates itself again before you answer, nothing is released: the
 command lists what there is now and asks again. Without a terminal, in a script

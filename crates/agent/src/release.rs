@@ -51,6 +51,7 @@ pub fn drop_old_notes(cfg: &Config) {
                 util::timestamp(at)
             );
             let _ = std::fs::remove_file(&file);
+            respond::forget_kept_backup(&cfg.agent.state_dir);
         }
     }
 }
@@ -80,6 +81,9 @@ struct Released {
     /// Accounts the command did unlock. Whoever locked one of them since did
     /// it by hand.
     unlocked: Vec<String>,
+    /// `State::isolation` at that time. The agent may have been about to do
+    /// some of it.
+    undo: Vec<String>,
     at: u64,
 }
 
@@ -88,12 +92,12 @@ const MAX_NOTE_AGE_SECS: u64 = 86_400;
 
 /// Each run of the command leaves a file of its own here, so none can undo
 /// what an earlier one has to say.
-fn notes_dir(cfg: &Config) -> PathBuf {
-    cfg.agent.state_dir.join("release.already")
+fn notes_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("release.already")
 }
 
 fn leave_note(cfg: &Config, note: &Released) -> std::io::Result<PathBuf> {
-    let dir = notes_dir(cfg);
+    let dir = notes_dir(&cfg.agent.state_dir);
     std::fs::create_dir_all(&dir)?;
     let at = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
     let name = format!("{:020}-{}.json", at.as_nanos(), std::process::id());
@@ -104,13 +108,22 @@ fn leave_note(cfg: &Config, note: &Released) -> std::io::Result<PathBuf> {
 
 fn read_note(file: &Path) -> Released {
     // (Unreadable: as if it had listed nothing.)
-    let text = util::read_lossy(file).unwrap_or_default();
-    serde_json::from_str(&text).unwrap_or_default()
+    try_note(file).unwrap_or_default()
+}
+
+fn try_note(file: &Path) -> Option<Released> {
+    serde_json::from_str(&util::read_lossy(file)?).ok()
 }
 
 /// The oldest first. (Not those that are still being written.)
 fn notes_left(cfg: &Config) -> Vec<PathBuf> {
-    let list = std::fs::read_dir(notes_dir(cfg)).into_iter().flatten();
+    notes_in(&cfg.agent.state_dir)
+}
+
+fn notes_in(state_dir: &Path) -> Vec<PathBuf> {
+    let list = std::fs::read_dir(notes_dir(state_dir))
+        .into_iter()
+        .flatten();
     let mut notes: Vec<PathBuf> = list
         .flatten()
         .map(|e| e.path())
@@ -118,6 +131,30 @@ fn notes_left(cfg: &Config) -> Vec<PathBuf> {
         .collect();
     notes.sort();
     notes
+}
+
+/// The agent isolates this host although it has been released, and is about to
+/// do this. If it ends before it follows the notes, the next one undoes it.
+/// (On record it would not last: the command may still save its own view.)
+pub fn note_to_undo(state_dir: &Path, methods: &[String]) {
+    for file in notes_in(state_dir) {
+        let Some(mut note) = try_note(&file) else {
+            continue;
+        };
+        for m in methods {
+            if !note.undo.contains(m) {
+                note.undo.push(m.clone());
+            }
+        }
+        write_note(&file, &note);
+    }
+}
+
+fn write_note(file: &Path, note: &Released) {
+    // (Gone if the agent has followed it already.)
+    if file.exists() {
+        let _ = util::write_private(file, &serde_json::to_vec(note).unwrap_or_default());
+    }
 }
 
 /// Why this host is being contained, for whoever releases it.
@@ -362,7 +399,15 @@ fn forget_reasons(state: &mut State, user: &str, released: &[String]) {
 fn catch_up(state: &mut State, state_dir: &Path, done: &Released) -> Vec<String> {
     let keep_accounts = done.keep_accounts;
     let known = &done.items;
-    let items = held(state, keep_accounts, tripvex_common::now()).items;
+    let listed = known.iter().any(|i| i.starts_with("isolated:"));
+    let mut items = held(state, keep_accounts, tripvex_common::now()).items;
+    // An isolation that began since has its incident on record. One without is
+    // what an agent noted that went on with the old one, and ended before it
+    // could follow this (`respond::note_to_undo`).
+    let old = !state.isolation_managed && !state.containments.iter().any(|c| c.isolated);
+    if listed && old {
+        items.retain(|i| i != "isolated:");
+    }
     let new = |of: &str| {
         let below = format!("{}:", of);
         items
@@ -370,11 +415,24 @@ fn catch_up(state: &mut State, state_dir: &Path, done: &Released) -> Vec<String>
             .any(|i| (i == of || i.starts_with(&below)) && !known.contains(i))
     };
     let mut notes = Vec::new();
-    if new("isolated") {
+    let again = new("isolated");
+    // Also if nothing is on record: an agent that was isolating the host then
+    // can have gone on with that, and ended before it noted it.
+    if !again && listed {
+        for m in respond::left_behind(&done.undo) {
+            if !state.isolation.contains(&m) {
+                state.isolation.push(m);
+            }
+        }
+    }
+    // (On macOS a release does more than look for that.)
+    let look = listed && !cfg!(target_os = "macos");
+    if again {
         notes.push("the host stays isolated: it isolated itself again since".to_string());
-    } else if !state.isolation.is_empty() {
+    } else if !state.isolation.is_empty() || look {
+        respond::firewall_backup_again(state_dir);
         notes = respond::release(state, state_dir, true);
-        notes.retain(|n| !n.ends_with("stays locked"));
+        notes.retain(|n| !n.ends_with("stays locked") && !n.starts_with(respond::NOT_ON_RECORD));
     }
     for user in respond::accounts_to_unlock(state) {
         let item = format!("account:{}", user);
@@ -461,11 +519,25 @@ fn take_notes(cfg: &Config, state: &mut State) -> Vec<String> {
         let done = read_note(&file);
         did.push(catch_up(state, &cfg.agent.state_dir, &done).join("; "));
         let _ = std::fs::remove_file(&file);
+        // The command may still be saving its own view of the state.
+        state.touch();
     }
     did
 }
 
-/// The same, and log it. Call this before the agent saves what it had in
+/// Has the command released this host by itself for this incident already?
+/// `accounts`: and wants no accounts locked for it.
+pub fn released(cfg: &Config, cause: &Cause, accounts: bool) -> bool {
+    let isolated = format!("isolated:{}", cause.incident);
+    let locked = format!(":{}", cause.incident);
+    let is_for = |i: &String| *i == isolated || i.starts_with("account:") && i.ends_with(&locked);
+    notes_left(cfg)
+        .iter()
+        .map(|file| read_note(file))
+        .any(|done| !(accounts && done.keep_accounts) && done.items.iter().any(is_for))
+}
+
+/// Follow the notes, and log it. Call this before the agent saves what it had in
 /// memory while it hung: if it is killed after that, the next one believes it.
 pub fn follow_notes(cfg: &Config, state: &mut State) {
     for did in take_notes(cfg, state) {
@@ -621,25 +693,35 @@ fn attempt(
         let note = Released {
             keep_accounts,
             items: shown.map_or(h.items, <[String]>::to_vec),
+            undo: state.isolation.clone(),
             at: now,
             ..Default::default()
         };
         match leave_note(cfg, &note) {
-            Ok(file) => left = Some((file, note)),
+            Ok(file) => {
+                left = Some((file, note));
+                // (Taken down since this has loaded the state.)
+                let now = State::load_read_only(&cfg.agent.state_dir).isolation;
+                note_to_undo(&cfg.agent.state_dir, &now);
+            }
             Err(e) => println!("the agent may isolate this host again when it goes on, because it could not be told: {}. Run this again then.", e),
         }
     }
     let locked = respond::accounts_to_unlock(&state);
+    if left.is_some() {
+        respond::keep_firewall_backup(&cfg.agent.state_dir);
+    }
     let done = carry_out(&mut state, &cfg.agent.state_dir, keep_accounts, shown);
-    if let Some((file, mut note)) = left {
+    if let Some((file, note)) = left {
         let still = respond::accounts_to_unlock(&state);
+        // (The agent may have added to it.)
+        let mut note = try_note(&file).unwrap_or(note);
         note.unlocked = locked
             .into_iter()
             .filter(|u| !still.contains(u) && !respond::is_expired(u))
             .collect();
-        // (Gone if the agent has followed it already.)
-        if !note.unlocked.is_empty() && file.exists() {
-            let _ = util::write_private(&file, &serde_json::to_vec(&note).unwrap_or_default());
+        if !note.unlocked.is_empty() {
+            write_note(&file, &note);
         }
     }
     // Not kept while someone is asked again: the agent could not start.
@@ -948,6 +1030,140 @@ mod tests {
         assert_eq!(st.isolation.len(), 1);
         assert_eq!(held(&st, true, NOW).items, ["isolated:aaa", "isolated:ccc"]);
         let _ = std::fs::remove_dir_all(&cfg.agent.state_dir);
+    }
+
+    /// The agent hangs while it isolates the host, and the command releases it.
+    #[test]
+    fn a_release_halfway_through_an_isolation_holds() {
+        let cfg = setup("halfway");
+        let dir = &cfg.agent.state_dir;
+        for case in 0..8 {
+            let [before, keep, works] = [1, 2, 4].map(|bit| case & bit != 0);
+            let mut st = State::load(dir);
+            if before {
+                isolate(&mut st, "aaa", "t", NOW);
+            }
+            let mut failed = Vec::new();
+            let b = cause("bbb", "Decoy read");
+            let over = respond::isolate_on_record(&cfg, &mut st, &b, &mut failed, |_, was| {
+                assert_eq!(!was.is_empty(), before);
+                // What the command finds.
+                let h = held(&State::load_read_only(dir), keep, NOW);
+                assert!(h.lines.join("\n").contains("incident bbb"), "{:?}", h.lines);
+                assert_eq!(h.items.len(), if before { 2 } else { 1 });
+                let note = Released {
+                    keep_accounts: keep,
+                    items: h.items,
+                    at: tripvex_common::now(),
+                    ..Default::default()
+                };
+                leave_note(&cfg, &note).unwrap();
+                // (Or the release was in the way of that.)
+                works.then(|| "test-only".into()).into_iter().collect()
+            });
+            assert_eq!(over, !keep, "{case}");
+            assert_eq!(failed, [""; 0], "{case}: not wanted any more");
+            for st in [&st, &State::load(dir)] {
+                assert!(st.isolation.is_empty() && !st.isolation_managed, "{case}");
+                assert!(st.containments.is_empty(), "{case}");
+            }
+            assert!(!requested(&cfg));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The agent hung while it isolated the host, went on after the release,
+    /// and ended before it followed that. The next one finds what it noted.
+    #[test]
+    fn the_next_agent_follows_a_release_that_the_last_one_did_not() {
+        let cfg = setup("next-agent");
+        let dir = &cfg.agent.state_dir;
+        let note = |undo: &[&str]| {
+            let note = Released {
+                items: vec!["isolated:bbb".into()],
+                undo: undo.iter().map(|u| u.to_string()).collect(),
+                at: tripvex_common::now(),
+                ..Default::default()
+            };
+            leave_note(&cfg, &note).unwrap();
+        };
+        // (There is no such interface, so bringing it up fails. Windows takes
+        // none down: it has a firewall for certain.)
+        let link = "link-down:tvx-none0";
+        note(&[]);
+        let mut st = State::load(dir);
+        st.isolation = vec![link.into()];
+        let did = take_notes(&cfg, &mut st).concat();
+        assert_eq!(did.contains("interface tvx-none0"), cfg!(unix), "{did}");
+        assert!(st.isolation.is_empty());
+        // It noted that, and the command saved its own view after it.
+        note(&["under-way"]);
+        respond::note_to_undo(dir, &[link.into()]);
+        let mut st = State::default();
+        let did = take_notes(&cfg, &mut st).concat();
+        assert_eq!(
+            did.contains("interface tvx-none0"),
+            cfg!(target_os = "macos"),
+            "{did}"
+        );
+        assert!(st.isolation.is_empty() && !requested(&cfg));
+        // The same, and the command could not undo all that it knew of.
+        note(&["test-only"]);
+        respond::note_to_undo(dir, &[link.into()]);
+        let mut st = State::default();
+        isolate(&mut st, "bbb", "t", NOW);
+        st.isolation_managed = false;
+        let did = take_notes(&cfg, &mut st).concat();
+        assert_eq!(
+            did.contains("interface tvx-none0"),
+            cfg!(target_os = "macos"),
+            "{did}"
+        );
+        assert!(st.isolation.is_empty() && !requested(&cfg));
+        // The host was isolated for something else since.
+        note(&[link]);
+        isolate(&mut st, "ccc", "t", NOW);
+        let did = take_notes(&cfg, &mut st).concat();
+        assert!(did.contains("stays isolated"), "{did}");
+        assert_eq!(st.isolation, ["test-only"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Nobody releases it then.
+    #[test]
+    fn an_isolation_is_on_record_from_its_start() {
+        let cfg = setup("start");
+        let dir = &cfg.agent.state_dir;
+        // A release of this one did not work: the agent does not put it back.
+        let mut st = State::load(dir);
+        isolate(&mut st, "aaa", "t", NOW);
+        st.isolation_managed = false;
+        let mut failed = Vec::new();
+        let mut run = |st: &mut State, incident: &str, methods: &[&str]| {
+            let methods: Vec<String> = methods.iter().map(|m| m.to_string()).collect();
+            respond::isolate_on_record(&cfg, st, &cause(incident, "t"), &mut failed, |_, _| {
+                let st = State::load_read_only(dir);
+                assert!(st.isolation_managed && st.isolation.len() == 2);
+                methods
+            })
+        };
+        // It fails: all is as it was.
+        assert!(!run(&mut st, "bbb", &[]));
+        for st in [&st, &State::load(dir)] {
+            assert_eq!(st.isolation, ["test-only"]);
+            assert!(!st.isolation_managed);
+            assert_eq!(held(st, false, NOW).items, ["isolated:aaa"]);
+        }
+        st.isolation_lapsed = true;
+        assert!(!run(&mut st, "ccc", &["test-only"]));
+        assert!(!st.isolation_lapsed, "of the one before");
+        for st in [&st, &State::load(dir)] {
+            assert_eq!(st.isolation, ["test-only"]);
+            assert!(st.isolation_managed);
+            assert_eq!(held(st, false, NOW).items, ["isolated:aaa", "isolated:ccc"]);
+        }
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The command is run again while the agent still hangs. What the agent

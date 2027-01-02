@@ -279,6 +279,12 @@ fn print_restored(r: &restore::Restored) {
             a.display()
         );
     }
+    if r.releases > 0 {
+        println!(
+            "releases of hosts that were waiting when the backup was made: {}. They are given up, because the hosts may have been released since: if one is still cut off, release it again",
+            r.releases
+        );
+    }
     if let Some(why) = &r.not_audited {
         println!("note: the audit log does not record this restore: {}", why);
     }

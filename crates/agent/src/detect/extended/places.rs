@@ -232,6 +232,14 @@ pub struct Held {
     file: Option<std::fs::File>,
 }
 
+/// Without them (before Linux 3.8) nobody but root can have a file system out
+/// of sight, and names do.
+#[cfg(target_os = "linux")]
+pub fn user_namespaces() -> bool {
+    static USERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USERS.get_or_init(|| Path::new("/proc/self/ns/user").exists())
+}
+
 impl Held {
     /// For what only root decides about.
     pub fn by_name(path: PathBuf) -> Held {
@@ -251,18 +259,18 @@ impl Held {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn into_file(self) -> Option<std::fs::File> {
+        self.file
+    }
+
     /// Where to begin: a directory (with a slash at its end, if it is one of
     /// the links below /proc), or an open file there.
     pub fn top(path: &str) -> std::io::Result<Held> {
-        // Without user namespaces (Linux 3.8) nobody but root can have such a
-        // file system out of sight, and names do.
         #[cfg(target_os = "linux")]
-        {
-            static USERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *USERS.get_or_init(|| Path::new("/proc/self/ns/user").exists()) {
-                let file = crate::detect::fim::hold(libc::AT_FDCWD, Path::new(path), 0)?;
-                return Ok(Held::of(file));
-            }
+        if user_namespaces() {
+            let file = crate::detect::fim::hold(libc::AT_FDCWD, Path::new(path), 0)?;
+            return Ok(Held::of(file));
         }
         Ok(Held::by_name(path.into()))
     }

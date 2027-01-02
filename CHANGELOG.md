@@ -19,6 +19,34 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A host that is released while its agent hangs halfway through isolating it now
+  stays released. The isolation is on record from the moment it begins, so
+  `tripvex-agent release` lists it, and an agent that goes on later follows that
+  release: it does not cut the host off again or lock accounts for that incident.
+- With `response.action = "shutdown"`, a host whose locked accounts are released
+  while its agent is still locking them is no longer shut down after that. (With
+  `--keep-accounts` it is: the shutdown itself is not on record.)
+- An agent that is killed while it isolates a host no longer leaves it half cut
+  off with nothing on record: the next agent finishes the isolation and says so
+  (`agent.isolation_undone`, or `response.failed` if it can't), and `release` undoes
+  it.
+- Windows: the firewall policy from before an isolation is no longer lost when a
+  host is released while its agent hangs, and the agent isolates it once more.
+- On Linux before 5.6, the checks of files now wait for a file system that does
+  not answer only where they also do from 5.6 on. If an agent hangs all the same,
+  the server reports `agent.offline`.
+- After the server's database was restored from a backup, the first release of a
+  host could be shown as done while the host stayed cut off, if it had also been
+  released since that backup. The server now gives every command a number that
+  it has never used, so the host carries the release out, whatever version its
+  agent has. A release that was still waiting in the backup is given up, and
+  `restore` says so. (On PostgreSQL, which has its own tools for this, it still
+  goes out: see [OPERATIONS.md](docs/OPERATIONS.md#postgresql-1) for what to
+  check.) And an agent no longer answers "done" to a release that it carried out
+  before while its host is isolated again: it says that, and asks for another
+  one.
+- After a restore, the server is stricter about agent keys that were handed out
+  since the backup. The database stays as it is.
 - GCP deployment: the uptime check that `deploy/gcp/monitoring.sh` made always
   failed, because it checked the server's certificate, which is from a private
   CA. Its one incident stayed open for good, so nobody was told when agents could

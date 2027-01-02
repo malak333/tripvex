@@ -364,17 +364,19 @@ What happened after the backup is forgotten. So after a restore:
   (or "If it goes quiet..." in the dashboard). Until you do, such a host raises
   an alarm when it is off.
 - Hosts that joined since then, or got a new key, are refused. New ones ask
-  again and wait in `tripvex-server agent pending`. For one that got a new key,
+  again and wait in `tripvex-server agent pending`, as do hosts whose key had been
+  reset but not approved when the backup was made. For one that got a new key,
   run `tripvex-server agent-key reset <agent id>` and approve it.
 - Incidents since then are gone from the server; agents do not send again what
   was delivered.
-- What was waiting when the backup was made happens now, a second time:
-  notifications, account lockouts, address bans, and host releases that were
-  asked for less than an hour ago. (An older release is given up: if the host is
-  still isolated, release it again.) Check that no account is locked that you
-  had restored since. Bans that were taken back
-  since the backup show as in force; if CrowdSec bans an address again, end it
-  with **Unban** in the incident.
+- Releases of hosts that were waiting when the backup was made are given up,
+  because the hosts may have been released since. `restore` says how many there
+  were. If a host is still isolated, release it again.
+- Whatever else was waiting then happens now, a second time: notifications,
+  account lockouts and address bans. Check that no account is locked that you
+  had restored since. Bans that were taken back since the backup show as in
+  force; if CrowdSec bans an address again, end it with **Unban** in the
+  incident.
 
 In a container, run `restore` with the same mounts while the server's
 container is stopped:
@@ -392,7 +394,11 @@ The backup must be readable by uid 65532 there.
 
 Use `pg_dump` and `pg_restore`, or your provider's snapshots, with every
 `tripvex-server` stopped during a restore. The list above of what to do
-afterwards applies as well.
+afterwards applies as well, with one difference: a release that was waiting goes
+out if it was asked for less than an hour ago. If the host had carried it out
+before and is isolated again, an agent up to 0.8.0 only says that it is done. So
+look whether the host is `online` a minute later, and release it again if it is
+still `contained`.
 
 ### On a new machine
 
@@ -436,8 +442,9 @@ They keep their calls meanwhile.
 4. While the port is closed, do again what was changed since the backup:
    - `tripvex-server api-key revoke` for API keys that were revoked;
    - `tripvex-server agent-key reset` for agents whose key was reset or that were
-     blocked, once for each time. An agent that you had blocked stays out as long
-     as you do not approve it when it asks for a new key. If the command says
+     blocked: once is enough (with a server up to 0.8.0, once for each time). An
+     agent that you had blocked stays out as long as you do not approve it when it
+     asks for a new key. If the command says
      `no enrolled agent`, that agent joined after the backup: set
      `enrollment = "approval"`, so that it has to wait for you as well;
    - `tripvex-server agent quiet` for hosts that may be quiet, and for those whose

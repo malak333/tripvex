@@ -398,7 +398,8 @@ You need, on the operator's machine:
    # API keys that were revoked: until then they work again
    sudo tripvex-server api-key list --config /etc/tripvex/server.toml
    sudo tripvex-server api-key revoke <id> --config /etc/tripvex/server.toml
-   # agents whose key was reset, or that were blocked: once for each time
+   # agents whose key was reset, or that were blocked: once is enough
+   # (with a server up to 0.8.0: once for each time)
    sudo tripvex-server agent-key reset <agent id> --config /etc/tripvex/server.toml
    # hosts that may be quiet, and those whose key you have just reset
    sudo tripvex-server agent quiet <agent id> --allow 2h --config /etc/tripvex/server.toml

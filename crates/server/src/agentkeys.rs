@@ -14,7 +14,8 @@
 //! refuses bodies that claim to be someone else. An agent id that has a key
 //! cannot be enrolled again until an admin resets it, which bumps the
 //! generation and invalidates the old key; whoever asks for the new one waits
-//! for an admin's approval. A new id gets its key at once (enrollment =
+//! for an admin's approval. No generation comes twice, also if the database is
+//! restored from a backup in between (`util::fresh`). A new id gets its key at once (enrollment =
 //! "open": first come, first served) or waits as well ("approval"). Keys are
 //! derived, never stored, so reading the database does not reveal them
 //! unless the secret is kept there too (set `server.agent_key_secret` to
@@ -22,6 +23,7 @@
 
 use crate::p;
 use crate::store::Tx;
+use crate::util::fresh;
 
 pub const SETTING: &str = "agent_key_secret";
 
@@ -50,7 +52,22 @@ pub fn load_secret(tx: &mut dyn Tx, configured: Option<&str>) -> Result<Vec<u8>,
     Ok(v.into_bytes())
 }
 
-/// (generation, enrollment open) for an agent id with a key.
+/// The first generation of an agent id's key.
+fn first_generation(now: u64) -> Result<u64, String> {
+    fresh(now).map(|n| n.from + n.step)
+}
+
+/// The one after `agent_keys.generation`, with `fresh` in the parameters `$n`
+/// and `$n+1`.
+fn next_generation(n: usize) -> String {
+    format!(
+        "CASE WHEN agent_keys.generation < ${n} THEN ${n} ELSE agent_keys.generation END + ${}",
+        n + 1
+    )
+}
+
+/// (generation, enrollment open) for an agent id with a key. While enrollment
+/// is open nobody has the key: `approve` makes the one that is handed out.
 pub fn generation(tx: &mut dyn Tx, agent_id: &str) -> Result<Option<(i64, bool)>, String> {
     Ok(tx
         .one(
@@ -123,9 +140,9 @@ pub fn enroll(
     let proof = proof_hash(proof);
     if !approval {
         let inserted = tx.query(
-            "INSERT INTO agent_keys(agent_id, generation, enroll_open, enrolled_ts, enrolled_ip, enroll_proof) VALUES($1, 1, FALSE, $2, $3, $4)
+            "INSERT INTO agent_keys(agent_id, generation, enroll_open, enrolled_ts, enrolled_ip, enroll_proof) VALUES($1, $5, FALSE, $2, $3, $4)
              ON CONFLICT(agent_id) DO NOTHING RETURNING generation",
-            p![agent_id, now, who.ip, &proof],
+            p![agent_id, now, who.ip, &proof, first_generation(now)?],
         )?;
         if let Some(r) = inserted.first() {
             return Ok(Enrollment::Issued(r.int(0)));
@@ -330,19 +347,26 @@ pub fn approve(
                 agent_id, agent_id
             ))
         }
-        Some((g, true)) => {
-            tx.exec(
-                "UPDATE agent_keys SET enroll_open = FALSE, enrolled_ts = $2, enrolled_ip = $3, enroll_proof = $4 WHERE agent_id = $1",
-                p![agent_id, now, &ip, &proof],
-            )?;
-            g
+        Some((_, true)) => {
+            let n = fresh(now)?;
+            tx.one(
+                &format!(
+                    "UPDATE agent_keys SET generation = {}, enroll_open = FALSE, enrolled_ts = $2, enrolled_ip = $3, enroll_proof = $4 WHERE agent_id = $1
+                     RETURNING generation",
+                    next_generation(5)
+                ),
+                p![agent_id, now, &ip, &proof, n.from, n.step],
+            )?
+            .map(|r| r.int(0))
+            .ok_or("agent key missing")?
         }
         None => {
+            let g = first_generation(now)?;
             tx.exec(
-                "INSERT INTO agent_keys(agent_id, generation, enroll_open, enrolled_ts, enrolled_ip, enroll_proof) VALUES($1, 1, FALSE, $2, $3, $4)",
-                p![agent_id, now, &ip, &proof],
+                "INSERT INTO agent_keys(agent_id, generation, enroll_open, enrolled_ts, enrolled_ip, enroll_proof) VALUES($1, $5, FALSE, $2, $3, $4)",
+                p![agent_id, now, &ip, &proof, g],
             )?;
-            1
+            g as i64
         }
     };
     tx.exec(
@@ -389,9 +413,13 @@ pub fn version(tx: &mut dyn Tx) -> Result<String, String> {
 /// Invalidate an agent's key and let it ask for a new one, which then waits
 /// for `approve`. False if unknown.
 pub fn reset(tx: &mut dyn Tx, agent_id: &str, now: u64) -> Result<bool, String> {
+    let n = fresh(now)?;
     let found = tx.exec(
-        "UPDATE agent_keys SET generation = generation + 1, enroll_open = TRUE, enroll_proof = '', reset_ts = $2 WHERE agent_id = $1",
-        p![agent_id, now],
+        &format!(
+            "UPDATE agent_keys SET generation = {}, enroll_open = TRUE, enroll_proof = '', reset_ts = $2 WHERE agent_id = $1",
+            next_generation(3)
+        ),
+        p![agent_id, now, n.from, n.step],
     )? > 0;
     if found {
         // (It was kept out: it gets an hour to report again.)
@@ -414,11 +442,15 @@ pub fn reset(tx: &mut dyn Tx, agent_id: &str, now: u64) -> Result<bool, String> 
 /// shared token nor its enrollment proof can get it a new one. Only an admin
 /// `reset` lets it back in.
 pub fn block(tx: &mut dyn Tx, agent_id: &str, now: u64) -> Result<(), String> {
+    let n = fresh(now)?;
     tx.exec(
-        "INSERT INTO agent_keys(agent_id, generation, enroll_open, reset_ts) VALUES($1, 1, FALSE, $2)
-         ON CONFLICT(agent_id) DO UPDATE SET generation = agent_keys.generation + 1, enroll_open = FALSE,
-           enroll_proof = '', reset_ts = $2",
-        p![agent_id, now],
+        &format!(
+            "INSERT INTO agent_keys(agent_id, generation, enroll_open, reset_ts) VALUES($1, $3, FALSE, $2)
+             ON CONFLICT(agent_id) DO UPDATE SET generation = {}, enroll_open = FALSE,
+               enroll_proof = '', reset_ts = $2",
+            next_generation(3)
+        ),
+        p![agent_id, now, n.from, n.step],
     )?;
     // Expected to go quiet now: no dead-man alarm for it.
     tx.exec(
@@ -446,6 +478,41 @@ mod tests {
         }
     }
 
+    /// A restored database counts on from where it was when the backup was made.
+    #[test]
+    fn a_key_does_not_come_twice_if_the_database_is_set_back() {
+        let s = Store::memory();
+        s.tx(|tx| {
+            let proof = "p".repeat(64);
+            let ask =
+                |tx: &mut dyn Tx, now| enroll(tx, "web-01", &Asker::default(), &proof, false, now);
+            // The clock is right; or it was ahead for a while before that.
+            for then in [1000, 900_000] {
+                tx.exec("DELETE FROM agent_keys", p![])?;
+                ask(tx, then)?;
+                let (backup, _) = generation(tx, "web-01")?.unwrap();
+                let mut seen = std::collections::BTreeSet::from([backup]);
+                for n in 0..6 {
+                    tx.exec("UPDATE agent_keys SET generation = $1", p![backup])?;
+                    if n % 2 == 0 {
+                        reset(tx, "web-01", 2000)?;
+                    } else {
+                        block(tx, "web-01", 2000)?;
+                    }
+                    let (g, _) = generation(tx, "web-01")?.unwrap();
+                    assert!(g > backup && seen.insert(g), "{g} in {seen:?}");
+                    if n % 2 == 0 {
+                        ask(tx, 2000)?;
+                        let (g, _) = approve(tx, "web-01", None, 2000)?;
+                        assert!(g > backup && seen.insert(g), "{g} in {seen:?}");
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn first_come_first_served_until_reset() {
         let s = Store::memory();
@@ -465,17 +532,24 @@ mod tests {
                 enroll(tx, id, &from("10.0.0.1"), proof, false, now)
             };
 
-            assert_eq!(ask(tx, "web-01", "", 100)?, Enrollment::Issued(1));
+            let Enrollment::Issued(g1) = ask(tx, "web-01", "", 100)? else {
+                panic!("a new id gets its key at once");
+            };
             assert_eq!(ask(tx, "web-01", "", 101)?, Enrollment::Taken);
-            assert_eq!(generation(tx, "web-01")?, Some((1, false)));
-            let k1 = derive(&secret, "web-01", 1);
-            assert_ne!(k1, derive(&secret, "web-02", 1));
+            assert_eq!(generation(tx, "web-01")?, Some((g1, false)));
+            let k1 = derive(&secret, "web-01", g1);
+            assert_ne!(k1, derive(&secret, "web-02", g1));
 
             // After a reset the first to ask gets nothing: an administrator
             // says which installation it is, in open mode too.
             assert!(reset(tx, "web-01", 200)?);
             assert!(!reset(tx, "nobody", 200)?);
-            assert_eq!(generation(tx, "web-01")?, Some((2, true)));
+            let g2 = generation(tx, "web-01")?.unwrap();
+            assert!(g2.0 > g1 && g2.1, "{g2:?}");
+            // Twice at once, or the clock was set back.
+            assert!(reset(tx, "web-01", 200)? && reset(tx, "web-01", 50)?);
+            let g3 = generation(tx, "web-01")?.unwrap();
+            assert!(g3.0 > g2.0 && g3.1, "{g3:?}");
             assert_eq!(ask(tx, "web-01", "", 201)?, Enrollment::NoProof);
             for (proof, first) in [(&other, true), (&mine, true), (&mine, false)] {
                 assert_eq!(
@@ -487,17 +561,19 @@ mod tests {
                 );
             }
             let which = request_id(&proof_hash(&mine));
-            assert_eq!(approve(tx, "web-01", Some(&which), 203)?.0, 2);
-            assert_eq!(ask(tx, "web-01", &mine, 204)?, Enrollment::Issued(2));
+            let g4 = approve(tx, "web-01", Some(&which), 203)?.0;
+            assert!(g4 > g3.0);
+            assert_eq!(ask(tx, "web-01", &mine, 204)?, Enrollment::Issued(g4));
             assert_eq!(ask(tx, "web-01", &other, 205)?, Enrollment::Taken);
             assert_ne!(
-                derive(&secret, "web-01", 2),
+                derive(&secret, "web-01", g4),
                 k1,
                 "the old key stops working"
             );
             // A lost answer: the same installation may ask again, nobody else.
-            assert_eq!(ask(tx, "web-09", &mine, 1)?, Enrollment::Issued(1));
-            assert_eq!(ask(tx, "web-09", &mine, 2)?, Enrollment::Issued(1));
+            let first = ask(tx, "web-09", &mine, 1)?;
+            assert!(matches!(first, Enrollment::Issued(_)));
+            assert_eq!(ask(tx, "web-09", &mine, 2)?, first);
             assert_eq!(ask(tx, "web-09", &other, 3)?, Enrollment::Taken);
             assert_eq!(ask(tx, "web-09", "", 4)?, Enrollment::Taken);
             Ok(())

@@ -8,8 +8,9 @@
 //! the old database is set aside under another name (never deleted), and the
 //! backup takes its place in one step.
 
+use crate::p;
 use crate::store::{self, Location, Store};
-use crate::{audit, migrations, util};
+use crate::{audit, commands, migrations, util};
 use rusqlite::Connection;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -378,6 +379,19 @@ fn check(db: &Path, called: &Path) -> Result<i64, String> {
     Ok(version)
 }
 
+/// See `commands::give_up_releases`. Before the backup is put in place: no
+/// server may start with one that still has them.
+fn give_up_releases(db: &Path) -> Result<u64, String> {
+    Store::from_sqlite(store::connect_as_is(db)?).tx(|tx| {
+        // (A database from an old version may not have this table yet.)
+        let table = "SELECT 1 FROM sqlite_master WHERE name = 'agent_commands'";
+        match tx.one(table, p![])? {
+            Some(_) => commands::give_up_releases(tx, crate::clock::now()),
+            None => Ok(0),
+        }
+    })
+}
+
 /// Give the new file the old one's owner and mode (0600 or 0640).
 fn like_old(file: &File, path: &Path, db: &Path) -> Result<(), String> {
     #[cfg(unix)]
@@ -528,6 +542,8 @@ pub struct Restored {
     pub schema: i64,
     /// Where the database that was there before is now.
     pub aside: Option<PathBuf>,
+    /// So many releases of hosts were waiting in it (`give_up_releases`).
+    pub releases: u64,
     /// Why the audit log does not say so, if it does not.
     pub not_audited: Option<String>,
 }
@@ -583,6 +599,8 @@ pub fn restore(
     let new = Scratch(with(&db, ".restoring"));
     let file = fetch(&from, &new.0)?;
     let schema = check(&new.0, &from)?;
+    let releases = give_up_releases(&new.0)
+        .map_err(|e| format!("cannot prepare the backup, nothing was changed: {}", e))?;
     like_old(&file, &new.0, &db)?;
     drop(file);
 
@@ -622,6 +640,7 @@ pub fn restore(
         .details(serde_json::json!({
             "schema": schema,
             "previous": aside.as_ref().map(|a| a.display().to_string()),
+            "releases_given_up": releases,
         }));
     let not_audited = audit_key
         .and_then(|key| {
@@ -635,6 +654,7 @@ pub fn restore(
         db,
         schema,
         aside,
+        releases,
         not_audited,
     })
 }
@@ -643,7 +663,6 @@ pub fn restore(
 mod tests {
     use super::*;
     use crate::agentkeys::{self, Asker};
-    use crate::p;
     use crate::store::{Dialect, Options};
 
     const KEY: &str = "audit-key-0123456789abcdef-0123";
@@ -777,14 +796,14 @@ mod tests {
         let dir = Dir::new("restore");
         let (db, backup) = (dir.at("t.db"), dir.at("t.db.backup"));
         let proof = "p".repeat(64);
-        let (before, secret) = {
+        let (before, secret, issued) = {
             let s = open(&db).unwrap();
             let secret = s.tx(|tx| agentkeys::load_secret(tx, None)).unwrap();
             note(&s, "before-the-backup");
-            enroll(&s, "web-01", &proof);
+            let issued = enroll(&s, "web-01", &proof);
             s.backup_to(&backup).unwrap();
             assert!(s.backup_to(&backup).unwrap_err().contains("already exists"));
-            (dump(&s), secret)
+            (dump(&s), secret, issued)
         };
         #[cfg(unix)]
         assert_eq!(mode(&backup), 0o600);
@@ -814,14 +833,12 @@ mod tests {
         assert!(audit::verify_store(&s, Some(KEY.as_bytes())).unwrap().ok());
         // The agent's key is the one it has, and it can ask for it again.
         assert_eq!(s.tx(|tx| agentkeys::load_secret(tx, None)).unwrap(), secret);
-        assert_eq!(
-            s.tx(|tx| agentkeys::generation(tx, "web-01")).unwrap(),
-            Some((1, false))
-        );
-        assert_eq!(
-            enroll(&s, "web-01", &proof),
-            agentkeys::Enrollment::Issued(1)
-        );
+        let (key, asking) = s
+            .tx(|tx| agentkeys::generation(tx, "web-01"))
+            .unwrap()
+            .unwrap();
+        assert!(!asking && issued == agentkeys::Enrollment::Issued(key));
+        assert_eq!(enroll(&s, "web-01", &proof), issued);
         drop(s);
         // (It was 0644 here: its group keeps reading it, others do not.)
         #[cfg(unix)]
@@ -833,12 +850,160 @@ mod tests {
         assert!(with(&aside, "-wal").exists());
         put_back_from(&db, &aside).unwrap();
         let s = open(&db).unwrap();
-        assert_eq!(
-            s.tx(|tx| agentkeys::generation(tx, "web-01")).unwrap(),
-            Some((2, true))
-        );
+        let (reset, asking) = s
+            .tx(|tx| agentkeys::generation(tx, "web-01"))
+            .unwrap()
+            .unwrap();
+        assert!(asking && reset > key, "{reset} after {key}");
         assert!(dump(&s).iter().any(|l| l.contains("after-the-backup")));
         assert!(!dir.names().iter().any(|n| n.contains("restoring")));
+    }
+
+    /// What was handed out after the backup is forgotten, but not by those who
+    /// have it: a number is not used for something else after a restore.
+    #[test]
+    fn numbers_are_not_used_again_after_a_restore() {
+        let dir = Dir::new("restore-numbers");
+        let (db, backup) = (dir.at("t.db"), dir.at("b.db"));
+        let proof = "p".repeat(64);
+        // As an administrator does it.
+        let approve = |s: &Store, id: &str, now: u64| {
+            s.tx(|tx| {
+                agentkeys::enroll(tx, id, &Asker::default(), &proof, true, now)?;
+                Ok(agentkeys::approve(tx, id, None, now)?.0)
+            })
+            .unwrap()
+        };
+        let new_key = |s: &Store, id: &str, now: u64| {
+            s.tx(|tx| agentkeys::reset(tx, id, now)).unwrap();
+            approve(s, id, now)
+        };
+        let command = |s: &Store, now: u64| {
+            s.tx(|tx| {
+                tx.exec(
+                    "INSERT INTO agents(id, first_seen, last_seen) VALUES('web-01', 1, 1) ON CONFLICT(id) DO NOTHING",
+                    p![],
+                )?;
+                tx.exec("UPDATE agent_commands SET status = 'done'", p![])?;
+                commands::queue_release_agent(tx, None, "web-01", false, now)?.unwrap();
+                let taken = commands::take(tx, "web-01", now)?;
+                assert_eq!(taken.len(), 1);
+                Ok(taken[0].0)
+            })
+            .unwrap()
+        };
+        let s = open(&db).unwrap();
+        let mut keys = vec![new_key(&s, "web-01", 1000), new_key(&s, "web-01", 1001)];
+        let mut ids = vec![command(&s, 1002)];
+        new_key(&s, "web-03", 1003);
+        s.tx(|tx| agentkeys::reset(tx, "web-03", 1004)).unwrap();
+        s.backup_to(&backup).unwrap();
+        keys.extend((0..3).map(|n| new_key(&s, "web-01", 1010 + n / 2)));
+        ids.extend((0..3).map(|n| command(&s, 1020 + n / 2)));
+        let late = ["web-02", "web-03"].map(|id| approve(&s, id, 1030));
+        s.tx(|tx| agentkeys::block(tx, "web-01", 1031)).unwrap();
+        drop(s);
+
+        put_back_from(&db, &backup).unwrap();
+        let s = open(&db).unwrap();
+        // (Blocking makes a new one too.)
+        s.tx(|tx| agentkeys::block(tx, "web-01", 2000)).unwrap();
+        let (now, _) = s
+            .tx(|tx| agentkeys::generation(tx, "web-01"))
+            .unwrap()
+            .unwrap();
+        assert!(!keys.contains(&now), "{now} in {keys:?}");
+        keys.push(now);
+        for n in 0..5 {
+            let (key, id) = (new_key(&s, "web-01", 2001), command(&s, 2002 + n / 3));
+            assert!(!keys.contains(&key), "{key} in {keys:?}");
+            assert!(ids.iter().all(|i| *i < id), "{id} after {ids:?}");
+            keys.push(key);
+            ids.push(id);
+        }
+        for (id, old) in ["web-02", "web-03"].into_iter().zip(late) {
+            assert_ne!(approve(&s, id, 2003), old, "{id}");
+        }
+    }
+
+    /// The host may have carried it out since, and be cut off again: agents up
+    /// to 0.8.0 then answer "done" and do nothing.
+    #[test]
+    fn a_release_that_waited_in_the_backup_does_not_go_out() {
+        let dir = Dir::new("restore-release");
+        let (db, backup) = (dir.at("t.db"), dir.at("b.db"));
+        let now = crate::clock::now();
+        let s = open(&db).unwrap();
+        s.tx(|tx| {
+            for id in ["web-01", "web-02", "web-03"] {
+                tx.exec(
+                    "INSERT INTO agents(id, first_seen, last_seen) VALUES($1, 1, 1)",
+                    p![id],
+                )?;
+                agentkeys::enroll(tx, id, &Asker::default(), "", false, 1)?;
+            }
+            // Waiting; on its way; and answered.
+            for id in ["web-01", "web-02", "web-03"] {
+                commands::queue_release_agent(tx, None, id, false, now)?.unwrap();
+            }
+            for id in ["web-02", "web-03"] {
+                assert_eq!(commands::take(tx, id, now)?.len(), 1);
+            }
+            tx.exec(
+                "UPDATE agent_commands SET status = 'done', result = 'x' WHERE agent_id = 'web-03'",
+                p![],
+            )?;
+            commands::fan_out(tx, "inc-1", "web-01", commands::LOCK, "deploy", now).map(|_| ())
+        })
+        .unwrap();
+        s.backup_to(&backup).unwrap();
+        drop(s);
+
+        assert_eq!(put_back_from(&db, &backup).unwrap().releases, 2);
+        let s = open(&db).unwrap();
+        s.tx(|tx| {
+            for (id, locks) in [("web-01", 0), ("web-02", 1), ("web-03", 1)] {
+                // (Also when it would go out once more.)
+                let got = commands::take(tx, id, now + 30)?;
+                assert!(got.iter().all(|c| c.1 == commands::LOCK), "{got:?}");
+                assert_eq!(got.len(), locks, "{id}");
+                // Another one can be asked for at once.
+                commands::queue_release_agent(tx, None, id, false, now + 31)?.unwrap();
+                assert_eq!(commands::take(tx, id, now + 32)?.len(), 1);
+            }
+            let given_up = "SELECT agent_id FROM agent_commands WHERE status = 'skipped' AND result LIKE '%restored from a backup%' ORDER BY id";
+            let given_up: Vec<String> =
+                tx.query(given_up, p![])?.iter().map(|r| r.text(0)).collect();
+            assert_eq!(given_up, ["web-01", "web-02"]);
+            Ok(())
+        })
+        .unwrap();
+        drop(s);
+        // One that is over does not come back if the clock is set back later.
+        let old = store::connect_as_is(&backup).unwrap();
+        old.execute_batch(&format!(
+            "UPDATE agent_commands SET status = 'recalled', sent_ts = {} WHERE agent_id = 'web-03' AND kind = 'release_host'",
+            now - 100
+        ))
+        .unwrap();
+        drop(old);
+        assert_eq!(put_back_from(&db, &backup).unwrap().releases, 2);
+        let s = open(&db).unwrap();
+        let got = s.tx(|tx| commands::take(tx, "web-03", now - 60)).unwrap();
+        assert!(got.iter().all(|c| c.1 == commands::LOCK), "{got:?}");
+        drop(s);
+        // If they can't be given up, the backup is not put in place.
+        let old = store::connect_as_is(&backup).unwrap();
+        old.execute_batch("CREATE TRIGGER full BEFORE UPDATE ON agent_commands BEGIN SELECT RAISE(ABORT, 'disk is full'); END").unwrap();
+        let was = fs::read(&db).unwrap();
+        let e = put_back_from(&db, &backup).unwrap_err();
+        assert!(e.contains("nothing was changed") && e.contains("disk is full"));
+        assert!(fs::read(&db).unwrap() == was);
+        assert!(!dir.names().iter().any(|n| n.contains("restoring")));
+        // Nothing waits in one from an old version.
+        old.execute_batch("DROP TABLE agent_commands").unwrap();
+        drop(old);
+        assert_eq!(put_back_from(&db, &backup).unwrap().releases, 0);
     }
 
     #[test]
