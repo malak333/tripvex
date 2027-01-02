@@ -1406,6 +1406,9 @@ mod other {
         false
     }
     pub fn maintain() {}
+    pub fn look() -> Option<(bool, bool)> {
+        None
+    }
     pub fn take_events() -> Vec<Event> {
         Vec::new()
     }
@@ -1497,6 +1500,8 @@ mod linux {
     static NEW_GAP: AtomicBool = AtomicBool::new(false);
     static LOST: AtomicU32 = AtomicU32::new(0);
     static LAST_MAINTAIN: Mutex<Option<Instant>> = Mutex::new(None);
+    /// Audit is on, and somebody other than the agent has rules, as of then.
+    static LOOKED: Mutex<Option<(Instant, bool, bool)>> = Mutex::new(None);
     static CONNECTS: Mutex<Option<HashMap<u32, VecDeque<String>>>> = Mutex::new(None);
     static SEQ: AtomicU32 = AtomicU32::new(1);
     /// Watch rules in place: (path, is a directory tree) -> since when.
@@ -2805,7 +2810,9 @@ mod linux {
             *last = Some(Instant::now());
         }
         let want = lock(&RULES).clone();
+        let mut asked = None;
         if let Ok((have, others)) = list_rules() {
+            asked = Some(!others.is_empty());
             let mut watches = lock(&WATCHES);
             note_others(&others, watches.keys());
             let total = want.len() + watches.len();
@@ -2841,6 +2848,7 @@ mod linux {
         let Ok(st) = get_status() else {
             return;
         };
+        *lock(&LOOKED) = asked.map(|rules| (Instant::now(), st.enabled != 0, rules));
         let before = LOST.swap(st.lost, Ordering::SeqCst);
         if auditd_gone(&st) {
             note_gap();
@@ -2909,6 +2917,14 @@ mod linux {
                 );
             }
         }
+    }
+
+    /// Is audit on, and does anybody but the agent have rules? As `maintain`
+    /// saw it last. `None`: not known, or the agent does not use audit.
+    pub fn look() -> Option<(bool, bool)> {
+        let fresh = |t: &Instant| t.elapsed() < Duration::from_secs(120);
+        let (_, on, rules) = lock(&LOOKED).filter(|(t, ..)| active() && fresh(t))?;
+        Some((on, rules))
     }
 
     /// For `check`: what the kernel offers, changing nothing.

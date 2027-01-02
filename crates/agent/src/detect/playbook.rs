@@ -75,20 +75,65 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "If it was not them, change the password, end the account's sessions and review what they did.",
             "If many people share the address (an office, a VPN), check which of them the failed attempts belong to.",
         ],
+        "auth.new_network" => &[
+            "Ask the owner by phone or in person, not by a message to this account: were they travelling, on a VPN, or with a new internet provider?",
+            "If it was not them, end the session, change the password, remove SSH keys nobody knows (on Proxmox VE also API tokens), and look at what was done since the login.",
+            "If it was them, there is nothing to do: this network is now known. Only if everybody logs in from fixed addresses, list those in allow.login_sources: from anywhere else it is then high, and a host that isolates itself on high goes offline.",
+        ],
+        "auth.unused_account" => &[
+            "Find out whose account this is and whether it is still needed. Ask that person, not the account.",
+            "If nobody can say, lock it (Linux: `usermod -L -e 1 NAME`, Windows: `net user NAME /active:no`, Proxmox VE: `pveum user modify NAME --enable 0`), end its sessions, and look at what it did.",
+            "Lock the other accounts that nobody uses.",
+        ],
         "auth.bruteforce_success" | "auth.unknown_user" | "auth.unknown_source" | "auth.root_remote_login" => &[
             "Contact the account owner: was this login them?",
             "If not, change the password, remove unknown SSH keys, and review what the session did.",
             "Restrict where this account may log in from.",
         ],
-        "proc.reverse_shell" | "proc.attack_tool" | "proc.ransomware_prep" | "proc.fileless" | "proc.lolbin" => &[
+        "proc.reverse_shell" | "proc.attack_tool" | "proc.ransomware_prep" | "proc.lolbin" => &[
             "Identify the parent process and user in the evidence to find how it was started.",
             "Preserve the binary and command line for investigation before cleaning up.",
+            "Check other hosts for the same process name or command line.",
+        ],
+        "proc.fileless" => &[
+            "Copy the program while it still runs: `cp /proc/<pid>/exe <file>`, with the pid from the evidence. It is gone once the process ends.",
+            "Find out from the parent process and the user in the evidence how it was started. Container and security tools do this on purpose: does this host have one that is new or was just updated?",
             "Check other hosts for the same process name or command line.",
         ],
         "proc.service_program" => &[
             "Read the command line in the evidence, and ask who runs the application whether it starts this program for its work. If it does, there is nothing to do: the same program is not reported again.",
             "If nobody knows it, look in the service's access log for the request made at that moment, and in its web root and upload directories for new files.",
             "If it turns out harmless but keeps coming back, add the program to allow.process_paths or allow.process_names.",
+        ],
+        "proc.app_shell" => &[
+            "Read \"command\" in the evidence and ask who runs the application whether it does this, perhaps since an update, or whether somebody opened a terminal that the application offers in the browser. If so, there is nothing to do: it is not reported again as long as it goes on.",
+            "If nobody knows it, assume that somebody can run commands through the application. Save its log and the access log of the web server in front of it, then take it off the network (\"app\" in the evidence names its systemd unit or container).",
+            "Before it goes back on, update it, and replace every key, token and password it could read: those in its environment and in its configuration files.",
+        ],
+        "cred.dump" => &[
+            "Ask the user in the evidence, and whoever runs your backups, whether this was theirs. If it was, there is nothing to do: the same command is not reported again.",
+            "If not, take every account that was signed in to this machine as stolen: change those passwords from another machine, administrators first. For ntds.dit that is every account of the domain.",
+            "Look at the program that started it (`ppid` and `started_by` in the evidence), and find the file it wrote before somebody takes it away.",
+        ],
+        "malware.found" => &[
+            "Open Windows Security > Virus & threat protection > Protection history, and check that the file in the evidence was really removed.",
+            "Find out how it got here: who was signed in, what was downloaded or opened just before, and whether a service in the evidence wrote it.",
+            "If it was not removed, or was running, take the host off the network, and look for the same file name on your other hosts.",
+        ],
+        "proc.campaign_name" => &[
+            "Is a security test booked for this host? Then ask the testers whether this is theirs.",
+            "If not, treat the host as taken over: look at cron jobs, units, accounts and SSH keys that are new, and keep copies before you remove anything.",
+            "Search the other hosts for the same name, and change the passwords and keys that were on this one.",
+        ],
+        "proc.tunnel" => &[
+            "Ask who runs this host whether the tunnel is theirs: a support contract, remote access or a home server. If it is, there is nothing to do. (`allow.process_paths` keeps a program of yours from being reported at all.)",
+            "If nobody knows it, block the destination at the perimeter first, then stop the process and keep a copy of its file.",
+            "Find what starts it again (cron jobs, units, `started_by` in the evidence), and look for logins that came from this host itself.",
+        ],
+        "net.drop_site" => &[
+            "Ask the user in the evidence whether they are testing something with this site. If so, there is nothing to do.",
+            "If not, open the address in the evidence from another machine: many of these sites show what they received. Take all of it as public, and change the passwords and keys that are in it.",
+            "Block the site at the perimeter, and look at what started the program: whatever gave this command probably gave others.",
         ],
         "web.script_written" => &[
             "Look at the file (`path` in the evidence) before you delete it, and keep a copy. Did someone just install or update the application or one of its add-ons?",
@@ -104,6 +149,16 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "Ask the user in the evidence whether they ran this. Backups and administrators read these files too.",
             "If nobody did, take every password and key in those files as known to someone else: change them, starting with those that open other hosts.",
             "Look at what the same user and its parent process did next, above all at uploads and at logins on other hosts.",
+        ],
+        "cred.metadata" => &[
+            "Do you know the command or script in the evidence? Some deployment and backup scripts fetch these keys.",
+            "If not, end the role's current sessions in the cloud console (AWS: revoke the role's active sessions), and look in its audit log for use from other addresses.",
+            "Look at what the same user and its parent process did before and after. Have the machine's metadata service answer only requests with a token (AWS: require IMDSv2).",
+        ],
+        "honeytoken.touched" => &[
+            "Look at the user and process in the evidence. If it is a backup or scanner of yours with an account of its own, add its program to allow.process_paths.",
+            "If it is the account of a web application, take the application as broken into: look in its access log for the request made at that moment, and for new files in its directories.",
+            "Change the passwords and keys which that account can read, those in its own settings first.",
         ],
         "proc.upload" => &[
             "Is the destination in the evidence yours, or a backup service you use? Then this is a backup or a deployment.",
@@ -139,6 +194,21 @@ pub(super) fn steps(rule: &str) -> &'static [&'static str] {
             "Ask whether someone is looking for a network problem on this host, and make sure they switch the firewall on again.",
             "If nobody is, load the rules again and look for listeners that were not reachable before.",
             "Look at the user and the parent process in the evidence: whoever did this has root here.",
+        ],
+        "defense.tool_off" => &[
+            "Ask whoever looks after this host whether they switched it off, or installed another product in its place. `cmdline` and `started_by` in the evidence say how it was done, if the agent saw it.",
+            "If nobody did, switch it on again and look a few times whether it stays on: something may be switching it off again and again, and the agent only reports that once it has been on for ten minutes. On Linux, `systemctl status` with its name says whether it failed, was stopped or is masked; SELinux comes back with `setenforce 1`.",
+            "Whoever did this had full rights here. Look closely at what was started or changed while it was off: new accounts, keys, jobs and services.",
+        ],
+        "backup.destroyed" => &[
+            "Is somebody on your team making room, retiring a system or moving backups right now? Ask the user in the evidence.",
+            "If not, take this host off the network and look at once whether files or guests are being encrypted: this usually comes just before. Don't switch it off.",
+            "Make sure that your other backups are safe: disconnect them, and change the passwords and keys with which this host reaches them. Don't restore before you know how they got in.",
+        ],
+        "vm.mass_removed" => &[
+            "Is this planned maintenance, or a job that destroys guests to build them again? Ask the Proxmox user in the evidence whether it was them: a stolen password looks the same. (Before such work, run `tripvex-agent disarm --for 2h`.)",
+            "If not, cut the node off from the network now and leave it switched on. Don't start the guests again before you have looked at their disks.",
+            "In Proxmox, end all sessions, change the passwords of root and of that user, delete API tokens nobody knows, and look at the other nodes: whoever is in one can reach all of them. Check that your backups are still there.",
         ],
         "agent.config_changed" => &[
             "`effect` in the evidence says what the change does. Was it made by you, or by your configuration management?",
@@ -186,7 +256,8 @@ mod tests {
 
     #[test]
     fn every_finding_gets_steps() {
-        for rule in super::super::extended::RULES {
+        let unusual = &super::super::logins::UNUSUAL;
+        for rule in super::super::extended::RULES.iter().chain(unusual) {
             let f = Finding::new(rule, Severity::High, "x");
             assert_ne!(steps(&f.rule), steps("something.unknown"), "{}", rule);
         }
@@ -200,6 +271,9 @@ mod tests {
             "proc.suid_crash",
             "proc.kills_rivals",
             "proc.hidden_exe",
+            "cred.dump",
+            "malware.found",
+            "defense.tool_off",
             "agent.isolation_undone",
             "response.failed",
             "something.unknown",

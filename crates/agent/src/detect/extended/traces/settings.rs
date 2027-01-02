@@ -47,6 +47,11 @@ const SEVERITIES: &[(Severity, &[&str])] = &[
             "proc.service_dropped_exe",
             "proc.hidden_exe",
             "proc.service_program",
+            "proc.app_shell",
+            "cred.dump",
+            "malware.found",
+            "proc.tunnel",
+            "proc.campaign_name",
             "proc.kills_rivals",
             "proc.suid_crash",
             "proc.ptrace_attach",
@@ -70,6 +75,10 @@ const SEVERITIES: &[(Severity, &[&str])] = &[
             "web.script_written",
             "fs.mass_encryption",
             "cred.read",
+            "cred.metadata",
+            "honeytoken.touched",
+            "backup.destroyed",
+            "vm.mass_removed",
             "log.clear_attempt",
             "log.truncated",
             "agent.config_changed",
@@ -85,8 +94,12 @@ const SEVERITIES: &[(Severity, &[&str])] = &[
             "net.new_listener",
             "net.firewall_off",
             "net.dns_changed",
+            "net.drop_site",
+            "defense.tool_off",
             "auth.login_from_banned",
             "auth.root_remote_login",
+            "auth.new_network",
+            "auth.unused_account",
             "auth.sudo_denied",
             "fim.run_hook",
             "fim.passwd",
@@ -330,6 +343,10 @@ fn judge(name: &str, o: &Config, n: &Config) -> Does {
         "honeytokens.canaries" => less(
             o.honeytokens.canaries && !n.honeytokens.canaries,
             "the decoys no longer report where they are used".into(),
+        ),
+        "honeytokens.extra" => less(
+            added(&n.honeytokens.extra, &o.honeytokens.extra),
+            "there are fewer decoy files".into(),
         ),
         "honeytokens.dir" => less(
             o.honeytokens.dir != n.honeytokens.dir,
@@ -899,6 +916,7 @@ mod tests {
             "[detect]\naudit_connect = true",
             "[watch]\nfiles = [\"/etc/x\"]",
             "[allow]\nusers = [\"x\"]",
+            "[[honeytokens.extra]]\npath = \"/srv/x\"\nreadable_by = \"app\"",
         ] {
             assert_eq!(does(&line(more), all).0, Severity::High, "{}", more);
         }

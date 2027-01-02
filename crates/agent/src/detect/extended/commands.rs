@@ -24,13 +24,13 @@ pub fn text_of(b: &[u8]) -> String {
 // ------------------------------------------------------------- shell lines
 
 /// One command of a line, and what stands before it.
-#[derive(Debug, Default)]
-struct Cmd<'a> {
+#[derive(Clone, Debug, Default)]
+pub(in crate::detect) struct Cmd<'a> {
     /// "", ";", "&", "|", "$(", "<(", "`" ...
-    after: &'static str,
-    words: Vec<&'a str>,
+    pub(super) after: &'static str,
+    pub(super) words: Vec<&'a str>,
     /// It is started and left running.
-    left: bool,
+    pub(super) left: bool,
 }
 
 fn words(s: &str) -> Vec<&str> {
@@ -94,12 +94,12 @@ fn commands_of(line: &str) -> Vec<Cmd<'_>> {
     out
 }
 
-fn base(w: &str) -> &str {
+pub(in crate::detect) fn base(w: &str) -> &str {
     w.rsplit('/').next().unwrap_or(w)
 }
 
 /// `NAME=value`
-fn assigns(w: &str) -> bool {
+pub(in crate::detect) fn assigns(w: &str) -> bool {
     w.split_once('=').is_some_and(|(n, _)| {
         !n.is_empty()
             && !n.starts_with(|c: char| c.is_ascii_digit())
@@ -108,15 +108,46 @@ fn assigns(w: &str) -> bool {
 }
 
 /// Words that only change how the command after them is run.
-const AHEAD: &[&str] = &[
+pub(super) const AHEAD: &[&str] = &[
     "sudo", "doas", "env", "command", "builtin", "nohup", "setsid", "exec", "time", "nice",
-    "ionice", "then", "do", "else", "!", "if", "while", "busybox", "stdbuf", "timeout", "eval",
-    "-",
+    "ionice", "then", "do", "else", "elif", "!", "if", "while", "until", "busybox", "stdbuf",
+    "timeout", "eval", "-",
 ];
 
+/// Is the next word the value of this option? `sudo -u ann x`, `nice -n 5 x`,
+/// but `sudo -n x`.
+fn takes_value(ahead: &str, option: &str) -> bool {
+    let (short, long): (&str, &[&str]) = match ahead {
+        "sudo" | "doas" => (
+            "ugCDhpRrTtU",
+            &["user", "group", "host", "prompt", "chdir", "role", "type"],
+        ),
+        "env" => ("uC", &["unset", "chdir"]),
+        "nice" => ("n", &["adjustment"]),
+        "ionice" => ("cnpPu", &["class", "classdata"]),
+        "stdbuf" => ("ioe", &["input", "output", "error"]),
+        "timeout" => ("ks", &["kill-after", "signal"]),
+        "time" => ("fo", &["format", "output"]),
+        "exec" => ("a", &[]),
+        _ => ("", &[]),
+    };
+    match option.strip_prefix("--") {
+        Some(name) => long.contains(&name),
+        // (`sudo -nu ann`; in `-uann` it has it already.)
+        None => option.find(|c| short.contains(c)) == option.len().checked_sub(1),
+    }
+}
+
 impl<'a> Cmd<'a> {
+    pub(in crate::detect) fn of(words: Vec<&'a str>) -> Cmd<'a> {
+        Cmd {
+            words,
+            ..Cmd::default()
+        }
+    }
+
     /// The program and its arguments, without what stands ahead of it.
-    fn program(&self) -> Option<(&'a str, &[&'a str])> {
+    pub(in crate::detect) fn program(&self) -> Option<(&'a str, &[&'a str])> {
         let mut i = 0;
         while let Some(w) = self.words.get(i) {
             let ahead = AHEAD.contains(&base(w));
@@ -130,9 +161,7 @@ impl<'a> Cmd<'a> {
                     .get(i)
                     .is_some_and(|o| o.starts_with('-') && o.len() > 1)
             {
-                // `sudo -u ann x`
-                let value = matches!(self.words[i], "-u" | "-g" | "-n");
-                i += 1 + usize::from(value);
+                i += 1 + usize::from(takes_value(base(w), self.words[i]));
             }
             // `timeout 5 x`
             if base(w) == "timeout" {
@@ -158,7 +187,7 @@ fn is_shell(name: &str) -> bool {
     .contains(&name)
 }
 
-fn is_interpreter(name: &str) -> bool {
+pub(super) fn is_interpreter(name: &str) -> bool {
     ["python", "perl", "ruby", "php", "node", "lua"]
         .iter()
         .any(|p| {
@@ -204,7 +233,7 @@ fn reads_commands(c: &Cmd) -> bool {
 
 const TEMP: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/"];
 
-fn in_temp(p: &str) -> bool {
+pub(super) fn in_temp(p: &str) -> bool {
     TEMP.iter().any(|d| p.starts_with(d))
 }
 
@@ -431,7 +460,7 @@ fn replaces(l: &str, rest: &[&str]) -> bool {
 }
 
 /// `chmod +x file`, `chmod 755 file`
-fn makes_program(c: &Cmd) -> bool {
+pub(super) fn makes_program(c: &Cmd) -> bool {
     c.program().is_some_and(|(p, args)| {
         base(p) == "chmod"
             && args.first().is_some_and(|m| {
@@ -498,12 +527,14 @@ pub fn odd_command(line: &str) -> Option<&'static str> {
     })
 }
 
-fn odd_line(l: &str, rest: &[&str]) -> Option<&'static str> {
+/// Everything in these commands, those of the line `l`, that has no business in
+/// a start-up file.
+pub(super) fn odd(l: &str, cmds: &[Cmd]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
     let has = |w: &str| l.contains(w);
     if has("/dev/tcp/") || has("/dev/udp/") {
-        return Some("it opens a network connection");
+        out.push("it opens a network connection");
     }
-    let cmds = commands_of(l);
     let mut fetched = false;
     for (i, c) in cmds.iter().enumerate() {
         let before = i.checked_sub(1).and_then(|i| cmds.get(i));
@@ -522,7 +553,7 @@ fn odd_line(l: &str, rest: &[&str]) -> Option<&'static str> {
         };
         fetched |= gets;
         if run || fetched && makes_program(c) {
-            return Some("it fetches or decodes something and runs it");
+            out.push("it fetches or decodes something and runs it");
         }
         let Some((p, args)) = c.program() else {
             continue;
@@ -533,7 +564,7 @@ fn odd_line(l: &str, rest: &[&str]) -> Option<&'static str> {
             .flatten();
         let started = script.copied().unwrap_or(p);
         if in_temp(started) {
-            return Some("it runs a file from a temp directory");
+            out.push("it runs a file from a temp directory");
         }
         if (c.left
             || c.words
@@ -541,14 +572,14 @@ fn odd_line(l: &str, rest: &[&str]) -> Option<&'static str> {
                 .any(|w| matches!(base(w), "nohup" | "setsid")))
             && hidden(started)
         {
-            return Some("it starts a hidden program and leaves it running");
+            out.push("it starts a hidden program and leaves it running");
         }
         let inline = args.iter().any(|a| {
             matches!(*a, "-c" | "-e" | "-r")
                 || a.starts_with("-m") && a.len() > 2 && p.contains("perl")
         });
         if is_interpreter(base(p)) && inline && has("socket") {
-            return Some("it opens a network connection");
+            out.push("it opens a network connection");
         }
         let shell = args
             .iter()
@@ -557,8 +588,15 @@ fn odd_line(l: &str, rest: &[&str]) -> Option<&'static str> {
             || base(p) == "socat" && has("exec:")
             || base(p) == "mkfifo"
         {
-            return Some("it looks like a remote shell");
+            out.push("it looks like a remote shell");
         }
+    }
+    out
+}
+
+fn odd_line(l: &str, rest: &[&str]) -> Option<&'static str> {
+    if let Some(why) = odd(l, &commands_of(l)).first() {
+        return Some(why);
     }
     if sets_preload(l) {
         return Some("it loads a library into every program");

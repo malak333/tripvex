@@ -163,6 +163,9 @@ pub struct State {
     pub admins_learned: bool,
     /// Planted honeytokens: path -> (mtime, atime, size) as last set.
     pub honeytokens: BTreeMap<String, (u64, u64, u64)>,
+    /// The same for those of `[[honeytokens.extra]]`. (An older agent would
+    /// take a backup for an intruder if they stood above.)
+    pub extra_decoys: BTreeMap<String, (u64, u64, u64)>,
     /// Canary decoys planted on this host (also watched as honeytokens).
     pub decoys: Vec<tripvex_common::Decoy>,
     /// The server has acknowledged `decoys`.
@@ -577,7 +580,7 @@ mod tests {
         let d = dir("baseline");
         std::fs::write(
             d.join("state.json"),
-            r#"{"arming":"armed","extended":{"learned":true,"config":{"path":"kept"}}}"#,
+            r#"{"arming":"armed","extended":{"learned":true,"config":{"path":"kept"},"windows":{"learned":true}}}"#,
         )
         .unwrap();
         std::fs::write(d.join("programs.json"), "{}").unwrap();

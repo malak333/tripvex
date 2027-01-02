@@ -43,7 +43,7 @@ is no long-run measurement on real hosts yet; see [SOAK.md](SOAK.md).
 | macOS (Apple silicon) | Live agent and server on a real machine: detection, honeytoken read detection, three-call delivery, notifications, dead-man switch, clean-stop alert. Response in dry-run. In a macOS 27.2 VM: `install` as a launch daemon and **real** isolation, see [below](#added-in-044-windows-11-and-macos-isolated-for-real) | Real shutdown, account lock, a restart while isolated; any version but 27.2 for isolation; Intel Macs (no build) |
 | Ubuntu 24.04 LTS (arm64 container) | One-command `install`, SysV service start, single-instance lock, honeytokens, high-certainty filtering, admin-group detection, **real** network isolation (iptables), account lock, `release`, and a **real** shutdown that powered the container off | systemd unit start (no systemd in the container); nftables-only path; a real VM or bare-metal host |
 | CentOS 5.11 userland, glibc 2.5 (x86_64 container) | Both the x86_64 and i686 static binaries: start-up, detection, file integrity, TLS to a public HTTPS site, alert-only logic | A real 2.6.18 kernel: since done in VMs, see "Added after 0.2.0" |
-| Windows 10+ (`x86_64-pc-windows-msvc`) | Built, unit-tested and linted on Windows in CI; the binary ran `version` and a full `check` pass (process snapshot, listeners, sessions) on a Windows Server runner. In a Windows 11 VM: `install` (scheduled task) and **real** isolation, see [below](#added-in-044-windows-11-and-macos-isolated-for-real) | Windows 10 and Windows Server on a real machine or VM; event-log rules against real events; shutdown, account lock, a restart while isolated |
+| Windows 10+ (`x86_64-pc-windows-msvc`) | Built, unit-tested and linted on Windows in CI; the binary ran `version` and a full `check` pass (process snapshot, listeners, sessions) on a Windows Server runner. In a Windows 11 VM: `install` (scheduled task) and **real** isolation, see [below](#added-in-044-windows-11-and-macos-isolated-for-real) | Windows 10 and Windows Server on a real machine or VM; event-log rules against real events other than [these](#not-released-yet-the-new-rules-of-the-extended-profile); shutdown, account lock, a restart while isolated |
 | Windows 7 (`*-win7-windows-msvc`) | Built in CI; both binaries ran `version` and `check` on a modern Windows runner | Anything on an actual Windows 7 machine |
 
 ## Added in 0.2
@@ -253,6 +253,15 @@ mode (CentOS 6 and 7), and multicast mode. Old kernels are also untested:
 directory watch rules need 2.6.25 or later, so on CentOS 5 the kernel refuses
 them, the agent logs it, and changes under directories are not excused.
 
+## Not released yet: the new rules of the extended profile
+
+| What | What was run | What was not |
+|---|---|---|
+| `auth.new_network`, `auth.unused_account` on Windows, and the provider names in the queries for events | Tests with recorded event texts | A Windows machine |
+| Program starts from Windows' Security log, with new accounts, new services and a cleared log | Windows Server 2025, on every change (`scripts/windows-e2e.ps1`): a command that ends at once is found in the next pass, also after 70 command lines of 32 KB and after the log was cleared | Windows 10 and 11, a log that is full, Windows in another language |
+| `cred.dump`, `malware.found`, the Windows part of `defense.tool_off` | Tests with the texts of such events; whether Windows answers the questions for them, on Windows Server 2025 | The real commands, and a real Defender that finds something or is switched off |
+| `auth.new_network` and `auth.unused_account` for the web interface and API of Proxmox VE | Ubuntu 24.04 with a stand-in for `pvedaemon` under systemd, and log lines in the format of pve-http-server | A Proxmox VE node |
+
 ## Not released yet: CrowdSec, Proxmox VE and NixOS
 
 | What | What was run | What was not |
@@ -281,8 +290,12 @@ Both hosts are in the lab: `pve9` and `nixos` in
   host isolated twice by 0.4.3 or older), import a backup of your own or run
   `netsh advfirewall reset`, which returns the firewall to Windows defaults.
 - **Windows event-log rules** need the default Security auditing of logon
-  events. Account lock on Windows disables the account but does not log off
-  an existing session; isolation cuts its network path.
+  events. Commands that end within a few seconds are seen only if the audit
+  policy for process creation is on (extended profile; `tripvex-agent check`
+  says how, and [Short commands on Windows](RULES.md#short-commands-on-windows)
+  what it brings). Defender's log is read as it is. Account lock on Windows
+  disables the account but does not log off an existing session; isolation cuts
+  its network path.
 - **Honeytoken read detection** on Linux comes from the kernel (fanotify,
   or inotify before 2.6.37) and works on `noatime` mounts. On macOS and
   Windows it needs access times: not available on `noatime` mounts or, by
@@ -293,5 +306,9 @@ Both hosts are in the lab: `pve9` and `nixos` in
   **`allow.config_management`** need kernel audit (Linux). Without it an alert says
   what changed and when, but not who did it, and no change is excused as
   configuration management.
+- **Tunnels and names of an attack tool** (`proc.tunnel`, `proc.campaign_name`):
+  macOS gives only the whole command line, so `proc.tunnel` is never high there.
+  On Windows the agent does not check who owns a file, so `proc.campaign_name`
+  stays medium.
 - **The server** is supported on Linux. It also runs on macOS, for trying
   things out.

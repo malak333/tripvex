@@ -323,7 +323,7 @@ fn dated(s: &str) -> Option<(Civil, &str)> {
 }
 
 /// The date and time in the first 19 characters ("2026-12-27 04:40:05").
-fn civil(s: &str, between: u8) -> Option<Civil> {
+pub(super) fn civil(s: &str, between: u8) -> Option<Civil> {
     let b = s.as_bytes().get(..19)?;
     let marks = [(4, b'-'), (7, b'-'), (10, between), (13, b':'), (16, b':')];
     if marks.iter().any(|(i, c)| b[*i] != *c) {
@@ -353,7 +353,7 @@ fn civil(s: &str, between: u8) -> Option<Civil> {
 }
 
 /// Unix time of a UTC date and time (days-from-civil, Howard Hinnant).
-fn utc(t: Civil) -> u64 {
+pub(super) fn utc(t: Civil) -> u64 {
     let [y, m, d, h, mi, s] = t.map(u64::from);
     let y = if m <= 2 { y - 1 } else { y };
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;

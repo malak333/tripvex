@@ -3,8 +3,9 @@
 use super::code::{self, Given};
 #[cfg(unix)]
 use super::places::{self, Places};
+use super::secrets::names;
 use super::sends::{self, PACKERS, PASSERS, SENDERS};
-use super::{without_numbers, Memory};
+use super::{today, without_numbers, Memory};
 use crate::config::Config;
 use crate::detect::procs::{self, norm_name, program_name, Captured};
 use crate::util::{basename, clip};
@@ -49,7 +50,7 @@ pub fn name_of(p: &ProcInfo) -> String {
         return norm_name(&p.name);
     }
     if !many_programs(&file) {
-        return file;
+        return without_gnu(file);
     }
     let mut words = p.cmdline.split_whitespace();
     let mut first = applet(words.next().unwrap_or(""));
@@ -62,8 +63,114 @@ pub fn name_of(p: &ProcInfo) -> String {
     }
 }
 
+/// On Ubuntu 26.04 `cp` is a link to `gnucp`, and so are `mv`, `rm` and
+/// others; the package has all of the coreutils by such names.
+fn without_gnu(n: String) -> String {
+    const COREUTILS: &[&str] = &[
+        "b2sum",
+        "base32",
+        "base64",
+        "basenc",
+        "cat",
+        "chcon",
+        "chgrp",
+        "chmod",
+        "chown",
+        "chroot",
+        "cksum",
+        "comm",
+        "cp",
+        "csplit",
+        "cut",
+        "date",
+        "dd",
+        "df",
+        "dir",
+        "du",
+        "echo",
+        "env",
+        "expand",
+        "fmt",
+        "fold",
+        "groups",
+        "head",
+        "hostid",
+        "id",
+        "install",
+        "join",
+        "kill",
+        "link",
+        "ln",
+        "logname",
+        "ls",
+        "md5sum",
+        "mkdir",
+        "mkfifo",
+        "mknod",
+        "mktemp",
+        "mv",
+        "nice",
+        "nl",
+        "nohup",
+        "nproc",
+        "numfmt",
+        "od",
+        "paste",
+        "pinky",
+        "pr",
+        "printenv",
+        "printf",
+        "pwd",
+        "readlink",
+        "realpath",
+        "rm",
+        "rmdir",
+        "runcon",
+        "seq",
+        "sha1sum",
+        "sha224sum",
+        "sha256sum",
+        "sha384sum",
+        "sha512sum",
+        "shred",
+        "shuf",
+        "sleep",
+        "sort",
+        "split",
+        "stat",
+        "stdbuf",
+        "stty",
+        "sum",
+        "sync",
+        "tac",
+        "tail",
+        "tee",
+        "test",
+        "timeout",
+        "touch",
+        "tr",
+        "truncate",
+        "tsort",
+        "tty",
+        "uname",
+        "unexpand",
+        "uniq",
+        "unlink",
+        "uptime",
+        "users",
+        "vdir",
+        "wc",
+        "who",
+        "whoami",
+        "yes",
+    ];
+    let plain = n.strip_prefix("gnu").filter(|p| COREUTILS.contains(p));
+    plain.map(str::to_string).unwrap_or(n)
+}
+
 /// The name without what a distribution adds to it.
 fn plain_name(n: String) -> String {
+    let n = without_gnu(n);
     // `coreutils --coreutils-prog-shebang=cat /usr/bin/cat x`
     if let Some((_, prog)) = n
         .strip_prefix("--coreutils-prog")
@@ -136,15 +243,27 @@ pub fn is_loader(path: &str) -> bool {
 }
 
 /// `/lib64/ld-linux-x86-64.so.2 /usr/bin/id`: the program that really runs.
-fn behind_loader(p: &ProcInfo) -> Option<ProcInfo> {
+pub(super) fn behind_loader(p: &ProcInfo) -> Option<ProcInfo> {
     if !is_loader(program_name(&p.exe)) {
         return None;
     }
-    let words: Vec<&str> = p.cmdline.split_whitespace().skip(1).collect();
-    let mut at = 0;
-    while let Some(o) = words.get(at).filter(|w| w.starts_with("--")) {
+    let words: Vec<&str> = p.cmdline.split_whitespace().collect();
+    let words = &words[loaded(&words)?..];
+    Some(ProcInfo {
+        name: basename(words[0]).chars().take(15).collect(),
+        exe: words[0].to_string(),
+        cmdline: words.join(" "),
+        shell: None,
+        ..p.clone()
+    })
+}
+
+/// Where in the loader's command line its program is.
+pub(super) fn loaded(words: &[impl AsRef<str>]) -> Option<usize> {
+    let mut at = 1;
+    while let Some(o) = words.get(at).filter(|w| w.as_ref().starts_with("--")) {
         let value = matches!(
-            *o,
+            o.as_ref(),
             "--library-path"
                 | "--preload"
                 | "--audit"
@@ -155,14 +274,7 @@ fn behind_loader(p: &ProcInfo) -> Option<ProcInfo> {
         );
         at += 1 + usize::from(value);
     }
-    let program = words.get(at)?;
-    Some(ProcInfo {
-        name: basename(program).chars().take(15).collect(),
-        exe: program.to_string(),
-        cmdline: words[at..].join(" "),
-        shell: None,
-        ..p.clone()
-    })
+    (at < words.len()).then_some(at)
 }
 
 /// Those that start what they are given and wait for it.
@@ -227,7 +339,34 @@ const BRIEF: &[&str] = &[
     "firewall-cmd",
     "rc-service",
     "telnet",
+    "setenforce",
+    "auditctl",
+    "aa-teardown",
 ];
+/// The same, but only where root starts them: an ordinary user could keep the
+/// thread that waits busy with these, and does no harm with them.
+const BRIEF_OF_ROOT: &[&str] = &[
+    "zfs",
+    "zpool",
+    "btrfs",
+    "lvm",
+    "lvremove",
+    "vgremove",
+    "snapper",
+    "timeshift",
+    "restic",
+    "borg",
+    "proxmox-backup-client",
+    "proxmox-backup-manager",
+    "qm",
+    "pct",
+];
+
+/// Is root starting one of those?
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn worth_a_wait_for_root(program: &str, user: &str) -> bool {
+    BRIEF_OF_ROOT.contains(&basename(program)) && user == "root"
+}
 
 /// Is it worth a moment's wait to read the arguments of what is starting?
 /// Asked in the thread that has to keep up with the kernel. `parent`: who
@@ -418,31 +557,19 @@ impl Starts {
         c.1.clear();
         // A job that does this every night is reported once. At a prompt
         // anything can be typed: that is once for each shell.
-        let at_prompt = by.is_none_or(|a| {
-            procs::is_shell(&norm_name(&a.name))
-                && !a
-                    .cmdline
-                    .split_whitespace()
-                    .skip(1)
-                    .any(|w| !w.starts_with('-'))
-        });
-        let new = if at_prompt {
-            let id = by.map_or((p.ppid, 0), |a| (a.pid, a.start));
-            let new = !self.prompts.contains(&id);
-            if new {
-                if self.prompts.len() >= 256 {
-                    self.prompts.pop_front();
+        let new = match source(p, above).0 {
+            Source::Prompt(pid, start) => {
+                let id = (pid, start);
+                let new = !self.prompts.contains(&id);
+                if new {
+                    if self.prompts.len() >= 256 {
+                        self.prompts.pop_front();
+                    }
+                    self.prompts.push_back(id);
                 }
-                self.prompts.push_back(id);
+                new
             }
-            new
-        } else {
-            // (It is written down, so without passwords.)
-            let command = super::shown(by.map_or("", |a| &a.cmdline));
-            let command = super::without_numbers(&command);
-            memory
-                .encrypters
-                .learn(format!("{}|{}|{}", p.user, name, command))
+            Source::Job(job) => memory.encrypters.learn(job),
         };
         if !new {
             return None;
@@ -454,6 +581,40 @@ impl Starts {
                 .ev("started_by", by.map(|a| clip(&a.cmdline, 300)).unwrap_or_default()),
         )
     }
+}
+
+/// What starts one program after the other.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    /// A shell (process, start time) where anything can be typed.
+    Prompt(u32, u64),
+    /// A command that does the same every time: its user, the program, and
+    /// what was told to start it.
+    Job(String),
+}
+
+/// Who is behind the start of `p`: which kind, and the command itself.
+pub fn source<'a>(p: &ProcInfo, above: &[&'a ProcInfo]) -> (Source, Option<&'a ProcInfo>) {
+    let by = command_above(above);
+    let at_prompt = by.is_none_or(|a| {
+        procs::is_shell(&norm_name(&a.name))
+            && !a
+                .cmdline
+                .split_whitespace()
+                .skip(1)
+                .any(|w| !w.starts_with('-'))
+    });
+    let source = if at_prompt {
+        by.map_or(Source::Prompt(p.ppid, 0), |a| {
+            Source::Prompt(a.pid, a.start)
+        })
+    } else {
+        // (It is written down, so without passwords.)
+        let command = super::shown(by.map_or("", |a| &a.cmdline));
+        let command = super::without_numbers(&command);
+        Source::Job(format!("{}|{}|{}", p.user, name_of(p), command))
+    };
+    (source, by)
 }
 
 /// The command that starts one program after the other: a script can start
@@ -578,13 +739,15 @@ pub enum Whose {
     Roots,
     /// The user the service runs as.
     Services,
+    /// It is not there, and the same user can put one there.
+    ServicesGone,
     Others,
     /// It is gone, or cannot be asked for without waiting.
     Unknown,
 }
 
 #[cfg(unix)]
-fn whose_is(service: &ProcInfo, file: &str) -> Whose {
+pub(super) fn whose_is(service: &ProcInfo, file: &str) -> Whose {
     use std::os::unix::fs::MetadataExt;
     let file = Path::new(file);
     // As the service sees it, unless it has ended by now.
@@ -620,7 +783,10 @@ fn whose_is(service: &ProcInfo, file: &str) -> Whose {
     let found = stat(real);
     let near = [&found, &stat(dir)];
     if near.iter().any(|m| m.as_ref().is_some_and(theirs)) {
-        return Whose::Services;
+        return match found {
+            Some(_) => Whose::Services,
+            None => Whose::ServicesGone,
+        };
     }
     if found.is_none() {
         return Whose::Unknown;
@@ -633,7 +799,7 @@ fn whose_is(service: &ProcInfo, file: &str) -> Whose {
 }
 
 #[cfg(not(unix))]
-fn whose_is(_service: &ProcInfo, _file: &str) -> Whose {
+pub(super) fn whose_is(_service: &ProcInfo, _file: &str) -> Whose {
     Whose::Unknown
 }
 
@@ -782,13 +948,19 @@ fn service_program(
             || exe.contains("/cgi-bin/");
         own && p.exe == service.exe || named && roots()
     };
+    let mut shows = None;
     let why = match lies_open(service, exe, whose) {
         Some(why) => Some(why),
         None if excused() => return None,
         None if looks.is_some() => looks.map(|s| {
             format!("'{}' was told to start '{}', which tells an intruder where they are, or gets them further", name, clip(s, 100))
         }),
-        None => alarming(c, &told, service, whose),
+        None => alarming(c, &told, service, whose)
+            .or_else(|| {
+                let (severity, why) = names_secrets(&told, p, service, whose, memory)?;
+                shows = Some(severity);
+                Some(why)
+            }),
     };
     if why.is_none() && (!web || c.script_told) {
         return None;
@@ -814,7 +986,8 @@ fn service_program(
     // neither busybox nor the loader says what was started.)
     let unknown = which || is_loader(program_name(&p.exe));
     let mut new_words = None;
-    if why.is_none() && !unknown {
+    // (What shows a secret is told of now, and not again for the program.)
+    if (why.is_none() || shows.is_some()) && !unknown {
         let book = &mut memory.service_programs;
         let known = !book.learn(format!("{}|{}", by, without_numbers(&known_as)));
         for (key, word) in remarkable(&told, exe, &mut |k| {
@@ -825,7 +998,7 @@ fn service_program(
                 new_words = Some(word);
             }
         }
-        if known && new_words.is_none() {
+        if known && new_words.is_none() && why.is_none() {
             return None;
         }
         new_words = new_words.filter(|_| known);
@@ -834,7 +1007,7 @@ fn service_program(
         return None;
     }
     let (sev, detail) = match (&why, new_words) {
-        (Some(why), _) => (Severity::High, format!("{}. An intruder who can run code inside the service does this without ever starting a shell.", why)),
+        (Some(why), _) => (shows.unwrap_or(Severity::High), format!("{}. An intruder who can run code inside the service does this without ever starting a shell.", why)),
         (None, Some(word)) => (Severity::Medium, format!("It has started this program before, but not with something like '{}'. If this is not the application's own work (an update, an import), an intruder may be using it to bring files onto this host.", clip(word, 150))),
         (None, None) => (Severity::Medium, "It has not been seen to do that before. Some applications call other programs for their work (to resize pictures, to write a PDF); each of them is reported once. An intruder who can run code inside the service does the same.".to_string()),
     };
@@ -892,7 +1065,8 @@ fn lies_open(
             exe
         ));
     }
-    (open_place(exe).0 && whose(service, exe) == Whose::Services).then(|| {
+    let theirs = |w| matches!(w, Whose::Services | Whose::ServicesGone);
+    (open_place(exe).0 && theirs(whose(service, exe))).then(|| {
         format!("The program lies among the files the web server hands out, where the service itself can write ({})", exe)
     })
 }
@@ -904,7 +1078,7 @@ fn in_uploads(service: &ProcInfo, file: &str, whose: &dyn Fn(&ProcInfo, &str) ->
     uploads
         && (served
             || match whose(service, file) {
-                Whose::Services => true,
+                Whose::Services | Whose::ServicesGone => true,
                 Whose::Roots => false,
                 _ => file.to_ascii_lowercase().contains("upload"),
             })
@@ -1041,21 +1215,6 @@ fn alarming(
             name
         ));
     }
-    let sensitive = [
-        "/etc/passwd",
-        "/etc/shadow",
-        "/etc/sudoers",
-        "/root/",
-        "/.ssh",
-        "/.aws",
-        "/proc/self/environ",
-    ];
-    if let Some(a) = args
-        .iter()
-        .find(|a| sensitive.iter().any(|s| a.contains(s)))
-    {
-        return Some(format!("Its arguments name {}", clip(a, 100)));
-    }
     if name == "find"
         && args
             .iter()
@@ -1095,6 +1254,121 @@ fn alarming(
         )),
         _ => None,
     }
+}
+
+/// A file that nobody but an intruder or an administrator has to do with.
+fn sensitive(path: &str) -> bool {
+    [
+        "/etc/passwd",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/root/",
+        "/proc/self/environ",
+    ]
+    .iter()
+    .any(|s| path.starts_with(s))
+        || ["/.ssh/", "/.aws/"]
+            .iter()
+            .any(|d| format!("{}/", path).contains(d))
+}
+
+/// It names a sensitive file, or shows one that has secrets in it, going by
+/// the name. Some applications look into their own settings like this: once
+/// for each file.
+///
+/// What a visitor may have typed is medium, and so is what could not be
+/// looked at.
+fn names_secrets(
+    told: &Told,
+    p: &ProcInfo,
+    service: &ProcInfo,
+    whose: &dyn Fn(&ProcInfo, &str) -> Whose,
+    memory: &mut Memory,
+) -> Option<(Severity, String)> {
+    if told.given.is_some() {
+        return None;
+    }
+    // A visitor can choose a name, and have the application show it: of a file
+    // that is not there, or one that came in from outside. Those do not count.
+    let own = |path: &str| {
+        !temp(path)
+            && !in_uploads(service, path, whose)
+            && match whose(service, path) {
+                Whose::Roots | Whose::Others => true,
+                Whose::Services => super::web::served(Path::new(path)),
+                Whose::ServicesGone | Whose::Unknown => false,
+            }
+    };
+    let dir = std::cell::OnceCell::new();
+    let secret = |a: &str| {
+        let path = names::path_of(a)?;
+        if path.starts_with("/proc/") && path.ends_with("/environ") {
+            return Some((path, true));
+        }
+        if !names::surely(a) {
+            return None;
+        }
+        let from = || dir.get_or_init(|| super::secrets::dir_of([p, service]));
+        let whole = match path.starts_with('/') {
+            true => path.clone(),
+            false => match from() {
+                Some(dir) => names::path_of(&format!("{}/{}", dir, path))?,
+                None => return Some((path, false)),
+            },
+        };
+        own(&whole).then_some((whole, true))
+    };
+    // `-d@/etc/passwd`, `if=/etc/shadow`
+    let glued = |a: &str| match a.find('/') {
+        Some(i) if a.starts_with('-') || a[..i].ends_with(['=', '@']) => names::path_of(&a[i..]),
+        _ => names::path_of(a),
+    };
+    let shows = names::displays(&told.name, &p.cmdline);
+    let certain = names::files_of_line(&told.name, &told.args);
+    let (file, seen, typed) = told.args.iter().find_map(|a| {
+        // (`x/../../etc/passwd`: where that leads, a visitor may have chosen.)
+        let typed = !certain.contains(a) || a.contains("/../");
+        if let Some(path) = glued(a).filter(|f| sensitive(f)) {
+            let system = ["/etc/", "/root/", "/proc/"]
+                .iter()
+                .any(|d| path.starts_with(d));
+            let foreign = !system && !own(&path);
+            return Some((path, true, typed || foreign));
+        }
+        let (file, seen) = secret(a).filter(|_| shows)?;
+        Some((file, seen, !certain.contains(a)))
+    })?;
+    let today = today();
+    // (Of these the agent knew before it kept a memory.)
+    let known = sensitive(&file) || memory.knows_the_host(today);
+    let severity = match seen && !typed && known {
+        true => Severity::High,
+        false => Severity::Medium,
+    };
+    // (Text about a file, which anybody can type, must not hide that somebody
+    // reads it later.)
+    let key = format!(
+        "{}|{}|{}",
+        if typed || !seen { "names" } else { "shows" },
+        norm_name(&service.name),
+        without_numbers(&file)
+    );
+    let daily = &mut memory.daily;
+    let room = || daily.room(SERVICE_RULE, severity, &p.user, today);
+    let new = memory.told_secrets.tell_if(&p.user, &key, today, room);
+    new.then(|| {
+        let what = match shows && !sensitive(&file) {
+            true => "It shows a file with passwords, keys or what somebody typed",
+            false => "Its arguments name a file that an intruder looks for",
+        };
+        let how = match (typed, seen) {
+            (true, _) => " (this may also be text that a visitor typed)",
+            (_, false) => " (in which directory, and whether it is there, could not be seen)",
+            _ => "",
+        };
+        (severity, format!("{}: {}{}", what, clip(&file, 100), how))
+    })
 }
 
 // ---------------------------------------------------------------- firewall
@@ -1151,7 +1425,7 @@ const MANAGES_FIREWALL: &[&str] = &[
 
 /// The name and the arguments of a command for the firewall. Those of ufw and
 /// firewalld are scripts, so what runs is their interpreter.
-fn firewall_command(p: &ProcInfo) -> (String, Vec<&str>) {
+pub(super) fn firewall_command(p: &ProcInfo) -> (String, Vec<&str>) {
     let (name, args) = (name_of(p), arguments(p));
     let exe = basename(&p.exe);
     let runs = |n: &str| code::interpreter(n) || procs::is_shell(&norm_name(n));
@@ -1176,9 +1450,9 @@ fn firewall_command(p: &ProcInfo) -> (String, Vec<&str>) {
     (name, args)
 }
 
-/// Only root may change the rules. (Whoever is root in a container or in a
-/// namespace of their own has another firewall.)
-fn may_change_firewall(p: &ProcInfo) -> bool {
+/// Is this root of this host? (Not whoever is root in a container or in a
+/// namespace of their own: they have another firewall, too.)
+pub(super) fn is_root(p: &ProcInfo) -> bool {
     p.user == "root"
         || !p.user.is_empty()
             && crate::detect::accounts::uid_names()
@@ -1203,7 +1477,7 @@ pub fn changes_firewall(p: &ProcInfo) -> bool {
             "nft" | "ufw" | "firewall-cmd" | "systemctl" | "service" | "rc-service"
         );
     // (Over before it could be read whose it was: the rules tell.)
-    tool && (p.user.is_empty() || may_change_firewall(p))
+    tool && (p.user.is_empty() || is_root(p))
 }
 
 /// A command that may have switched the firewall off. `firewall::Firewall`
@@ -1212,7 +1486,7 @@ fn firewall(p: &ProcInfo, above: &[&ProcInfo]) -> Option<Finding> {
     let (name, args) = firewall_command(p);
     let sure = opens_firewall(&name, &args);
     let what = sure.or_else(|| may_open_firewall(&name, &args))?;
-    if !may_change_firewall(p) {
+    if !is_root(p) {
         return None;
     }
     let manages = |a: &&ProcInfo| {
@@ -1488,6 +1762,7 @@ impl Polled {
                 program: None,
                 socket: None,
                 pipe: None,
+                memory: Default::default(),
             });
         }
         self.0 = all.iter().map(|p| (p.pid, p.start)).collect();
@@ -1498,7 +1773,7 @@ impl Polled {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::detect::extended::anything;
+    use crate::detect::extended::{anything, old_memory};
 
     pub fn p(pid: u32, ppid: u32, exe: &str, cmdline: &str) -> ProcInfo {
         ProcInfo {
@@ -1513,7 +1788,7 @@ pub mod tests {
         }
     }
 
-    fn captured(p: ProcInfo, above: &[ProcInfo]) -> Captured {
+    pub fn captured(p: ProcInfo, above: &[ProcInfo]) -> Captured {
         Captured {
             started_by: Vec::new(),
             opened: false,
@@ -1522,6 +1797,7 @@ pub mod tests {
             program: None,
             socket: None,
             pipe: None,
+            memory: Default::default(),
         }
     }
 
@@ -1556,6 +1832,7 @@ pub mod tests {
             _ if below(&["/var/www/html/uploads/", "/var/www/app/", "/srv/shop/var/"]) => {
                 Whose::Services
             }
+            _ if below(&["/var/www/gone/"]) => Whose::ServicesGone,
             _ if below(&["/data/", "/tmp/"]) => Whose::Others,
             _ if below(&["/gone/"]) || !file.starts_with('/') => Whose::Unknown,
             _ => Whose::Roots,
@@ -1572,7 +1849,7 @@ pub mod tests {
 
     /// What Apache starts, with a memory of its own each time.
     fn severity(exe: &str, cmd: &str) -> Option<Severity> {
-        let f = judged(exe, cmd, &[apache()], &mut Memory::default());
+        let f = judged(exe, cmd, &[apache()], &mut old_memory());
         assert!(
             f.len() < 2 && f.iter().all(|(r, _)| r == SERVICE_RULE),
             "{}",
@@ -1618,12 +1895,154 @@ pub mod tests {
             // Its own name counts, whatever it calls itself.
             ("/usr/bin/id", "convert", "id"),
             ("/usr/bin/convert", "convert a b", "convert"),
+            ("/usr/bin/gnucp", "cp a b", "cp"),
+            ("/usr/bin/gnuid", "gnuid", "id"),
+            ("/usr/bin/gnuplot", "gnuplot a", "gnuplot"),
         ] {
             let name = if name == "kmod" { "insmod" } else { name };
             assert_eq!(called(exe, cmd), name, "{} {}", exe, cmd);
         }
         let core = "coreutils --coreutils-prog-shebang=cat /usr/bin/cat x";
         assert_eq!(args("/usr/bin/coreutils", core), "x");
+    }
+
+    #[test]
+    fn files_with_secrets_that_a_service_shows() {
+        for (exe, cmd) in [
+            ("/usr/bin/cat", "cat /var/www/html/uploads/../wp-config.php"),
+            (
+                "/usr/bin/cat",
+                "cat /var/www/html/wp-content/../wp-config.php",
+            ),
+            ("/usr/bin/grep", "grep DB_ /var/www/shop/.env"),
+            ("/usr/bin/tail", "tail /home/ann/.bash_history"),
+            ("/usr/bin/head", "head -5 /proc/1234/environ"),
+            ("/usr/bin/cat", "cat /home/ann/.kube/config"),
+            ("/bin/busybox", "cat /home/ann/.claude/.credentials.json"),
+        ] {
+            assert_eq!(severity(exe, cmd), HIGH, "{}", cmd);
+        }
+        // Names that a visitor can have chosen, and those that say little.
+        for (exe, cmd) in [
+            ("/usr/bin/head", "head -c 512 /var/www/html/uploads/.env"),
+            ("/usr/bin/cat", "cat /var/www/html/uploads/x/wp-config.php"),
+            ("/usr/bin/cat", "cat /srv/shop/var/4711/.env"),
+            ("/usr/bin/cat", "cat /gone/.bash_history"),
+            ("/usr/bin/cat", "cat /var/www/gone/.env"),
+            // From where it was started is not known.
+            ("/usr/bin/cat", "cat ../wp-config.php"),
+            ("/usr/bin/cat", "cat /tmp/up/.env"),
+            ("/usr/bin/cat", "cat .env"),
+            ("/usr/bin/cat", "cat files/ann/.env"),
+            ("/usr/bin/cat", "cat /var/www/html/config.php"),
+            ("/usr/bin/grep", "grep x /srv/app/settings.py"),
+            ("/usr/bin/cat", "cat page.html"),
+            ("/usr/bin/zip", "zip b.zip /var/www/html/wp-config.php"),
+            ("/usr/bin/php8.4", "php /var/www/html/config.php"),
+            ("/usr/bin/sed", "sed -i s/a/b/ /var/www/shop/.env"),
+        ] {
+            assert_eq!(severity(exe, cmd), MEDIUM, "{}", cmd);
+        }
+        // What an application does all the time is told once.
+        let mut m = old_memory();
+        let mut once = |cmd: &str| judged("/usr/bin/grep", cmd, &[apache()], &mut m).pop();
+        let env = "grep KEY /var/www/shop/.env";
+        assert_eq!(once(env).map(|f| f.1), HIGH);
+        assert_eq!(once(env), None);
+        assert_eq!(once("grep KEY /var/www/other/.env").map(|f| f.1), HIGH);
+        // It may have done that before anybody looked.
+        let mut m: Memory = serde_json::from_str(r#"{"learned":true}"#).unwrap();
+        let first = judged("/usr/bin/grep", env, &[apache()], &mut m).pop();
+        assert_eq!(first.map(|f| f.1), MEDIUM);
+        m.told_since = 1;
+        judged("/usr/bin/grep", env, &[apache()], &mut m);
+        assert!(judged("/usr/bin/grep", env, &[apache()], &mut m).is_empty());
+        // Whoever is in there cannot bury the operator with it.
+        let mut m = old_memory();
+        let many = (b'a'..=b'z').map(|c| format!("cat /var/www/{}/.env", char::from(c)));
+        let told = many.map(|cmd| judged("/usr/bin/cat", &cmd, &[apache()], &mut m).pop());
+        assert_eq!(told.filter(|f| f.as_ref().map(|f| f.1) == HIGH).count(), 10);
+    }
+
+    /// A search box: what somebody typed there is no file.
+    #[test]
+    fn what_a_visitor_looks_for() {
+        for (exe, cmd) in [
+            (
+                "/usr/bin/grep",
+                "grep -rn -- /root/.bash_history /var/www/docs",
+            ),
+            ("/usr/bin/grep", "grep -rn -- cat /etc/passwd /var/www/docs"),
+            ("/usr/bin/grep", "grep -rn -- cat /etc/passwd"),
+            (
+                "/usr/bin/grep",
+                "grep -F /proc/self/environ /var/log/app/access.log",
+            ),
+            ("/usr/bin/grep", "grep -rl /var/www/shop/.env /var/www/docs"),
+            (
+                "/usr/bin/grep",
+                "grep -rn how do i read /proc/1/environ in linux /var/www/docs",
+            ),
+            (
+                "/usr/bin/rg",
+                "rg --json -e /root/.aws/credentials /var/www/docs",
+            ),
+            (
+                "/usr/bin/jq",
+                "jq --arg q /proc/1/environ .[] /var/www/docs/a",
+            ),
+            (
+                "/usr/bin/sed",
+                "sed -n s#/proc/1/environ#x#p /var/www/docs/a",
+            ),
+            (
+                "/usr/bin/cat",
+                "cat /var/www/docs/../../../proc/self/environ",
+            ),
+            ("/usr/bin/cat", "cat /var/www/files/a /etc/passwd"),
+            ("/usr/bin/convert", "convert a -annotate /etc/passwd b"),
+            ("/usr/bin/curl", "curl -d see /etc/passwd http://127.0.0.1/"),
+        ] {
+            assert_eq!(severity(exe, cmd), MEDIUM, "{}", cmd);
+        }
+        // Everybody types something else: told once.
+        let mut m = old_memory();
+        let mut told = 0;
+        for n in 0..200 {
+            let user = char::from(b'a' + n % 26);
+            let cmd = format!("grep -rn -- add {}{} to /etc/passwd /var/www/docs", user, n);
+            told += judged("/usr/bin/grep", &cmd, &[apache()], &mut m).len();
+        }
+        assert_eq!(told, 1);
+        // It does not hide that the file is read after that.
+        let f = judged("/usr/bin/cat", "cat /etc/passwd", &[apache()], &mut m);
+        assert_eq!(f.first().map(|f| f.1), HIGH);
+        for (exe, cmd) in [
+            ("/usr/bin/grep", "grep . /etc/passwd"),
+            ("/usr/bin/gnucat", "cat /etc/shadow"),
+            ("/usr/bin/cp", "cp /home/ann/.ssh/id_rsa x"),
+            ("/usr/bin/tar", "tar -C / -cf- /etc/shadow"),
+        ] {
+            assert_eq!(severity(exe, cmd), HIGH, "{}", cmd);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_secret_named_from_where_the_service_is() {
+        let me = procs::read_proc(std::process::id(), &Default::default()).unwrap();
+        let service = |start: u64| ProcInfo {
+            pid: me.pid,
+            start,
+            ..apache()
+        };
+        let rated = |start: u64| {
+            let above = [service(start)];
+            let f = judged("/usr/bin/cat", "cat ../.env", &above, &mut old_memory());
+            f.first().map(|f| f.1)
+        };
+        assert_eq!(rated(me.start), HIGH);
+        assert_eq!(rated(me.start + 1), MEDIUM, "another process");
     }
 
     #[test]
@@ -1639,6 +2058,8 @@ pub mod tests {
             // Not in a folder for uploads, but the service can write there.
             "/var/www/app/tmp/php-fpm",
             "/var/www/app/cgi-bin/x",
+            // The same, and it removed itself.
+            "/var/www/gone/x",
         ] {
             assert_eq!(severity(exe, exe), HIGH, "{}", exe);
         }
@@ -2253,6 +2674,18 @@ pub mod tests {
             "zip -r a.zip a",
         ] {
             assert!(!of(no), "{}", no);
+        }
+    }
+
+    #[test]
+    fn what_is_waited_for_only_when_root_starts_it() {
+        for yes in ["/usr/sbin/zfs", "btrfs", "/usr/sbin/lvm", "/usr/bin/borg"] {
+            assert!(worth_a_wait_for_root(yes, "root"), "{}", yes);
+            assert!(!worth_a_wait_for_root(yes, "ann"), "{}", yes);
+        }
+        // Started far too often, by root as well.
+        for no in ["cat", "ls", "kill", "sh", "bash", "python3", "sleep", "rm"] {
+            assert!(!worth_a_wait_for_root(no, "root"), "{}", no);
         }
     }
 

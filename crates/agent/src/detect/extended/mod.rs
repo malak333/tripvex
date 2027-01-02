@@ -8,23 +8,33 @@
 //! costs anything unless one of its rules is on.
 
 #[cfg(test)]
-mod anything;
+pub(super) mod anything;
+mod apps;
+mod arguments;
 mod ask;
-mod code;
-mod commands;
+mod campaign;
+pub(super) mod code;
+pub(super) mod commands;
+pub mod decoys;
+mod defenses;
 mod encryption;
 pub(super) mod files;
 mod firewall;
 mod fresh;
+mod guests;
 mod hooks;
+mod metadata;
 mod orders;
 pub mod places;
 mod programs;
-mod secrets;
+mod recovery;
+pub(super) mod secrets;
 mod sends;
 mod starts;
 mod startup;
+mod told;
 mod traces;
+mod tunnels;
 mod web;
 
 use super::fim::Fim;
@@ -36,18 +46,20 @@ use crate::config::{Config, ShowChanges};
 use crate::packages::Packages;
 use crate::state::{plain, State};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tripvex_common::{Finding, ProcInfo};
 
 pub use ask::{Held, NOTICED};
+pub use defenses::{switched_off, RULE as TOOL_OFF_RULE};
 pub use hooks::watches;
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 pub use starts::is_loader;
 #[cfg(target_os = "linux")]
 pub use startup::changed_at_home;
+pub use told::{today, Daily, Told};
 
 pub const NEW_PROGRAM_RULE: &str = "proc.new_program";
 
@@ -55,12 +67,15 @@ pub const NEW_PROGRAM_RULE: &str = "proc.new_program";
 /// `detect::fim`).
 pub const RULES: &[&str] = &[
     starts::SERVICE_RULE,
+    apps::RULE,
     starts::UPLOAD_RULE,
     starts::FIREWALL_RULE,
     NEW_PROGRAM_RULE,
     web::RULE,
     encryption::RULE,
     secrets::RULE,
+    metadata::RULE,
+    decoys::RULE,
     hooks::RULE,
     programs::PROGRAM_RULE,
     programs::SETUID_RULE,
@@ -68,7 +83,51 @@ pub const RULES: &[&str] = &[
     traces::HISTORY_RULE,
     traces::DNS_RULE,
     traces::CONFIG_RULE,
+    defenses::RULE,
+    campaign::RULE,
+    sends::DROP_RULE,
+    tunnels::RULE,
+    recovery::RULE,
+    guests::RULE,
 ];
+
+/// Of these rules only one reports a start (see `told::one_per_start`)...
+const ONE_PER_START: &[&str] = &[
+    apps::RULE,
+    tunnels::RULE,
+    campaign::RULE,
+    sends::DROP_RULE,
+    "cred.metadata",
+    decoys::RULE,
+    super::windows::starts::DUMP_RULE,
+];
+/// ... or an older one that is about the same start.
+const TOGETHER_WITH: &[&str] = &[
+    "proc.reverse_shell",
+    "proc.socket_shell",
+    "proc.attack_tool",
+    "proc.ransomware_prep",
+    "proc.lolbin",
+    "proc.piped_shell",
+    "proc.suspicious_path",
+    "proc.service_dropped_exe",
+    "proc.fileless",
+    "proc.deleted_exe",
+    "proc.hidden_exe",
+];
+
+/// One start, one finding. To be asked when the settings of the single rules
+/// were applied: a finding that is switched off or turned down must not take
+/// another one with it. `windows`: `proc.service_program` is new there.
+pub fn one_per_start(
+    found: Vec<Finding>,
+    windows: bool,
+    seen: impl Iterator<Item = (u32, u64)>,
+) -> Vec<Finding> {
+    let (mut new, mut with) = (ONE_PER_START.to_vec(), TOGETHER_WITH.to_vec());
+    if windows { &mut new } else { &mut with }.push(starts::SERVICE_RULE);
+    told::one_per_start(found, &new, &with, seen)
+}
 
 /// Are findings of this rule rated low that are most likely harmless?
 pub fn rates_low(rule: &str) -> bool {
@@ -144,16 +203,47 @@ pub struct Memory {
     config: Option<Settings>,
     /// Start-up files, where `detect::fim` does not look.
     startup: Option<startup::Seen>,
+    /// Where each account signs in from (for `detect::logins`).
+    pub(in crate::detect) sign_ins: super::usual::Usual,
     /// What the firewall kept out.
     keeps_out: Option<firewall::Both>,
+    /// What protected this host.
+    defenses: BTreeMap<String, defenses::Known>,
     /// The settings an agent left in the usual state directory were looked at.
     config_moved: bool,
+    /// What `arguments` told, and the rules in there whose first pass is over.
+    by_arguments: Told,
+    looked: BTreeSet<String>,
+    /// The last day on which the agent ran.
+    runs_on: u64,
+    /// The day on which `by_arguments` was last compared with all that runs.
+    seen_running: u64,
+    /// What was told about reads of credentials, where `readers` is not it,
+    /// and the day from which on that was kept.
+    told_secrets: Told,
+    told_since: u64,
+    /// Snapshots, backups and guests that were removed.
+    removals: recovery::Removals,
+    /// How much was reported today.
+    daily: Daily,
+    /// What applications run.
+    apps: apps::Known,
+    /// Findings that are not reported again for the same thing (`same_key`).
+    told: Told,
+    /// What the rules for Windows remember.
+    windows: super::windows::Memory,
     /// It is still to be seen whether the firewall stays open.
     #[serde(skip)]
     firewall_waits: bool,
+    /// The same for something else that protects this host.
+    #[serde(skip)]
+    defenses_wait: bool,
     /// Scripts that the web server wrote, until no more follow.
     #[serde(skip)]
     web_waits: bool,
+    /// Snapshots or guests that were removed, until no more follow.
+    #[serde(skip)]
+    removals_wait: bool,
     #[serde(skip)]
     changed: bool,
 }
@@ -161,7 +251,12 @@ pub struct Memory {
 impl Memory {
     /// Is something that was seen still being looked into?
     pub fn waits(&self) -> bool {
-        self.firewall_waits || self.web_waits || self.held.iter().any(|h| !h.told)
+        self.firewall_waits
+            || self.defenses_wait
+            || self.web_waits
+            || self.windows.waits()
+            || self.removals_wait
+            || self.held.iter().any(|h| !h.told)
     }
 
     /// A new baseline: all of it is learned again. How the agent was set
@@ -181,6 +276,47 @@ impl Memory {
         self.changed |= self.held.len() != before;
     }
 
+    /// Days on which the agent did not run are none on which something was gone.
+    /// (Nor are those by which a clock was ahead: that is taken back.)
+    pub(super) fn runs_today(&mut self, today: u64) {
+        if today < told::SANE_DAY || today == self.runs_on {
+            return;
+        }
+        let missed = match today.checked_sub(self.runs_on) {
+            Some(days) => days as i64 - 1,
+            None => today as i64 - self.runs_on as i64,
+        };
+        if self.runs_on != 0 && missed != 0 {
+            self.by_arguments.shift(missed);
+            self.told_secrets.shift(missed);
+            self.removals.told.shift(missed);
+            self.told.shift(missed);
+            self.apps.shift(missed);
+            // (Nor did it learn anything on them.)
+            if self.told_since != 0 {
+                self.told_since = self.told_since.saturating_add_signed(missed).max(1);
+            }
+        }
+        self.runs_on = today;
+        self.changed = true;
+    }
+
+    /// The rules about secrets have seen by now what jobs and applications do
+    /// with them, also those that run once a week. Until then what is told once
+    /// is medium at most: it may be what this host does every day.
+    fn knows_the_host(&mut self, today: u64) -> bool {
+        const LEARN_DAYS: u64 = 8;
+        // (Not set yet: that must not begin the time anew.)
+        if today < told::SANE_DAY {
+            return false;
+        }
+        if self.told_since == 0 || self.told_since > today {
+            self.told_since = today;
+            self.changed = true;
+        }
+        today - self.told_since >= LEARN_DAYS
+    }
+
     fn take_changed(&mut self) -> bool {
         let mut changed = std::mem::take(&mut self.changed);
         for b in [
@@ -194,7 +330,29 @@ impl Memory {
         ] {
             changed |= std::mem::take(&mut b.changed);
         }
+        changed |= std::mem::take(&mut self.by_arguments.changed);
+        changed |= std::mem::take(&mut self.told_secrets.changed);
+        changed |= std::mem::take(&mut self.daily.changed);
+        changed |= self.apps.take_changed();
+        changed |= std::mem::take(&mut self.told.changed);
+        changed |= std::mem::take(&mut self.windows.changed);
+        changed |= self.removals.take_changed();
         changed
+    }
+
+    /// What the rules for Windows remember, and what was told.
+    pub(super) fn of_windows(&mut self) -> (&mut super::windows::Memory, &mut Told, &mut Daily) {
+        (&mut self.windows, &mut self.told, &mut self.daily)
+    }
+
+    /// Is this to be reported, or was the same thing before? `learn`: it is
+    /// only noted. (For findings with a `same_key`.)
+    pub(super) fn tell(&mut self, f: &Finding, learn: bool) -> bool {
+        let user = f.evidence.get("user").map_or("", String::as_str);
+        let (today, daily) = (today(), &mut self.daily);
+        let room = || learn || daily.room(&f.rule, f.severity, user, today);
+        let whose = self.told.whose(user, &f.key);
+        self.told.tell_if(&whose, &f.key, today, room) && !learn
     }
 }
 
@@ -218,6 +376,8 @@ fn shown(cmdline: &str) -> String {
         "pwd",
         "pass",
     ];
+    // (`-H "X-aws-ec2-metadata-token: x"`)
+    let token = |w: &str| w.to_ascii_lowercase().ends_with("-token");
     let named = |w: &str| {
         let w = w.trim_start_matches('-').to_ascii_lowercase();
         NAMES
@@ -272,9 +432,14 @@ fn shown(cmdline: &str) -> String {
             out.push("-p***".into());
             continue;
         }
+        if let Some((name, _)) = w.split_once(':').filter(|(n, v)| token(n) && !v.is_empty()) {
+            out.push(format!("{}:***", name));
+            continue;
+        }
         let header = w.trim_start_matches(['"', '\'']);
         if header.eq_ignore_ascii_case("authorization:")
             || header.eq_ignore_ascii_case("x-api-key:")
+            || header.strip_suffix(':').is_some_and(token)
         {
             (next, keep_first) = (true, true);
         } else if w.starts_with("--") && named(w) || login && matches!(w, "-u" | "--user") {
@@ -324,7 +489,7 @@ fn without_lines(cfg: &Config, mut f: Finding) -> Finding {
 }
 
 /// What goes out with a finding, without the passwords in it.
-fn tidy(mut f: Finding) -> Finding {
+pub(super) fn tidy(mut f: Finding) -> Finding {
     const COMMANDS: &[&str] = &["started_by", "command", "commands", "ancestors"];
     for (k, v) in &mut f.evidence {
         if k.ends_with("cmdline") || COMMANDS.contains(&k.as_str()) {
@@ -336,7 +501,7 @@ fn tidy(mut f: Finding) -> Finding {
 }
 
 /// The same text for the same thing in another version, or on another day.
-fn without_numbers(s: &str) -> String {
+pub(in crate::detect) fn without_numbers(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     // (And for names with a hash in them.)
     for word in s.split_inclusive(|c: char| !c.is_ascii_alphanumeric()) {
@@ -354,7 +519,7 @@ fn without_numbers(s: &str) -> String {
             b.windows(2)
                 .any(|p| p[0].is_ascii_digit() && p[1].is_ascii_alphabetic())
         };
-        let folder = end == "/"
+        let folder = matches!(end, "/" | "\\")
             && digits > 0
             && ((7..=40).contains(&w.len()) && hex || w.len() >= 6 && mixed());
         if hash || folder {
@@ -373,6 +538,25 @@ fn without_numbers(s: &str) -> String {
     out
 }
 
+/// A program under the same name after an update: without its version, the
+/// hash in front of it in a Nix or Guix store, and whatever else changes with
+/// each build. Good for knowing it again. It proves nothing: anybody can give
+/// a file such a name.
+pub(in crate::detect) fn same_program(path: &str) -> String {
+    let path = path.trim_end_matches(" (deleted)");
+    let of_store = ["/nix/store/", "/gnu/store/"].iter().find_map(|store| {
+        let (hash, rest) = path.strip_prefix(store)?.split_once('-')?;
+        let is = hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_alphanumeric());
+        is.then(|| format!("{}{}", store, rest))
+    });
+    let mut out = without_numbers(of_store.as_deref().unwrap_or(path));
+    // (22.3 is 22.3.1 a month later.)
+    while out.contains("#.#") {
+        out = out.replace("#.#", "#");
+    }
+    out
+}
+
 // -------------------------------------------------------------- the engine
 
 /// For the threads that hear of a start first.
@@ -381,7 +565,7 @@ static LISTENING: OnceLock<Config> = OnceLock::new();
 /// Is it worth waiting a moment for the arguments of the program that is
 /// starting?
 #[cfg(target_os = "linux")]
-pub fn wants_arguments(program: &str, ppid: u32) -> bool {
+pub fn wants_arguments(program: &str, ppid: u32, user: &str) -> bool {
     let Some(cfg) = LISTENING.get() else {
         return false;
     };
@@ -398,6 +582,13 @@ pub fn wants_arguments(program: &str, ppid: u32) -> bool {
             } else {
                 String::new()
             },
+            // (Only this setting goes by it.)
+            exe: match cfg.detect.service_names.is_empty() {
+                true => String::new(),
+                false => std::fs::read_link(format!("/proc/{}/exe", pid))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            },
             name,
             ..Default::default()
         })
@@ -412,7 +603,10 @@ pub fn wants_arguments(program: &str, ppid: u32) -> bool {
         }
         Some(p)
     };
-    traces::worth_a_wait(program) || starts::worth_a_wait(program, parent, cfg)
+    traces::worth_a_wait(program)
+        || apps::worth_a_wait(program, ppid)
+        || starts::worth_a_wait_for_root(program, user)
+        || starts::worth_a_wait(program, parent, cfg)
 }
 
 /// Are any of these rules on?
@@ -431,9 +625,10 @@ pub fn applet(p: &ProcInfo) -> Option<String> {
 /// Programs that are being opened (process, path), all that were reported at
 /// once.
 #[cfg(target_os = "linux")]
-pub fn opening<'a>(all: impl Iterator<Item = (u32, &'a str)>) {
+pub fn opening<'a>(all: impl Iterator<Item = (u32, &'a str)> + Clone) {
     if LISTENING.get().is_some() {
         let _hangs = crate::util::at_work();
+        all.clone().for_each(|(pid, p)| recovery::opened(p, pid));
         sends::first_look(all);
     }
 }
@@ -445,6 +640,7 @@ pub fn starting(c: &Captured) {
         let _hangs = crate::util::at_work();
         programs::note_start(c.p.pid, &c.p.exe);
         sends::note(c);
+        recovery::note(c);
     }
 }
 
@@ -457,16 +653,21 @@ pub struct Extended {
     /// When all files were last looked at.
     walked_at: Option<Instant>,
     starts: starts::Starts,
+    apps: apps::Apps,
     fresh: fresh::Fresh,
     polled: starts::Polled,
     encryption: encryption::Encryption,
     web: web::Web,
     secrets: secrets::Secrets,
+    decoys: decoys::Decoys,
     logs: traces::Logs,
     histories: traces::Histories,
     config: traces::OwnConfig,
     startup: startup::Startup,
     firewall: firewall::Firewall,
+    defenses: defenses::Defenses,
+    recovery: recovery::Recovery,
+    guests: guests::Guests,
     homes: Vec<PathBuf>,
     /// Those with credentials in them.
     secret_files: Vec<std::sync::Arc<secrets::Watched>>,
@@ -492,7 +693,7 @@ fn user_homes() -> Vec<PathBuf> {
 
 /// One entry for each directory, with the names of all.
 fn merged(dirs: Dirs) -> Dirs {
-    let mut m: std::collections::BTreeMap<PathBuf, Option<BTreeSet<String>>> = Default::default();
+    let mut m: BTreeMap<PathBuf, Option<BTreeSet<String>>> = Default::default();
     for (dir, names) in dirs {
         let have = m.entry(dir).or_insert_with(|| Some(BTreeSet::new()));
         match names {
@@ -550,6 +751,20 @@ fn homes_in(passwd: &str) -> Vec<PathBuf> {
 }
 
 impl Extended {
+    /// Where none of these rules is on (they are for Linux), somebody else has
+    /// to say what is left of `Memory`: the daily summaries, and that it
+    /// changed.
+    pub fn rest(&self, state: &mut State) -> Vec<Finding> {
+        if self.on {
+            return Vec::new();
+        }
+        let out = state.extended.daily.summaries();
+        if state.extended.take_changed() {
+            state.touch();
+        }
+        out
+    }
+
     pub fn new(cfg: &Config) -> Extended {
         let mut rules = RULES.iter().chain(&[hooks::PROFILE_RULE]);
         let on = cfg!(target_os = "linux") && rules.any(|r| rule_active(cfg, r));
@@ -564,16 +779,21 @@ impl Extended {
             programs_read: false,
             walked_at: None,
             starts: Default::default(),
+            apps: Default::default(),
             fresh: Default::default(),
             polled: Default::default(),
             encryption: Default::default(),
             web: Default::default(),
             secrets: Default::default(),
+            decoys: Default::default(),
             logs: Default::default(),
             histories: Default::default(),
             config: traces::OwnConfig::new(traces::own_config()),
             startup: Default::default(),
             firewall: Default::default(),
+            defenses: Default::default(),
+            recovery: Default::default(),
+            guests: Default::default(),
             homes: Vec::new(),
             secret_files: Vec::new(),
             logins: VecDeque::new(),
@@ -596,6 +816,8 @@ impl Extended {
         let active = |r: &str| rule_active(cfg, r);
         let memory = &mut state.extended;
         let now = Instant::now();
+        // (The time to learn begins now, not when there is something to tell.)
+        memory.knows_the_host(today());
         let on = starts::On {
             service: active(starts::SERVICE_RULE),
             upload: active(starts::UPLOAD_RULE),
@@ -610,6 +832,34 @@ impl Extended {
             self.starts
                 .judge(cfg, on, &fresh, memory, learn || self.first),
         );
+        // (What ran before the agent did was not started now.)
+        if active(apps::RULE) && !self.first {
+            let new = started.iter().chain(&fresh);
+            let day = tripvex_common::now();
+            out.extend(apps::here(|h| {
+                self.apps.judge(cfg, new, memory, h, day, now)
+            }));
+        }
+        out.extend(arguments::judge(
+            cfg,
+            started.iter().chain(&fresh),
+            all,
+            memory,
+        ));
+        let service = |a: &ProcInfo| {
+            procs::is_service(a, cfg).is_some() || self.apps.of(a.pid, a.start).is_some()
+        };
+        if active(metadata::RULE) {
+            use metadata::Now;
+            let first = learn || self.first;
+            let now = if first { Now::First } else { Now::Later };
+            let all = started.iter().map(|c| (c, now));
+            let ran = if first { Now::Learn } else { Now::Later };
+            for (c, now) in all.chain(fresh.iter().map(|c| (c, ran))) {
+                let here = metadata::here();
+                out.extend(metadata::asked(c, cfg, memory, &service, here, now));
+            }
+        }
         if active(traces::LOG_RULE) {
             self.logs.started(started.iter().chain(&fresh), all);
         }
@@ -631,6 +881,19 @@ impl Extended {
         if active(firewall::RULE) {
             out.extend(self.firewall.answer(now, memory));
             memory.firewall_waits = self.firewall.waits();
+        }
+        if active(defenses::RULE) {
+            self.defenses.heard(started.iter().chain(&fresh), now);
+            out.extend(self.defenses.look(cfg, now, memory, all));
+            memory.defenses_wait = self.defenses.waits(now);
+        }
+        let new = fresh.iter().filter(|_| !self.first);
+        let new = started.iter().chain(new);
+        let new = new.filter(|c| !procs::allowed(&c.p, cfg));
+        if active(recovery::RULE) || active(guests::RULE) {
+            let (r, g) = (&mut self.recovery, &mut self.guests);
+            let now = tripvex_common::now();
+            out.extend(removed(r, g, new, all, now, memory, active));
         }
         if active(NEW_PROGRAM_RULE) {
             let known = started.iter().chain(fresh.iter().filter(|_| !self.first));
@@ -685,6 +948,10 @@ impl Extended {
             if let Some(c) = start {
                 o.by = secrets::together(&o.by, &c.p);
             }
+            // (A `cat` is often gone before anybody can ask for its parent.)
+            if o.by.ppid == 0 {
+                o.by.ppid = kevents::started_by(o.by.pid).map_or(0, |(by, _)| by);
+            }
             // (Not at once: a start is not always heard of first.)
             let settled = above.is_some() || o.at.elapsed() >= secrets::LATEST;
             if settled && o.by.exe.is_empty() && o.by.name.is_empty() {
@@ -705,9 +972,18 @@ impl Extended {
                     above = None;
                 }
             }
-            self.secrets.note(o, |by| match start {
-                Some(c) if !c.ancestors.is_empty() => c.ancestors.clone(),
-                _ => above.unwrap_or_else(|| ancestors(by, all)),
+            self.secrets.note(o, |by| {
+                let known = start.map(|c| c.ancestors.clone());
+                let known = known.filter(|a| !a.is_empty()).or(above);
+                let known = known.unwrap_or_default();
+                if known.first().is_some_and(was_read) {
+                    return known;
+                }
+                let started_by = |pid| kevents::started_by(pid).map(|(by, _)| by);
+                match ancestors(by, all, started, started_by) {
+                    none if none.is_empty() => known,
+                    found => found,
+                }
             });
         }
         let start_up = startup_rules(cfg);
@@ -728,7 +1004,8 @@ impl Extended {
         }
         if active(secrets::RULE) && !files::hears_opens() {
             for c in started {
-                for file in secrets::named(&c.p, &self.secret_files) {
+                let dir = || secrets::dir_of(std::iter::once(&c.p).chain(&c.ancestors));
+                for file in secrets::named(&c.p, &self.secret_files, &dir) {
                     let o = secrets::Opened {
                         file,
                         other: String::new(),
@@ -742,7 +1019,16 @@ impl Extended {
             }
         }
         if active(secrets::RULE) {
-            out.extend(self.secrets.judged(cfg, now, memory));
+            for c in started {
+                self.secrets.started(c, cfg, &service);
+            }
+            let secrets = &mut self.secrets;
+            out.extend(secrets.judged(cfg, now, memory, &service, self.first));
+        }
+        if active(decoys::RULE) && cfg.honeytokens.enabled {
+            let planted = &mut state.extra_decoys;
+            let decoys = &mut self.decoys;
+            out.extend(decoys.judged(cfg, planted, memory, started, self.first));
         }
         if active(traces::HISTORY_RULE) {
             out.extend(self.histories.settled());
@@ -757,9 +1043,46 @@ impl Extended {
                 crate::warn!("written files and credential reads: there were more than could be looked at, some were missed (at least {} reports)", lost);
             }
         }
+        out.extend(memory.daily.summaries());
         out.into_iter()
             .map(|f| without_lines(cfg, tidy(f)))
             .collect()
+    }
+
+    /// Who takes connections, as of this pass.
+    #[cfg(target_os = "linux")]
+    pub fn serving(
+        &mut self,
+        cfg: &Config,
+        state: &mut State,
+        listeners: &[tripvex_common::Listener],
+        all: &[ProcInfo],
+    ) {
+        if self.on && apps::ASKED_BY.iter().any(|r| rule_active(cfg, r)) {
+            self.apps
+                .look(cfg, &mut state.extended.apps, listeners, all);
+        }
+    }
+
+    /// The same where the kernel does not report starts: of all rules here
+    /// only those that go by the arguments. `ended`: starts that something else
+    /// told of, such as the event log. They are in no other list.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn elsewhere(
+        &mut self,
+        cfg: &Config,
+        state: &mut State,
+        ended: &[Captured],
+        all: &[ProcInfo],
+    ) -> Vec<Finding> {
+        let memory = &mut state.extended;
+        let fresh = self.polled.fresh(all, ended);
+        let mut out = arguments::judge(cfg, ended.iter().chain(&fresh), all, memory);
+        out.extend(memory.daily.summaries());
+        if memory.take_changed() {
+            state.touch();
+        }
+        out.into_iter().map(tidy).collect()
     }
 
     /// Files that run something by themselves, on top of what the integrity
@@ -898,10 +1221,18 @@ impl Extended {
             });
             state.extended.hold(found);
         }
+        let extra = active(decoys::RULE) && cfg.honeytokens.enabled;
+        if active(web::RULE) || active(starts::SERVICE_RULE) || extra {
+            web::read_roots(&places);
+        }
+        if extra {
+            self.decoys.plant(cfg, state, &places);
+        }
         if active(secrets::RULE) {
             let decoys: BTreeSet<&str> = state
                 .honeytokens
                 .keys()
+                .chain(state.extra_decoys.keys())
                 .map(String::as_str)
                 .chain(state.decoys.iter().map(|d| d.path.as_str()))
                 .collect();
@@ -910,8 +1241,10 @@ impl Extended {
                 .look(&self.homes, &places, &|p| decoys.contains(p));
             files::mark_secrets(&self.secret_files);
         }
-        if active(web::RULE) || active(starts::SERVICE_RULE) {
-            web::read_roots(&places);
+        #[cfg(target_os = "linux")]
+        if active(recovery::RULE) || active(guests::RULE) {
+            let node = &mut state.extended.removals.node;
+            self.guests.look(&places, tripvex_common::now(), node);
         }
         if active(web::RULE) || active(encryption::RULE) || active(programs::SETUID_RULE) {
             let _ = files::mark_file_systems();
@@ -1064,12 +1397,60 @@ impl Extended {
     }
 }
 
+/// Say so where a finding is about something the attack tool ARTEX leaves
+/// behind: `proc.campaign_name` for what the other rules find.
+pub fn mark_campaign(cfg: &Config, f: &mut Finding) {
+    if rule_active(cfg, campaign::RULE) {
+        let set = cfg.rules.get(campaign::RULE).and_then(|r| r.severity);
+        let by_root = |p: &str| campaign::by_root(&places::Places::now(), p);
+        campaign::mark(f, set.unwrap_or(tripvex_common::Severity::High), &by_root);
+    }
+}
+
+/// Snapshots, backups and guests that were removed. Both rules look at the same
+/// things: what one of them finds makes the other's worse.
+fn removed<'a>(
+    recovery: &mut recovery::Recovery,
+    guests: &mut guests::Guests,
+    new: impl Iterator<Item = &'a Captured>,
+    all: &[ProcInfo],
+    now: u64,
+    memory: &mut Memory,
+    on: impl Fn(&str) -> bool,
+) -> Vec<Finding> {
+    for c in new {
+        recovery.started(c, now);
+        guests.started(c, now);
+    }
+    guests.pass(all, now, &mut memory.removals.node);
+    let disks = match guests.is_node() {
+        true => recovery.guests_disks(now, &guests.explains(now)),
+        false => Vec::new(),
+    };
+    let mut found = recovery.judged(now, guests.is_node());
+    found.extend(guests.judged(disks, now, &mut memory.removals.node));
+    memory.removals_wait = recovery.waits() || guests.waits();
+    // (Before they are noted: what is switched off makes nothing worse.)
+    found.retain(|f| on(&f.f.rule));
+    recovery.tell(found, memory, now)
+}
+
 /// The rules about start-up files that are on.
 fn startup_rules(cfg: &Config) -> startup::On {
     let on = |r: &str| !cfg.watch.disable_defaults && rule_active(cfg, r);
     startup::On {
         hooks: on(hooks::RULE),
         shell: on(hooks::PROFILE_RULE),
+    }
+}
+
+/// The memory of an agent that is no longer new.
+#[cfg(test)]
+fn old_memory() -> Memory {
+    Memory {
+        learned: true,
+        told_since: 1,
+        ..Default::default()
     }
 }
 
@@ -1138,12 +1519,39 @@ fn what_it_was<'a, I: Iterator<Item = &'a ProcInfo>>(
     }
 }
 
-fn ancestors(p: &ProcInfo, all: &[ProcInfo]) -> Vec<ProcInfo> {
+/// Of a process that ended while it was looked at only the program is known:
+/// not what it ran, nor who started it.
+fn was_read(p: &ProcInfo) -> bool {
+    p.start > 0 || !p.cmdline.is_empty()
+}
+
+/// What stands above a process, past those that are gone: of `php`, `sh -c`
+/// and `cat` only the first may still be there. `started_by`: who started it.
+fn ancestors(
+    p: &ProcInfo,
+    all: &[ProcInfo],
+    started: &[Captured],
+    started_by: impl Fn(u32) -> Option<u32>,
+) -> Vec<ProcInfo> {
     let up = |pid: u32| all.iter().find(|q| q.pid == pid);
-    std::iter::successors(up(p.ppid), |q| up(q.ppid).filter(|n| n.pid != q.pid))
-        .take(3)
-        .cloned()
-        .collect()
+    let mut at = p.ppid;
+    for _ in 0..4 {
+        if let Some(q) = up(at) {
+            let more = |q: &&ProcInfo| up(q.ppid).filter(|n| n.pid != q.pid);
+            let above = std::iter::successors(Some(q), more);
+            return above.take(3).cloned().collect();
+        }
+        let gone = started.iter().rfind(|c| c.p.pid == at);
+        if let Some(c) = gone.filter(|c| c.ancestors.first().is_some_and(was_read)) {
+            let above = std::iter::once(&c.p).chain(&c.ancestors);
+            return above.cloned().collect();
+        }
+        match started_by(at) {
+            Some(by) => at = by,
+            None => break,
+        }
+    }
+    Vec::new()
 }
 
 /// The users that web services run as.
@@ -1226,6 +1634,35 @@ mod tests {
     }
 
     #[test]
+    fn a_week_to_learn_what_a_host_does() {
+        // (Also the state of version 0.8.0.)
+        let mut m: Memory = serde_json::from_str(r#"{"learned":true}"#).unwrap();
+        assert!(!m.knows_the_host(20_000) && m.take_changed());
+        assert!(!m.knows_the_host(20_007) && !m.take_changed());
+        assert!(m.knows_the_host(20_008));
+        // A small computer starts in 1970, until it has asked for the time.
+        assert!(!m.knows_the_host(0) && !m.take_changed());
+        assert!(m.knows_the_host(20_009));
+        assert!(!m.knows_the_host(19_900), "the clock was ahead");
+        assert!(m.knows_the_host(19_908));
+        m.start_over();
+        assert!(!m.knows_the_host(19_909));
+    }
+
+    /// It was installed, and the host switched off for the winter.
+    #[test]
+    fn days_without_the_agent_teach_nothing() {
+        let mut m = Memory::default();
+        let days = (20_000..20_003).chain(20_100..20_107);
+        let knows = days.map(|day| {
+            m.runs_today(day);
+            m.knows_the_host(day)
+        });
+        let knows: Vec<bool> = knows.collect();
+        assert_eq!(knows.iter().position(|k| *k), Some(8));
+    }
+
+    #[test]
     fn the_same_thing_on_another_day() {
         for (a, b) in [
             ("/opt/app-1.2.3/bin/x", "/opt/app-1.2.14/bin/x"),
@@ -1252,6 +1689,7 @@ mod tests {
         }
         assert_ne!(without_numbers("/opt/a/x"), without_numbers("/opt/b/x"));
         assert_eq!(without_numbers("/opt/decade/x"), "/opt/decade/x");
+        assert_eq!(without_numbers(r"C:\ci\8f3kQz\x"), r"C:\ci\#\x");
         assert_eq!(without_numbers("/opt/python3/x"), "/opt/python#/x");
         // Another place, or another program there.
         for other in [
@@ -1267,6 +1705,39 @@ mod tests {
             without_numbers("/srv/x/8f3kQz"),
             without_numbers("/srv/x/Lm2pXa")
         );
+    }
+
+    #[test]
+    fn the_same_program_after_an_update() {
+        let node = "/nix/store/0a1b2c3d4f5g6h7i8j9k0l1m2n3p4q5r-nodejs-22.3.0/bin/node";
+        for (a, b) in [
+            (
+                node,
+                "/nix/store/zzzb2c3d4f5g6h7i8j9k0l1m2n3p4q5r-nodejs-22.12/bin/node (deleted)",
+            ),
+            ("/opt/app-1.2/bin/x", "/opt/app-1.2.14/bin/x"),
+            ("/usr/bin/python3.11", "/usr/bin/python3.13"),
+            (
+                "/srv/app/releases/a3f9c1e/run",
+                "/srv/app/releases/0c2e9fd/run",
+            ),
+            (
+                "/opt/frp_0.61.0_linux_amd64/frpc",
+                "/opt/frp_0.61.1_linux_amd64/frpc",
+            ),
+        ] {
+            assert_eq!(same_program(a), same_program(b));
+        }
+        assert_eq!(same_program(node), "/nix/store/nodejs-#/bin/node");
+        assert_eq!(same_program("/usr/sbin/sshd"), "/usr/sbin/sshd");
+        for other in [
+            "/nix/store/0a1b2c3d4f5g6h7i8j9k0l1m2n3p4q5r-python-22.3.0/bin/node",
+            "/nix/store/short-nodejs-22.3.0/bin/node",
+            "/home/ann/nix/store/0a1b2c3d4f5g6h7i8j9k0l1m2n3p4q5r-nodejs-22.3.0/bin/node",
+            "/nix/store/0a1b2c3d4f5g6h7i8j9k0l1m2n3p4q5r-nodejs-22.3.0/bin/npm",
+        ] {
+            assert_ne!(same_program(other), same_program(node), "{}", other);
+        }
     }
 
     #[test]
@@ -1318,6 +1789,14 @@ mod tests {
                 "openssl enc -pass pass:*** -in x",
             ),
             ("sh -c TOKEN=abc ./run", "sh -c TOKEN=*** ./run"),
+            (
+                "curl -H X-aws-ec2-metadata-token: abc== http://192.0.2.1/",
+                "curl -H X-aws-ec2-metadata-token: *** http://192.0.2.1/",
+            ),
+            (
+                "curl -H X-aws-ec2-metadata-token:abc http://192.0.2.1/",
+                "curl -H X-aws-ec2-metadata-token:*** http://192.0.2.1/",
+            ),
             ("ssh -p 22 ann@example.com", "ssh -p 22 ann@example.com"),
             ("tar cf /x.tar /etc/passwd", "tar cf /x.tar /etc/passwd"),
         ] {
@@ -1374,6 +1853,7 @@ mod tests {
             program: None,
             socket: None,
             pipe: None,
+            memory: Default::default(),
         };
         let t = Instant::now();
         let mut l = VecDeque::new();
@@ -1461,6 +1941,38 @@ mod tests {
             let is = what_it_was(54, by, ran, || std::iter::once(&sudo));
             assert_eq!(is.is_some(), check, "{}", cmdline);
         }
+    }
+
+    #[test]
+    fn who_started_it_is_found_past_those_that_are_gone() {
+        let p = |pid: u32, ppid: u32, cmdline: &str| ProcInfo {
+            pid,
+            ppid,
+            start: 5,
+            cmdline: cmdline.into(),
+            ..Default::default()
+        };
+        let (init, php) = (p(1, 0, "init"), p(7, 1, "php -S"));
+        let all = [init.clone(), php.clone()];
+        let sh = starts::tests::captured(p(20, 7, "sh -c"), &[php, init]);
+        let husk = starts::tests::captured(p(20, 7, "sh -c"), &[ProcInfo::default()]);
+        let nobody = |_| None;
+        let forks = |pid| match pid {
+            22 => Some(21),
+            21 => Some(20),
+            20 => Some(7),
+            _ => None,
+        };
+        let of = |ppid: u32, started: &[Captured], by: &dyn Fn(u32) -> Option<u32>| {
+            let above = ancestors(&p(30, ppid, "cat"), &all, started, by);
+            above.iter().map(|a| a.pid).collect::<Vec<_>>()
+        };
+        assert_eq!(of(7, &[], &nobody), [7, 1]);
+        assert_eq!(of(20, &[sh], &nobody), [20, 7, 1]);
+        assert!(of(20, &[], &nobody).is_empty());
+        assert_eq!(of(20, &[husk], &forks), [7, 1]);
+        assert_eq!(of(22, &[], &forks), [7, 1]);
+        assert!(of(30, &[], &|pid| Some(pid)).is_empty(), "in a circle");
     }
 
     #[test]

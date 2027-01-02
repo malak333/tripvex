@@ -3,8 +3,10 @@
 
 use super::bans::{Ban, Bans, CrowdSec};
 use super::failures::{self, Accounts, Failures, Record};
+use super::pve;
+use super::usual::Usual;
 use crate::config::Config;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use tripvex_common::{Finding, ProcInfo, Session, Severity};
 
@@ -220,6 +222,83 @@ pub struct LoginMon {
     pub syslog_running: bool,
     #[cfg(windows)]
     bookmarks: HashMap<&'static str, u64>,
+    /// When it was last said that a log takes too long.
+    #[cfg(windows)]
+    slow_told: Option<std::time::Instant>,
+    /// Proxmox VE's access.log, on a node of it.
+    #[cfg(target_os = "linux")]
+    pve_log: Option<Tail>,
+    pve: PveUsers,
+    /// Where each account usually signs in from, during a pass.
+    usual: Usual,
+    /// None: the rules about it are off, or the clock is not set.
+    today: Option<u32>,
+}
+
+/// The rules about sign-ins that are unusual for the account.
+pub const UNUSUAL: [&str; 2] = ["auth.new_network", "auth.unused_account"];
+
+/// One successful sign-in.
+#[derive(Default)]
+struct SignIn<'a> {
+    /// What it is remembered under.
+    account: &'a str,
+    user: &'a str,
+    source: &'a str,
+    via: &'a str,
+    evidence: Vec<(&'static str, String)>,
+    /// The source is from a log that is not root's. How far it is confirmed.
+    heard: Option<&'static str>,
+}
+
+/// Those who use Proxmox VE's web interface or API from a network that is new
+/// for them. Until it is known whether they really signed in, they wait.
+#[derive(Default)]
+struct PveUsers {
+    /// With the address, and whether it would be reported.
+    waiting: BTreeMap<PveUser, (IpAddr, bool)>,
+    /// Those that the journal did not confirm when it was last asked.
+    doubted: HashSet<PveUser>,
+    /// Those that were judged but could not be remembered, until when.
+    judged: HashMap<PveUser, u64>,
+    /// When the journal was last asked.
+    asked: u64,
+}
+
+/// A user, and their network.
+type PveUser = (String, String);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl PveUsers {
+    const MAX_WAITING: usize = 64;
+    /// Of which one user has these at most.
+    const SHARE: usize = 4;
+    const MAX_JUDGED: usize = 256;
+    const ASK_SECS: u64 = 60;
+    /// If all who wait were doubted before: a page that stays open asks every
+    /// few seconds.
+    const ASK_AGAIN_SECS: u64 = 600;
+    const JUDGED_SECS: u64 = 86_400;
+    /// Whoever is signed in has a ticket for two hours, and the page gets a
+    /// new one every quarter of an hour: each is logged as a sign-in.
+    const TICKET_SECS: u64 = 7_500;
+
+    /// Users and networks can be made up in any number. They take no place
+    /// from somebody who would be reported.
+    fn wait(&mut self, user: PveUser, ip: IpAddr, odd: bool) {
+        let own = self.waiting.keys().filter(|w| w.0 == user.0).count();
+        if own >= Self::SHARE || self.waiting.contains_key(&user) {
+            return;
+        }
+        if self.waiting.len() >= Self::MAX_WAITING {
+            let spare = self.waiting.iter().find(|(_, (_, odd))| !odd);
+            let Some(spare) = spare.filter(|_| odd).map(|(w, _)| w.clone()) else {
+                return;
+            };
+            self.waiting.remove(&spare);
+        }
+        self.waiting.insert(user, (ip, odd));
+    }
 }
 
 /// Programs that write `/var/log/auth.log` or `/var/log/secure`.
@@ -249,29 +328,211 @@ impl LoginMon {
                 super::bans::LOG,
                 m.journal.is_some(),
             ));
+            m.pve_log = crate::hypervisor::is_node().then(|| Tail::careful(pve::ACCESS_LOG));
         }
         m
     }
 
+    /// `scan`, with what is known of the accounts.
+    pub fn scan_with(
+        &mut self,
+        cfg: &Config,
+        sessions: &[Session],
+        usual: &mut Usual,
+        today: Option<u32>,
+    ) -> Vec<Finding> {
+        self.today = today;
+        std::mem::swap(&mut self.usual, usual);
+        let out = self.scan(cfg, sessions);
+        std::mem::swap(&mut self.usual, usual);
+        out
+    }
+
+    /// What is unusual about a sign-in, next to the other findings about it
+    /// (`out`). It is remembered as well.
+    fn unusual(&mut self, cfg: &Config, s: SignIn, out: &mut Vec<Finding>) {
+        let Some(today) = self.today else {
+            return;
+        };
+        let remote = !is_local(s.source);
+        let ip = failures::source_id(s.source).parse::<IpAddr>().ok();
+        let net = ip.filter(|_| remote).map(super::usual::network);
+        let account = crate::util::clip(s.account, 128);
+        let heard = s.heard.is_some();
+        let odd = self.usual.odd(&account, net.as_deref(), today);
+        self.usual.note(&account, net.as_deref(), today, heard);
+        let Some(mut odd) = odd else {
+            return;
+        };
+        let listed = source_allowed(s.source, &cfg.allow.login_sources);
+        let on = |rule: &str| super::rule_active(cfg, rule);
+        odd.network = odd.network.filter(|_| !listed && on(UNUSUAL[0]));
+        odd.unused = odd.unused.filter(|_| on(UNUSUAL[1]));
+        let ev = odd.evidence();
+        if ev.is_empty() {
+            return;
+        }
+        // One login, one alert.
+        if let Some(f) = out.iter_mut().find(|f| super::will_alert(cfg, f)) {
+            f.evidence
+                .extend(ev.into_iter().map(|(k, v)| (k.into(), v)));
+            return;
+        }
+        let Some(last) = self.usual.tell(&account, today) else {
+            crate::info!(
+                "unusual login not reported, there were several this week: {} from {}",
+                account,
+                crate::util::clip(s.source, 100)
+            );
+            return;
+        };
+        out.retain(|f| f.rule != "auth.login");
+        let (rule, title) = match odd.unused {
+            Some(d) => (
+                UNUSUAL[1],
+                format!("Login as '{}', an account not used for {} days", s.user, d),
+            ),
+            None => (
+                UNUSUAL[0],
+                format!(
+                    "Login as '{}' from a network it never used: {}",
+                    s.user, s.source
+                ),
+            ),
+        };
+        let mut detail = odd.detail();
+        if let Some(how) = s.heard {
+            detail.push_str(&format!(
+                " The address is what Proxmox's web server logged; {}.",
+                how
+            ));
+        }
+        if last {
+            detail.push_str(" There were several such logins within seven days: further ones are only written to the agent's log until it is quieter.");
+        }
+        let mut f = Finding::new(rule, Severity::Medium, title)
+            .key(format!(
+                "{}|{}",
+                account,
+                net.as_deref().unwrap_or(s.source)
+            ))
+            .detail(detail)
+            .ev("user", s.user)
+            .ev("source", s.source)
+            .ev("via", s.via)
+            .ev("confirmed", s.heard.unwrap_or(""));
+        for (k, v) in ev.into_iter().chain(s.evidence) {
+            f = f.ev(k, v);
+        }
+        out.push(f);
+    }
+
+    /// Proxmox VE's own users. (`used`: only one address for each network.)
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn pve_users(
+        &mut self,
+        cfg: &Config,
+        used: BTreeMap<PveUser, IpAddr>,
+        now: u64,
+        signed_in: impl FnOnce(&BTreeSet<&str>) -> Option<HashSet<String>>,
+        out: &mut Vec<Finding>,
+    ) {
+        let Some(today) = self.today else {
+            return;
+        };
+        // (No account of the system has a colon in its name.)
+        let account = |user: &str| format!("pve:{}", user);
+        let day = now + 1..=now + PveUsers::JUDGED_SECS;
+        self.pve.judged.retain(|_, until| day.contains(until));
+        for (user, ip) in used {
+            let (a, net) = (account(&user.0), Some(user.1.as_str()));
+            let odd = self.usual.odd(&a, net, today).is_some();
+            if !odd && self.usual.knows(&a, &user.1, today) {
+                self.usual.note(&a, net, today, true);
+            } else if !self.pve.judged.contains_key(&user) {
+                self.pve.wait(user, ip, odd);
+            }
+        }
+        let waiting = &self.pve.waiting;
+        let new = waiting.keys().any(|w| !self.pve.doubted.contains(w));
+        let pause = [PveUsers::ASK_AGAIN_SECS, PveUsers::ASK_SECS][usize::from(new)];
+        if waiting.is_empty() || now.abs_diff(self.pve.asked) < pause {
+            return;
+        }
+        self.pve.asked = now;
+        let waiting = std::mem::take(&mut self.pve.waiting);
+        self.pve.doubted.clear();
+        let users = waiting.keys().map(|(u, _)| u.as_str());
+        let users: BTreeSet<&str> = users.filter(|u| pve::unnamed(u).is_none()).collect();
+        let signed_in = if users.is_empty() {
+            Some(HashSet::new())
+        } else {
+            signed_in(&users)
+        };
+        for (user, (ip, _)) in waiting {
+            let how = match &signed_in {
+                _ if pve::unnamed(&user.0).is_some() => pve::unnamed(&user.0),
+                None => Some("not confirmed, because the system's journal did not answer"),
+                Some(s) => s
+                    .contains(&user.0)
+                    .then_some("a sign-in of this user within the two hours before is on record"),
+            };
+            if how.is_none() {
+                self.pve.doubted.insert(user);
+                continue;
+            }
+            let a = account(&user.0);
+            let sign_in = SignIn {
+                account: &a,
+                user: &user.0,
+                source: &ip.to_string(),
+                via: "Proxmox VE web interface or API",
+                heard: how,
+                ..Default::default()
+            };
+            let mut f = Vec::new();
+            self.unusual(cfg, sign_in, &mut f);
+            out.extend(f);
+            let known = self.usual.knows(&a, &user.1, today);
+            if !known && self.pve.judged.len() < PveUsers::MAX_JUDGED {
+                self.pve.judged.insert(user, now + PveUsers::JUDGED_SECS);
+            }
+        }
+    }
+
     pub fn scan(&mut self, cfg: &Config, sessions: &[Session]) -> Vec<Finding> {
         let mut out = Vec::new();
+        // Before the sessions: the log knows more about the same login.
+        self.scan_logs(cfg, &mut out);
         let mut now_keys = HashSet::new();
         for s in sessions {
             let key = format!("{}|{}|{}", s.user, s.line, s.host);
             now_keys.insert(key.clone());
             if self.primed && !self.known.contains(&key) {
-                out.extend(self.login(
-                    cfg,
-                    &s.user,
-                    &s.host,
-                    &format!("session on {}", s.line),
-                    false,
-                ));
+                let how = format!("session on {}", s.line);
+                let mut f = self.login(cfg, &s.user, &s.host, &how, false);
+                // (Windows: from the event log, which says whose account it is.)
+                if !cfg!(windows) {
+                    let sign_in = SignIn {
+                        account: &s.user,
+                        user: &s.user,
+                        source: &s.host,
+                        via: &how,
+                        ..Default::default()
+                    };
+                    self.unusual(cfg, sign_in, &mut f);
+                }
+                out.extend(f);
+            }
+        }
+        // Somebody who stays logged in uses the account.
+        if let Some(today) = self.today.filter(|_| !cfg!(windows)) {
+            for s in sessions {
+                self.usual.note(&s.user, None, today, false);
             }
         }
         self.known = now_keys;
         self.primed = true;
-        self.scan_logs(cfg, &mut out);
         out
     }
 
@@ -517,6 +778,19 @@ impl LoginMon {
                         f.retain(|f| f.rule != "auth.login");
                         f.insert(0, told);
                     }
+                    // "... ssh2: ED25519 SHA256:abc". (After it, for a
+                    // certificate, comes the key of who issued it.)
+                    let mut key = after(rest, " ssh2: ").unwrap_or("").split(' ');
+                    let key = key.find(|w| w.starts_with("SHA256:")).unwrap_or("");
+                    let sign_in = SignIn {
+                        account: &user,
+                        user: &user,
+                        source: &src,
+                        via: &how,
+                        evidence: vec![("key", crate::util::clip(key, 80))],
+                        ..Default::default()
+                    };
+                    self.unusual(cfg, sign_in, &mut f);
                     out.extend(f);
                 }
             }
@@ -612,22 +886,48 @@ impl LoginMon {
             self.tails = tails;
         }
         out.extend(self.journal_files.scan());
+        self.scan_pve(cfg, now, out);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn scan_pve(&mut self, cfg: &Config, now: u64, out: &mut Vec<Finding>) {
+        let Some(mut log) = self.pve_log.take_if(|_| self.today.is_some()) else {
+            return;
+        };
+        let since = now.saturating_sub(PveUsers::TICKET_SECS);
+        // (It is read a megabyte at a time.)
+        for _ in 0..4 {
+            let (lines, _) = log.read_new();
+            let used = lines.iter().filter_map(|l| pve::request(l));
+            let used = used.map(|r| ((r.user.to_string(), super::usual::network(r.ip)), r.ip));
+            self.pve_users(cfg, used.collect(), now, |u| pve_signed_in(u, since), out);
+            if lines.iter().map(|l| l.len() + 1).sum::<usize>() < 1 << 19 {
+                break;
+            }
+        }
+        self.pve_log = Some(log);
+    }
+
+    /// What it prints. Windows searches the log from its beginning, so one that
+    /// was given a lot of room can take longer than this agent waits.
+    #[cfg(windows)]
+    fn wevtutil(&mut self, args: &[&str]) -> Option<String> {
+        use std::time::Duration;
+        let o = crate::util::run_cmd("wevtutil", args, Duration::from_secs(10))?;
+        let told = self.slow_told;
+        if !o.ended && told.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
+            self.slow_told = Some(std::time::Instant::now());
+            crate::warn!("Windows' log {} takes longer than 10 seconds to search: logins and new accounts are not seen. Give it less room, for example 128 MB for the Security log: wevtutil sl Security /ms:134217728", args[1]);
+        }
+        o.ok.then_some(o.stdout)
     }
 
     #[cfg(windows)]
     fn scan_logs(&mut self, cfg: &Config, out: &mut Vec<Finding>) {
-        for (log, ids) in [
-            (
-                "Security",
-                "EventID=4624 or EventID=4625 or EventID=4720 or EventID=4732 or EventID=1102",
-            ),
-            ("System", "EventID=7045 or EventID=104"),
-        ] {
+        for (log, from, ids) in WINDOWS_EVENTS {
             let Some(last) = self.bookmarks.get(log).copied() else {
                 // First pass: start from the newest record, do not replay history.
-                if let Some(o) =
-                    crate::util::cmd_stdout("wevtutil", &["qe", log, "/c:1", "/rd:true", "/f:xml"])
-                {
+                if let Some(o) = self.wevtutil(&["qe", log, "/c:1", "/rd:true", "/f:xml"]) {
                     let id = xml_tag(&o, "EventRecordID")
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0);
@@ -635,9 +935,8 @@ impl LoginMon {
                 }
                 continue;
             };
-            let q = format!("/q:*[System[({}) and EventRecordID>{}]]", ids, last);
-            let Some(o) = crate::util::cmd_stdout("wevtutil", &["qe", log, &q, "/f:xml", "/c:500"])
-            else {
+            let q = windows_query(from, ids, last);
+            let Some(o) = self.wevtutil(&["qe", log, &q, "/f:xml", "/c:500"]) else {
                 continue;
             };
             let mut max = last;
@@ -665,21 +964,50 @@ impl LoginMon {
                 self.failure(cfg, &src, &user, out);
             }
             "4624" => {
-                let ty = data("LogonType");
                 let (src, user) = (data("IpAddress"), data("TargetUserName"));
-                if ty == "10" {
-                    let f = self.login(cfg, &user, &src, "remote desktop", true);
-                    out.extend(f);
-                } else if ty == "3"
-                    && !is_local(&src)
-                    && self.recent_failures(&src) >= cfg.detect.bruteforce_threshold
-                {
-                    let f = self.login(cfg, &user, &src, "network logon", true);
-                    out.extend(
-                        f.into_iter()
-                            .filter(|f| f.rule == "auth.bruteforce_success"),
-                    );
+                let account = windows_account(ev);
+                let mut f = Vec::new();
+                let via = match data("LogonType").as_str() {
+                    "10" => {
+                        f = self.login(cfg, &user, &src, "remote desktop", true);
+                        "remote desktop"
+                    }
+                    "3" => {
+                        if !is_local(&src)
+                            && self.recent_failures(&src) >= cfg.detect.bruteforce_threshold
+                        {
+                            f = self.login(cfg, &user, &src, "network logon", true);
+                            f.retain(|f| f.rule == "auth.bruteforce_success");
+                        }
+                        // (Remote desktop logs one of these first.)
+                        "network logon (file sharing, WMI or remote desktop)"
+                    }
+                    // At the machine, a task, a service: nothing to report, but
+                    // the account is in use.
+                    "2" | "4" | "5" | "7" | "11" => {
+                        if let (Some(a), Some(today)) = (account, self.today) {
+                            self.usual.note(&a, None, today, false);
+                        }
+                        return;
+                    }
+                    _ => return,
+                };
+                if let Some(account) = account {
+                    let sign_in = SignIn {
+                        account: &account,
+                        user: &user,
+                        source: &src,
+                        via,
+                        evidence: vec![
+                            ("domain", data("TargetDomainName")),
+                            ("logon_process", data("LogonProcessName")),
+                            ("auth_package", data("AuthenticationPackageName")),
+                        ],
+                        ..Default::default()
+                    };
+                    self.unusual(cfg, sign_in, &mut f);
                 }
+                out.extend(f);
             }
             "4720" => out.push(
                 Finding::new(
@@ -742,6 +1070,58 @@ impl LoginMon {
             _ => {}
         }
     }
+}
+
+/// What is read of the Windows event logs: the log, who writes it, the events.
+/// Others that may write to a log can use the same numbers.
+#[cfg(any(windows, test))]
+const WINDOWS_EVENTS: [(&str, [&str; 2], &[u32]); 2] = [
+    (
+        "Security",
+        [
+            "Microsoft-Windows-Security-Auditing",
+            "Microsoft-Windows-Eventlog",
+        ],
+        &[4624, 4625, 4720, 4732, 1102],
+    ),
+    (
+        "System",
+        ["Service Control Manager", "Microsoft-Windows-Eventlog"],
+        &[7045, 104],
+    ),
+];
+
+/// These events after number `last`, as wevtutil is asked for them.
+#[cfg(any(windows, test))]
+fn windows_query(from: [&str; 2], ids: &[u32], last: u64) -> String {
+    let ids: Vec<String> = ids.iter().map(|i| format!("EventID={}", i)).collect();
+    format!(
+        "/q:*[System[Provider[@Name='{}' or @Name='{}'] and ({}) and EventRecordID>{}]]",
+        from[0],
+        from[1],
+        ids.join(" or "),
+        last
+    )
+}
+
+/// Whose account a Windows logon is about, by its number: the name of the
+/// domain is not always written the same way. None: not a person's or a
+/// program's, but the system's own, or that of a computer of the domain. A
+/// local account that is named like one is no such thing: it is named so to
+/// be overlooked.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_account(ev: &str) -> Option<String> {
+    let data = |n: &str| xml_data(ev, n).unwrap_or_default();
+    let sid = data("TargetUserSid");
+    let of_a_domain = sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-");
+    if !of_a_domain {
+        return None;
+    }
+    let here = xml_tag(ev, "Computer").unwrap_or_default();
+    let here = here.split('.').next().unwrap_or("");
+    let here: String = here.chars().take(15).collect();
+    let local = data("TargetDomainName").eq_ignore_ascii_case(&here);
+    (local || !data("TargetUserName").ends_with('$')).then_some(sid)
 }
 
 /// "password", or "keyboard-interactive/pam" where passwords go through
@@ -842,7 +1222,7 @@ fn user_from(rest: &str) -> Option<(String, String)> {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn xml_tag(xml: &str, tag: &str) -> Option<String> {
+pub(super) fn xml_tag(xml: &str, tag: &str) -> Option<String> {
     let start = xml.find(&format!("<{}", tag))?;
     let rest = &xml[start..];
     let open_end = rest.find('>')?;
@@ -867,6 +1247,8 @@ fn xml_data(xml: &str, name: &str) -> Option<String> {
 #[cfg(target_os = "linux")]
 pub struct Tail {
     pub path: String,
+    /// Not only root decides what lies at this path.
+    careful: bool,
     offset: u64,
     inode: u64,
     primed: bool,
@@ -879,10 +1261,50 @@ impl Tail {
     pub(super) fn new(path: &str) -> Tail {
         Tail {
             path: path.to_string(),
+            careful: false,
             offset: 0,
             inode: 0,
             primed: false,
             last: None,
+        }
+    }
+
+    /// For a log in a directory that belongs to somebody else than root. They
+    /// can put a link there, a FIFO, or a file system that never answers. None
+    /// of these is followed or waited for: it is as if there was no log.
+    pub(super) fn careful(path: &str) -> Tail {
+        Tail {
+            careful: true,
+            ..Tail::new(path)
+        }
+    }
+
+    /// Which file is there now, and how long it is. Where care is needed, what
+    /// is opened and read afterwards is this very one, whatever becomes of its
+    /// name.
+    fn look(&self) -> Option<Log> {
+        use std::os::unix::fs::MetadataExt;
+        if self.careful {
+            let held = super::extended::places::held_now(self.path.as_ref())?;
+            let file = held.quick().filter(|q| q.is_file())?;
+            return Some(Log {
+                inode: file.id.1,
+                len: file.size,
+                held: Some(held),
+            });
+        }
+        let m = std::fs::metadata(&self.path).ok()?;
+        Some(Log {
+            inode: m.ino(),
+            len: m.len(),
+            held: None,
+        })
+    }
+
+    fn open(&self, log: &Log) -> Option<std::fs::File> {
+        match &log.held {
+            Some(held) => held.open(),
+            None => std::fs::File::open(&self.path).ok(),
         }
     }
 
@@ -894,8 +1316,8 @@ impl Tail {
     /// Is this another file than the one read so far, or the same one
     /// emptied? The next `read_new` would start at its beginning.
     pub(super) fn replaced(&self) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(&self.path).is_ok_and(|m| m.ino() != self.inode || m.len() < self.offset)
+        self.look()
+            .is_some_and(|l| l.inode != self.inode || l.len < self.offset)
     }
 
     /// Start with what is there already: the whole lines among the last
@@ -904,7 +1326,7 @@ impl Tail {
         use std::io::{Read, Seek, SeekFrom};
         use std::os::unix::fs::MetadataExt;
         let mut buf = Vec::new();
-        let Ok(mut f) = std::fs::File::open(&self.path) else {
+        let Some(mut f) = self.look().and_then(|l| self.open(&l)) else {
             return Vec::new();
         };
         let Ok(meta) = f.metadata() else {
@@ -930,29 +1352,28 @@ impl Tail {
     /// truncated in place.
     pub(super) fn read_new(&mut self) -> (Vec<String>, bool) {
         use std::io::{Read, Seek, SeekFrom};
-        use std::os::unix::fs::MetadataExt;
-        let Ok(meta) = std::fs::metadata(&self.path) else {
+        let Some(log) = self.look() else {
             return (Vec::new(), false);
         };
         if !self.primed {
             self.primed = true;
-            self.offset = meta.len();
-            self.inode = meta.ino();
+            self.offset = log.len;
+            self.inode = log.inode;
             return (Vec::new(), false);
         }
         let mut truncated = false;
-        if meta.ino() != self.inode {
-            self.inode = meta.ino();
+        if log.inode != self.inode {
+            self.inode = log.inode;
             self.offset = 0;
-        } else if meta.len() < self.offset {
+        } else if log.len < self.offset {
             truncated = true;
             self.offset = 0;
         }
-        if meta.len() == self.offset {
+        if log.len == self.offset {
             return (Vec::new(), truncated);
         }
         let mut buf = Vec::new();
-        if let Ok(mut f) = std::fs::File::open(&self.path) {
+        if let Some(mut f) = self.open(&log) {
             if f.seek(SeekFrom::Start(self.offset)).is_ok() {
                 let _ = f.take(1 << 20).read_to_end(&mut buf);
             }
@@ -972,6 +1393,14 @@ impl Tail {
             .collect();
         (lines, truncated)
     }
+}
+
+/// A log as `Tail` finds it at one moment.
+#[cfg(target_os = "linux")]
+struct Log {
+    inode: u64,
+    len: u64,
+    held: Option<super::extended::places::Held>,
 }
 
 /// "last message repeated 4 times" (sysklogd, older rsyslog): how many
@@ -1095,6 +1524,23 @@ impl Journal {
         }
         lines
     }
+}
+
+/// Which of these signed in to Proxmox VE since then. Its daemon runs as root
+/// and says so: no other program can log under its unit. None: no answer.
+#[cfg(target_os = "linux")]
+fn pve_signed_in(users: &BTreeSet<&str>, since: u64) -> Option<HashSet<String>> {
+    let since = format!("--since=@{}", since);
+    let mut args = vec![since.as_str(), "-r", "-n", "2000"];
+    args.extend(["_UID=0", "_SYSTEMD_UNIT=pvedaemon.service"]);
+    // These messages and no others, or failures could push them out.
+    let messages = users.iter().flat_map(|u| pve::says_signed_in(u));
+    let messages: Vec<String> = messages.map(|m| format!("MESSAGE={}", m)).collect();
+    args.extend(messages.iter().map(String::as_str));
+    let entries = journal_entries_in(&Journal::query(&args)?, journal_entry).1;
+    let text = entries.iter().filter_map(|l| l.split_once("]: "));
+    let users = text.filter_map(|(_, m)| pve::signed_in(m));
+    Some(users.map(str::to_string).collect())
 }
 
 /// (cursor, what of interest is in it) from one entry.
@@ -1701,6 +2147,84 @@ pub fn parse_quser(text: &str) -> Vec<Session> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_log_that_somebody_else_can_replace() {
+        use std::io::Write;
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let d = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let d = d.join(format!("tripvex-careful-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("proxy")).unwrap();
+        let (log, other) = (d.join("proxy/access.log"), d.join("other"));
+        std::fs::write(&other, "secret\n").unwrap();
+        std::fs::write(&log, "before\n").unwrap();
+        let add = |text: &str| {
+            let mut f = std::fs::OpenOptions::new();
+            let mut f = f.append(true).create(true).open(&log).unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+        };
+        let lines = |l: &[&str]| l.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        for careful in [true, false] {
+            std::fs::write(&log, "before\n").unwrap();
+            let mut t = Tail::new(log.to_str().unwrap());
+            t.careful = careful;
+            assert_eq!(t.read_new(), (vec![], false));
+            add("one\ntwo\nhal");
+            assert_eq!(t.read_new(), (lines(&["one", "two"]), false));
+            add("f\n");
+            assert_eq!(t.read_new(), (lines(&["half"]), false));
+            // Rotated.
+            assert!(!t.replaced());
+            std::fs::rename(&log, d.join("proxy/access.log.1")).unwrap();
+            assert_eq!(t.read_new(), (vec![], false));
+            add("new\n");
+            assert!(t.replaced());
+            assert_eq!(t.read_new(), (lines(&["new"]), false));
+            // Emptied.
+            std::fs::write(&log, "x\n").unwrap();
+            assert_eq!(t.read_new(), (lines(&["x"]), true));
+            assert_eq!(t.start_with_last(100), lines(&["x"]));
+        }
+
+        add("a longer line\n");
+        let mut t = Tail::careful(log.to_str().unwrap());
+        assert_eq!(t.read_new(), (vec![], false));
+        let mut nothing = |what: &str| {
+            assert_eq!(t.read_new(), (vec![], false), "{}", what);
+            assert!(!t.replaced(), "{}", what);
+            assert!(t.start_with_last(100).is_empty(), "{}", what);
+            let read = super::super::extended::places::read_now(&log, 100);
+            assert!(read.is_none(), "{}", what);
+        };
+        std::fs::remove_file(&log).unwrap();
+        nothing("gone");
+        symlink(&other, &log).unwrap();
+        nothing("a link");
+        std::fs::remove_file(&log).unwrap();
+        let c = std::ffi::CString::new(log.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        nothing("a FIFO");
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        nothing("a directory");
+        std::fs::remove_dir_all(d.join("proxy")).unwrap();
+        std::fs::create_dir(d.join("real")).unwrap();
+        std::fs::write(d.join("real/access.log"), "secret\n").unwrap();
+        symlink("real", d.join("proxy")).unwrap();
+        nothing("a link on the way");
+        // The log is back.
+        std::fs::remove_file(d.join("proxy")).unwrap();
+        std::fs::create_dir(d.join("proxy")).unwrap();
+        add("back\n");
+        // (A file system can give it the same number again.)
+        t.inode = std::fs::metadata(&log).unwrap().ino();
+        assert_eq!(t.read_new().0, lines(&["back"]));
+        let read = super::super::extended::places::read_now(&log, 3);
+        assert_eq!(read.unwrap(), b"bac");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     fn rules(f: &[Finding]) -> Vec<&str> {
         f.iter().map(|f| f.rule.as_str()).collect()
@@ -3830,5 +4354,453 @@ mod guessing_tests {
         std::fs::write(&log, "").unwrap();
         assert!(m.scan(&cfg, &[]).is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod unusual_tests {
+    use super::*;
+
+    const D: u32 = 20_800;
+    const HOME: &str = "192.0.2.10";
+    const AWAY: &str = "203.0.113.9";
+
+    fn extended() -> Config {
+        let mut c = Config::default();
+        c.detect.profile = crate::config::Profile::Extended;
+        c
+    }
+
+    fn accepted(user: &str, src: &str) -> String {
+        format!("Dec 31 10:00:00 h sshd[9]: Accepted publickey for {} from {} port 22 ssh2: ED25519 SHA256:abc", user, src)
+    }
+
+    fn login(m: &mut LoginMon, cfg: &Config, user: &str, src: &str) -> Vec<Finding> {
+        let mut out = Vec::new();
+        m.auth_line(cfg, &accepted(user, src), &mut out);
+        out
+    }
+
+    fn rules(f: &[Finding]) -> Vec<&str> {
+        f.iter().map(|f| f.rule.as_str()).collect()
+    }
+
+    /// `each` on every one of `days` days.
+    fn after_days(days: u32, mut each: impl FnMut(&mut LoginMon)) -> LoginMon {
+        let mut m = LoginMon::default();
+        for d in D..D + days {
+            m.usual.wake(d);
+            m.today = Some(d);
+            each(&mut m);
+        }
+        m
+    }
+
+    /// alice and root came from the office on each of twenty days.
+    fn settled() -> LoginMon {
+        after_days(20, |m| {
+            for (user, rule) in [("alice", "auth.login"), ("root", "auth.root_remote_login")] {
+                let f = login(m, &extended(), user, HOME);
+                assert_eq!(rules(&f), [rule]);
+                assert!(!f[0].evidence.contains_key("new_network"));
+            }
+        })
+    }
+
+    #[test]
+    fn one_finding_for_one_login() {
+        let mut m = settled();
+        let f = login(&mut m, &extended(), "alice", AWAY);
+        assert_eq!(rules(&f), ["auth.new_network"]);
+        assert_eq!(f[0].severity, Severity::Medium);
+        assert_eq!(f[0].evidence["usual_networks"], "192.0.2.0/24");
+        assert_eq!(f[0].evidence["key"], "SHA256:abc");
+        let again = login(&mut m, &extended(), "alice", "203.0.113.200");
+        assert_eq!(rules(&again), ["auth.login"]);
+        // Its session, in the same pass or a later one, is the same login.
+        m.primed = true;
+        let s = Session {
+            user: "alice".into(),
+            line: "pts/3".into(),
+            host: AWAY.into(),
+        };
+        assert_eq!(rules(&m.scan(&extended(), &[s])), ["auth.login"]);
+    }
+
+    #[test]
+    fn root_is_alerted_on_once() {
+        let f = login(&mut settled(), &extended(), "root", AWAY);
+        assert_eq!(rules(&f), ["auth.root_remote_login"]);
+        assert_eq!(f[0].evidence["new_network"], "203.0.113.0/24");
+        // Unless nobody gets to see that.
+        let mut c = extended();
+        let off = c.rules.entry("auth.root_remote_login".into()).or_default();
+        off.enabled = Some(false);
+        let f = login(&mut settled(), &c, "root", AWAY);
+        assert!(rules(&f).contains(&"auth.new_network"), "{:?}", f);
+        // An ordinary login that somebody wants to hear of is enough, too.
+        let mut c = extended();
+        let more = c.rules.entry("auth.login".into()).or_default();
+        more.severity = Some(Severity::Medium);
+        let f = login(&mut settled(), &c, "alice", AWAY);
+        assert_eq!(rules(&f), ["auth.login"]);
+        assert!(f[0].evidence.contains_key("new_network"));
+    }
+
+    #[test]
+    fn listed_sources_and_the_default_profile() {
+        let mut c = extended();
+        c.allow.login_sources = vec!["203.0.113.0/24".into()];
+        let f = login(&mut settled(), &c, "alice", AWAY);
+        assert_eq!(rules(&f), ["auth.login"]);
+        c.allow.login_sources = vec!["192.0.2.0/24".into()];
+        let f = login(&mut settled(), &c, "alice", AWAY);
+        assert_eq!(rules(&f), ["auth.unknown_source"]);
+        assert!(f[0].evidence.contains_key("new_network"));
+        let f = login(&mut settled(), &Config::default(), "alice", AWAY);
+        assert_eq!(rules(&f), ["auth.login"]);
+    }
+
+    /// Also in the default profile the log is read before the sessions. Both
+    /// findings have one key, so there is one alert, and it names the method.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_log_speaks_before_the_session() {
+        let d = std::env::temp_dir().join(format!("tripvex-order-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("auth.log");
+        std::fs::write(&log, "").unwrap();
+        let mut m = LoginMon {
+            tails: vec![Tail::new(log.to_str().unwrap())],
+            syslog_running: true,
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        assert!(m.scan(&cfg, &[]).is_empty());
+        std::fs::write(&log, accepted("root", AWAY) + "\n").unwrap();
+        let session = Session {
+            user: "root".into(),
+            line: "pts/0".into(),
+            host: AWAY.into(),
+        };
+        let f = m.scan(&cfg, &[session]);
+        assert_eq!(rules(&f), ["auth.root_remote_login"; 2]);
+        assert_eq!(f[0].key, f[1].key);
+        assert_eq!(f[0].evidence["via"], "ssh (publickey)");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // (On Windows the event log tells of logins, not the sessions.)
+    #[cfg(not(windows))]
+    #[test]
+    fn local_logins_and_long_sessions_use_the_account() {
+        let mut m = settled();
+        let at_console = Session {
+            user: "bob".into(),
+            line: "tty1".into(),
+            host: String::new(),
+        };
+        for d in D + 20..D + 120 {
+            m.usual.wake(d);
+            m.today = Some(d);
+            m.scan(&extended(), std::slice::from_ref(&at_console));
+        }
+        let f = login(&mut m, &extended(), "bob", HOME);
+        assert_eq!(
+            rules(&f),
+            ["auth.new_network"],
+            "only at the machine so far"
+        );
+        let f = login(&mut m, &extended(), "alice", HOME);
+        assert_eq!(rules(&f), ["auth.unused_account"]);
+        assert_eq!(f[0].evidence["unused_days"], "100");
+        // Each of the two can be switched off alone.
+        let mut c = extended();
+        let off = c.rules.entry("auth.unused_account".into()).or_default();
+        off.enabled = Some(false);
+        m.today = Some(D + 180);
+        assert_eq!(rules(&login(&mut m, &c, "alice", HOME)), ["auth.login"]);
+    }
+
+    // ------------------------------------------------------- Proxmox VE
+
+    /// These use the web interface. `signed_in`: what the journal says.
+    fn pve(
+        m: &mut LoginMon,
+        now: u64,
+        used: &[(&str, &str)],
+        signed_in: Option<&[&str]>,
+    ) -> Vec<Finding> {
+        let used = used.iter().map(|(user, ip)| {
+            let ip: IpAddr = ip.parse().unwrap();
+            ((user.to_string(), super::super::usual::network(ip)), ip)
+        });
+        let mut out = Vec::new();
+        let said = |_: &BTreeSet<&str>| Some(signed_in?.iter().map(|s| s.to_string()).collect());
+        m.pve_users(&extended(), used.collect(), now, said, &mut out);
+        out
+    }
+
+    const ROOT: &[&str] = &["root@pam"];
+
+    /// root uses it from the office for twenty days.
+    fn pve_settled() -> (LoginMon, u64) {
+        let mut now = 1_800_000_000;
+        let m = after_days(20, |m| {
+            now += 86_400;
+            let used = [("root@pam", HOME), ("mon@pve!graph", HOME)];
+            assert!(pve(m, now, &used, Some(ROOT)).is_empty());
+        });
+        (m, now + 1000)
+    }
+
+    #[test]
+    fn a_proxmox_user_from_a_new_network() {
+        let (mut m, now) = pve_settled();
+        let f = pve(&mut m, now, &[("root@pam", AWAY)], Some(ROOT));
+        assert_eq!(rules(&f), ["auth.new_network"]);
+        assert_eq!(f[0].evidence["user"], "root@pam");
+        assert_eq!(f[0].evidence["source"], AWAY);
+        assert!(f[0].evidence["confirmed"].contains("on record"));
+        let f = pve(&mut m, now + 100, &[("root@pam", AWAY)], Some(ROOT));
+        assert!(f.is_empty(), "known now");
+        // The account of the system with that name is another one.
+        assert_eq!(m.usual.odd("root", Some("198.51.100.0/24"), D + 19), None);
+    }
+
+    #[test]
+    fn what_nobody_confirms() {
+        // www-data can write that, and once a visitor could: it is nothing,
+        // and it is not remembered either.
+        let (mut m, now) = pve_settled();
+        let away = [("root@pam", AWAY)];
+        assert!(pve(&mut m, now, &away, Some(&[])).is_empty());
+        assert!(!m.usual.knows("pve:root@pam", "203.0.113.0/24", D + 19));
+        // Whoever had it made up first does not hide the real sign-in by it:
+        // while it goes on, or once it is over, the journal is asked again.
+        assert!(pve(&mut m, now + 100, &away, Some(ROOT)).is_empty());
+        let f = pve(&mut m, now + 600, &[], Some(ROOT));
+        assert_eq!(rules(&f), ["auth.new_network"]);
+        // Whoever stops journald must not gain by it. Nor by using a token.
+        let (mut m, now) = pve_settled();
+        let f = pve(&mut m, now, &away, None);
+        assert!(f[0].detail.contains("not confirmed"), "{}", f[0].detail);
+        let f = pve(&mut m, now + 100, &[("mon@pve!graph", AWAY)], Some(&[]));
+        assert!(f[0].evidence["confirmed"].contains("API tokens"));
+        assert_eq!(f[0].severity, Severity::Medium);
+        // The journal does not write such a name as it is.
+        let name = "j\u{fffd}rg@pam";
+        let mut now = 1_800_000_000;
+        let mut m = after_days(20, |m| {
+            now += 86_400;
+            pve(m, now, &[(name, HOME)], Some(&[]));
+        });
+        let f = pve(&mut m, now + 100, &[(name, AWAY)], Some(&[]));
+        assert!(f[0].evidence["confirmed"].contains("another way"));
+    }
+
+    /// Names and networks can be made up in any number while somebody waits
+    /// for the journal.
+    #[test]
+    fn a_crowd_does_not_push_out_who_signs_in() {
+        let names: Vec<String> = (0..500).map(|i| format!("a{}@pve", i)).collect();
+        let crowd: Vec<_> = names.iter().map(|n| (n.as_str(), AWAY)).collect();
+        let nets: Vec<String> = (0..99).map(|i| format!("10.7.{}.1", i)).collect();
+        // (Of one who could be reported, but never signs in.)
+        let another: Vec<_> = nets.iter().map(|n| ("backup@pve", n.as_str())).collect();
+        for crowd in [crowd, another] {
+            let mut now = 1_800_000_000;
+            let mut m = after_days(20, |m| {
+                now += 86_400;
+                let used = [("root@pam", HOME), ("backup@pve", HOME)];
+                pve(m, now, &used, Some(&["root@pam", "backup@pve"]));
+            });
+            // (The journal has just been asked.)
+            m.pve.asked = now;
+            assert!(pve(&mut m, now + 5, &crowd, Some(ROOT)).is_empty());
+            assert!(pve(&mut m, now + 10, &[("root@pam", AWAY)], Some(ROOT)).is_empty());
+            assert!((2..=PveUsers::MAX_WAITING).contains(&m.pve.waiting.len()));
+            let f = pve(&mut m, now + 60, &[], Some(ROOT));
+            assert_eq!(rules(&f), ["auth.new_network"]);
+            assert_eq!(f[0].evidence["user"], "root@pam");
+        }
+    }
+
+    /// Made-up lines about somebody who is signed in: they are told of, and
+    /// neither make the account one that changes all the time nor use up what
+    /// can be reported in a week.
+    #[test]
+    fn made_up_requests_silence_nothing() {
+        let (mut m, mut now) = pve_settled();
+        let ips: Vec<String> = (11..40).map(|i| format!("10.1.{}.1", i)).collect();
+        let made_up: Vec<(&str, &str)> = ips.iter().map(|i| ("root@pam", i.as_str())).collect();
+        let mut f = Vec::new();
+        for _ in 0..5 {
+            f.extend(pve(&mut m, now, &made_up, Some(ROOT)));
+            now += 60;
+        }
+        assert_eq!(f.len(), 3);
+        assert!(f[2].detail.contains("several such logins"));
+        let again = m.usual.odd("pve:root@pam", Some("203.0.113.0/24"), D + 19);
+        assert!(again.is_some());
+        m.usual.note("alice", None, D + 19, false);
+        assert_eq!(m.usual.tell("alice", D + 19), Some(false));
+    }
+
+    /// The journal is asked once a minute, and rarely about those it did not
+    /// confirm. Who comes from the host itself is no news.
+    #[test]
+    fn the_journal_is_asked_now_and_then() {
+        let (mut m, now) = pve_settled();
+        let mut asked = Vec::new();
+        for t in (0..3600).step_by(5) {
+            let mut used = BTreeMap::new();
+            for (user, ip) in [("root@pam", AWAY), ("backup@pve", "127.0.0.1")] {
+                let ip: IpAddr = ip.parse().unwrap();
+                used.insert((user.into(), super::super::usual::network(ip)), ip);
+            }
+            let said = |users: &BTreeSet<&str>| {
+                asked.push((t, users.len()));
+                Some(HashSet::from(["backup@pve".to_string()]))
+            };
+            m.pve_users(&extended(), used, now + t, said, &mut Vec::new());
+        }
+        assert_eq!(asked[0], (0, 2));
+        assert_eq!(asked[1..], [600, 1200, 1800, 2400, 3000].map(|t| (t, 1)));
+    }
+
+    /// The whole way from the file, which can be anything.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_log_of_the_web_server() {
+        let d = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let d = d.join(format!("tripvex-pve-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("access.log");
+        std::fs::write(&log, "").unwrap();
+        let (mut m, now) = pve_settled();
+        m.pve_log = Some(Tail::careful(log.to_str().unwrap()));
+        let mut out = Vec::new();
+        m.scan_pve(&extended(), now, &mut out);
+        let line = |u: &str| {
+            format!("::ffff:{} - {} [31/12/2026:10:00:00 +0100] \"GET /api2/json/version HTTP/1.1\" 200 9\n", AWAY, u)
+        };
+        // (Tokens: the journal is not asked.) However many are made up before
+        // the one that counts.
+        let mut lines: String = (0..9000).map(|i| line(&format!("a@pve!t{}", i))).collect();
+        lines += &(line("-") + &line("mon@pve!graph") + &line("mon@pve!graph"));
+        assert!(lines.len() > 1 << 19 && lines.len() < 1 << 20);
+        std::fs::write(&log, lines).unwrap();
+        m.scan_pve(&extended(), now, &mut out);
+        assert_eq!(rules(&out), ["auth.new_network"]);
+        assert_eq!(out[0].evidence["user"], "mon@pve!graph");
+        std::fs::remove_file(&log).unwrap();
+        let path = std::ffi::CString::new(log.to_str().unwrap()).unwrap();
+        // SAFETY: a path that ends in a NUL byte.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        m.scan_pve(&extended(), now + 100, &mut out);
+        assert_eq!(out.len(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // ---------------------------------------------------------- Windows
+
+    const SID: &str = "S-1-5-21-1-2-3-1001";
+
+    fn logon(kind: &str, sid: &str, user: &str, domain: &str, ip: &str) -> String {
+        format!("<Event><System><Provider Name='Microsoft-Windows-Security-Auditing'/><EventID>4624</EventID><Computer>FILES.example.com</Computer></System><EventData><Data Name='TargetUserSid'>{}</Data><Data Name='TargetUserName'>{}</Data><Data Name='TargetDomainName'>{}</Data><Data Name='LogonType'>{}</Data><Data Name='LogonProcessName'>NtLmSsp </Data><Data Name='AuthenticationPackageName'>NTLM</Data><Data Name='IpAddress'>{}</Data></EventData></Event>", sid, user, domain, kind, ip)
+    }
+
+    fn windows(m: &mut LoginMon, ev: &str) -> Vec<Finding> {
+        let mut out = Vec::new();
+        m.windows_event(&extended(), ev, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_network_logon_from_a_new_network() {
+        let mut m = after_days(20, |m| {
+            let ev = logon("3", SID, "alice", "EXAMPLE", HOME);
+            assert!(windows(m, &ev).is_empty());
+        });
+        // (With Kerberos the domain is often written like this.)
+        let away = |kind| logon(kind, SID, "Alice", "EXAMPLE.COM", AWAY);
+        let f = windows(&mut m, &away("3"));
+        assert_eq!(rules(&f), ["auth.new_network"]);
+        assert_eq!(f[0].evidence["user"], "Alice");
+        assert_eq!(f[0].evidence["domain"], "EXAMPLE.COM");
+        assert_eq!(f[0].evidence["auth_package"], "NTLM");
+        // Remote desktop logs both kinds for one login.
+        assert_eq!(rules(&windows(&mut m, &away("10"))), ["auth.login"]);
+    }
+
+    #[test]
+    fn a_guessed_windows_password_is_one_finding() {
+        let from = |ip: &str| logon("3", SID, "alice", "EXAMPLE", ip);
+        let mut m = after_days(20, |m| {
+            windows(m, &from(HOME));
+        });
+        for _ in 0..5 {
+            m.failure(&extended(), AWAY, "alice", &mut Vec::new());
+        }
+        let f = windows(&mut m, &from(AWAY));
+        assert_eq!(rules(&f), ["auth.bruteforce_success"]);
+        assert_eq!(f[0].evidence["new_network"], "203.0.113.0/24");
+    }
+
+    #[test]
+    fn windows_accounts_that_are_nobodys() {
+        for (sid, user, domain, who) in [
+            (SID, "alice", "EXAMPLE", true),
+            ("S-1-12-1-1-2-3-4", "alice", "AzureAD", true),
+            ("S-1-5-18", "SYSTEM", "NT AUTHORITY", false),
+            ("S-1-5-7", "ANONYMOUS LOGON", "NT AUTHORITY", false),
+            ("S-1-5-90-0-1", "DWM-1", "Window Manager", false),
+            (SID, "PC7$", "EXAMPLE", false),
+            // A local account that wants to look like a computer's.
+            (SID, "help$", "files", true),
+            ("", "alice", "EXAMPLE", false),
+        ] {
+            let ev = logon("3", sid, user, domain, HOME);
+            assert_eq!(windows_account(&ev).is_some(), who, "{} {}", sid, user);
+        }
+        let long = logon("3", SID, "help$", "A-NAME-OF-MORE-", HOME);
+        let long = long.replace("FILES.", "a-name-of-more-than-fifteen.");
+        assert!(windows_account(&long).is_some());
+    }
+
+    /// Whoever works at the machine, and what runs there as a task or a
+    /// service, uses the account.
+    #[test]
+    fn a_windows_account_in_use() {
+        for (kind, ip, used) in [
+            ("2", "127.0.0.1", true),
+            ("4", "-", true),
+            ("5", "-", true),
+            ("7", "-", true),
+            ("3", "-", true),
+            ("3", "::1", true),
+            ("8", HOME, false),
+        ] {
+            let mut m = after_days(100, |m| {
+                if m.today == Some(D) {
+                    windows(m, &logon("3", SID, "alice", "EXAMPLE", HOME));
+                } else {
+                    let f = windows(m, &logon(kind, SID, "alice", "EXAMPLE", ip));
+                    assert!(f.is_empty(), "{} {:?}", kind, f);
+                }
+            });
+            let f = windows(&mut m, &logon("3", SID, "alice", "EXAMPLE", HOME));
+            assert_eq!(rules(&f).is_empty(), used, "{}", kind);
+        }
+    }
+
+    /// Without the name of who writes the log, an account that may write to it
+    /// could have it "cleared".
+    #[test]
+    fn windows_events_are_asked_for_by_who_writes_them() {
+        let [security, system] = WINDOWS_EVENTS.map(|(_, from, ids)| windows_query(from, ids, 7));
+        assert_eq!(security, "/q:*[System[Provider[@Name='Microsoft-Windows-Security-Auditing' or @Name='Microsoft-Windows-Eventlog'] and (EventID=4624 or EventID=4625 or EventID=4720 or EventID=4732 or EventID=1102) and EventRecordID>7]]");
+        assert_eq!(system, "/q:*[System[Provider[@Name='Service Control Manager' or @Name='Microsoft-Windows-Eventlog'] and (EventID=7045 or EventID=104) and EventRecordID>7]]");
     }
 }

@@ -1670,6 +1670,19 @@ fn places_program(places: &Places, p: &Path) -> bool {
     script || at(places, p).is_some_and(|m| m.is_file() && Seen::of(&m).mode & 0o111 != 0)
 }
 
+/// The programs that these lines of a crontab or a unit start as root. (Not
+/// those they only name: a job can also look for a program, or remove it.)
+pub(super) fn started_by(file: &str, lines: &str) -> Vec<PathBuf> {
+    let job = match file {
+        f if f.starts_with("/etc/cron") => Job::Table,
+        f if f.starts_with("/var/spool/cron/") => Job::OwnTable,
+        f if f.starts_with("/etc/systemd/") => Job::Unit,
+        _ => return Vec::new(),
+    };
+    let named = names_in(lines, job).into_iter();
+    named.filter(|n| n.run).map(|n| n.path).collect()
+}
+
 fn names_in(text: &str, job: Job) -> Vec<Named> {
     let mut out: Vec<Named> = Vec::new();
     for l in text.lines().map(str::trim) {

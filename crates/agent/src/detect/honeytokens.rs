@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tripvex_common::{Finding, Severity};
 
-const DAY: u64 = 86_400;
+pub(super) const DAY: u64 = 86_400;
 
-fn secs(t: std::io::Result<SystemTime>) -> u64 {
+pub(super) fn secs(t: std::io::Result<SystemTime>) -> u64 {
     t.ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
@@ -62,8 +62,8 @@ const UPPER: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const PASS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%";
 
-/// (relative path, contents) for every decoy.
-fn decoys(seed: &str) -> Vec<(PathBuf, String)> {
+/// (relative path, contents) for every decoy: of AWS, an SSH key, a database.
+pub(super) fn decoys(seed: &str) -> Vec<(PathBuf, String)> {
     let aws = format!(
         "[default]\naws_access_key_id = AKIA{}\naws_secret_access_key = {}\nregion = us-east-1\n",
         pseudo(&format!("{}aws-id", seed), 16, UPPER),
@@ -102,7 +102,7 @@ fn decoys(seed: &str) -> Vec<(PathBuf, String)> {
 /// Pin the timestamps: modified long ago, last accessed a day before that,
 /// which makes every later read move the access time on all common
 /// filesystems (including Linux `relatime`).
-fn pin_times(path: &Path, mtime: u64) -> Option<(u64, u64)> {
+pub(super) fn pin_times(path: &Path, mtime: u64) -> Option<(u64, u64)> {
     let atime = mtime.saturating_sub(DAY);
     // This open is the agent's own, not an intruder's.
     super::kevents::self_touch(&path.to_string_lossy());
@@ -138,7 +138,7 @@ fn utimes(_path: &Path, _atime: u64, _mtime: u64) -> Option<()> {
     None
 }
 
-fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_new(path: &Path, data: &[u8]) -> std::io::Result<std::fs::File> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
@@ -147,7 +147,9 @@ fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600);
     }
-    o.open(path)?.write_all(data)
+    let mut f = o.open(path)?;
+    f.write_all(data)?;
+    Ok(f)
 }
 
 fn write_decoy(path: &Path, content: &str) -> Option<(u64, u64, u64)> {
@@ -225,6 +227,9 @@ fn reads_are_visible(dir: &Path) -> bool {
 pub fn remove_all(state: &mut State) {
     for path in std::mem::take(&mut state.honeytokens).into_keys() {
         let _ = std::fs::remove_file(path);
+    }
+    for (path, planted) in std::mem::take(&mut state.extra_decoys) {
+        super::extended::decoys::remove(&path, planted);
     }
     state.decoys.clear();
     state.decoys_registered = false;
@@ -413,7 +418,10 @@ pub fn scan(cfg: &Config, state: &mut State) -> Vec<Finding> {
     let keys: Vec<String> = state.honeytokens.keys().cloned().collect();
     super::kevents::watch_decoys(&keys);
     let mut reported = std::collections::HashSet::new();
-    for open in super::kevents::take_decoy_opens() {
+    // (Those that others can read have a rule of their own.)
+    let extra = super::extended::decoys::which(&state.extra_decoys);
+    let opens = super::kevents::take_decoy_opens(&|o| extra(o).is_none());
+    for open in opens {
         let Some(&(mtime, _, size)) = state.honeytokens.get(&open.path) else {
             continue;
         };

@@ -11,6 +11,8 @@ isolates hosts from the network, powers them off and locks accounts. Running
 the agent armed (without `dry_run`), `scripts/e2e.sh` with
 `TRIPVEX_E2E_REAL_ISOLATION=1`, `scripts/fleet-e2e.sh` outside Docker, or the
 `lab/` scenarios against a real host can cut off the developer's own machine.
+`scripts/windows-e2e.ps1` isolates nothing, but clears the Security log of the
+Windows it runs on.
 
 - Run the agent with `response.dry_run = true` or `--dry-run`, or
   `response.action = "alert"`.

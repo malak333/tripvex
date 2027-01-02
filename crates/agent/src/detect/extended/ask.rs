@@ -55,7 +55,7 @@ const MAX_NAMES: usize = 2000;
 /// Evidence of a finding from the first pass whose answer came later: what
 /// happened while the agent was not running is never acted on.
 pub const NOTICED: &str = "noticed";
-const AT_START: &str = "when the agent started: it happened before that";
+pub(super) const AT_START: &str = "when the agent started: it happened before that";
 
 /// What the package managers know about one file.
 #[derive(Clone, Debug, PartialEq)]

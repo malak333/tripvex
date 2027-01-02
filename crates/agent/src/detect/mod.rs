@@ -11,14 +11,21 @@ pub mod failures;
 pub mod fim;
 pub mod honeytokens;
 pub mod kevents;
+mod line;
 pub mod logins;
 pub mod mask;
+pub mod memory;
 pub mod net;
 pub mod origin;
 pub mod playbook;
 pub mod procs;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod pve;
+mod pve_tasks;
 pub mod shells;
 pub mod updates;
+pub mod usual;
+pub mod windows;
 
 use crate::config::{Config, Profile};
 use crate::state::State;
@@ -113,6 +120,8 @@ pub struct Engine {
     extended: extended::Extended,
     /// What the watched files said at the last pass.
     copies: Option<changes::Copies>,
+    /// What only Windows tells.
+    windows: windows::Windows,
 }
 
 impl Engine {
@@ -122,6 +131,7 @@ impl Engine {
         let fim = fim::Fim::new(&cfg);
         Engine {
             extended: extended::Extended::new(&cfg),
+            windows: windows::Windows::new(&cfg),
             copies: changes::Copies::open(&cfg, &fim, &state),
             fim,
             cfg,
@@ -166,6 +176,7 @@ impl Engine {
     pub fn tick(&mut self) -> Vec<Finding> {
         let mut out = Vec::new();
         fix_first_seen(&mut self.state, tripvex_common::now(), CLOCK_PATIENCE);
+        self.state.extended.runs_today(extended::today());
 
         // Started since the last pass, captured as they started.
         let started = kevents::take_execs(&self.cfg);
@@ -193,16 +204,39 @@ impl Engine {
         let parents: std::collections::HashMap<u32, u32> =
             self.parents.iter().map(|(p, (pp, _))| (*p, *pp)).collect();
         let links = origin::links(&started);
+        // (First: what is not among the processes then has ended.)
+        let wrote = self.windows.read_starts();
         let mut plist = procs::list();
+        if self.first {
+            self.say_who_is_covered(&plist);
+        }
+        let ended = self.windows.ended(&mut plist, wrote);
+        let mut starts: Vec<(u32, u64)> = Vec::new();
+        starts.extend(started.iter().chain(&ended).map(|c| (c.p.pid, c.p.start)));
         out.extend(
             self.extended
                 .fast(&self.cfg, &mut self.state, &started, &plist),
         );
-        out.extend(self.procs.scan(&self.cfg, &mut plist, started));
+        let mut found = self.procs.scan(&self.cfg, &mut plist, started);
+        // (After that: it fills in command lines.)
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (cfg, state) = (&self.cfg, &mut self.state);
+            let mut f = self.extended.elsewhere(cfg, state, &ended, &plist);
+            windows::say_where_from(&mut f, &ended);
+            out.extend(f);
+        }
+        let memory = &mut self.state.extended;
+        found.extend(self.windows.judge(&self.cfg, memory, &ended, &plist));
+        self.tell_once(&mut found);
+        out.extend(found);
         out.extend(procs::scan_ptrace(&self.cfg, &heard, &parents));
         out.extend(self.procs.scan_crashes(&self.cfg, &heard));
 
         let (listeners, all_listed) = net::list(&plist);
+        #[cfg(target_os = "linux")]
+        self.extended
+            .serving(&self.cfg, &mut self.state, &listeners, &plist);
         // Those audit reported first: they name the process, even if the
         // listener closed again within the pass.
         let mut opened = net::heard(&heard);
@@ -222,7 +256,17 @@ impl Engine {
         let sessions = logins::sessions(&plist);
         self.logins.syslog_running = logins::syslog_daemon(&plist);
         self.logins.fail2ban_seen |= bans::fail2ban_running(&plist);
-        out.extend(self.logins.scan(&self.cfg, &sessions));
+        let now = tripvex_common::now();
+        out.extend(sign_ins(
+            &self.cfg,
+            &mut self.state,
+            &mut self.logins,
+            &sessions,
+            now,
+        ));
+        let memory = &mut self.state.extended;
+        out.extend(self.windows.defender(&self.cfg, memory, &plist));
+        out.extend(self.extended.rest(&mut self.state));
 
         out.extend(self.fim.scan_canaries(&mut self.state));
         out.extend(honeytokens::scan(&self.cfg, &mut self.state));
@@ -325,7 +369,9 @@ impl Engine {
             self.state.baseline_ts = tripvex_common::now();
             self.state.touch();
         }
-        let mut out = apply_rule_overrides(&self.cfg, out);
+        let out = apply_rule_overrides(&self.cfg, out);
+        starts.extend(plist.iter().map(|p| (p.pid, p.start)));
+        let mut out = extended::one_per_start(out, cfg!(windows), starts.into_iter());
         out.extend(self.extended.started_differently());
         origin::attach(&mut out, &links);
         // Saved together with the baseline that makes them "seen": if the
@@ -354,6 +400,33 @@ impl Engine {
         };
 
         out
+    }
+
+    /// A shell under one of these may contain the host, and until 0.8.0 it did
+    /// not count.
+    fn say_who_is_covered(&self, all: &[tripvex_common::ProcInfo]) {
+        let mut new = procs::named_by_program(all, &self.cfg);
+        if new.is_empty() || !rule_active(&self.cfg, "proc.service_shell") {
+            return;
+        }
+        let more = new.len().saturating_sub(20);
+        new.truncate(20);
+        let more = match more {
+            0 => String::new(),
+            n => format!(" and {} more", n),
+        };
+        crate::warn!(
+            "detect.service_names also goes by a program's file name, and so covers: {}{}. A shell under one of them is reported as proc.service_shell, critical if the system started it. If the application runs commands as part of its work, allow them ([[allow.service_shells]], see docs/RULES.md)",
+            new.join(", "),
+            more
+        );
+    }
+
+    /// Drop what was reported before and is the same again (`same_key`).
+    fn tell_once(&mut self, found: &mut Vec<Finding>) {
+        let (cfg, memory) = (&self.cfg, &mut self.state.extended);
+        // (Of a rule that is off nothing is noted: it may be on tomorrow.)
+        found.retain(|f| !told_once(f) || rule_active(cfg, &f.rule) && memory.tell(f, false));
     }
 
     /// Is this one reported to the server?
@@ -674,6 +747,27 @@ impl Engine {
     }
 }
 
+/// The login rules, with what is known of each account.
+fn sign_ins(
+    cfg: &Config,
+    state: &mut State,
+    logins: &mut logins::LoginMon,
+    sessions: &[tripvex_common::Session],
+    now: u64,
+) -> Vec<Finding> {
+    let on = logins::UNUSUAL.iter().any(|r| rule_active(cfg, r));
+    let today = usual::day(now).filter(|_| on);
+    let known = &mut state.extended.sign_ins;
+    if let Some(d) = today.filter(|d| known.wake(*d)) {
+        known.locals(accounts::can_log_in().into_iter(), d);
+    }
+    let out = logins.scan_with(cfg, sessions, known, today);
+    if known.take_changed() {
+        state.touch();
+    }
+    out
+}
+
 /// Added to what a module list shows when unloads may have gone unrecorded.
 const AUDIT_WAS_INTERRUPTED: &str = "Kernel audit was stopped or restarted, or the agent's audit rules were removed, at about that time, so an ordinary unload would not have been recorded either. A shutdown can do this, and so can restarting auditd and the firewall together. If neither was happening, find out who did it and treat the host as suspect: a rootkit that hides itself looks the same.";
 
@@ -898,10 +992,33 @@ pub const HIGH_CERTAINTY: &[&str] = &[
     "test.alert",
 ];
 
+/// The key of a finding that is not to be reported again for the same thing
+/// (`Engine::tell_once`): a nightly backup, a monitoring job. A hash, because
+/// two long commands can begin alike.
+pub(super) fn same_key(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(parts.join("\0").as_bytes());
+    format!("{}{}", SAME, tripvex_common::hex(&hash[..16]))
+}
+const SAME: &str = "same|";
+
+/// Does this finding have such a key?
+fn told_once(f: &Finding) -> bool {
+    let key = f.key.strip_prefix(&f.rule);
+    key.and_then(|k| k.strip_prefix('|'))
+        .is_some_and(|k| k.starts_with(SAME))
+}
+
 /// Is this rule reported at all, by the profile and its override?
 pub(super) fn rule_active(cfg: &Config, rule: &str) -> bool {
     let set = cfg.rules.get(rule).and_then(|r| r.enabled);
     set.unwrap_or(cfg.detect.profile != Profile::HighCertainty || HIGH_CERTAINTY.contains(&rule))
+}
+
+/// Will this finding be an alert, once the overrides are applied?
+pub(super) fn will_alert(cfg: &Config, f: &Finding) -> bool {
+    let set = cfg.rules.get(&f.rule).and_then(|r| r.severity);
+    rule_active(cfg, &f.rule) && set.unwrap_or(f.severity) >= cfg.alert.min_severity
 }
 
 /// Apply the detection profile and per-rule overrides, and attach the
@@ -913,6 +1030,7 @@ pub fn apply_rule_overrides(cfg: &Config, findings: Vec<Finding>) -> Vec<Finding
             if !rule_active(cfg, &f.rule) {
                 return None;
             }
+            extended::mark_campaign(cfg, &mut f);
             if let Some(s) = cfg.rules.get(&f.rule).and_then(|r| r.severity) {
                 // What the rules of the extended profile rate low is harmless
                 // most of the time: a package that was installed, a backup.
@@ -929,6 +1047,52 @@ pub fn apply_rule_overrides(cfg: &Config, findings: Vec<Finding>) -> Vec<Finding
 mod tests {
     use super::*;
     use crate::config::RuleCfg;
+
+    /// Nothing is remembered while nobody asks for it, and nothing reported
+    /// that was not learned first: also after an update.
+    #[cfg(not(windows))] // (There it is the event log that tells of logins.)
+    #[test]
+    fn what_is_known_of_accounts_is_kept_with_the_state() {
+        let session = |host: &str| tripvex_common::Session {
+            user: "alice".into(),
+            line: format!("pts/{}", host.len()),
+            host: host.into(),
+        };
+        let day = |n: u64| 1_800_000_000 + n * 86_400;
+        let kept = |s: &State| serde_json::to_string(&s.extended.sign_ins).unwrap();
+        let mut cfg = Config::default();
+        let mut state: State = serde_json::from_str(r#"{"extended":{"learned":true}}"#).unwrap();
+        let empty = kept(&state);
+        let pass = |cfg: &Config, state: &mut State, host: &str, now: u64| {
+            let mut m = logins::LoginMon::default();
+            sign_ins(cfg, state, &mut m, &[], now);
+            let f = sign_ins(cfg, state, &mut m, &[session(host)], now);
+            f.into_iter().map(|f| f.rule).collect::<Vec<_>>()
+        };
+        assert_eq!(pass(&cfg, &mut state, "192.0.2.1", day(0)), ["auth.login"]);
+        assert_eq!(kept(&state), empty);
+        cfg.detect.profile = Profile::Extended;
+        // The clock is not set yet.
+        pass(&cfg, &mut state, "192.0.2.1", 86_400);
+        assert_eq!(kept(&state), empty);
+        for d in 1..20 {
+            // Each time the agent was started again.
+            state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+            let f = pass(&cfg, &mut state, "192.0.2.1", day(d));
+            assert_eq!(f, ["auth.login"]);
+        }
+        // Those who never came are known, too.
+        #[cfg(target_os = "linux")]
+        assert!(kept(&state).contains("\"root\":"));
+        let learned = serde_json::to_string(&state).unwrap();
+        let f = pass(&cfg, &mut state, "203.0.113.9", day(20));
+        assert_eq!(f, ["auth.new_network"]);
+        let mut state: State = serde_json::from_str(&learned).unwrap();
+        state.reset_baseline();
+        assert_eq!(kept(&state), empty);
+        let f = pass(&cfg, &mut state, "203.0.113.9", day(20));
+        assert_eq!(f, ["auth.login"]);
+    }
 
     /// CentOS 6 stops auditd before the firewall, which unloads its modules:
     /// a shutdown isolated the host.
@@ -963,6 +1127,40 @@ mod tests {
         assert_eq!(q.push(6, 5000, 4, 1000), 0, "one always fits");
         assert_eq!(q.push(7, 1, 4, 1000), 1);
         assert_eq!((q.take(), q.bytes), (vec![7], 0));
+    }
+
+    #[test]
+    fn the_same_thing_is_told_once_for_each_user() {
+        let scan = |user: &str| {
+            Finding::new("proc.attack_tool", Severity::Medium, "x")
+                .key(same_key(&["scanner", "nmap"]))
+                .ev("user", user)
+        };
+        let mut e = Engine::new(Config::default(), State::default());
+        let told = |e: &mut Engine, f: Finding| {
+            let mut found = vec![f];
+            e.tell_once(&mut found);
+            found.len()
+        };
+        // Switched off: it is not noted, and comes when it is on.
+        assert_eq!(told(&mut e, scan("a")), 0);
+        e.cfg.detect.profile = Profile::Extended;
+        let all = ["a", "a", "b", "b"].map(|u| told(&mut e, scan(u)));
+        assert_eq!(all, [1, 0, 1, 0]);
+        let other = Finding::new("proc.attack_tool", Severity::High, "x").key("1|2");
+        assert_eq!(told(&mut e, other.clone()) + told(&mut e, other), 2);
+        // Somebody who makes up a new one every time: ten a day, and that
+        // there were more.
+        let n: usize = (0..50)
+            .map(|i| told(&mut e, scan("c").key(same_key(&[&i.to_string()]))))
+            .sum();
+        assert_eq!(n, 10);
+        e.extended = extended::Extended::new(&Config::default());
+        assert_eq!(e.extended.rest(&mut e.state).len(), 1);
+        assert!(e.extended.rest(&mut e.state).is_empty());
+        e.state.reset_baseline();
+        assert_eq!(told(&mut e, scan("a")), 1, "a new baseline forgets it");
+        assert_ne!(same_key(&["a", "b"]), same_key(&["ab"]));
     }
 
     #[test]

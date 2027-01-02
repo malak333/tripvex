@@ -71,6 +71,31 @@ pub struct DecoyOpen {
     pub proc: Option<tripvex_common::ProcInfo>,
     /// "fanotify" or "inotify".
     pub source: &'static str,
+    /// Of the process, and all four of its user ids. Not known with inotify,
+    /// and no ids if it was gone already.
+    pub pid: u32,
+    pub uids: Vec<u32>,
+    /// Which file it is, whatever name it was opened by: its file system, and
+    /// its number there. Not known with inotify.
+    pub file: Option<(u64, u64)>,
+}
+
+/// One report for each decoy and account in a pass: a loop that opens a decoy
+/// must not grow memory or keep the agent busy, and a backup by root must not
+/// hide somebody else. Of those who were gone at once a few, and not many of
+/// all: whoever has a container has thousands of accounts.
+#[cfg(target_os = "linux")]
+fn is_waiting(q: &[DecoyOpen], o: &DecoyOpen) -> bool {
+    let file = |x: &&DecoyOpen| x.path == o.path || o.file.is_some() && x.file == o.file;
+    let same = q.iter().filter(file);
+    if same.clone().count() >= 16 {
+        return true;
+    }
+    let mut same = same.filter(|x| x.uids == o.uids);
+    if o.pid == 0 || !o.uids.is_empty() {
+        return same.next().is_some();
+    }
+    same.clone().any(|x| x.pid == o.pid) || same.count() >= 8
 }
 
 #[cfg(target_os = "linux")]
@@ -81,8 +106,8 @@ mod other {
     use super::DecoyOpen;
     use crate::config::Config;
 
-    pub fn start(_cfg: &Config) -> Vec<String> {
-        Vec::new()
+    pub fn start(cfg: &Config) -> Vec<String> {
+        crate::detect::windows::told_by_check(cfg, true)
     }
     pub fn probe() -> Vec<String> {
         Vec::new()
@@ -92,8 +117,11 @@ mod other {
     }
     pub fn watch_dirs(_dirs: &[(std::path::PathBuf, Option<Vec<String>>)]) {}
     pub fn watch_decoys(_paths: &[String]) {}
-    pub fn take_decoy_opens() -> Vec<DecoyOpen> {
+    pub fn take_decoy_opens(_wanted: &dyn Fn(&DecoyOpen) -> bool) -> Vec<DecoyOpen> {
         Vec::new()
+    }
+    pub fn names_readers() -> bool {
+        false
     }
     pub fn self_touch(_path: &str) {}
     pub fn started_by(_pid: u32) -> Option<(u32, u32)> {
@@ -106,13 +134,14 @@ pub use other::*;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{wake, DecoyOpen, FIM_DIRTY};
+    use super::{is_waiting, wake, DecoyOpen, FIM_DIRTY};
     use crate::config::Config;
     use crate::detect::procs::{self, Captured};
-    use crate::detect::{origin, proc_size, shells, Backlog};
+    use crate::detect::{memory, origin, proc_size, shells, Backlog};
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -240,6 +269,7 @@ mod linux {
         let mut execs: Vec<Captured> = drained
             .into_iter()
             .filter_map(|mut c| {
+                memory::check_again(&mut c.p, &mut c.memory);
                 if c.p.exe.is_empty() {
                     c.p.exe = exec_path(c.p.pid).unwrap_or_default();
                 }
@@ -305,6 +335,25 @@ mod linux {
             .rev()
             .find(|(p, _, at)| *p == pid && at.elapsed() < Duration::from_secs(30))
             .map(|(_, path, _)| path.clone())
+    }
+
+    /// The same for one that has turned into something the kernel did not name:
+    /// the report of what it ran before can be a moment behind. `None`: it may
+    /// still come, and there was no time to `wait` for it.
+    pub(crate) fn ran_before(pid: u32, wait: bool) -> Option<Option<String>> {
+        let fd = EXEC_FILES.load(Ordering::Relaxed);
+        let began = Instant::now();
+        // (In this order, as in `note_programs`.)
+        while fd >= 0
+            && !(left(fd) == Some(0) && EXEC_FILES_IDLE.load(Ordering::SeqCst))
+            && began.elapsed() < Duration::from_millis(5)
+        {
+            if !wait {
+                return None;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        Some(exec_path(pid))
     }
 
     /// The dynamic loader is opened for execution too; it is not the program,
@@ -459,6 +508,7 @@ mod linux {
     const AT_ONCE: usize = 16;
 
     fn exec_fanotify_thread(fd: i32, cfg: Config) {
+        memory::no_time_for_others();
         let me = std::process::id() as i32;
         EXEC_FILES.store(fd, Ordering::Relaxed);
         let mut users = crate::detect::accounts::uid_names();
@@ -576,7 +626,11 @@ mod linux {
         crate::detect::extended::starting(&c);
         c.ask_who_started(cfg);
         // An allowed command is only recorded: that can wait.
-        let urgent = |f: &tripvex_common::Finding| f.rule != crate::detect::shells::ALLOWED_RULE;
+        // So can what is to be asked again anyway.
+        let unsure = c.memory == memory::Start::Unsure;
+        let urgent = |f: &tripvex_common::Finding| {
+            f.rule != shells::ALLOWED_RULE && !(unsure && f.rule == memory::RULE)
+        };
         let found = procs::evaluate_captured(&c, cfg);
         if c.socket.is_some() || found.iter().any(urgent) {
             wake();
@@ -773,6 +827,7 @@ mod linux {
     }
 
     fn exec_thread(fd: i32, cfg: Config) {
+        memory::no_time_for_others();
         let me = std::process::id();
         let mut users = crate::detect::accounts::uid_names();
         let mut users_at = Instant::now();
@@ -996,8 +1051,17 @@ mod linux {
             .any(|(p, at)| p == path && at.elapsed() < Duration::from_secs(3))
     }
 
-    pub fn take_decoy_opens() -> Vec<DecoyOpen> {
-        std::mem::take(&mut *OPENS.lock().unwrap_or_else(|e| e.into_inner()))
+    /// Those of the decoys that are `wanted`. The others wait.
+    pub fn take_decoy_opens(wanted: &dyn Fn(&DecoyOpen) -> bool) -> Vec<DecoyOpen> {
+        let mut q = OPENS.lock().unwrap_or_else(|e| e.into_inner());
+        let (out, rest) = std::mem::take(&mut *q).into_iter().partition(wanted);
+        *q = rest;
+        out
+    }
+
+    /// Does the kernel say who opens a decoy?
+    pub fn names_readers() -> bool {
+        matches!(DECOYS.get(), Some(DecoyWatch::Fanotify(..)))
     }
 
     /// Watch these decoy files for opens. Idempotent.
@@ -1052,23 +1116,20 @@ mod linux {
         }
     }
 
-    /// One report per decoy per pass: a loop opening a decoy must not
-    /// grow memory or keep the agent busy.
     fn push_open(o: DecoyOpen) {
         if let Some(p) = &o.proc {
             origin::note(p, &[]);
         }
         let mut q = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() < 64 && !q.iter().any(|x| x.path == o.path) {
+        if q.len() < 256 && !is_waiting(&q, &o) {
             q.push(o);
         }
         drop(q);
         wake();
     }
 
-    fn already_pending(path: &str) -> bool {
-        let q = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-        q.iter().any(|x| x.path == path)
+    fn already_pending(o: &DecoyOpen) -> bool {
+        is_waiting(&OPENS.lock().unwrap_or_else(|e| e.into_inner()), o)
     }
 
     /// The kernel opens each file it reports for us. That must not show
@@ -1239,15 +1300,24 @@ mod linux {
             let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            drop(file);
-            if pid == me || path.is_empty() || already_pending(&path) {
+            if pid == me || path.is_empty() {
                 continue;
             }
-            push_open(DecoyOpen {
+            // (Asked for first: a moment later it can be gone.)
+            let status = crate::util::read_lossy(format!("/proc/{}/status", pid));
+            let m = std::fs::File::from(file).metadata().ok();
+            let mut o = DecoyOpen {
                 path,
-                proc: procs::read_proc(pid as u32, &users),
+                proc: None,
                 source: "fanotify",
-            });
+                pid: pid as u32,
+                uids: crate::detect::accounts::uids(&status.unwrap_or_default()),
+                file: m.map(|m| (m.dev(), m.ino())),
+            };
+            if !already_pending(&o) {
+                o.proc = procs::read_proc(o.pid, &users);
+                push_open(o);
+            }
         }
     }
 
@@ -1350,13 +1420,17 @@ mod linux {
                                     if mask & libc::IN_OPEN == 0 {
                                         return;
                                     }
-                                    let p = path.to_string_lossy().into_owned();
-                                    if touched_by_self(&p) || already_pending(&p) {
+                                    let mut o = DecoyOpen {
+                                        path: path.to_string_lossy().into_owned(),
+                                        source: "inotify",
+                                        ..Default::default()
+                                    };
+                                    if touched_by_self(&o.path) || already_pending(&o) {
                                         return;
                                     }
                                     // Who has it open: a walk of /proc, so at
                                     // most once a second.
-                                    let proc = {
+                                    o.proc = {
                                         let mut last =
                                             last_walk.lock().unwrap_or_else(|e| e.into_inner());
                                         if last.is_none_or(|t: Instant| {
@@ -1369,11 +1443,7 @@ mod linux {
                                             None
                                         }
                                     };
-                                    push_open(DecoyOpen {
-                                        path: p,
-                                        proc,
-                                        source: "inotify",
-                                    });
+                                    push_open(o);
                                 })
                             });
                         }
@@ -1430,6 +1500,45 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_backup_hides_nobody_who_opens_a_decoy() {
+            let open = |pid: u32, uids: &[u32]| DecoyOpen {
+                path: "/x".into(),
+                pid,
+                uids: uids.into(),
+                ..Default::default()
+            };
+            let mut q = vec![open(1, &[0; 4])];
+            assert!(is_waiting(&q, &open(2, &[0; 4])), "root again");
+            assert!(!is_waiting(&q, &open(2, &[33; 4])));
+            let y = |file: Option<(u64, u64)>| DecoyOpen {
+                path: "/y".into(),
+                file,
+                ..open(2, &[0; 4])
+            };
+            assert!(!is_waiting(&q, &y(None)) && !is_waiting(&q, &y(Some((1, 7)))));
+            q[0].file = Some((1, 7));
+            assert!(is_waiting(&q, &y(Some((1, 7)))), "by another name");
+            // Gone before it could be looked at: a few of those.
+            for pid in 10..18 {
+                assert!(!is_waiting(&q, &open(pid, &[])));
+                q.push(open(pid, &[]));
+                assert!(is_waiting(&q, &open(pid, &[])));
+            }
+            assert!(is_waiting(&q, &open(18, &[])));
+            // (inotify names nobody.)
+            assert!(!is_waiting(&[], &open(0, &[])));
+            assert!(is_waiting(&[open(0, &[])], &open(0, &[])));
+            // One who has thousands of accounts leaves room for other decoys.
+            for uid in 100_000..101_000 {
+                let o = open(1, &[uid; 4]);
+                if !is_waiting(&q, &o) {
+                    q.push(o);
+                }
+            }
+            assert_eq!(q.len(), 16);
+        }
 
         fn exec_pids(buf: &[u8]) -> Vec<u32> {
             proc_events(buf).filter_map(execd).collect()

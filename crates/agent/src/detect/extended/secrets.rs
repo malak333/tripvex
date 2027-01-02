@@ -6,6 +6,9 @@
 //! A file is known by its inode and not by its name: a bind mount, a hard link
 //! or a chroot give it another one.
 
+mod joined;
+pub(in crate::detect) mod names;
+
 use super::code::{self, Given as Runs};
 use super::places::{self, Places};
 use super::starts::name_of;
@@ -18,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tripvex_common::{Finding, ProcInfo, Severity};
+
+pub use joined::{behind, key_of, Behind};
 
 pub const RULE: &str = "cred.read";
 /// Files that are watched: in all, in one home, and among the TLS keys.
@@ -79,6 +84,16 @@ const IN_HOMES: &[(&str, &str)] = &[
     (".pypirc", "pypi"),
     (".config/rclone/rclone.conf", "rclone"),
     (".s3cfg", "s3"),
+    // The logins of AI tools. One kind: who looks into three of them did one
+    // thing.
+    (".claude/.credentials.json", "ai"),
+    (".config/anthropic/credentials/default.json", "ai"),
+    (".codex/auth.json", "ai"),
+    (".gemini/oauth_creds.json", "ai"),
+    (".gemini/gemini-credentials.json", "ai"),
+    (".copilot/config.json", "ai"),
+    (".local/share/opencode/auth.json", "ai"),
+    (".config/cursor/auth.json", "ai"),
 ];
 /// Files that often hold only settings: what one with a secret in it has.
 const WITH_SECRET: &[(&str, &[&str])] = &[
@@ -88,6 +103,11 @@ const WITH_SECRET: &[(&str, &[&str])] = &[
         &["\"auth\"", "\"identitytoken\"", "\"registrytoken\""],
     ),
     (".netrc", &["password", "passwd"]),
+    // (Only where the system keeps no keys for it.)
+    (
+        ".copilot/config.json",
+        &["gho_", "ghu_", "ghp_", "github_pat_"],
+    ),
 ];
 
 // --------------------------------------------------------------- the files
@@ -885,6 +905,10 @@ fn lies_in(path: &str, dirs: &[&str]) -> bool {
     dirs.iter().any(|d| path.starts_with(d)) && !path.contains("/../")
 }
 
+/// One program for everything. Without its arguments nobody knows what it was
+/// asked to do.
+const MANY: &[&str] = &["busybox", "toybox", "coreutils", "uutils"];
+
 /// The program's name; one file can be all of the coreutils
 /// (`coreutils --coreutils-prog-shebang=cat /usr/bin/cat ...`).
 fn called(p: &ProcInfo) -> String {
@@ -940,6 +964,19 @@ fn worker(cmdline: &str) -> bool {
     .iter()
     .filter_map(|c| cmdline.split_once(c))
     .any(|(_, rest)| !rest.contains([';', '"']) && !rest.contains("open"))
+}
+
+/// `runs` for this process, below these. What Python and Ansible start for
+/// themselves is a script like others, whatever its command line looks like.
+fn what_runs<'a>(name: &str, p: &'a ProcInfo, above: &[ProcInfo]) -> Runs<'a> {
+    if worker(&p.cmdline) {
+        return Runs::Script("multiprocessing");
+    }
+    let ansible = |a: &ProcInfo| a.cmdline.contains("python") && a.cmdline.ends_with("&& sleep 0");
+    match runs(name, &p.cmdline) {
+        Runs::Input if above.iter().take(2).any(ansible) => Runs::Script("ansible"),
+        given => given,
+    }
 }
 
 /// The script that a shell or another interpreter runs. (Any program can be
@@ -1184,11 +1221,25 @@ fn names_one(r: &Reader, files: &[&Arc<Watched>]) -> bool {
         })
 }
 
+/// `cat` is often gone before its command line can be read: it was given what
+/// it opened. (Without a parent it could be anybody's, also that of a security
+/// check.) A `cp -a /etc` takes longer than that, and opens more than one.
+fn given(r: &Reader, name: &str) -> bool {
+    let one = matches!(name, "cp" | "install") && r.files.len() == 1;
+    r.by.cmdline.is_empty() && !r.above.is_empty() && (GIVEN.contains(&name) || one)
+}
+
 /// Has it an option with one of these letters, or one of these long ones?
 fn has(cmdline: &str, letters: &[char], long: &[&str]) -> bool {
     cmdline.split_whitespace().skip(1).any(|w| {
         long.contains(&w) || w.starts_with('-') && !w.starts_with("--") && w.contains(letters)
     })
+}
+
+/// Whole directories, as a backup and somebody who moves house do it.
+fn copies_all(name: &str, by: &ProcInfo) -> bool {
+    matches!(name, "cp" | "scp")
+        && has(&by.cmdline, &['r', 'R', 'a'], &["--recursive", "--archive"])
 }
 
 /// Looks through directories, for something else than secrets. `named`: one of
@@ -1311,23 +1362,18 @@ fn audit<'a>(all: impl Iterator<Item = &'a ProcInfo>) -> Option<&'static str> {
     })
 }
 
+/// They start what they are told to.
+const THROUGH: &[&str] = &[
+    "sudo", "sudo-rs", "su", "doas", "runuser", "env", "nice", "ionice", "timeout", "time",
+    "xargs", "find", "setsid", "nohup", "flock", "strace", "watch",
+];
+const SSH: &[&str] = &["sshd", "sshd-session", "dropbear"];
+/// Below these somebody types.
+const PEOPLE: &[&str] = &["login", "tmux", "screen", "telnetd", "in.telnetd"];
+
 /// What had this program look at the file: a script, a service, or somebody
 /// at a prompt. With `true` it is that session, and the next one is another.
-fn starter(by: &ProcInfo, above: &[ProcInfo]) -> (String, bool) {
-    const THROUGH: &[&str] = &[
-        "sudo", "sudo-rs", "su", "doas", "runuser", "env", "nice", "ionice", "timeout", "time",
-        "xargs", "find", "setsid", "nohup", "flock", "strace", "watch",
-    ];
-    const PEOPLE: &[&str] = &[
-        "sshd",
-        "sshd-session",
-        "dropbear",
-        "login",
-        "tmux",
-        "screen",
-        "telnetd",
-        "in.telnetd",
-    ];
+pub fn starter(by: &ProcInfo, above: &[ProcInfo]) -> (String, bool) {
     let mut asked = String::new();
     for a in above {
         let name = called(a);
@@ -1352,7 +1398,9 @@ fn starter(by: &ProcInfo, above: &[ProcInfo]) -> (String, bool) {
                     (session, true)
                 };
             }
-            Runs::Nothing if PEOPLE.contains(&name.as_str()) || shell(&name) => {
+            Runs::Nothing
+                if [SSH, PEOPLE].iter().any(|l| l.contains(&name.as_str())) || shell(&name) =>
+            {
                 return (session, true)
             }
             Runs::Nothing => return (format!("{}{}", asked, without_numbers(&a.exe)), false),
@@ -1363,9 +1411,24 @@ fn starter(by: &ProcInfo, above: &[ProcInfo]) -> (String, bool) {
 
 // -------------------------------------------------------------- the reads
 
+/// A scanner of the system, which shows nobody what it reads.
+pub fn guards(p: &ProcInfo) -> bool {
+    !p.exe.is_empty() && is_one_of(p, GUARDS, INSTALLED)
+}
+
+/// A program that lies where only root installs any.
+pub fn of_the_system(p: &ProcInfo) -> bool {
+    lies_in(&p.exe, SYSTEM)
+}
+
 /// Which of these files a program that shows, copies or packs files was given
 /// by name: all there is to go by where the kernel does not tell of opens.
-pub fn named(p: &ProcInfo, files: &[Arc<Watched>]) -> Vec<Arc<Watched>> {
+/// `dir`: the directory it runs in, asked for only where a name could be meant.
+pub fn named(
+    p: &ProcInfo,
+    files: &[Arc<Watched>],
+    dir: &dyn Fn() -> Option<String>,
+) -> Vec<Arc<Watched>> {
     let name = called(p);
     let lists = [TAKES, SWEEPS, SHOWS];
     if !lists.iter().any(|l| l.contains(&name.as_str()))
@@ -1375,13 +1438,41 @@ pub fn named(p: &ProcInfo, files: &[Arc<Watched>]) -> Vec<Arc<Watched>> {
         return Vec::new();
     }
     let words = p.cmdline.split_whitespace().skip(1);
-    let paths: BTreeSet<&str> = words
-        .map(|w| w.trim_matches(['"', '\'']))
-        .map(|w| w.find('/').map_or("", |i| &w[i..]))
-        .filter(|w| !w.is_empty())
+    let words: Vec<&str> = words.map(|w| w.trim_matches(['"', '\''])).collect();
+    let mut paths: BTreeSet<String> = words
+        .iter()
+        .filter_map(|w| w.find('/').map(|i| w[i..].to_string()))
         .collect();
+    // (`cat config` in any directory is not the one in `~/.kube`.)
+    let last = |w: &str| w.rsplit('/').next().unwrap_or("").to_string();
+    let names: BTreeSet<_> = files
+        .iter()
+        .filter_map(|f| f.path.file_name()?.to_str())
+        .collect();
+    let near = |w: &&&str| !w.starts_with('/') && names.contains(last(w).as_str());
+    let near: Vec<_> = words.iter().filter(near).collect();
+    let dir = if near.is_empty() { None } else { dir() };
+    if let Some(dir) = dir {
+        let whole = |w: &&&str| names::path_of(&format!("{}/{}", dir, w));
+        paths.extend(near.iter().filter_map(whole));
+    }
     let given = |f: &&Arc<Watched>| f.path.to_str().is_some_and(|f| paths.contains(f));
     files.iter().filter(given).cloned().collect()
+}
+
+/// `/proc/<pid>/stat`, if its number has not gone to another process.
+fn still_there(p: &ProcInfo) -> Option<String> {
+    let stat = crate::util::read_lossy(format!("/proc/{}/stat", p.pid))?;
+    let (_, _, start) = procs::parse_stat(&stat)?;
+    (start == p.start).then_some(stat)
+}
+
+/// The directory a process runs in, or the one above it if it is gone already.
+pub fn dir_of<'a>(all: impl IntoIterator<Item = &'a ProcInfo>) -> Option<String> {
+    let there = |p: &&ProcInfo| still_there(p).is_some();
+    let dir = |p: &ProcInfo| std::fs::read_link(format!("/proc/{}/cwd", p.pid)).ok();
+    let dir = all.into_iter().take(2).filter(there).find_map(dir)?;
+    dir.into_os_string().into_string().ok()
 }
 
 #[derive(Clone, Debug)]
@@ -1409,6 +1500,7 @@ pub struct Secrets {
     /// What was reported for a session that may still be there.
     sessions: VecDeque<String>,
     held: Vec<(Opened, Option<Vec<ProcInfo>>)>,
+    joined: joined::Joined,
 }
 
 struct Reader {
@@ -1539,7 +1631,29 @@ impl Secrets {
         }
     }
 
-    pub fn judged(&mut self, cfg: &Config, now: Instant, memory: &mut Memory) -> Vec<Finding> {
+    /// A program has started that may show a file with secrets that only its
+    /// name tells.
+    pub fn started(
+        &mut self,
+        c: &procs::Captured,
+        cfg: &Config,
+        service: &dyn Fn(&ProcInfo) -> bool,
+    ) {
+        if !procs::allowed(&c.p, cfg) {
+            self.joined.named(c, service);
+        }
+    }
+
+    /// `service`: is this process a network service or an application?
+    /// `first`: this is the first pass of the agent.
+    pub fn judged(
+        &mut self,
+        cfg: &Config,
+        now: Instant,
+        memory: &mut Memory,
+        service: &dyn Fn(&ProcInfo) -> bool,
+        first: bool,
+    ) -> Vec<Finding> {
         let mut out = Vec::new();
         for r in self.open.values_mut() {
             if r.files.len() == r.judged {
@@ -1557,8 +1671,13 @@ impl Secrets {
                 f.severity <= *severity && (told.contains("hashes") || !kinds.contains("hashes"))
             });
             let keys = |keys: Vec<String>, learn: &mut dyn FnMut(String) -> bool| {
+                // (0.8.0 did not know the logins of AI tools: a job that it knew
+                // is not new because of them.)
+                let ai = |k: &String| k.ends_with("|ai");
+                let only = keys.iter().all(ai);
                 // (All of them, and not only up to the first new one.)
-                keys.into_iter().filter(|k| learn(k.clone())).count() > 0
+                let new = keys.into_iter().filter(|k| learn(k.clone()));
+                new.filter(|k| only || !ai(k)).count() > 0
             };
             let sessions = &mut self.sessions;
             let new = match again {
@@ -1575,11 +1694,18 @@ impl Secrets {
                     new
                 }),
             };
+            if f.severity > Severity::Low {
+                if let (Some(who), script) = behind(&r.above, &r.by, service) {
+                    let told = (kinds.len() >= 3).then_some(f.severity);
+                    self.joined.note(who, r, (new, !script), told);
+                }
+            }
             if new && !old {
                 r.told = Some((f.severity, kinds));
                 out.push(f);
             }
         }
+        out.extend(self.joined.judged(memory, now, first));
         self.open
             .retain(|_, r| now.duration_since(r.last) < Duration::from_secs(60));
         out
@@ -1594,20 +1720,11 @@ fn judge(
     let (by, above) = (&r.by, &r.above[..]);
     let name = called(by);
     let is = |list: &[&str]| list.contains(&name.as_str());
-    // One program for everything, and nobody knows what it was asked to do.
-    let any = ["busybox", "toybox", "coreutils", "uutils"].contains(&name.as_str());
-    let (takes, shows) = (is(TAKES) || any, is(SHOWS));
+    let (takes, shows) = (is(TAKES) || is(MANY), is(SHOWS));
     let backup = is_one_of(by, SWEEPS, INSTALLED);
     let sweeps = is(SWEEPS) || backup;
     let tool = takes || shows || sweeps;
-    let mut runs = runs(&name, &by.cmdline);
-    if worker(&by.cmdline) {
-        runs = Runs::Script("multiprocessing");
-    }
-    let ansible = |a: &ProcInfo| a.cmdline.contains("python") && a.cmdline.ends_with("&& sleep 0");
-    if runs == Runs::Input && above.iter().take(2).any(ansible) {
-        runs = Runs::Script("ansible");
-    }
+    let runs = what_runs(&name, by, above);
     let inline = matches!(runs, Runs::Code(_) | Runs::Input) && !tool;
     // Nobody knows what this interpreter was running.
     let unknown = runs == Runs::Nothing && interprets(&name);
@@ -1621,19 +1738,17 @@ fn judge(
     odd.sort_by_key(|f| f.kind != "hashes");
     let kinds: BTreeSet<&'static str> = odd.iter().map(|f| f.kind).collect();
     let hashes = kinds.contains("hashes");
+    // (An editor with an assistant in it reads its own login, and those for
+    // the containers and clusters that it shows.)
+    let counts = |k: &&&str| tool || inline || **k != "ai";
+    let many = kinds.iter().filter(counts).count() >= 3;
     // Programs and scripts that people write use their own credentials.
-    if odd.is_empty() || !hashes && !tool && !inline && kinds.len() < 3 {
+    if odd.is_empty() || !hashes && !tool && !inline && !many {
         return None;
     }
 
-    // (`cat` is often gone before its command line can be read. Without a
-    // parent it could be anybody's, also that of a security check.)
-    // A `cp -a /etc` takes longer than that, and opens more than one.
-    let one = matches!(name.as_str(), "cp" | "install") && r.files.len() == 1;
-    let given = by.cmdline.is_empty() && !above.is_empty() && (is(GIVEN) || one);
-    let named = given || names_one(r, &odd);
-    let copies_all = matches!(name.as_str(), "cp" | "scp")
-        && has(&by.cmdline, &['r', 'R', 'a'], &["--recursive", "--archive"]);
+    let named = given(r, &name) || names_one(r, &odd);
+    let copies_all = copies_all(&name, by);
     let all = || std::iter::once(by).chain(above);
     // Debian's own daily copy to /var/backups.
     let own_backup = above
@@ -1685,7 +1800,7 @@ fn judge(
 
     let severity = if low.is_some() {
         Severity::Low
-    } else if takes && hashes && named || kinds.len() >= 3 && !takes && !shows && !backup {
+    } else if takes && hashes && named || many && !takes && !shows && !backup {
         Severity::High
     } else {
         Severity::Medium
@@ -1768,7 +1883,7 @@ fn judge(
         why
     } else if (backup || copies_all) && !named {
         "A backup does this, so it is reported once. If it is none of yours, somebody has a copy of all of them now: replace them.".into()
-    } else if kinds.len() >= 3 && !sweeps {
+    } else if many && !sweeps {
         "One program that reads several kinds of them in a row is how malware collects everything it can use elsewhere. If nobody here started it, replace all of them.".into()
     } else if hashes {
         "Whoever has the hashes can try passwords on another machine, unnoticed. Programs that check passwords read this file too, but not this one. If nobody here did this, change the passwords.".into()
@@ -1825,7 +1940,7 @@ mod tests {
     use super::*;
     use crate::detect::extended::anything;
 
-    fn by(cmdline: &str, exe: &str) -> ProcInfo {
+    pub(super) fn by(cmdline: &str, exe: &str) -> ProcInfo {
         ProcInfo {
             pid: 10,
             ppid: 9,
@@ -1838,7 +1953,7 @@ mod tests {
         }
     }
 
-    fn file(path: &str) -> Arc<Watched> {
+    pub(super) fn file(path: &str) -> Arc<Watched> {
         let kind = if HASHES.contains(&path) {
             "hashes"
         } else if path.starts_with("/etc/ssl") || path.starts_with("/etc/letsencrypt") {
@@ -1868,7 +1983,7 @@ mod tests {
         }
     }
 
-    fn opened(by: ProcInfo, path: &str) -> Opened {
+    pub(super) fn opened(by: ProcInfo, path: &str) -> Opened {
         Opened {
             file: file(path),
             other: String::new(),
@@ -1895,11 +2010,12 @@ mod tests {
     const AWS: &str = "/home/ann/.aws/credentials";
     const KUBE: &str = "/home/ann/.kube/config";
     const TLS: &str = "/etc/ssl/private/www.key";
+    const AI: &str = "/home/ann/.claude/.credentials.json";
 
     #[test]
     fn told_by_the_command_line_alone() {
         let files: Vec<_> = ["/etc/shadow", "/root/.ssh/id_ed25519"].map(file).into();
-        let n = |cmd: &str, exe: &str| named(&by(cmd, exe), &files).len();
+        let n = |cmd: &str, exe: &str| named(&by(cmd, exe), &files, &|| None).len();
         assert_eq!(n("cp /etc/shadow /root/.s", "/bin/cp"), 1);
         assert_eq!(n("dd if=/etc/shadow of=/root/.s", "/bin/dd"), 1);
         assert_eq!(
@@ -1916,6 +2032,40 @@ mod tests {
             n("ssh -i /root/.ssh/id_ed25519 192.0.2.1", "/usr/bin/ssh"),
             0
         );
+    }
+
+    #[test]
+    fn told_by_a_relative_name() {
+        let files: Vec<_> = [AWS, KUBE].map(file).into();
+        let n = |cmd: &str, dir: Option<&str>| {
+            let exe = format!("/bin/{}", cmd.split(' ').next().unwrap());
+            let found = named(&by(cmd, &exe), &files, &|| dir.map(String::from));
+            found.iter().map(|f| f.kind).collect::<Vec<_>>().join(" ")
+        };
+        for (cmd, dir) in [
+            ("cat credentials", "/home/ann/.aws"),
+            ("cat ./credentials", "/home/ann/.aws"),
+            ("cat .aws/credentials", "/home/ann"),
+            ("cat ../.aws/credentials", "/home/ann/.kube"),
+            ("cp -r .aws/credentials /tmp/x", "/home/ann"),
+        ] {
+            assert_eq!(n(cmd, Some(dir)), "aws", "{}", cmd);
+        }
+        for (cmd, dir) in [
+            ("cat credentials", Some("/srv/x")),
+            ("cat config", Some("/home/ann/.aws")),
+            ("cat credentials", None),
+            ("ls credentials", Some("/home/ann/.aws")),
+        ] {
+            assert_eq!(n(cmd, dir), "", "{}", cmd);
+        }
+        assert_eq!(
+            n("cat config credentials", Some("/home/ann/.kube")),
+            "kubernetes"
+        );
+        // Not asked for where nothing could be meant.
+        let p = by("cat notes.txt", "/bin/cat");
+        assert!(named(&p, &files, &|| unreachable!()).is_empty());
     }
 
     #[test]
@@ -1981,6 +2131,7 @@ mod tests {
     fn who_reads_password_hashes() {
         let shadow = |cmd: &str, exe: &str| rated(cmd, exe, &["/etc/shadow"]);
         assert_eq!(shadow("cp /etc/shadow /root/.s", "/usr/bin/cp"), HIGH);
+        assert_eq!(shadow("cp /etc/shadow /root/.s", "/usr/bin/gnucp"), HIGH);
         assert_eq!(shadow("base64 -w0 /etc/shadow", "/usr/bin/base64"), HIGH);
         assert_eq!(shadow("dd if=/etc/shadow of=/tmp/x", "/usr/bin/dd"), HIGH);
         assert_eq!(
@@ -2250,6 +2401,17 @@ mod tests {
             assert_eq!(rated(cmd, exe, &all), HIGH, "{}", cmd);
         }
         assert_eq!(rated("tar c /home", "/usr/bin/tar", &all), MEDIUM);
+        // An editor and its assistant, and one that takes more than that.
+        let docker = "/home/ann/.docker/config.json";
+        let cursor = |files: &[&str]| rated("cursor", "/home/ann/Apps/cursor", files);
+        assert_eq!(cursor(&[AI, docker, KUBE]), None);
+        assert_eq!(cursor(&[AI]), None);
+        assert_eq!(cursor(&[AI, docker, KUBE, AWS]), HIGH);
+        assert_eq!(rated("cat x", "/usr/bin/cat", &[AI]), MEDIUM);
+        assert_eq!(
+            rated("python3 -c x", "/usr/bin/python3", &[AI, docker, KUBE]),
+            HIGH
+        );
         assert_eq!(rated("skaffold run", "/usr/local/bin/skaffold", &all), None);
     }
 
@@ -2453,7 +2615,11 @@ mod tests {
         for (o, above) in all {
             s.note(o, |_| above);
         }
-        s.judged(&Config::default(), Instant::now(), m).len()
+        judged(s, m, Instant::now()).len()
+    }
+
+    fn judged(s: &mut Secrets, m: &mut Memory, now: Instant) -> Vec<Finding> {
+        s.judged(&Config::default(), now, m, &|_| false, false)
     }
 
     #[test]
@@ -2488,6 +2654,30 @@ mod tests {
         let held = s.held();
         assert_eq!(held.len(), MAX_HELD + 1);
         assert_eq!(held.last().unwrap().0.file.kind, "hashes");
+    }
+
+    /// 0.8.0 did not watch the logins of AI tools, so what it kept of a nightly
+    /// job does not name them.
+    #[test]
+    fn after_the_update_a_known_job_is_not_reported_again() {
+        let mut m = Memory::default();
+        let mut night = |files: &[&str]| {
+            let mut s = Secrets::default();
+            for f in files {
+                let p = by("python3 /usr/local/bin/keep.py", "/usr/bin/python3");
+                let above = vec![
+                    by("/bin/sh -c /usr/local/bin/keep.py", "/usr/bin/dash"),
+                    by("/usr/sbin/cron -f", "/usr/sbin/cron"),
+                ];
+                s.note(opened(p, f), |_| above);
+            }
+            let f = judged(&mut s, &mut m, Instant::now());
+            f.iter().map(|f| f.severity).collect::<Vec<_>>()
+        };
+        assert_eq!(night(&[KEY, AWS, KUBE]), [Severity::High]);
+        assert_eq!(night(&[KEY, AWS, KUBE]), []);
+        assert_eq!(night(&[KEY, AWS, KUBE, AI]), []);
+        assert_eq!(night(&[KEY, AWS, KUBE, AI, "/home/ann/.netrc"]).len(), 1);
     }
 
     #[test]
@@ -2565,11 +2755,7 @@ mod tests {
                 1
             );
         }
-        s.judged(
-            &Config::default(),
-            Instant::now() + Duration::from_secs(61),
-            &mut m,
-        );
+        judged(&mut s, &mut m, Instant::now() + Duration::from_secs(61));
         assert!(s.open.is_empty());
     }
 
@@ -2733,6 +2919,14 @@ mod tests {
         let auth = "{\"auths\":{\"x\":{\"auth\":\"YTpi\"}}}";
         std::fs::write(ann.join(".docker/config.json"), auth).unwrap();
         assert_eq!(names(&mut f, &none)[0], ".docker/config.json");
+        // The settings of an assistant, and then with its login.
+        std::fs::create_dir(ann.join(".copilot")).unwrap();
+        let copilot = ann.join(".copilot/config.json");
+        let has = |f: &mut Finder| names(f, &none).contains(&".copilot/config.json".into());
+        std::fs::write(&copilot, "{\"theme\":\"dark\"}").unwrap();
+        assert!(!has(&mut f));
+        std::fs::write(&copilot, "{\"tokens\":{\"x\":\"gho_abc\"}}").unwrap();
+        assert!(has(&mut f));
         assert_eq!(f.in_home(&ann, 2, &places, &none).len(), 2);
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -2811,6 +3005,9 @@ mod tests {
             script(&p);
             renews_certificates(&p);
             starter(&p, std::slice::from_ref(&p));
+            behind(&[p.clone(), p.clone()], &p, &|_| t.len() % 2 == 0);
+            names::by_name(t);
+            names::surely(t);
             searches(name, &p, std::slice::from_ref(&p), true);
         });
     }

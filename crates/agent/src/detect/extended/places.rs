@@ -10,6 +10,8 @@
 //! a user may own is looked up with a link on the way: `real` finds out where
 //! a path leads, and `stat`, `read`, `open` and `list` only take such a path.
 
+#[cfg(target_os = "linux")]
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
@@ -208,6 +210,40 @@ impl Places {
     }
 }
 
+/// Is there a local disk, or memory, behind this device, as that process sees
+/// it? The kernel says so, whatever the paths are. In a user namespace of their
+/// own (an unprivileged container) users can mount some things that rest on
+/// others, so only what they cannot mount counts there.
+#[cfg(target_os = "linux")]
+pub fn answers(pid: u32, device: u64) -> bool {
+    answering(pid).is_some_and(|all| all.contains(&device))
+}
+
+/// All such devices.
+#[cfg(target_os = "linux")]
+fn answering(pid: u32) -> Option<HashSet<u64>> {
+    let of = |pid: &str| std::fs::read_link(format!("/proc/{}/ns/user", pid)).ok();
+    let theirs = of(&pid.to_string())?;
+    let list = crate::util::read_capped(format!("/proc/{}/mountinfo", pid), MOST_MOUNTS)?;
+    let own_users = Some(theirs) == of("self");
+    ((list.len() as u64) < MOST_MOUNTS)
+        .then(|| answering_in(&String::from_utf8_lossy(&list), own_users))
+}
+
+#[cfg(target_os = "linux")]
+fn answering_in(mountinfo: &str, own_users: bool) -> HashSet<u64> {
+    const RESTS_ON_OTHERS: &[&str] = &["overlay", "tmpfs"];
+    let device = |l: &str| {
+        // 36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw
+        let (a, b) = l.split(' ').nth(2)?.split_once(':')?;
+        let ty = l.split_once(" - ")?.1.split(' ').next()?;
+        let answers = LOCAL.contains(&ty) && (own_users || !RESTS_ON_OTHERS.contains(&ty))
+            || matches!(ty, "squashfs" | "erofs" | "iso9660");
+        answers.then_some(libc::makedev(a.parse().ok()?, b.parse().ok()?) as u64)
+    };
+    mountinfo.lines().filter_map(device).collect()
+}
+
 /// A directory as /proc/mounts names it: there, some characters are written as
 /// their number.
 pub fn unescaped(dir: &str) -> String {
@@ -361,6 +397,79 @@ pub fn held_below(top: &str, path: &Path) -> std::io::Result<Held> {
         }
     }
     Ok(at)
+}
+
+/// The same as that process sees it. `None`: it cannot be asked for without the
+/// danger to wait for ever.
+///
+/// Where users can mount things themselves (see `Places::of_process`) no list
+/// of the mounts is good for longer than a moment. So there each step is taken
+/// from a directory that is held, once it is known to be on a disk.
+#[cfg(target_os = "linux")]
+pub fn held_by(pid: u32, path: &Path) -> Option<std::io::Result<Held>> {
+    let (top, root) = (format!("/proc/{}/root/", pid), Path::new("/"));
+    let places = Places::of_process(pid);
+    if !places.closed {
+        return places.near(root, path).then(|| held_below(&top, path));
+    }
+    let devices = answering(pid)?;
+    let mounts = crate::util::read_capped(format!("/proc/{}/mounts", pid), MOST_MOUNTS)?;
+    if !Places::of_other(&mounts, Places::now()).near(root, path) {
+        return None;
+    }
+    let on_disk = |h: &Held| h.quick().is_some_and(|q| devices.contains(&q.id.0));
+    let mut at = Held::top(&top).ok().filter(on_disk)?;
+    for c in path.components() {
+        match c {
+            Component::RootDir => {}
+            Component::Normal(n) => match at.entry(n) {
+                Ok(next) => at = Some(next).filter(on_disk)?,
+                Err(e) => return Some(Err(e)),
+            },
+            _ => return None,
+        }
+    }
+    Some(Ok(at))
+}
+
+/// The same for a file in a directory that is not root's: `None` if it lies
+/// where nobody may answer. Whoever owns the directory can have something
+/// mounted there at any moment, and gone again at the next look at the mounts.
+/// So nothing is looked up in what a step led to before that was seen to be
+/// there still, and not to be mounted by somebody who may not answer.
+#[cfg(target_os = "linux")]
+pub fn held_now(path: &Path) -> Option<Held> {
+    held_while(path, || Places::now().near(Path::new("/"), path))
+}
+
+#[cfg(target_os = "linux")]
+fn held_while(path: &Path, near: impl Fn() -> bool) -> Option<Held> {
+    let id = |h: &Held| h.quick().map(|q| q.id);
+    let mut at = Held::top("/").ok()?;
+    for c in path.components() {
+        match c {
+            Component::RootDir => {}
+            Component::Normal(n) => {
+                let next = at.entry(n).ok()?;
+                if !near() {
+                    return None;
+                }
+                let still = at.entry(n).ok()?;
+                id(&next).filter(|i| id(&still) == Some(*i))?;
+                at = next;
+            }
+            _ => return None,
+        }
+    }
+    Some(at)
+}
+
+/// The first `max` bytes of the regular file there.
+#[cfg(target_os = "linux")]
+pub fn read_now(path: &Path, max: u64) -> Option<Vec<u8>> {
+    let held = held_now(path)?;
+    held.quick().filter(Quick::is_file)?;
+    held.read(max)
 }
 
 /// `fs::symlink_metadata` for a path without links on the way.
@@ -605,6 +714,106 @@ mod tests {
             Some(Path::new("/srv/my data"))
         );
         assert_eq!(p.left_out(Path::new("/etc")), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_device_that_answers() {
+        let of = |a, b| libc::makedev(a, b) as u64;
+        let all = "36 35 252:7 / / rw,relatime master:1 - ext4 /dev/mapper/a rw\n40 36 0:51 / /x rw - fuse.x x rw\n41 36 0:52 / /y rw - overlay overlay rw,lowerdir=/x\n42 36 0:53 / /z\\040- rw shared:3 master:1 - nfs4 nas:/a rw\n";
+        for (device, own, theirs) in [
+            (of(252, 7), true, true),
+            (of(0, 51), false, false),
+            // It can rest on the one before.
+            (of(0, 52), true, false),
+            (of(0, 53), false, false),
+            // (Not mounted there, or not any more.)
+            (of(0, 60), false, false),
+        ] {
+            assert_eq!(answering_in(all, true).contains(&device), own);
+            assert_eq!(answering_in(all, false).contains(&device), theirs);
+        }
+        let exe = at_once(Path::new("/proc/self/exe")).unwrap();
+        assert!(!answers(std::process::id(), exe.id.0 + 12345));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_as_another_user_namespace_sees_it() {
+        use std::os::unix::process::CommandExt;
+        let d = std::env::temp_dir().canonicalize().unwrap();
+        let d = d.join(format!("tvx-held-by-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("x");
+        std::fs::write(&file, "x").unwrap();
+        let id = at_once(&file).unwrap().id;
+        let is = |pid: u32, path: &Path| held_by(pid, path).map(|h| h.unwrap().quick().unwrap().id);
+        assert_eq!(is(std::process::id(), &file), Some(id));
+        let mut c = std::process::Command::new("sleep");
+        // SAFETY: a single system call between fork and exec.
+        unsafe {
+            c.arg("60").pre_exec(
+                || match libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                },
+            );
+        }
+        if let Ok(mut c) = c.spawn() {
+            let pid = c.id();
+            assert!(!Places::of_process(pid).near(Path::new("/"), &file));
+            // (In a container the disk can be one that they could mount.)
+            let on_disk = answers(pid, id.0) && answers(pid, at_once(Path::new("/")).unwrap().id.0);
+            let seen = is(pid, &file);
+            assert_eq!(seen, on_disk.then_some(id));
+            // What the kernel makes up is on no disk.
+            assert_eq!(is(pid, Path::new("/proc/version")), None);
+            std::fs::remove_file(&file).unwrap();
+            if on_disk {
+                let gone = held_by(pid, &file).unwrap().err().unwrap();
+                assert_eq!(gone.kind(), std::io::ErrorKind::NotFound);
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+        } else {
+            eprintln!("skipped: no user namespaces here");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// As with a file system that is mounted there for a moment only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_was_there_for_a_moment() {
+        let d = std::env::temp_dir().canonicalize().unwrap();
+        let d = d.join(format!("tvx-moment-{}", std::process::id()));
+        let (dir, other) = (d.join("logs"), d.join("other"));
+        for d in [&dir, &other] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("log"), "x").unwrap();
+        }
+        let file = dir.join("log");
+        let id = |p: &Path| at_once(p).unwrap().id;
+        assert_eq!(held_now(&file).unwrap().quick().unwrap().id, id(&file));
+        assert_eq!(read_now(&file, 9).unwrap(), b"x");
+        assert!(held_while(&file, || false).is_none());
+        for (what, instead) in [(&dir, &other), (&file, &other.join("log"))] {
+            // The first look at the mounts after this one was opened.
+            let looks = std::cell::Cell::new(what.components().count() - 1);
+            let near = || {
+                looks.set(looks.get() - 1);
+                if looks.get() == 0 {
+                    std::fs::rename(what, d.join("away")).unwrap();
+                    std::fs::rename(instead, what).unwrap();
+                }
+                true
+            };
+            assert!(held_while(&file, near).is_none(), "{:?}", what);
+            assert_eq!(looks.get(), 0, "it went no further");
+            std::fs::rename(what, instead).unwrap();
+            std::fs::rename(d.join("away"), what).unwrap();
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

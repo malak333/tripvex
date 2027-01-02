@@ -8,8 +8,93 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+All new detection rules are in the extended profile, and none of them is
+critical, so none contains a host by default. They first learn what is normal on
+a host: most for a few minutes, `proc.app_shell` and the rules about secrets for
+7 or 8 days, those about logins for 14 and 60. That time begins with the update.
+
+**When you upgrade**
+
+- **Is anything in `detect.service_names`?** Then read the first line under
+  "Changed", whatever your profile is: shells that were not reported before can
+  isolate the host.
+- **Does a host contain from `response.min_severity = "high"` and use the
+  extended profile?** Run `tripvex-agent disarm` on it before the update. It
+  keeps alerting. After two weeks, when the rules have learned,
+  `tripvex-agent arm` lists what would have contained it. Which everyday work is
+  rated high is in
+  [What the extended profile adds](docs/RULES.md#what-the-extended-profile-adds).
+- The default profile gets no new rule. What changes in it is at the top of
+  "Changed".
+
 ### Added
 
+- 13 new detection rules in the extended profile (Linux, unless it says
+  otherwise):
+  - `proc.app_shell`, high or medium: an application in Node.js, Python, Java,
+    Go and the like starts a command that it has not started before (medium), or
+    does what an intruder does first (high).
+  - `cred.metadata`, high or medium: a command fetches the cloud keys of the
+    machine. High only for a network service or an application, on a machine that
+    really is in that cloud.
+  - `honeytoken.touched`, high or medium: somebody reads a decoy that you
+    planted for other accounts than root, with the new setting
+    `[[honeytokens.extra]]`. Nothing is planted without it. **Take the setting
+    out before you go back to an older version**: that one refuses the file and
+    does not start.
+  - `proc.tunnel` (all systems), high or medium: a program lets others in
+    through this host. chisel and ligolo-ng are high under any name; `ssh -R`,
+    cloudflared, frp, socat and others are medium, once for each destination.
+  - `net.drop_site` (all systems), medium: a program contacts a site where
+    anybody can leave something for others, such as `webhook.site` or
+    `transfer.sh`.
+  - `proc.campaign_name` (all systems), high or medium: names that the attack
+    tool ARTEX gives to what it leaves behind. Findings of other rules say so
+    too, and a new cron job, unit or Windows service with such a name is high
+    instead of medium.
+  - `auth.new_network` and `auth.unused_account` (all systems), medium: an
+    account signs in from a network it never used, or after 60 days or more. For
+    SSH, the web interface and API of Proxmox VE, and on Windows remote desktop
+    and network logons. Logins that are reported anyway say in their evidence
+    whether the network is new.
+  - `defense.tool_off` (Linux and Windows), medium: something that protects the
+    host was at work and has been off for 90 seconds, however that was done. It
+    knows auditd, the system log, fail2ban, CrowdSec, Falco, Wazuh and others,
+    SELinux, AppArmor and kernel audit. On Windows: Microsoft Defender was
+    switched off or told to look away.
+  - `cred.dump` (Windows), high or medium: a command copies the memory of LSASS,
+    the SAM or a domain's `ntds.dit`.
+  - `malware.found` (Windows), high or medium: what Microsoft Defender found.
+    High if it could not be removed, was allowed, or was running; never high for
+    what Defender itself rates low or moderate.
+  - `backup.destroyed`, high or medium: snapshots or backups are deleted so that
+    none are left (ZFS, btrfs, LVM, snapper, timeshift, restic, borg, Proxmox
+    Backup Server's client, and the local backups of a Proxmox VE node).
+    Ransomware does this right before it encrypts.
+  - `vm.mass_removed` (Proxmox VE), high or medium: several guests are destroyed
+    or stopped within ten minutes, also through the web interface or the API.
+    **Does a job of yours destroy guests to build them again, or do you retire
+    several? Run `tripvex-agent disarm --for 2h` before it.** Otherwise the agent
+    isolates the node, where `response.min_severity = "high"` is set. Guests that
+    are only stopped are medium, and high if five or more snapshots or backups
+    are deleted in the same ten minutes.
+- Rules of the extended profile that find more:
+  - `cred.read` also reports three kinds of credentials that one login session,
+    service or program reads one after the other within ten minutes. **On a host
+    that acts on high this can contain it.** It also watches the logins of AI
+    tools (Claude Code, Codex, Gemini, Copilot, OpenCode, Cursor).
+  - `proc.service_program` is high when a network service uses `cat`, `grep` or
+    the like on a file with secrets: a `.env`, a `wp-config.php`, a shell history
+    or the environment of a process (Linux; medium in the first eight days). The
+    rule now also works on Windows, for the other programs it knows.
+  - `proc.attack_tool` knows the "potato" tools, PetitPotam, AdaptixC2,
+    Neo-reGeorg, fscan and Impacket's scripts, and as medium nmap, nuclei and
+    ffuf.
+  - `proc.lolbin` finds encoded and downloaded PowerShell commands in every
+    spelling, and shows the decoded text.
+- Windows, extended profile: commands that end before the agent looks are seen,
+  if Windows records program starts (event 4688). `tripvex-agent check` says
+  whether it does and how to switch it on.
 - GCP deployment: `deploy/gcp/monitoring.sh` also mails you when the server
   cannot store alerts (`/readyz`, asked from several regions), when its disk is
   80% full, and when no new backup has reached the bucket for 12 hours, also if
@@ -17,8 +102,91 @@ and versions follow [Semantic Versioning](https://semver.org/).
   protection and keeps its disk if the VM is deleted, and says how to turn both
   on for a VM that runs.
 
+### Changed
+
+In every profile:
+
+- `detect.service_names` also matches the name of the program's file, and not
+  only that of the process. Two kinds of programs are newly covered:
+  - with `node` in there, applications that run with Node.js 24, which calls its
+    process `MainThread`;
+  - a compiled program in there that gives its process another name. (An
+    application in Node.js, Python or another interpreter that does so still has
+    to be named by that name.)
+
+  **Every shell that these start is now critical and isolates an armed host**, if
+  the system started the application. Before you update such a host, add an
+  `[[allow.service_shells]]` entry for each command that the applications are
+  known to run, for example `service = "node"`,
+  `command = "/usr/bin/git rev-parse HEAD"`. The agent logs at its start which
+  running programs are covered in this way.
+- Login logs are read before the list of sessions. If both show the same login,
+  the finding is the one from the log, which names the method.
+- Windows: an event counts only if it comes from the system's own provider.
+  Before, one with the right number was believed whoever had written it, such as
+  "the log was cleared" from an account that may write to the Security log.
+- Windows: a service that had only been given the number of a program's real
+  parent, which had ended, was taken for its parent. Processes now have their
+  start time, and a parent that began later is none.
+- Windows: `allow.process_paths` no longer distinguishes upper and lower case,
+  as Windows itself does not.
+- Windows: command lines are read from the kernel, whole, and no longer by
+  starting PowerShell for each (Windows 7 and 8 still do). The agent does not
+  wait for a process that holds up the answer, and names it in its log.
+
+In the extended profile:
+
+- A program that runs from a copy of itself in memory is judged by every rule as
+  the program on disk: one started from `/tmp` is now `proc.suspicious_path`
+  too.
+- `proc.lolbin` on Windows reports the same command of the same program and user
+  once, and again after 35 days without it, not at every start.
+- `proc.fileless` has its own steps in the alert.
+
+On the server:
+
+- Notifiers also go by the rules that are named in a finding's `also`: where
+  several rules of the extended profile report the same start, the agent sends
+  one finding. `only_rules = ["honeytoken.*"]` gets it if a decoy was read, and
+  `except_rules` does not drop it because of the other rule.
+
 ### Fixed
 
+- `proc.fileless` decides by the content of a program in memory and by who can
+  have put the program on disk that it is a copy of. Before, it could be
+  avoided. What cannot be compared is medium, never high. **Update hosts that
+  use the extended profile.**
+- Copies that `crun`, LXD, Incus, rootless podman and NVIDIA's container tools
+  make of themselves are no longer reported as `proc.fileless`.
+- `proc.reverse_shell` was critical for commands that only ask something of the
+  network, and a host that acts on it was cut off: `/bin/sh -c "python3 -c
+  'import socket; ...'"` (the shell's own path was taken for the shell the code
+  starts), health checks with PHP's `fsockopen`, Ruby's `TCPSocket` or
+  PowerShell's `TcpClient` that only see whether a port answers, bash lines that
+  wait until a port of another machine answers
+  (`until (echo > /dev/tcp/db/5432) 2>/dev/null; do sleep 1; done`), and those
+  that ask a service of the same host through bash's `/dev/tcp`.
+- `proc.reverse_shell`, `proc.attack_tool`, `proc.lolbin` and
+  `proc.service_program` look at what a command line runs and at the files it is
+  given, no longer at any text in it. That ends false alarms of these rules,
+  critical ones among them. They also find some lines they missed: with other
+  file numbers (`exec 196<>/dev/tcp/...`), `python3 -c` and `perl -e` that run
+  what comes from the connection, and `busybox nc -e`. **Update hosts that use
+  the extended profile and are armed.**
+- On Ubuntu 26.04, where `cp` and others are links to `gnucp`, the rules of the
+  extended profile did not know them by that name.
+- `proc.lolbin` was high when a tool made with Node.js opened a page in the
+  browser on Windows (`vite`, the login of a command line tool): that starts
+  PowerShell with an encoded command. It is left alone if opening one web address
+  is all it does.
+- Windows: the agent's log says so when the Security log takes too long to search
+  for logins.
+- The evidence `ran` of `proc.service_shell` says so when the program it names
+  may have been started by another process.
+- `cred.read` on systems without fanotify missed files that were named relative
+  to a directory (`cat credentials`).
+- The value of `X-aws-ec2-metadata-token` and other headers that end in `-token`
+  is hidden in findings.
 - GCP deployment: the uptime check that `deploy/gcp/monitoring.sh` made always
   failed, because it checked the server's certificate, which is from a private
   CA. Its one incident stayed open for good, so nobody was told when agents could

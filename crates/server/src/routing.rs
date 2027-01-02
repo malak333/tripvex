@@ -68,6 +68,14 @@ fn about(f: &Finding) -> [&str; 2] {
     [&f.rule, of.unwrap_or(&f.rule)]
 }
 
+/// The rules that found the same start: the agent reports it once.
+fn also(f: &Finding) -> impl Iterator<Item = &str> {
+    f.evidence
+        .get("also")
+        .into_iter()
+        .flat_map(|a| a.split(", "))
+}
+
 impl NotifierCfg {
     pub fn min(&self) -> Severity {
         self.severity.unwrap_or(Severity::Medium)
@@ -87,10 +95,12 @@ impl NotifierCfg {
 
     /// Whether it is told of findings of this rule and severity.
     fn takes(&self, f: &Finding) -> bool {
-        let named = |p: &[String]| about(f).iter().any(|r| any(p, r));
-        if named(&self.except_rules) {
+        let own = |p: &[String]| about(f).iter().any(|r| any(p, r));
+        // (Not if there is more in it.)
+        if own(&self.except_rules) && also(f).all(|r| any(&self.except_rules, r)) {
             return false;
         }
+        let named = |p: &[String]| own(p) || also(f).any(|r| any(p, r));
         named(&self.also_rules)
             || (f.severity >= self.min() && self.only_rules.as_deref().is_none_or(named))
     }
@@ -331,6 +341,32 @@ mod tests {
         let mut e = alert("test.alert", Severity::High);
         e.test = true;
         assert_eq!(told(&all, &e, &[]), "ssh");
+    }
+
+    /// One start, one finding: the agent names the other rules in `also`.
+    #[test]
+    fn a_finding_counts_for_every_rule_in_it() {
+        let all = notifiers(
+            &(hook("decoys", "only_rules = [\"honeytoken.*\"]")
+                + &hook(
+                    "phone",
+                    "min_severity = \"critical\"\nalso_rules = [\"honeytoken.*\"]",
+                )
+                + &hook("rest", "except_rules = [\"proc.service_*\"]")),
+        );
+        let mut e = alert("proc.service_program", Severity::High);
+        assert_eq!(told(&all, &e, &[]), "");
+        for (also, to) in [
+            (
+                "proc.campaign_name, honeytoken.touched",
+                "decoys phone rest",
+            ),
+            ("net.drop_site", "rest"),
+            ("proc.service_shell", ""),
+        ] {
+            e.findings[0].evidence.insert("also".into(), also.into());
+            assert_eq!(told(&all, &e, &[]), to, "{}", also);
+        }
     }
 
     #[test]
