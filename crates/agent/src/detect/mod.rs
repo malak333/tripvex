@@ -220,10 +220,12 @@ impl Engine {
         let mut found = self.procs.scan(&self.cfg, &mut plist, started);
         // (After that: it fills in command lines.)
         #[cfg(not(target_os = "linux"))]
-        out.extend(
-            self.extended
-                .elsewhere(&self.cfg, &mut self.state, &ended, &plist),
-        );
+        {
+            let (cfg, state) = (&self.cfg, &mut self.state);
+            let mut f = self.extended.elsewhere(cfg, state, &ended, &plist);
+            windows::say_where_from(&mut f, &ended);
+            out.extend(f);
+        }
         let memory = &mut self.state.extended;
         found.extend(self.windows.judge(&self.cfg, memory, &ended, &plist));
         self.tell_once(&mut found);

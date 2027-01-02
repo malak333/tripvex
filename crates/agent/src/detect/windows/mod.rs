@@ -618,6 +618,8 @@ impl Host<'_> {
     }
 }
 
+const RECORD: &str = "Windows' record of program starts (event 4688)";
+
 /// A finding about a program that is gone. `seen`: the process list had it as
 /// well, without its command line.
 fn from_the_log(mut f: Finding, c: &Captured, seen: bool) -> Finding {
@@ -639,7 +641,22 @@ fn from_the_log(mut f: Finding, c: &Captured, seen: bool) -> Finding {
     } else {
         " It had ended before the agent looked, so this is known only from Windows' own record."
     });
-    f.ev("seen_in", "Windows' record of program starts (event 4688)")
+    f.ev("seen_in", RECORD)
+}
+
+/// The same for what the rules about arguments found: they get these starts
+/// together with those of the process list.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn say_where_from(found: &mut [Finding], ended: &[Captured]) {
+    let of_the_log = |f: &Finding| {
+        let pid = f.evidence.get("pid").and_then(|p| p.parse().ok());
+        pid.is_some_and(|pid: u32| ended.iter().any(|c| c.p.pid == pid))
+    };
+    for f in found.iter_mut().filter(|f| of_the_log(f)) {
+        f.detail
+            .push_str(" This is known only from Windows' own record.");
+        f.evidence.insert("seen_in".into(), RECORD.into());
+    }
 }
 
 // --------------------------------------------------------- for the operator
@@ -1006,6 +1023,26 @@ mod tests {
             );
         }
         assert!(w.recent.len() <= 4096);
+    }
+
+    #[test]
+    fn whoever_finds_it_says_where_it_is_from() {
+        let (mut w, x) = (windows(), r"C:\x\relay.exe");
+        let line = "relay client 192.0.2.7:80 R:socks";
+        let ended = sorted(&mut w, &mut [], &[wrote(50, 7, x, line, "", 1)]);
+        let of = |pid| {
+            procs::base(
+                "proc.tunnel",
+                Severity::High,
+                "x".into(),
+                &proc(pid, 7, x, line, 1),
+            )
+        };
+        let mut found = [of(50), of(51)];
+        say_where_from(&mut found, &ended);
+        assert!(found[0].evidence["seen_in"].contains("4688"));
+        assert!(found[0].detail.contains("Windows' own record"));
+        assert!(!found[1].evidence.contains_key("seen_in") && found[1].detail.is_empty());
     }
 
     #[test]
