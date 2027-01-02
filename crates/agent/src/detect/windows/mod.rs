@@ -75,6 +75,8 @@ struct Listed {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct Windows {
     on: bool,
+    /// The agent itself, which is not judged.
+    me: u32,
     last: Option<u64>,
     next_read: Option<Instant>,
     /// Looks in a row that did not get to the end.
@@ -119,6 +121,7 @@ impl Windows {
     pub fn new(cfg: &Config) -> Windows {
         Windows {
             on: cfg!(windows) && wants_starts(cfg),
+            me: std::process::id(),
             last: None,
             next_read: None,
             behind: 0,
@@ -219,7 +222,7 @@ impl Windows {
         for p in all.iter_mut().filter(|p| ask.contains(&p.pid)) {
             procs::ask_kernel(p);
         }
-        self.sort(all, wrote, std::process::id())
+        self.sort(all, wrote, self.me)
     }
 
     /// Whose command line is needed: that of what is new, and of what started
@@ -372,7 +375,7 @@ impl Windows {
             lsass: all.iter().find(is_lsass).map(|p| p.pid),
             of_system: &once_each(of_system),
         };
-        let me = std::process::id();
+        let me = self.me;
         let mut out = Vec::new();
         for c in ended {
             let mut found = procs::evaluate_ended(c, cfg, host.of_system);
@@ -709,6 +712,8 @@ mod tests {
     fn windows() -> Windows {
         let mut w = Windows::new(&extended());
         w.on = true;
+        // (The tests can be run as one of the processes they make up.)
+        w.me = u32::MAX;
         w
     }
 
