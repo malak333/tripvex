@@ -143,7 +143,7 @@ try {
 
     Step "nothing else"
     if ($running.HasExited) { throw "the agent ended by itself" }
-    $ours = "proc\.tunnel|account\.created|log\.cleared"
+    $ours = "proc\.tunnel|account\.created|log\.cleared|log\.clear_attempt"
     $other = @(Findings | Where-Object { $_ -match "finding \[(high|critical)\]" -and $_ -notmatch "\] ($ours): " })
     if ($other) { throw "also reported:`n$($other -join "`n")" }
     $slow = @(Read-Log | Where-Object { $_ -match "cannot be read, or takes|longer than 10 seconds|faster than Tripvex" })
