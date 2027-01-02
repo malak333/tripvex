@@ -66,6 +66,10 @@ and Active Directory lockout against a Samba domain controller. See the `e2e`
 job in [.github/workflows/ci.yml](.github/workflows/ci.yml) to run the same
 steps locally with Docker.
 
+On Windows, CI runs the agent next to real event logs
+(`scripts/windows-e2e.ps1`, dry run). It clears the Security log, so run it
+only on a Windows that is thrown away afterwards.
+
 ### Dependencies
 
 Adding or bumping a crate? Run [cargo-deny](https://github.com/EmbarkStudios/cargo-deny),

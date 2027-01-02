@@ -503,6 +503,12 @@ jobs:
           cp target/${{ matrix.target }}/release/tripvex-agent.exe dist/tripvex-agent-${{ matrix.target }}.exe
           dist/tripvex-agent-${{ matrix.target }}.exe version
           dist/tripvex-agent-${{ matrix.target }}.exe check
+      # Wine has no such logs. (Windows PowerShell, which every Windows has.)
+      - name: With the logs of a real Windows
+        shell: powershell
+        env:
+          TRIPVEX_E2E_THROWAWAY: "1"
+        run: scripts/windows-e2e.ps1 dist/tripvex-agent-${{ matrix.target }}.exe
       # These runners have the Visual C++ runtime, a clean Windows does not: an
       # agent that needs it starts here and not there (see .cargo/config.toml).
       - name: Needs no Visual C++ runtime
